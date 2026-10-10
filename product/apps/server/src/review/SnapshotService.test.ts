@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { open } from "node:fs/promises";
 import {
   mkdtempSync,
   mkdirSync,
@@ -14,7 +15,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { Effect, FileSystem, Layer } from "effect";
+import { Effect, Layer } from "effect";
+import * as Reader from "./ContainedSourceReader.ts";
+import * as Source from "./SourceAccess.ts";
 import * as S from "./SnapshotService.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 
@@ -47,7 +50,11 @@ const fixture = async () => {
     storageRoot: join(directory, "snapshots"),
     get: (id) => Effect.succeed(id === "repo" ? repository : null),
   });
-  const serviceLayer = S.layer.pipe(Layer.provide(environment), Layer.provide(NodeServices.layer));
+  const serviceLayer = S.layer.pipe(
+    Layer.provide(environment),
+    Layer.provide(Reader.nodeLayer),
+    Layer.provide(NodeServices.layer),
+  );
   const capture = (
     input: S.CaptureInput = { kind: "committed", baseRef: base, headRef: "HEAD" },
     requirements: S.CaptureRequirements = [],
@@ -97,26 +104,17 @@ describe("fixed snapshot capture", () => {
     const f = await fixture();
     let reads = 0;
     try {
-      const racingFs = Layer.effect(
-        FileSystem.FileSystem,
-        Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          return {
-            ...fs,
-            readFile: (path: string) =>
-              fs.readFile(path).pipe(
-                Effect.tap(() =>
-                  Effect.sync(() => {
-                    if (path === join(f.root, "code.txt")) writeFileSync(path, `race-${++reads}\n`);
-                  }),
-                ),
-              ),
-          };
-        }),
-      ).pipe(Layer.provide(NodeServices.layer));
+      const racingFiles = Layer.succeed(Reader.NodeSourceFiles, {
+        open: async (name, flags) => {
+          const handle = await open(name, flags);
+          if (name === join(f.root, "code.txt")) writeFileSync(name, `race-${++reads}\n`);
+          return handle;
+        },
+      });
+      const contained = Reader.layer.pipe(Layer.provide(racingFiles));
       const layer = S.layer.pipe(
         Layer.provide(f.environment),
-        Layer.provide(racingFs),
+        Layer.provide(contained),
         Layer.provide(NodeServices.layer),
       );
       const error = await f.rig.run(
@@ -221,7 +219,11 @@ describe("fixed snapshot capture", () => {
           ),
         ).pipe(
           Effect.provide(
-            S.layer.pipe(Layer.provide(f.environment), Layer.provide(NodeServices.layer)),
+            S.layer.pipe(
+              Layer.provide(f.environment),
+              Layer.provide(Reader.nodeLayer),
+              Layer.provide(NodeServices.layer),
+            ),
           ),
         ),
       );
@@ -283,7 +285,11 @@ it("safe_symlinks_are_preserved_and_gitlinks_are_explicitly_rejected", async () 
         ),
       ).pipe(
         Effect.provide(
-          S.layer.pipe(Layer.provide(f.environment), Layer.provide(NodeServices.layer)),
+          S.layer.pipe(
+            Layer.provide(f.environment),
+            Layer.provide(Reader.nodeLayer),
+            Layer.provide(NodeServices.layer),
+          ),
         ),
       ),
     );
@@ -303,7 +309,11 @@ it("repository_authority_and_declared_configuration_cannot_select_host_paths", a
     const denied = await f.rig.run(
       effect.pipe(
         Effect.provide(
-          S.layer.pipe(Layer.provide(f.environment), Layer.provide(NodeServices.layer)),
+          S.layer.pipe(
+            Layer.provide(f.environment),
+            Layer.provide(Reader.nodeLayer),
+            Layer.provide(NodeServices.layer),
+          ),
         ),
       ),
     );
@@ -326,11 +336,234 @@ it("output_limit_rejects_incomplete_required_git_evidence", async () => {
         ),
       ).pipe(
         Effect.provide(
-          S.layer.pipe(Layer.provide(f.environment), Layer.provide(NodeServices.layer)),
+          S.layer.pipe(
+            Layer.provide(f.environment),
+            Layer.provide(Reader.nodeLayer),
+            Layer.provide(NodeServices.layer),
+          ),
         ),
       ),
     );
     expect(error.code).toBe("OUTPUT_LIMIT");
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("posix_link_expansion_precedes_remaining_parent_components", async () => {
+  const f = await fixture();
+  try {
+    mkdirSync(join(f.root, "a/b"), { recursive: true });
+    mkdirSync(join(f.root, "d"));
+    writeFileSync(join(f.root, "a/b/file"), "a");
+    writeFileSync(join(f.root, "d/file"), "d");
+    symlinkSync("../../d", join(f.root, "a/b/c"));
+    symlinkSync("a/b/c/../../outside", join(f.root, "leak"));
+    f.git("add", ".");
+    f.git("commit", "-qm", "link chain");
+    const result = await f.rig.run(
+      Effect.flatMap(S.SnapshotService, (s) =>
+        Effect.flip(
+          s.capture("repo", { kind: "committed", baseRef: f.base, headRef: "HEAD" }, [], []),
+        ),
+      ).pipe(
+        Effect.provide(
+          S.layer.pipe(
+            Layer.provide(f.environment),
+            Layer.provide(Reader.nodeLayer),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+    );
+    expect(result.code).toBe("SOURCE_DENIED");
+  } finally {
+    await f.dispose();
+  }
+});
+it("safe_internal_link_chains_preserve_posix_resolution", async () => {
+  const f = await fixture();
+  try {
+    mkdirSync(join(f.root, "a/b"), { recursive: true });
+    mkdirSync(join(f.root, "d"));
+    writeFileSync(join(f.root, "a/b/file"), "a");
+    writeFileSync(join(f.root, "d/file"), "d");
+    symlinkSync("../../d", join(f.root, "a/b/c"));
+    symlinkSync("a/b/c/../code.txt", join(f.root, "safe"));
+    symlinkSync("safe", join(f.root, "safe-chain"));
+    f.git("add", ".");
+    f.git("commit", "-qm", "safe chain");
+    const result = await f.capture();
+    expect(readFileSync(join(result.snapshot.root, "safe"), "utf8")).toBe("original\n");
+    expect(readFileSync(join(result.snapshot.root, "safe-chain"), "utf8")).toBe("original\n");
+  } finally {
+    await f.dispose();
+  }
+});
+it("historical_base_paths_do_not_authorize_undeclared_ignored_replacements", async () => {
+  const f = await fixture();
+  try {
+    writeFileSync(join(f.root, ".env"), "historical fixture");
+    f.git("add", "-f", ".env");
+    f.git("commit", "-qm", "historical env");
+    const base = f.git("rev-parse", "HEAD");
+    f.git("rm", ".env");
+    f.git("commit", "-qm", "remove env");
+    writeFileSync(join(f.root, ".env"), "private replacement");
+    const result = await f.capture({ kind: "saved", baseRef: base });
+    expect(result.baseSnapshot.files.map((file) => file.path)).toContain(".env");
+    expect(result.snapshot.files.map((file) => file.path)).not.toContain(".env");
+  } finally {
+    await f.dispose();
+  }
+});
+it("promisor_missing_objects_cannot_launch_repository_configured_helpers", async () => {
+  const f = await fixture();
+  try {
+    const helper = join(f.directory, "trusted-fixture-helper.sh");
+    const canary = join(f.directory, "helper-canary");
+    writeFileSync(helper, `#!/bin/sh\n/usr/bin/touch '${canary}'\nexit 1\n`);
+    chmodSync(helper, 0o755);
+    f.git("config", "core.repositoryformatversion", "1");
+    f.git("config", "extensions.partialclone", "origin");
+    f.git("config", "remote.origin.promisor", "true");
+    f.git("config", "remote.origin.partialclonefilter", "blob:none");
+    f.git("config", "remote.origin.url", `ext::/bin/sh ${helper}`);
+    f.git("config", "protocol.ext.allow", "always");
+    const object = f.git("rev-parse", "HEAD:code.txt");
+    rmSync(join(f.root, ".git/objects", object.slice(0, 2), object.slice(2)));
+    // Prove this synthetic helper can be reached by an unrestricted missing-object read.
+    expect(() => f.git("cat-file", "blob", object)).toThrow();
+    expect(existsSync(canary)).toBe(true);
+    rmSync(canary);
+    const result = await f.rig.run(
+      Effect.flatMap(S.SnapshotService, (s) =>
+        Effect.flip(
+          s.capture("repo", { kind: "committed", baseRef: f.base, headRef: "HEAD" }, [], []),
+        ),
+      ).pipe(
+        Effect.provide(
+          S.layer.pipe(
+            Layer.provide(f.environment),
+            Layer.provide(Reader.nodeLayer),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+    );
+    expect(result.code).toBe("INVALID_REF");
+    expect(existsSync(canary)).toBe(false);
+  } finally {
+    await f.dispose();
+  }
+});
+it("saved_safe_symlink_profile_fails_closed_with_actionable_error", async () => {
+  const f = await fixture();
+  try {
+    symlinkSync("code.txt", join(f.root, "link"));
+    f.git("add", "link");
+    f.git("commit", "-qm", "safe saved link");
+    const result = await f.rig.run(
+      Effect.flatMap(S.SnapshotService, (s) =>
+        Effect.flip(s.capture("repo", { kind: "saved", baseRef: f.base }, [], [])),
+      ).pipe(
+        Effect.provide(
+          S.layer.pipe(
+            Layer.provide(f.environment),
+            Layer.provide(Reader.nodeLayer),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+    );
+    expect(result.code).toBe("UNSUPPORTED_INPUT");
+  } finally {
+    await f.dispose();
+  }
+});
+it("saved_contained_read_denies_swap_at_the_actual_open_boundary", async () => {
+  const f = await fixture();
+  let attempted = false;
+  try {
+    const outside = join(f.directory, "outside");
+    writeFileSync(outside, "outside fixture bytes");
+    const files = Layer.succeed(Reader.NodeSourceFiles, {
+      open: async (name, flags) => {
+        if (name === join(f.root, "code.txt")) {
+          attempted = true;
+          rmSync(name);
+          symlinkSync(outside, name);
+        }
+        return open(name, flags);
+      },
+    });
+    const reader = Reader.layer.pipe(Layer.provide(files));
+    const result = await f.rig.run(
+      Effect.flatMap(S.SnapshotService, (s) =>
+        Effect.flip(s.capture("repo", { kind: "saved", baseRef: f.base }, [], [])),
+      ).pipe(
+        Effect.provide(
+          S.layer.pipe(
+            Layer.provide(f.environment),
+            Layer.provide(reader),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+    );
+    expect(attempted).toBe(true);
+    expect(result.code).toBe("SOURCE_DENIED");
+  } finally {
+    await f.dispose();
+  }
+});
+it("committed_symlink_source_evidence_is_fixed_without_pathname_reopening", async () => {
+  const f = await fixture();
+  try {
+    symlinkSync("code.txt", join(f.root, "link"));
+    f.git("add", "link");
+    f.git("commit", "-qm", "fixed link evidence");
+    const result = await f.capture();
+    rmSync(join(result.snapshot.root, "link"));
+    symlinkSync("/etc/passwd", join(result.snapshot.root, "link"));
+    const artifact = await f.rig.run(
+      Effect.flatMap(Source.SourceAccess, (s) => s.read(result.snapshot.id, "link")).pipe(
+        Effect.provide(
+          Source.layer.pipe(Layer.provide(Reader.nodeLayer), Layer.provide(NodeServices.layer)),
+        ),
+      ),
+    );
+    expect(artifact.content).toEqual({ path: "link", text: "code.txt" });
+    expect(artifact.snapshotId).toBe(result.snapshot.id);
+  } finally {
+    await f.dispose();
+  }
+});
+it("symlinks_with_equal_targets_register_distinct_path_evidence", async () => {
+  const f = await fixture();
+  try {
+    symlinkSync("code.txt", join(f.root, "first-link"));
+    symlinkSync("code.txt", join(f.root, "second-link"));
+    f.git("add", ".");
+    f.git("commit", "-qm", "equal link targets");
+    const result = await f.capture();
+    const layer = Source.layer.pipe(
+      Layer.provide(Reader.nodeLayer),
+      Layer.provide(NodeServices.layer),
+    );
+    const first = await f.rig.run(
+      Effect.flatMap(Source.SourceAccess, (s) => s.read(result.snapshot.id, "first-link")).pipe(
+        Effect.provide(layer),
+      ),
+    );
+    const second = await f.rig.run(
+      Effect.flatMap(Source.SourceAccess, (s) => s.read(result.snapshot.id, "second-link")).pipe(
+        Effect.provide(layer),
+      ),
+    );
+    expect(first.content).toEqual({ path: "first-link", text: "code.txt" });
+    expect(second.content).toEqual({ path: "second-link", text: "code.txt" });
+    expect(first.id).not.toBe(second.id);
   } finally {
     await f.dispose();
   }

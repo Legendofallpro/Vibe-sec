@@ -3,10 +3,12 @@ import * as C from "@t3tools/contracts";
 import { Context, Effect, FileSystem, Layer, Path, Schema, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 import * as ReviewStore from "./ReviewStore.ts";
+import * as Reader from "./ContainedSourceReader.ts";
 
 export type CaptureInput = C.ReviewInput;
 export type CaptureRequirements = ReadonlyArray<C.RequirementRef>;
 export interface RegisteredRepository {
+  /** Pre-authorized canonical physical pathname; ordinary directory relocation is outside this profile. */
   readonly root: string;
   readonly untrackedPaths: ReadonlyArray<string>;
   readonly captureSettings: C.JsonObject;
@@ -68,6 +70,14 @@ export const publicSnapshot = (snapshot: C.SourceSnapshot): C.PublicSourceSnapsh
   requirementsDigest: snapshot.requirementsDigest,
   configDigest: snapshot.configDigest,
 });
+export const symlinkArtifactId = (
+  snapshotId: C.SnapshotId,
+  fileDigest: string,
+  relativePath: string,
+) =>
+  Schema.decodeUnknownSync(C.ArtifactId)(
+    `source-link-${snapshotId}-${digest(JSON.stringify([relativePath, fileDigest]))}`,
+  );
 interface Entry {
   readonly path: string;
   readonly mode: number;
@@ -82,13 +92,7 @@ const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const repositories = yield* RegisteredRepositories;
   const store = yield* ReviewStore.ReviewStore;
-  const inside = (root: string, target: string) => {
-    const relative = path.relative(root, target);
-    return (
-      relative === "" ||
-      (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative))
-    );
-  };
+  const contained = yield* Reader.ContainedSourceReader;
   const collect = (stream: Stream.Stream<Uint8Array, unknown>) =>
     Stream.runFoldEffect(
       stream,
@@ -105,6 +109,7 @@ const make = Effect.gen(function* () {
           "/usr/bin/git",
           [
             "--no-pager",
+            "--no-lazy-fetch",
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
@@ -120,6 +125,8 @@ const make = Effect.gen(function* () {
               GIT_CONFIG_NOSYSTEM: "1",
               GIT_CONFIG_GLOBAL: "/dev/null",
               GIT_NO_REPLACE_OBJECTS: "1",
+              GIT_NO_LAZY_FETCH: "1",
+              GIT_ALLOW_PROTOCOL: "",
               GIT_TERMINAL_PROMPT: "0",
               GIT_OPTIONAL_LOCKS: "0",
               LC_ALL: "C",
@@ -168,28 +175,35 @@ const make = Effect.gen(function* () {
         if (links.has(parts.slice(0, i).join("/")))
           return yield* error("SOURCE_DENIED", "Source path traverses a symbolic link.");
     }
-    // Resolve link chains using the manifest, without touching a host target.
+    // POSIX expands a link before interpreting later parent components.
     for (const [name, target] of links) {
+      const pending = [...name.split("/").slice(0, -1), ...target.split("/")];
+      const resolved: string[] = [];
+      let expansions = 0;
       if (path.isAbsolute(target) || target.includes("\0") || target.includes("\\"))
         return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
-      let destination = path.normalize(path.join(path.dirname(name), target));
-      const seen = new Set<string>([name]);
-      for (;;) {
-        if (!safePath(destination))
+      while (pending.length > 0) {
+        const component = pending.shift()!;
+        if (component === "" || component === ".") continue;
+        if (component === "..") {
+          if (resolved.length === 0)
+            return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
+          resolved.pop();
+          continue;
+        }
+        if (component.toLowerCase() === ".git")
           return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
-        const pieces = destination.split("/");
-        const link = pieces
-          .map((_, index) => pieces.slice(0, index + 1).join("/"))
-          .find((prefix) => links.has(prefix));
-        if (!link) break;
-        if (seen.has(link)) return yield* error("SOURCE_DENIED", "Symbolic link chain is cyclic.");
-        seen.add(link);
-        const next = links.get(link)!;
+        const prefix = [...resolved, component].join("/");
+        const next = links.get(prefix);
+        if (next === undefined) {
+          resolved.push(component);
+          continue;
+        }
+        if (++expansions > 40)
+          return yield* error("SOURCE_DENIED", "Symbolic link chain is cyclic or too long.");
         if (path.isAbsolute(next) || next.includes("\0") || next.includes("\\"))
           return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
-        destination = path.normalize(
-          path.join(path.dirname(link), next, ...pieces.slice(link.split("/").length)),
-        );
+        pending.unshift(...next.split("/"));
       }
     }
   });
@@ -232,58 +246,45 @@ const make = Effect.gen(function* () {
     root: string,
     names: ReadonlyArray<string>,
     excluded: (name: string) => boolean,
+    knownLinks: ReadonlySet<string>,
   ) {
     const entries: Entry[] = [];
     for (const name of names) {
       if (!safePath(name))
         return yield* error("SOURCE_DENIED", "Source path is outside the allowed input.");
       if (excluded(name)) continue;
-      const location = path.join(root, name);
-      // Parent links would make a declared repository path authorize a different tree.
-      const pieces = name.split("/");
-      for (let i = 1; i < pieces.length; i++) {
-        const parentLink = yield* fs
-          .readLink(path.join(root, ...pieces.slice(0, i)))
-          .pipe(Effect.orElseSucceed(() => null));
-        if (parentLink !== null)
-          return yield* error("SOURCE_DENIED", "Source path traverses a symbolic link.");
-      }
-      const link = yield* fs.readLink(location).pipe(Effect.orElseSucceed(() => null));
-      if (link !== null) {
-        entries.push({ path: name, mode: 0o120000, kind: "symlink", bytes: Buffer.from(link) });
-        continue;
-      }
-      const info = yield* fs
-        .stat(location)
+      const content = yield* contained
+        .read(root, name)
         .pipe(
-          Effect.catchTags({
-            PlatformError: (cause) =>
-              cause.reason._tag === "NotFound" ? Effect.succeed(null) : Effect.fail(cause),
-          }),
+          Effect.mapError((cause) =>
+            cause.code === "SOURCE_DENIED" && knownLinks.has(name)
+              ? error(
+                  "UNSUPPORTED_INPUT",
+                  "Saved symbolic links are unsupported; use committed input or remove the link.",
+                )
+              : cause,
+          ),
         );
-      if (info === null) continue;
-      if (info.type !== "File")
-        return yield* error(
-          "UNSUPPORTED_INPUT",
-          "Saved input must contain regular files or symbolic links.",
-        );
-      if (Number(info.size) > 1024 * 1024)
-        return yield* error("OUTPUT_LIMIT", "Source content exceeded its limit.");
-      const resolved = yield* fs.realPath(location);
-      if (!inside(root, resolved))
-        return yield* error("SOURCE_DENIED", "Source path is outside the allowed input.");
-      const bytes = yield* fs.readFile(location);
-      if (bytes.length > 1024 * 1024)
-        return yield* error("OUTPUT_LIMIT", "Source content exceeded its limit.");
-      entries.push({
-        path: name,
-        mode: (info.mode & 0o111) !== 0 ? 0o100755 : 0o100644,
-        kind: "file",
-        bytes,
+      if (content === null) continue;
+      entries.push({ path: name, mode: content.mode, kind: "file", bytes: content.bytes });
+    }
+    return entries;
+  });
+  const registerLinks = Effect.fnUntraced(function* (
+    snapshot: C.SourceSnapshot,
+    entries: ReadonlyArray<Entry>,
+  ) {
+    for (const entry of entries.filter((entry) => entry.kind === "symlink")) {
+      const content = { path: entry.path, text: Buffer.from(entry.bytes).toString("utf8") };
+      yield* store.putArtifact({
+        id: symlinkArtifactId(snapshot.id, digest(entry.bytes), entry.path),
+        reviewId: null,
+        snapshotId: snapshot.id,
+        kind: "source",
+        content,
+        digest: digest(JSON.stringify(content)),
       });
     }
-    yield* validateEntries(entries);
-    return entries;
   });
   const materialize = Effect.fnUntraced(function* (
     repositoryId: string,
@@ -304,9 +305,13 @@ const make = Effect.gen(function* () {
     };
     const id = Schema.decodeUnknownSync(C.SnapshotId)(`snapshot-${digest(canonical(identity))}`);
     const original = yield* store.getSnapshot(id);
-    if (original) return original;
+    if (original) {
+      yield* registerLinks(original, entries);
+      return original;
+    }
     yield* fs.makeDirectory(repositories.storageRoot, { recursive: true });
-    const storageRoot = yield* fs.realPath(repositories.storageRoot);
+    yield* contained.assertRoot(repositories.storageRoot);
+    const storageRoot = repositories.storageRoot;
     const publication = path.join(storageRoot, id);
     const root = path.join(publication, "source");
     const marker = canonical(identity);
@@ -330,22 +335,21 @@ const make = Effect.gen(function* () {
     }
     yield* fs.makeDirectory(path.join(stage, "source"), { recursive: true });
     yield* fs.writeFileString(path.join(stage, "manifest.json"), marker, { flag: "wx" });
-    yield* fs
-      .rename(stage, publication)
-      .pipe(
-        Effect.catchTags({
-          PlatformError: (cause) =>
-            fs
-              .readFileString(path.join(publication, "manifest.json"))
-              .pipe(
-                Effect.flatMap((existing) =>
-                  existing === marker ? Effect.void : Effect.fail(cause),
-                ),
+    yield* fs.rename(stage, publication).pipe(
+      Effect.catchTags({
+        PlatformError: (cause) =>
+          fs
+            .readFileString(path.join(publication, "manifest.json"))
+            .pipe(
+              Effect.flatMap((existing) =>
+                existing === marker ? Effect.void : Effect.fail(cause),
               ),
-        }),
-      );
+            ),
+      }),
+    );
     const snapshot = { ...identity, id, root };
     yield* store.putSnapshot(snapshot);
+    yield* registerLinks(snapshot, entries);
     return snapshot;
   }, Effect.scoped);
   const capture = Effect.fn("SnapshotService.capture")(function* (
@@ -356,7 +360,8 @@ const make = Effect.gen(function* () {
   ) {
     const registered = yield* repositories.get(repositoryId);
     if (!registered) return yield* error("SOURCE_DENIED", "Repository is not registered.");
-    const root = yield* fs.realPath(registered.root);
+    const root = registered.root;
+    yield* contained.assertRoot(root);
     const declared = [...new Set(registered.untrackedPaths)].sort();
     const excludedPaths = [...new Set(exclusions)].sort();
     if ([...declared, ...excludedPaths].some((name) => !safePath(name)))
@@ -365,7 +370,8 @@ const make = Effect.gen(function* () {
       excludedPaths.some((prefix) => name === prefix || name.startsWith(`${prefix}/`));
     const configDigest = digest(
       canonical({
-        producer: "fixed-snapshot-v1",
+        producer: "fixed-snapshot-v3",
+        containedReadProfile: "darwin-nofollow-any-regular-v1",
         captureSettings: registered.captureSettings,
         untrackedPaths: declared,
         exclusions: excludedPaths,
@@ -385,17 +391,13 @@ const make = Effect.gen(function* () {
             .toString("utf8")
             .split("\0")
             .filter(Boolean);
-          return [
-            ...new Set([
-              ...baseEntries.map((entry) => entry.path),
-              ...headEntries.map((entry) => entry.path),
-              ...index,
-              ...declared,
-            ]),
-          ].sort();
+          return [...new Set([...index, ...declared])].sort();
         });
-        const first = yield* saved(root, yield* paths, excluded);
-        const second = yield* saved(root, yield* paths, excluded);
+        const knownLinks = new Set(
+          headEntries.filter((entry) => entry.kind === "symlink").map((entry) => entry.path),
+        );
+        const first = yield* saved(root, yield* paths, excluded, knownLinks);
+        const second = yield* saved(root, yield* paths, excluded, knownLinks);
         if (canonical(manifest(first)) === canonical(manifest(second))) {
           entries = first;
           stable = true;

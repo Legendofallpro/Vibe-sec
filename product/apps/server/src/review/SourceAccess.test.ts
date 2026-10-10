@@ -1,5 +1,6 @@
-import { mkdtempSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, symlinkSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { expect, it } from "@effect/vitest";
@@ -7,9 +8,10 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, Layer, Schema } from "effect";
 import * as C from "@t3tools/contracts";
 import * as A from "./SourceAccess.ts";
+import * as Reader from "./ContainedSourceReader.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 const fixture = async () => {
-  const root = mkdtempSync(join(tmpdir(), "source-access-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "source-access-")));
   const rig = await makeReviewRig();
   writeFileSync(join(root, "code.txt"), "hello needle\nsecond needle\n");
   const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
@@ -30,7 +32,7 @@ const fixture = async () => {
     ],
   });
   await rig.run(rig.store.putSnapshot(snapshot));
-  const layer = A.layer.pipe(Layer.provide(NodeServices.layer));
+  const layer = A.layer.pipe(Layer.provide(Reader.nodeLayer), Layer.provide(NodeServices.layer));
   const read = (path: string) =>
     rig.run(
       Effect.flatMap(A.SourceAccess, (service) => service.read(snapshot.id, path)).pipe(
@@ -160,6 +162,21 @@ it("registered_symlink_evidence_returns_target_without_following_it", async () =
       ],
     });
     await f.rig.run(f.rig.store.putSnapshot(snapshot));
+    const content = { path: "link", text: "code.txt" };
+    await f.rig.run(
+      f.rig.store.putArtifact({
+        id: Schema.decodeUnknownSync(C.ArtifactId)(
+          `source-link-${snapshot.id}-${createHash("sha256")
+            .update(JSON.stringify(["link", snapshot.files[0]!.digest]))
+            .digest("hex")}`,
+        ),
+        reviewId: null,
+        snapshotId: snapshot.id,
+        kind: "source",
+        content,
+        digest: createHash("sha256").update(JSON.stringify(content)).digest("hex"),
+      }),
+    );
     const result = await f.rig.run(
       Effect.flatMap(A.SourceAccess, (s) => s.read(snapshot.id, "link")).pipe(
         Effect.provide(f.layer),
@@ -195,5 +212,37 @@ it("registered_escaping_symlinks_are_denied", async () => {
     expect(error.code).toBe("SOURCE_DENIED");
   } finally {
     await f.dispose();
+  }
+});
+it("source_access_denies_a_swap_at_actual_open_even_when_outside_bytes_match", async () => {
+  const f = await fixture();
+  const outside = mkdtempSync("/private/tmp/source-outside-");
+  let attempted = false;
+  try {
+    writeFileSync(join(outside, "code"), "hello needle\nsecond needle\n");
+    const files = Layer.succeed(Reader.NodeSourceFiles, {
+      open: async (name, flags) => {
+        if (name === join(f.root, "code.txt")) {
+          attempted = true;
+          rmSync(name);
+          symlinkSync(join(outside, "code"), name);
+        }
+        return open(name, flags);
+      },
+    });
+    const layer = A.layer.pipe(
+      Layer.provide(Reader.layer.pipe(Layer.provide(files))),
+      Layer.provide(NodeServices.layer),
+    );
+    const result = await f.rig.run(
+      Effect.flatMap(A.SourceAccess, (s) => Effect.flip(s.read(f.snapshot.id, "code.txt"))).pipe(
+        Effect.provide(layer),
+      ),
+    );
+    expect(attempted).toBe(true);
+    expect(result.code).toBe("SOURCE_DENIED");
+  } finally {
+    await f.dispose();
+    rmSync(outside, { recursive: true, force: true });
   }
 });

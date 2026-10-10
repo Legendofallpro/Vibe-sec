@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import * as C from "@t3tools/contracts";
-import { Context, Effect, FileSystem, Layer, Path, Schema } from "effect";
+import { Context, Effect, Layer, Path, Schema } from "effect";
 import * as ReviewStore from "./ReviewStore.ts";
+import * as Reader from "./ContainedSourceReader.ts";
+import * as Snapshots from "./SnapshotService.ts";
 
 export class SourceAccess extends Context.Service<
   SourceAccess,
@@ -33,7 +35,7 @@ const safePath = (value: string) =>
     .split("/")
     .every((part) => part !== "" && part !== "." && part !== ".." && part.toLowerCase() !== ".git");
 const make = Effect.gen(function* () {
-  const fs = yield* FileSystem.FileSystem;
+  const contained = yield* Reader.ContainedSourceReader;
   const path = yield* Path.Path;
   const store = yield* ReviewStore.ReviewStore;
   const snapshot = Effect.fnUntraced(function* (id: C.SnapshotId) {
@@ -44,20 +46,29 @@ const make = Effect.gen(function* () {
   const content = Effect.fnUntraced(function* (value: C.SourceSnapshot, name: string) {
     const file = value.files.find((item) => item.path === name);
     if (!safePath(name) || !file) return yield* denied();
-    const root = yield* fs.realPath(value.root);
-    const location = path.join(root, name);
-    const pieces = name.split("/");
-    for (let i = 1; i < pieces.length; i++) {
-      const link = yield* fs
-        .readLink(path.join(root, ...pieces.slice(0, i)))
-        .pipe(Effect.orElseSucceed(() => null));
-      if (link !== null) return yield* denied();
-    }
     let bytes: Uint8Array;
     if (file.kind === "symlink") {
-      // Source evidence records a link's target text; it never follows the link.
-      const target = yield* fs.readLink(location);
-      const destination = path.relative(root, path.resolve(path.dirname(location), target));
+      // Fixed link targets were captured from Git objects, never reopened through a pathname.
+      const artifact = yield* store.getArtifact(
+        Snapshots.symlinkArtifactId(value.id, file.digest, name),
+      );
+      if (
+        !artifact ||
+        artifact.kind !== "source" ||
+        artifact.snapshotId !== value.id ||
+        artifact.reviewId !== null
+      )
+        return yield* denied();
+      const content = yield* Schema.decodeUnknownEffect(
+        Schema.Struct({ path: Schema.String, text: Schema.String }),
+      )(artifact.content).pipe(Effect.mapError(denied));
+      if (content.path !== name || digest(JSON.stringify(artifact.content)) !== artifact.digest)
+        return yield* denied();
+      const target = content.text;
+      const destination = path.relative(
+        value.root,
+        path.resolve(value.root, path.dirname(name), target),
+      );
       if (
         path.isAbsolute(target) ||
         target.includes("\0") ||
@@ -67,12 +78,9 @@ const make = Effect.gen(function* () {
         return yield* denied();
       bytes = Buffer.from(target);
     } else {
-      const link = yield* fs.readLink(location).pipe(Effect.orElseSucceed(() => null));
-      if (link !== null) return yield* denied();
-      const relative = path.relative(root, yield* fs.realPath(location));
-      if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
-        return yield* denied();
-      bytes = yield* fs.readFile(location);
+      const result = yield* contained.read(value.root, name);
+      if (result === null) return yield* denied();
+      bytes = result.bytes;
     }
     if (bytes.length > 1024 * 1024 || digest(bytes) !== file.digest) return yield* denied();
     return bytes;
