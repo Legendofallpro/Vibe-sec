@@ -1,0 +1,199 @@
+import { mkdtempSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Effect, Layer, Schema } from "effect";
+import * as C from "@t3tools/contracts";
+import * as A from "./SourceAccess.ts";
+import { makeReviewRig } from "./testkit/ReviewRig.ts";
+const fixture = async () => {
+  const root = mkdtempSync(join(tmpdir(), "source-access-"));
+  const rig = await makeReviewRig();
+  writeFileSync(join(root, "code.txt"), "hello needle\nsecond needle\n");
+  const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+    id: "source-fixed",
+    repositoryId: "repo",
+    baseCommit: "base",
+    headCommit: "head",
+    root,
+    requirementsDigest: "r",
+    configDigest: "c",
+    files: [
+      {
+        path: "code.txt",
+        mode: 33188,
+        kind: "file",
+        digest: createHash("sha256").update("hello needle\nsecond needle\n").digest("hex"),
+      },
+    ],
+  });
+  await rig.run(rig.store.putSnapshot(snapshot));
+  const layer = A.layer.pipe(Layer.provide(NodeServices.layer));
+  const read = (path: string) =>
+    rig.run(
+      Effect.flatMap(A.SourceAccess, (service) => service.read(snapshot.id, path)).pipe(
+        Effect.provide(layer),
+      ),
+    );
+  return {
+    root,
+    rig,
+    snapshot,
+    layer,
+    read,
+    dispose: async () => {
+      await rig.dispose();
+      rmSync(root, { force: true, recursive: true });
+    },
+  };
+};
+it("source_reads_and_literal_search_register_root_free_artifacts", async () => {
+  const f = await fixture();
+  try {
+    const artifact = await f.read("code.txt");
+    expect(artifact.content).toEqual({ path: "code.txt", text: "hello needle\nsecond needle\n" });
+    expect(await f.rig.run(f.rig.store.getArtifact(artifact.id))).toEqual(artifact);
+    const search = await f.rig.run(
+      Effect.flatMap(A.SourceAccess, (service) => service.search(f.snapshot.id, "needle")).pipe(
+        Effect.provide(f.layer),
+      ),
+    );
+    expect(search.content).toEqual({
+      query: "needle",
+      matches: [
+        { path: "code.txt", line: 1, text: "hello needle" },
+        { path: "code.txt", line: 2, text: "second needle" },
+      ],
+    });
+    expect(JSON.stringify(search)).not.toContain(f.root);
+    expect(search.reviewId).toBeNull();
+    expect(search.kind).toBe("source");
+  } finally {
+    await f.dispose();
+  }
+});
+it("escaping_symlink_is_denied", async () => {
+  const f = await fixture();
+  try {
+    rmSync(join(f.root, "code.txt"));
+    symlinkSync("/etc/passwd", join(f.root, "code.txt"));
+    await expect(f.read("code.txt")).rejects.toThrow();
+  } finally {
+    await f.dispose();
+  }
+});
+it("unregistered_paths_and_snapshots_are_denied", async () => {
+  const f = await fixture();
+  try {
+    for (const path of ["../outside", "/etc/passwd", ".git/config", "missing", "./code.txt"])
+      await expect(f.read(path)).rejects.toThrow();
+    const error = await f.rig.run(
+      Effect.flatMap(A.SourceAccess, (service) =>
+        Effect.flip(service.read(Schema.decodeUnknownSync(C.SnapshotId)("unknown"), "code.txt")),
+      ).pipe(Effect.provide(f.layer)),
+    );
+    expect(error.code).toBe("SOURCE_DENIED");
+  } finally {
+    await f.dispose();
+  }
+});
+it("modified_snapshot_bytes_are_denied", async () => {
+  const f = await fixture();
+  try {
+    writeFileSync(join(f.root, "code.txt"), "tampered");
+    await expect(f.read("code.txt")).rejects.toThrow();
+  } finally {
+    await f.dispose();
+  }
+});
+it("literal_search_works_with_binary_files_in_a_snapshot", async () => {
+  const f = await fixture();
+  try {
+    const bytes = Buffer.from([0, 255, 128]);
+    writeFileSync(join(f.root, "binary"), bytes);
+    const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+      ...f.snapshot,
+      id: "binary-snapshot",
+      files: [
+        ...f.snapshot.files,
+        {
+          path: "binary",
+          mode: 33188,
+          kind: "file",
+          digest: createHash("sha256").update(bytes).digest("hex"),
+        },
+      ],
+    });
+    await f.rig.run(f.rig.store.putSnapshot(snapshot));
+    const result = await f.rig.run(
+      Effect.flatMap(A.SourceAccess, (service) => service.search(snapshot.id, "needle")).pipe(
+        Effect.provide(f.layer),
+      ),
+    );
+    expect(result.content.matches).toHaveLength(2);
+    const read = await f.rig.run(
+      Effect.flatMap(A.SourceAccess, (service) => service.read(snapshot.id, "binary")).pipe(
+        Effect.provide(f.layer),
+      ),
+    );
+    expect(read.content).toEqual({ path: "binary", encoding: "base64", data: "AP+A" });
+  } finally {
+    await f.dispose();
+  }
+});
+it("registered_symlink_evidence_returns_target_without_following_it", async () => {
+  const f = await fixture();
+  try {
+    symlinkSync("code.txt", join(f.root, "link"));
+    const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+      ...f.snapshot,
+      id: "link-snapshot",
+      files: [
+        {
+          path: "link",
+          mode: 40960,
+          kind: "symlink",
+          digest: createHash("sha256").update("code.txt").digest("hex"),
+        },
+      ],
+    });
+    await f.rig.run(f.rig.store.putSnapshot(snapshot));
+    const result = await f.rig.run(
+      Effect.flatMap(A.SourceAccess, (s) => s.read(snapshot.id, "link")).pipe(
+        Effect.provide(f.layer),
+      ),
+    );
+    expect(result.content).toEqual({ path: "link", text: "code.txt" });
+  } finally {
+    await f.dispose();
+  }
+});
+it("registered_escaping_symlinks_are_denied", async () => {
+  const f = await fixture();
+  try {
+    symlinkSync("/etc/passwd", join(f.root, "link"));
+    const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+      ...f.snapshot,
+      id: "escape-snapshot",
+      files: [
+        {
+          path: "link",
+          mode: 40960,
+          kind: "symlink",
+          digest: createHash("sha256").update("/etc/passwd").digest("hex"),
+        },
+      ],
+    });
+    await f.rig.run(f.rig.store.putSnapshot(snapshot));
+    const error = await f.rig.run(
+      Effect.flatMap(A.SourceAccess, (s) => Effect.flip(s.read(snapshot.id, "link"))).pipe(
+        Effect.provide(f.layer),
+      ),
+    );
+    expect(error.code).toBe("SOURCE_DENIED");
+  } finally {
+    await f.dispose();
+  }
+});
