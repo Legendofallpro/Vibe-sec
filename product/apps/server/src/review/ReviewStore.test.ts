@@ -1,0 +1,432 @@
+import { createHash } from "node:crypto";
+import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { runMigrations } from "../persistence/Migrations.ts";
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Schema from "effect/Schema";
+import * as Contracts from "../../../../packages/contracts/src/review/contracts.ts";
+import { makeReviewRig } from "./testkit/ReviewRig.ts";
+
+const registered = async () => {
+  const rig = await makeReviewRig();
+  await rig.run(rig.store.putSnapshot(rig.snapshot()));
+  return rig;
+};
+describe("durable review acceptance", () => {
+  it("idempotent_acceptance_preserves_original_resolution", async () => {
+    const rig = await registered();
+    try {
+      const job = rig.job();
+      const first = await rig.run(rig.store.accept(job, "principal", "key", "digest"));
+      const changed = Schema.decodeUnknownSync(Contracts.ReviewJob)({
+        ...job,
+        id: "second-review",
+        snapshotId: "later-resolution",
+      });
+      const replay = await rig.run(rig.store.accept(changed, "principal", "key", "digest"));
+      expect(replay).toEqual(first);
+      expect(replay.snapshotId).toBe("snapshot-original");
+      const rows = await rig.run(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`SELECT COUNT(*) AS count FROM review_jobs`,
+        ),
+      );
+      expect(rows[0]?.count).toBe(1);
+      expect(await rig.run(rig.store.findReceipt("principal", "key"))).toMatchObject({
+        requestDigest: "digest",
+        reviewId: "review-original",
+      });
+      expect(await rig.run(rig.store.findReceipt("other-principal", "key"))).toBeNull();
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("changed_payload_conflicts", async () => {
+    const rig = await registered();
+    try {
+      await rig.run(rig.store.accept(rig.job(), "principal", "key", "digest"));
+      const result = await rig.run(
+        Effect.flip(rig.store.accept(rig.job(), "principal", "key", "changed")),
+      );
+      expect(result.code).toBe("conflict");
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("duplicate_event_is_not_redispatched", async () => {
+    const rig = await registered();
+    try {
+      const job = rig.job();
+      await rig.run(rig.store.accept(job, "principal", "key", "digest"));
+      const event = Schema.decodeUnknownSync(Contracts.ReviewEvent)({
+        reviewId: job.id,
+        sequence: 2,
+        type: "task.requested",
+        payload: { taskId: "task" },
+        at: "2026-10-10T00:00:00Z",
+      });
+      await rig.run(rig.store.append(event));
+      await rig.run(rig.store.append(event));
+      expect(await rig.events(job.id)).toHaveLength(2);
+      expect(await rig.run(rig.store.listDispatches(job.id))).toHaveLength(2);
+      const conflict = await rig.run(
+        Effect.flip(rig.store.append({ ...event, payload: { taskId: "changed" } })),
+      );
+      expect(conflict.code).toBe("conflict");
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("interruption_preserves_uncertain_attempt", async () => {
+    const rig = await registered();
+    try {
+      const job = rig.job();
+      await rig.run(rig.store.accept(job, "principal", "key", "digest"));
+      await rig.run(
+        rig.store.putTask(
+          Schema.decodeUnknownSync(Contracts.RoleTask)({
+            id: "task",
+            reviewId: job.id,
+            role: "discovery",
+            snapshotId: job.snapshotId,
+            route: job.profile.routes.discovery,
+            remaining: job.profile.limits,
+            contextArtifactIds: [],
+          }),
+        ),
+      );
+      await rig.run(
+        rig.store.putAttempt({
+          id: "attempt",
+          taskId: Schema.decodeUnknownSync(Contracts.TaskId)("task"),
+          state: "running",
+          requestDigest: "request",
+          remoteStop: "unknown",
+        }),
+      );
+      await rig.run(rig.store.recoverInterrupted());
+      expect(await rig.run(rig.store.listAttempts(job.id))).toMatchObject([
+        { state: "uncertain", remoteStop: "unknown" },
+      ]);
+      expect((await rig.run(rig.store.get(job.id)))?.state).toBe("interrupted");
+      expect(await rig.run(rig.store.listDispatches(job.id))).toMatchObject([
+        { state: "interrupted" },
+      ]);
+      await rig.run(rig.store.recoverInterrupted());
+      expect(await rig.run(rig.store.listAttempts(job.id))).toMatchObject([{ state: "uncertain" }]);
+      expect(await rig.run(rig.store.claimDispatch(job.id, 1))).toBe(false);
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("source_lock_identifies_original_upstream_base", () => {
+    const root = new URL("../../../../", import.meta.url);
+    const lock = JSON.parse(readFileSync(new URL("source-lock.json", root), "utf8"));
+    const bytes = readFileSync(new URL("upstream-base-manifest.json", root));
+    const manifest = JSON.parse(bytes.toString());
+    expect(lock.upstream.repository).toBe("https://github.com/pingdotgg/t3code");
+    expect(lock.upstream.revision).toBe("fed41fa88bb27cb4325cb208d571393850bc63c2");
+    expect(lock.upstream.baseManifestSha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+    expect(Object.keys(manifest.files)).not.toContain("packages/contracts/src/review/contracts.ts");
+    expect(Object.keys(manifest.files)).toContain("LICENSE");
+    // Pinned from archive bytes, independent of the edited working tree.
+    expect(lock.upstream.baseManifestSha256).toBe(
+      "28bc058228f6c0d79625dd3c3138a92204d09a2de42d1c79d1dcfa35bd5afc57",
+    );
+    expect(manifest.files.LICENSE).toBe(
+      "935d8f2af0c703f9c39517ee57cc4930b19d02d533be930b63f0e82f93614b43",
+    );
+    expect(manifest.files["package.json"]).toBe(
+      "54300473a4fe1d750514bc43d4b2e1ed7b3d0b2b92eb561f9d5c3a54abe4a30c",
+    );
+    expect(manifest.files[".claude/skills"]).toBe(
+      createHash("sha256").update("../.agents/skills").digest("hex"),
+    );
+    expect(Object.keys(manifest.files)).toHaveLength(24068);
+    expect(Object.keys(manifest.files)).not.toContain("upstream-base-manifest.json");
+  });
+  it("concurrent_acceptance_has_one_winning_resolution", async () => {
+    const rig = await registered();
+    try {
+      const original = rig.job();
+      const alternateSnapshot = Schema.decodeUnknownSync(Contracts.SourceSnapshot)({
+        ...rig.snapshot(),
+        id: "snapshot-alternate",
+      });
+      await rig.run(rig.store.putSnapshot(alternateSnapshot));
+      const alternate = Schema.decodeUnknownSync(Contracts.ReviewJob)({
+        ...original,
+        id: "review-alternate",
+        snapshotId: alternateSnapshot.id,
+        baseSnapshotId: alternateSnapshot.id,
+      });
+      const jobs = await Promise.all([
+        rig.accept(original, "principal", "same", "digest"),
+        rig.accept(alternate, "principal", "same", "digest"),
+      ]);
+      expect(jobs[0]).toEqual(jobs[1]);
+      expect((await rig.run(rig.store.listJobs())).jobs).toHaveLength(1);
+      expect(await rig.run(rig.store.listDispatches(jobs[0]!.id))).toHaveLength(1);
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("receipt_and_events_survive_database_reopen", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "review-store-"));
+    const filename = join(directory, "state.sqlite");
+    let rig = await makeReviewRig({ filename });
+    try {
+      await rig.run(rig.store.putSnapshot(rig.snapshot()));
+      await rig.accept(rig.job(), "principal", "key", "digest");
+      await rig.dispose();
+      rig = await makeReviewRig({ filename });
+      const receipt = await rig.findReceipt("principal", "key");
+      expect(receipt?.requestDigest).toBe("digest");
+      expect(await rig.get(receipt!.reviewId)).toMatchObject({ snapshotId: "snapshot-original" });
+      expect(await rig.events(receipt!.reviewId)).toHaveLength(1);
+    } finally {
+      await rig.dispose();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  it("invalid_acceptance_rolls_back_all_durable_work", async () => {
+    const rig = await registered();
+    try {
+      const invalid = Schema.decodeUnknownSync(Contracts.ReviewJob)({
+        ...rig.job(),
+        baseSnapshotId: "unregistered",
+      });
+      expect(
+        (await rig.run(Effect.flip(rig.store.accept(invalid, "principal", "key", "digest")))).code,
+      ).toBe("ownership");
+      expect(await rig.findReceipt("principal", "key")).toBeNull();
+      expect((await rig.run(rig.store.listJobs())).jobs).toHaveLength(0);
+      expect(await rig.events(invalid.id)).toHaveLength(0);
+      expect(await rig.run(rig.store.listDispatches(invalid.id))).toHaveLength(0);
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("source_artifacts_precede_acceptance_and_evidence_enforces_ownership", async () => {
+    const rig = await registered();
+    try {
+      const job = rig.job();
+      const sourceId = Schema.decodeUnknownSync(Contracts.ArtifactId)("source");
+      await rig.run(
+        rig.store.putArtifact({
+          id: sourceId,
+          reviewId: null,
+          snapshotId: job.snapshotId,
+          kind: "source",
+          content: { text: "fixture source" },
+          digest: "digest",
+        }),
+      );
+      expect(await rig.run(rig.store.getArtifact(sourceId))).toMatchObject({ reviewId: null });
+      expect(
+        (
+          await rig.run(
+            Effect.flip(
+              rig.store.putArtifact({
+                id: sourceId,
+                reviewId: null,
+                snapshotId: job.snapshotId,
+                kind: "model",
+                content: {},
+                digest: "digest",
+              }),
+            ),
+          )
+        ).code,
+      ).toBe("ownership");
+      await rig.accept(job, "principal", "key", "digest");
+      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+        id: "task",
+        reviewId: job.id,
+        role: "investigation",
+        snapshotId: job.snapshotId,
+        route: job.profile.routes.investigation,
+        remaining: job.profile.limits,
+        contextArtifactIds: [sourceId],
+      });
+      await rig.run(rig.store.putTask(task));
+      const candidate = Schema.decodeUnknownSync(Contracts.Candidate)({
+        id: "finding",
+        type: "production_defect",
+        claim: "fixture",
+        conditions: "fixture",
+        expected: "fixture",
+        path: "src.ts",
+        line: 1,
+        requirementIds: [],
+        sourceArtifactIds: [sourceId],
+      });
+      await rig.run(rig.store.putCandidate(job.id, candidate));
+      const observation = Schema.decodeUnknownSync(Contracts.CheckObservation)({
+        id: "observation",
+        request: {
+          taskId: task.id,
+          snapshotId: job.snapshotId,
+          checkId: "fixture-check",
+          sourceArtifactId: sourceId,
+          variantArtifactId: null,
+          assertionRequirementIds: [],
+          profile: "vitest",
+          targetId: null,
+        },
+        outcome: "completed",
+        exitCode: 0,
+        resultArtifactId: null,
+        environmentDigest: "fixture-environment",
+        truncated: false,
+      });
+      const wrongTask = Schema.decodeUnknownSync(Contracts.CheckObservation)({
+        ...observation,
+        request: { ...observation.request, taskId: "unknown-task" },
+      });
+      expect((await rig.run(Effect.flip(rig.store.putObservation(job.id, wrongTask)))).code).toBe(
+        "ownership",
+      );
+      const wrongSnapshot = Schema.decodeUnknownSync(Contracts.CheckObservation)({
+        ...observation,
+        request: { ...observation.request, snapshotId: "unregistered-snapshot" },
+      });
+      expect(
+        (await rig.run(Effect.flip(rig.store.putObservation(job.id, wrongSnapshot)))).code,
+      ).toBe("ownership");
+      await rig.run(rig.store.putObservation(job.id, observation));
+      const decision = Schema.decodeUnknownSync(Contracts.FindingDecision)({
+        findingId: candidate.id,
+        type: candidate.type,
+        severity: "high",
+        evidenceState: "Reproduced regression",
+        requirementIds: [],
+        observationIds: [observation.id],
+        limitations: [],
+      });
+      const invalidDecision = Schema.decodeUnknownSync(Contracts.FindingDecision)({
+        ...decision,
+        observationIds: ["missing-observation"],
+      });
+      expect(
+        (await rig.run(Effect.flip(rig.store.putDecision(job.id, invalidDecision)))).code,
+      ).toBe("ownership");
+      await rig.run(rig.store.putDecision(job.id, decision));
+      expect(await rig.observations(job.id)).toEqual([observation]);
+      expect(await rig.run(rig.store.listDecisions(job.id))).toEqual([decision]);
+      expect(await rig.run(rig.store.listCandidates(job.id))).toEqual([candidate]);
+      expect(await rig.run(rig.store.listTasks(job.id))).toEqual([task]);
+      expect(
+        (await rig.run(Effect.flip(rig.store.putSnapshot({ ...rig.snapshot(), root: "/changed" }))))
+          .code,
+      ).toBe("conflict");
+      expect(await rig.run(rig.store.getSnapshot(job.snapshotId))).toEqual(rig.snapshot());
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("updates_only_lifecycle_fields_and_dispatch_claim_is_single_use", async () => {
+    const rig = await registered();
+    try {
+      const job = await rig.accept(rig.job(), "principal", "key", "digest");
+      const update = {
+        state: "running" as const,
+        input: { ...job.input, repositoryId: "attacker" },
+        snapshotId: "attacker-snapshot",
+      };
+      const updated = await rig.run(rig.store.updateJob(job.id, update));
+      expect(updated.input).toEqual(job.input);
+      expect(updated.snapshotId).toBe(job.snapshotId);
+      expect(await rig.run(rig.store.claimDispatch(job.id, 1))).toBe(true);
+      expect(await rig.run(rig.store.claimDispatch(job.id, 1))).toBe(false);
+      await rig.run(rig.store.completeDispatch(job.id, 1));
+      expect(await rig.run(rig.store.listDispatches(job.id))).toMatchObject([
+        { state: "completed" },
+      ]);
+      expect((await rig.run(rig.store.listJobs({ repositoryIds: ["unauthorized"] }))).jobs).toEqual(
+        [],
+      );
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("migration_preserves_legacy_t3_fixture_records", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 56 });
+        yield* sql`INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at, consumed_at, revoked_at) VALUES ('legacy-link', 'synthetic-token', 'fixture', '["read"]', 'legacy-subject', '2026-01-01', '2026-01-02', NULL, NULL)`;
+        const before = yield* sql`SELECT * FROM auth_pairing_links WHERE id = 'legacy-link'`;
+        const migrations = yield* runMigrations();
+        expect(migrations).toEqual([[57, "ReviewFoundation"]]);
+        expect(yield* sql`SELECT * FROM auth_pairing_links WHERE id = 'legacy-link'`).toEqual(
+          before,
+        );
+        expect(yield* sql`PRAGMA foreign_key_check`).toEqual([]);
+        expect(yield* runMigrations()).toEqual([]);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+    );
+  });
+  it("named_scenarios_drive_real_store_and_registry_is_per_instance", async () => {
+    const rig = await makeReviewRig({ fixtures: { custom: { label: "fixture" } } });
+    try {
+      const result = await rig.check("idempotent_acceptance_preserves_original_resolution");
+      expect(result.jobCount).toBe(1);
+      expect(result.snapshotId).toBe(result.originalSnapshotId);
+      const fixture = rig.fixture("custom") as { label: string };
+      fixture.label = "changed";
+      expect(rig.fixture("custom")).toEqual({ label: "fixture" });
+      rig.advance(750);
+      expect(rig.now()).toBe(750);
+      const runner = rig.deferredRunner("task");
+      const resultFixture = Schema.decodeUnknownSync(Contracts.RunnerResult)({
+        status: "completed",
+        artifact: null,
+        actualConnectionId: "connection",
+        actualModel: "fixture",
+        usage: null,
+        remoteStop: "confirmed",
+      });
+      runner.resolve(resultFixture);
+      expect(await runner.result).toEqual(resultFixture);
+      await expect(rig.check("missing")).rejects.toThrow("Unknown scenario");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  it("all_registered_scenarios_execute_subjects", async () => {
+    for (const name of [
+      "changed_payload_conflicts",
+      "duplicate_event_is_not_redispatched",
+      "interruption_preserves_uncertain_attempt",
+      "source_lock_identifies_original_upstream_base",
+    ]) {
+      const rig = await makeReviewRig();
+      try {
+        expect(await rig.check(name)).toHaveProperty("checked", true);
+      } finally {
+        await rig.dispose();
+      }
+    }
+  });
+  it("fixture_registration_is_fixed_at_rig_construction", async () => {
+    const fixtures = { registered: { value: "original" } };
+    const scenario = async () => ({ value: "original" });
+    const scenarios = { registered: scenario };
+    const rig = await makeReviewRig({ fixtures, scenarios });
+    try {
+      fixtures.registered.value = "changed";
+      scenarios.registered = async () => ({ value: "changed" });
+      expect(rig.fixture("registered")).toEqual({ value: "original" });
+      expect(await rig.check("registered")).toEqual({ value: "original" });
+    } finally {
+      await rig.dispose();
+    }
+  });
+});
