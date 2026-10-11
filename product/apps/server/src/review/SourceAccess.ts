@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import * as C from "@t3tools/contracts";
-import { Context, Effect, Layer, Path, Schema } from "effect";
+import { Context, Effect, Layer, Schema } from "effect";
 import * as ReviewStore from "./ReviewStore.ts";
 import * as Reader from "./ContainedSourceReader.ts";
 import * as Snapshots from "./SnapshotService.ts";
@@ -36,7 +36,6 @@ const safePath = (value: string) =>
     .every((part) => part !== "" && part !== "." && part !== ".." && part.toLowerCase() !== ".git");
 const make = Effect.gen(function* () {
   const contained = yield* Reader.ContainedSourceReader;
-  const path = yield* Path.Path;
   const store = yield* ReviewStore.ReviewStore;
   const snapshot = Effect.fnUntraced(function* (id: C.SnapshotId) {
     const value = yield* store.getSnapshot(id);
@@ -48,35 +47,33 @@ const make = Effect.gen(function* () {
     if (!safePath(name) || !file) return yield* denied();
     let bytes: Uint8Array;
     if (file.kind === "symlink") {
-      // Fixed link targets were captured from Git objects, never reopened through a pathname.
-      const artifact = yield* store.getArtifact(
-        Snapshots.symlinkArtifactId(value.id, file.digest, name),
-      );
-      if (
-        !artifact ||
-        artifact.kind !== "source" ||
-        artifact.snapshotId !== value.id ||
-        artifact.reviewId !== null
-      )
-        return yield* denied();
-      const content = yield* Schema.decodeUnknownEffect(
-        Schema.Struct({ path: Schema.String, text: Schema.String }),
-      )(artifact.content).pipe(Effect.mapError(denied));
-      if (content.path !== name || digest(JSON.stringify(artifact.content)) !== artifact.digest)
-        return yield* denied();
-      const target = content.text;
-      const destination = path.relative(
-        value.root,
-        path.resolve(value.root, path.dirname(name), target),
-      );
-      if (
-        path.isAbsolute(target) ||
-        target.includes("\0") ||
-        target.includes("\\") ||
-        !safePath(destination)
-      )
-        return yield* denied();
-      bytes = Buffer.from(target);
+      // Validate the complete fixed link manifest; no mutable host target is reopened.
+      const links = new Map<string, string>();
+      for (const link of value.files.filter((entry) => entry.kind === "symlink")) {
+        const artifact = yield* store.getArtifact(
+          Snapshots.symlinkArtifactId(value.id, link.digest, link.path),
+        );
+        if (
+          !artifact ||
+          artifact.kind !== "source" ||
+          artifact.snapshotId !== value.id ||
+          artifact.reviewId !== null
+        )
+          return yield* denied();
+        const evidence = yield* Schema.decodeUnknownEffect(
+          Schema.Struct({ path: Schema.String, text: Schema.String }),
+        )(artifact.content).pipe(Effect.mapError(denied));
+        if (
+          evidence.path !== link.path ||
+          digest(JSON.stringify(artifact.content)) !== artifact.digest ||
+          Buffer.byteLength(evidence.text) > 1024 * 1024 ||
+          digest(evidence.text) !== link.digest
+        )
+          return yield* denied();
+        links.set(link.path, evidence.text);
+      }
+      yield* Snapshots.validateSourceLinks(value.files, links);
+      bytes = Buffer.from(links.get(name)!);
     } else {
       const result = yield* contained.read(value.root, name);
       if (result === null) return yield* denied();

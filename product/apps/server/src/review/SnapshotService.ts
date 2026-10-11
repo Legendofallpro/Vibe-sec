@@ -86,6 +86,51 @@ interface Entry {
 }
 const manifest = (entries: ReadonlyArray<Entry>): C.SnapshotFile[] =>
   entries.map(({ path, mode, kind, bytes }) => ({ path, mode, kind, digest: digest(bytes) }));
+/** Validate fixed link text in POSIX component order, shared by capture and stored evidence. */
+export const validateSourceLinks = Effect.fnUntraced(function* (
+  entries: ReadonlyArray<{ readonly path: string; readonly kind: "file" | "symlink" }>,
+  links: ReadonlyMap<string, string>,
+) {
+  for (const entry of entries) {
+    if (!safePath(entry.path))
+      return yield* error("SOURCE_DENIED", "Source path is outside the allowed input.");
+    const parts = entry.path.split("/");
+    for (let i = 1; i < parts.length; i++)
+      if (links.has(parts.slice(0, i).join("/")))
+        return yield* error("SOURCE_DENIED", "Source path traverses a symbolic link.");
+  }
+  // POSIX expands a link before interpreting later parent components.
+  for (const [name, target] of links) {
+    const pending = [...name.split("/").slice(0, -1), ...target.split("/")];
+    const resolved: string[] = [];
+    let expansions = 0;
+    if (target.startsWith("/") || target.includes("\0") || target.includes("\\"))
+      return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
+    while (pending.length > 0) {
+      const component = pending.shift()!;
+      if (component === "" || component === ".") continue;
+      if (component === "..") {
+        if (resolved.length === 0)
+          return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
+        resolved.pop();
+        continue;
+      }
+      if (component.toLowerCase() === ".git")
+        return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
+      const prefix = [...resolved, component].join("/");
+      const next = links.get(prefix);
+      if (next === undefined) {
+        resolved.push(component);
+        continue;
+      }
+      if (++expansions > 40)
+        return yield* error("SOURCE_DENIED", "Symbolic link chain is cyclic or too long.");
+      if (next.startsWith("/") || next.includes("\0") || next.includes("\\"))
+        return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
+      pending.unshift(...next.split("/"));
+    }
+  }
+});
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -161,52 +206,15 @@ const make = Effect.gen(function* () {
       return yield* error("INVALID_REF", "Git input could not be resolved.");
     return result;
   });
-  const validateEntries = Effect.fnUntraced(function* (entries: ReadonlyArray<Entry>) {
-    const links = new Map(
-      entries
-        .filter((entry) => entry.kind === "symlink")
-        .map((entry) => [entry.path, Buffer.from(entry.bytes).toString("utf8")]),
+  const validateEntries = (entries: ReadonlyArray<Entry>) =>
+    validateSourceLinks(
+      entries,
+      new Map(
+        entries
+          .filter((entry) => entry.kind === "symlink")
+          .map((entry) => [entry.path, Buffer.from(entry.bytes).toString("utf8")]),
+      ),
     );
-    for (const entry of entries) {
-      if (!safePath(entry.path))
-        return yield* error("SOURCE_DENIED", "Source path is outside the allowed input.");
-      const parts = entry.path.split("/");
-      for (let i = 1; i < parts.length; i++)
-        if (links.has(parts.slice(0, i).join("/")))
-          return yield* error("SOURCE_DENIED", "Source path traverses a symbolic link.");
-    }
-    // POSIX expands a link before interpreting later parent components.
-    for (const [name, target] of links) {
-      const pending = [...name.split("/").slice(0, -1), ...target.split("/")];
-      const resolved: string[] = [];
-      let expansions = 0;
-      if (path.isAbsolute(target) || target.includes("\0") || target.includes("\\"))
-        return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
-      while (pending.length > 0) {
-        const component = pending.shift()!;
-        if (component === "" || component === ".") continue;
-        if (component === "..") {
-          if (resolved.length === 0)
-            return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
-          resolved.pop();
-          continue;
-        }
-        if (component.toLowerCase() === ".git")
-          return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
-        const prefix = [...resolved, component].join("/");
-        const next = links.get(prefix);
-        if (next === undefined) {
-          resolved.push(component);
-          continue;
-        }
-        if (++expansions > 40)
-          return yield* error("SOURCE_DENIED", "Symbolic link chain is cyclic or too long.");
-        if (path.isAbsolute(next) || next.includes("\0") || next.includes("\\"))
-          return yield* error("SOURCE_DENIED", "Symbolic link leaves the allowed input.");
-        pending.unshift(...next.split("/"));
-      }
-    }
-  });
   const committed = Effect.fnUntraced(function* (
     root: string,
     commit: string,

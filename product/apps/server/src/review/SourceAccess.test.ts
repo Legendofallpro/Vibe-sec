@@ -187,33 +187,51 @@ it("registered_symlink_evidence_returns_target_without_following_it", async () =
     await f.dispose();
   }
 });
-it("registered_escaping_symlinks_are_denied", async () => {
-  const f = await fixture();
-  try {
-    symlinkSync("/etc/passwd", join(f.root, "link"));
-    const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
-      ...f.snapshot,
-      id: "escape-snapshot",
-      files: [
-        {
-          path: "link",
-          mode: 40960,
-          kind: "symlink",
-          digest: createHash("sha256").update("/etc/passwd").digest("hex"),
-        },
-      ],
-    });
-    await f.rig.run(f.rig.store.putSnapshot(snapshot));
-    const error = await f.rig.run(
-      Effect.flatMap(A.SourceAccess, (s) => Effect.flip(s.read(snapshot.id, "link"))).pipe(
-        Effect.provide(f.layer),
-      ),
-    );
-    expect(error.code).toBe("SOURCE_DENIED");
-  } finally {
-    await f.dispose();
-  }
-});
+it.each(["/etc/passwd", "../outside"])(
+  "registered_escaping_symlink_%s_is_denied",
+  async (target) => {
+    const f = await fixture();
+    try {
+      symlinkSync(target, join(f.root, "link"));
+      const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+        ...f.snapshot,
+        id: "escape-snapshot",
+        files: [
+          {
+            path: "link",
+            mode: 40960,
+            kind: "symlink",
+            digest: createHash("sha256").update(target).digest("hex"),
+          },
+        ],
+      });
+      await f.rig.run(f.rig.store.putSnapshot(snapshot));
+      const content = { path: "link", text: target };
+      await f.rig.run(
+        f.rig.store.putArtifact({
+          id: Schema.decodeUnknownSync(C.ArtifactId)(
+            `source-link-${snapshot.id}-${createHash("sha256")
+              .update(JSON.stringify(["link", snapshot.files[0]!.digest]))
+              .digest("hex")}`,
+          ),
+          reviewId: null,
+          snapshotId: snapshot.id,
+          kind: "source",
+          content,
+          digest: createHash("sha256").update(JSON.stringify(content)).digest("hex"),
+        }),
+      );
+      const error = await f.rig.run(
+        Effect.flatMap(A.SourceAccess, (s) => Effect.flip(s.read(snapshot.id, "link"))).pipe(
+          Effect.provide(f.layer),
+        ),
+      );
+      expect(error.code).toBe("SOURCE_DENIED");
+    } finally {
+      await f.dispose();
+    }
+  },
+);
 it("source_access_denies_a_swap_at_actual_open_even_when_outside_bytes_match", async () => {
   const f = await fixture();
   const outside = mkdtempSync("/private/tmp/source-outside-");

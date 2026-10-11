@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { open } from "node:fs/promises";
 import {
   mkdtempSync,
@@ -433,7 +433,15 @@ it("promisor_missing_objects_cannot_launch_repository_configured_helpers", async
     const object = f.git("rev-parse", "HEAD:code.txt");
     rmSync(join(f.root, ".git/objects", object.slice(0, 2), object.slice(2)));
     // Prove this synthetic helper can be reached by an unrestricted missing-object read.
-    expect(() => f.git("cat-file", "blob", object)).toThrow();
+    const control = spawnSync("/usr/bin/git", ["cat-file", "blob", object], {
+      cwd: f.root,
+      env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    expect(control.error).toBeUndefined();
+    expect(control.status).not.toBe(0);
+    expect(control.stderr).toContain("bad file");
     expect(existsSync(canary)).toBe(true);
     rmSync(canary);
     const result = await f.rig.run(
@@ -564,6 +572,40 @@ it("symlinks_with_equal_targets_register_distinct_path_evidence", async () => {
     expect(first.content).toEqual({ path: "first-link", text: "code.txt" });
     expect(second.content).toEqual({ path: "second-link", text: "code.txt" });
     expect(first.id).not.toBe(second.id);
+  } finally {
+    await f.dispose();
+  }
+});
+
+it.each([
+  ["safe", "alias/../../code.txt"],
+  ["root-link", "."],
+])("captured_committed_link_%s_can_be_read_and_searched", async (name, target) => {
+  const f = await fixture();
+  try {
+    mkdirSync(join(f.root, "a/b"), { recursive: true });
+    writeFileSync(join(f.root, "a/b/file"), "inside");
+    symlinkSync("a/b", join(f.root, "alias"));
+    symlinkSync(target, join(f.root, name));
+    f.git("add", ".");
+    f.git("commit", "-qm", "safe manifest links");
+    const result = await f.capture();
+    const layer = Source.layer.pipe(
+      Layer.provide(Reader.nodeLayer),
+      Layer.provide(NodeServices.layer),
+    );
+    const artifact = await f.rig.run(
+      Effect.flatMap(Source.SourceAccess, (s) => s.read(result.snapshot.id, name)).pipe(
+        Effect.provide(layer),
+      ),
+    );
+    expect(artifact.content).toEqual({ path: name, text: target });
+    const search = await f.rig.run(
+      Effect.flatMap(Source.SourceAccess, (s) => s.search(result.snapshot.id, target)).pipe(
+        Effect.provide(layer),
+      ),
+    );
+    expect(search.content.matches).toContainEqual({ path: name, line: 1, text: target });
   } finally {
     await f.dispose();
   }
