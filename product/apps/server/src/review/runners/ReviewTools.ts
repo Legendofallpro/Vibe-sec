@@ -45,6 +45,12 @@ export const CheckProposal = Schema.Struct({
   profile: Schema.Literal("vitest"),
 });
 export type CheckProposal = typeof CheckProposal.Type;
+/** Inline and task-granted code have the same inert content boundary. */
+const validCheckContent = (content: { readonly path: string; readonly text: string }) =>
+  Runner.safePath(content.path) &&
+  Buffer.byteLength(content.text, "utf8") <= 65536 &&
+  !content.text.includes("\0");
+
 export class CheckDispatch extends Context.Service<
   CheckDispatch,
   {
@@ -281,15 +287,10 @@ const make = Effect.gen(function* () {
               }),
               artifact.content,
             );
-            if (!Runner.safePath(content.path)) return yield* denied();
+            if (!validCheckContent(content)) return yield* denied();
             return artifact.id;
           }
-          if (
-            !Runner.safePath(value.path) ||
-            Buffer.byteLength(value.text) > 65536 ||
-            value.text.includes("\0")
-          )
-            return yield* denied();
+          if (!validCheckContent(value)) return yield* denied();
           return yield* register(
             task,
             snapshotId,

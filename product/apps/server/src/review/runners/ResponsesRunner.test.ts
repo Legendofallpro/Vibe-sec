@@ -144,6 +144,84 @@ const runCase = async (
   }
 };
 describe("Responses task runner", () => {
+  it("retains safe reported usage for each completed response", async () => {
+    const usage = {
+      input_tokens: 11,
+      output_tokens: 7,
+      total_tokens: 18,
+      input_tokens_details: { cached_tokens: 3, private_note: "omit" },
+      output_tokens_details: { reasoning_tokens: 2 },
+      private_note: "omit",
+    };
+    const run = await runCase([
+      [
+        {
+          ...completed([call]),
+          response: {
+            ...completed([call]).response,
+            model: "observed-model",
+            usage,
+          },
+        },
+      ],
+      [
+        {
+          ...completed([final]),
+          response: {
+            ...completed([final]).response,
+            id: "second-response",
+            usage: { input_tokens: 4, output_tokens: -1 },
+          },
+        },
+      ],
+    ]);
+    expect(run.result._tag).toBe("Success");
+    if (run.result._tag !== "Success") throw new Error("Expected a terminal runner result");
+    expect(run.result.success).toMatchObject({
+      actualModel: "observed-model",
+      usage: {
+        controllableRequests: 2,
+        providerResponses: [
+          {
+            responseId: "response",
+            usage: {
+              input_tokens: 11,
+              output_tokens: 7,
+              total_tokens: 18,
+              input_tokens_details: { cached_tokens: 3 },
+              output_tokens_details: { reasoning_tokens: 2 },
+            },
+          },
+          { responseId: "second-response", usage: { input_tokens: 4 } },
+        ],
+      },
+    });
+    expect(JSON.stringify(run.result)).not.toContain("private_note");
+  });
+  it("retains an observed model when a stream ends before completion", async () => {
+    const run = await runCase([
+      [
+        {
+          type: "response.created",
+          response: {
+            id: "response",
+            model: "observed-before-disconnect",
+            status: "in_progress",
+            output: [],
+            usage: null,
+          },
+        },
+      ],
+    ]);
+    expect(run.result._tag).toBe("Success");
+    if (run.result._tag !== "Success") throw new Error("Expected a terminal runner result");
+    expect(run.result.success).toMatchObject({
+      status: "uncertain",
+      actualModel: "observed-before-disconnect",
+      remoteStop: "unknown",
+    });
+  });
+
   it("split_arguments_execute_once", async () => {
     const reasoning = {
       type: "reasoning",

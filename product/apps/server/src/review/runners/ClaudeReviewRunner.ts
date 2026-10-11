@@ -47,8 +47,15 @@ export class NativeProcess extends Context.Service<
       task: C.RoleTask,
       tools: Runner.ReviewToolPorts,
       signal: AbortSignal,
-      progress: { readonly dispatched: () => void; readonly model: (model: string) => void },
-    ) => Effect.Effect<{ readonly artifact: unknown; readonly actualModel: string }, C.ReviewError>;
+      progress: {
+        readonly dispatched: () => void;
+        readonly model: (model: string) => void;
+        readonly usage: (usage: C.JsonObject) => void;
+      },
+    ) => Effect.Effect<
+      { readonly artifact: unknown; readonly actualModel: string; readonly usage: C.JsonObject },
+      C.ReviewError
+    >;
   }
 >()("t3/review/NativeProcess") {}
 const operationalTools = Tools.toolDefinitions.map((tool) => `mcp__review__${tool.name}`);
@@ -163,6 +170,65 @@ const decodeMcpArguments = Schema.decodeUnknownSync(
   { onExcessProperty: "error" },
 );
 
+/** Count wire bytes before decoding, so a split character cannot change registered code. */
+const readMcpRequest = async (request: NodeHttp.IncomingMessage) => {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  // Leave the socket alive long enough to send the explicit limit response.
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    if (!Buffer.isBuffer(chunk)) throw nativeFailure();
+    bytes += chunk.byteLength;
+    if (bytes > 256 * 1024) return null;
+    chunks.push(chunk);
+  }
+  const body = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes));
+  return decodeMcpRequest(JSON.parse(body));
+};
+
+/** Only bounded numeric accounting fields leave the native protocol boundary. */
+const reportedNativeUsage = (value: unknown): C.JsonObject => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+  const fields = value as Record<string, unknown>;
+  const usage: Record<string, number> = {};
+  for (const name of [
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+  ]) {
+    const count = fields[name];
+    if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) usage[name] = count;
+  }
+  return usage;
+};
+
+/** Decode one bounded NDJSON stream; the caller owns the native session state machine. */
+const readNativeEvents = async (
+  output: AsyncIterable<Buffer>,
+  onEvent: (event: C.JsonObject) => Promise<void>,
+) => {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let bytes = 0;
+  let pending = "";
+  for await (const chunk of output) {
+    bytes += chunk.byteLength;
+    if (bytes > 1024 * 1024)
+      throw Runner.error(
+        "OUTPUT_LIMIT",
+        "Native output exceeded its limit; required evidence is incomplete.",
+      );
+    pending += decoder.decode(chunk, { stream: true });
+    let newline: number;
+    while ((newline = pending.indexOf("\n")) >= 0) {
+      const line = pending.slice(0, newline);
+      pending = pending.slice(newline + 1);
+      if (line.trim()) await onEvent(decodeJsonObject(JSON.parse(line)));
+    }
+  }
+  pending += decoder.decode();
+  if (pending.trim()) throw nativeFailure();
+};
+
 /** Dedicated unmodified CLI transport. The private endpoint carries no T3 administration surface. */
 export const nodeProcessLayer = Layer.effect(
   NativeProcess,
@@ -198,8 +264,9 @@ export const nodeProcessLayer = Layer.effect(
                     "NATIVE_IDENTITY_CHANGED",
                     "The native executable changed after policy verification.",
                   );
-                const directory = await NodeFSP.mkdtemp(
-                  NodePath.join(NodeOS.tmpdir(), "t3-review-native-"),
+                // macOS may spell tmpdir through /var while the child reports /private/var.
+                const directory = await NodeFSP.realpath(
+                  await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-review-native-")),
                 );
                 const cwd = NodePath.join(directory, "work");
                 const token = NodeCrypto.randomBytes(32).toString("hex");
@@ -213,7 +280,8 @@ export const nodeProcessLayer = Layer.effect(
                 let endpointInitialized = false;
                 let taskBusy = false;
                 let processHandle: ReturnType<typeof NodeChildProcess.spawn> | undefined;
-                let actualModel = task.route.model;
+                let actualModel = "unknown";
+                let usage: C.JsonObject = {};
                 let terminal: C.JsonObject | undefined;
                 let toolFailure: C.ReviewError | undefined;
                 const requestReplies = new Map<
@@ -241,15 +309,14 @@ export const nodeProcessLayer = Layer.effect(
                       reply(403);
                       return;
                     }
-                    let body = "";
-                    for await (const chunk of request) {
-                      body += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
-                      if (Buffer.byteLength(body) > 256 * 1024) {
-                        reply(413);
-                        return;
-                      }
+                    const message = await readMcpRequest(request);
+                    if (message === null) {
+                      // Do not offer this connection for reuse with an unread oversized body.
+                      response.shouldKeepAlive = false;
+                      request.resume();
+                      reply(413);
+                      return;
                     }
-                    const message = decodeMcpRequest(JSON.parse(body));
                     if (
                       message.method === "notifications/initialized" &&
                       message.id === undefined
@@ -455,7 +522,6 @@ export const nodeProcessLayer = Layer.effect(
                       },
                     }) + "\n",
                   );
-                  let stdoutBytes = 0;
                   let stderrBytes = 0;
                   const readErrors = (async () => {
                     for await (const chunk of child.stderr) {
@@ -469,69 +535,48 @@ export const nodeProcessLayer = Layer.effect(
                       }
                     }
                   })();
-                  const readOutput = (async () => {
-                    const decoder = new TextDecoder("utf-8", { fatal: true });
-                    let pending = "";
-                    for await (const chunk of child.stdout) {
-                      stdoutBytes += Buffer.byteLength(chunk);
-                      if (stdoutBytes > 1024 * 1024) {
-                        abort();
-                        throw Runner.error(
-                          "OUTPUT_LIMIT",
-                          "Native output exceeded its limit; required evidence is incomplete.",
-                        );
-                      }
-                      pending += decoder.decode(chunk, { stream: true });
-                      let newline: number;
-                      while ((newline = pending.indexOf("\n")) >= 0) {
-                        const line = pending.slice(0, newline);
-                        pending = pending.slice(newline + 1);
-                        if (!line.trim()) continue;
-                        const event = decodeJsonObject(JSON.parse(line));
-                        if (event.type === "system" && event.subtype === "init") {
-                          if (active || terminal || !endpointInitialized) throw nativeFailure();
-                          actualModel = await Effect.runPromise(
-                            validateInitialization(event, connection, cwd),
-                            { signal: sessionSignal },
-                          );
-                          progress.model(actualModel);
-                          active = true;
-                        } else if (event.type === "result") {
-                          if (
-                            !active ||
-                            terminal ||
-                            event.subtype !== "success" ||
-                            event.is_error !== false ||
-                            (Array.isArray(event.permission_denials) &&
-                              event.permission_denials.length)
-                          )
-                            throw nativeFailure();
-                          terminal = event;
-                          active = false;
-                          child.stdin.end();
-                        } else if (
-                          [
-                            "control_request",
-                            "hook_started",
-                            "hook_response",
-                            "hook_progress",
-                            "auth_status",
-                            "tool_progress",
-                            "task_started",
-                            "task_notification",
-                          ].includes(String(event.type))
-                        )
-                          throw nativeFailure();
-                        else if (
-                          !active ||
-                          !["assistant", "user", "stream_event"].includes(String(event.type))
-                        )
-                          throw nativeFailure();
-                      }
-                    }
-                    pending += decoder.decode();
-                    if (pending.trim()) throw nativeFailure();
-                  })();
+                  const readOutput = readNativeEvents(child.stdout, async (event) => {
+                    if (event.type === "system" && event.subtype === "init") {
+                      if (active || terminal || !endpointInitialized) throw nativeFailure();
+                      actualModel = await Effect.runPromise(
+                        validateInitialization(event, connection, cwd),
+                        { signal: sessionSignal },
+                      );
+                      progress.model(actualModel);
+                      active = true;
+                    } else if (event.type === "result") {
+                      if (
+                        !active ||
+                        terminal ||
+                        event.subtype !== "success" ||
+                        event.is_error !== false ||
+                        (Array.isArray(event.permission_denials) && event.permission_denials.length)
+                      )
+                        throw nativeFailure();
+                      terminal = event;
+                      usage = reportedNativeUsage(event.usage);
+                      progress.usage(usage);
+                      active = false;
+                      child.stdin.end();
+                    } else if (
+                      [
+                        "control_request",
+                        "hook_started",
+                        "hook_response",
+                        "hook_progress",
+                        "auth_status",
+                        "tool_progress",
+                        "task_started",
+                        "task_notification",
+                      ].includes(String(event.type))
+                    )
+                      throw nativeFailure();
+                    else if (
+                      !active ||
+                      !["assistant", "user", "stream_event"].includes(String(event.type))
+                    )
+                      throw nativeFailure();
+                  });
                   const [, , exitCode] = await Promise.all([readOutput, readErrors, exit]);
                   if (toolFailure) throw toolFailure;
                   if (exitCode !== 0 || !terminal || signal.aborted) throw nativeFailure();
@@ -541,7 +586,7 @@ export const nodeProcessLayer = Layer.effect(
                       ? (JSON.parse(terminal.result) as unknown)
                       : undefined);
                   if (artifact === undefined) throw nativeFailure();
-                  return { artifact, actualModel };
+                  return { artifact, actualModel, usage };
                 } finally {
                   abort();
                   signal.removeEventListener("abort", abort);
@@ -616,6 +661,9 @@ const make = Effect.gen(function* () {
           model: (model) => {
             progress.actualModel = model;
           },
+          usage: (usage) => {
+            progress.usage = { ...progress.usage, providerUsage: reportedNativeUsage(usage) };
+          },
         });
         const artifact = yield* Runner.validateArtifact(store, task, output.artifact);
         return yield* Runner.decode(C.RunnerResult, {
@@ -623,13 +671,7 @@ const make = Effect.gen(function* () {
           artifact,
           actualConnectionId: connection.id,
           actualModel: output.actualModel,
-          usage: {
-            controllableDispatches: 1,
-            nativeInternalRequests: "unknown",
-            connectionIdentity: connection.identity,
-            runtimeVersion: connection.runtimeVersion,
-            policyFingerprint: eligibility.policyFingerprint,
-          },
+          usage: { ...progress.usage, providerUsage: reportedNativeUsage(output.usage) },
           remoteStop: "confirmed",
         });
       }),

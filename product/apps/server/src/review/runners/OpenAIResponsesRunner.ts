@@ -73,6 +73,30 @@ const Response = Schema.Struct({
   output: Schema.Array(C.JsonObject),
   model: Schema.optional(Schema.String),
 });
+const ResponseMetadata = Schema.Struct({
+  id: Schema.String,
+  model: Schema.optional(Schema.String),
+  usage: Schema.optional(Schema.NullOr(C.JsonObject)),
+});
+/** Retain reported counters, never arbitrary provider payloads or invented totals. */
+const reportedResponseUsage = (value: C.JsonObject | null | undefined): C.JsonObject => {
+  const usage: Record<string, number | Record<string, number>> = {};
+  for (const name of ["input_tokens", "output_tokens", "total_tokens"]) {
+    const count = value?.[name];
+    if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) usage[name] = count;
+  }
+  for (const [name, field] of [
+    ["input_tokens_details", "cached_tokens"],
+    ["output_tokens_details", "reasoning_tokens"],
+  ] as const) {
+    const details = value?.[name];
+    if (typeof details !== "object" || details === null || Array.isArray(details)) continue;
+    const count = (details as C.JsonObject)[field];
+    if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0)
+      usage[name] = { [field]: count };
+  }
+  return usage;
+};
 const protocolDecode = <S extends Schema.Top & { readonly DecodingServices: never }>(
   schema: S,
   value: unknown,
@@ -141,6 +165,7 @@ const make = Effect.gen(function* () {
           },
         ];
         let requestCount = 0;
+        const providerResponses: C.JsonObject[] = [];
         let outputBytes = 0;
         const dispatched = new Set<string>();
         while (true) {
@@ -158,6 +183,7 @@ const make = Effect.gen(function* () {
           progress.usage = {
             controllableRequests: requestCount,
             connectionIdentity: connection.identity,
+            providerResponses,
           };
           const stream = yield* http.post(
             {
@@ -202,6 +228,28 @@ const make = Effect.gen(function* () {
               yield* Runner.parseJson(data).pipe(Effect.mapError(invalid)),
             );
             if (response) return yield* invalid();
+            if (
+              [
+                "response.created",
+                "response.in_progress",
+                "response.completed",
+                "response.failed",
+                "response.incomplete",
+              ].includes(String(event.type))
+            ) {
+              const metadata = yield* protocolDecode(ResponseMetadata, event.response);
+              if (metadata.model && metadata.model.length <= 256)
+                progress.actualModel = metadata.model;
+              const usage = reportedResponseUsage(metadata.usage);
+              if (Object.keys(usage).length) {
+                const prior = providerResponses.findIndex(
+                  (item) => item.responseId === metadata.id,
+                );
+                const record = { responseId: metadata.id, usage };
+                if (prior === -1) providerResponses.push(record);
+                else providerResponses[prior] = record;
+              }
+            }
             if (event.type === "response.function_call_arguments.delta") {
               const item = yield* protocolDecode(
                 Schema.Struct({ item_id: Schema.String, delta: Schema.String }),
@@ -275,7 +323,6 @@ const make = Effect.gen(function* () {
               "INVALID_OUTPUT",
               "The completed response had no review artifact.",
             );
-          progress.actualModel = response.model ?? progress.actualModel;
           const output: ReadonlyArray<C.JsonObject> = response.output;
           const outputIds = new Set(output.map((item) => item.id));
           if (
@@ -354,7 +401,7 @@ const make = Effect.gen(function* () {
             artifact,
             actualConnectionId: connection.id,
             actualModel: progress.actualModel,
-            usage: { controllableRequests: requestCount, connectionIdentity: connection.identity },
+            usage: progress.usage,
             remoteStop: "confirmed",
           });
         }

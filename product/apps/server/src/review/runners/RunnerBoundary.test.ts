@@ -1,5 +1,12 @@
+import * as NodeDiagnosticsChannel from "node:diagnostics_channel";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeProcess from "node:process";
+import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import * as NodeCrypto from "node:crypto";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import { Effect, Layer, Schema } from "effect";
 import * as C from "@t3tools/contracts";
 import { makeReviewRig } from "../testkit/ReviewRig.ts";
@@ -265,6 +272,395 @@ describe("review engine boundary", () => {
       await rig.dispose();
     }
   });
+  it.each(["check-source", "check-variant"] as const)(
+    "granted %s text follows the inline byte and NUL limits",
+    async (kind) => {
+      const { rig, task, source } = await setup();
+      let dispatches = 0;
+      try {
+        const layer = Tools.layer.pipe(
+          Layer.provide(
+            Layer.succeed(Source.SourceAccess, {
+              read: () => Effect.succeed(source),
+              search: () => Effect.succeed(source),
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(Tools.CheckDispatch, {
+              dispatch: () => {
+                dispatches++;
+                return Effect.void;
+              },
+            }),
+          ),
+        );
+        for (const [index, text] of ["€".repeat(30000), "test\0source"].entries()) {
+          const artifactId = decodeArtifactId(`invalid-${kind}-${index}`);
+          await rig.run(
+            rig.store.putArtifact({
+              id: artifactId,
+              reviewId: task.reviewId,
+              snapshotId: task.snapshotId,
+              kind,
+              digest: "synthetic",
+              content: { path: "case.test.ts", text },
+            }),
+          );
+          const granted = {
+            ...task,
+            id: decodeTaskId(`task-${kind}-${index}`),
+            contextArtifactIds: [artifactId],
+          };
+          await rig.run(rig.store.putTask(granted));
+          await rig.run(
+            Effect.gen(function* () {
+              const tools = yield* Tools.ReviewTools;
+              for (const value of [{ artifactId }, { path: "case.test.ts", text }]) {
+                const result = yield* tools
+                  .invoke(
+                    "check.request",
+                    {
+                      snapshot: "task",
+                      source:
+                        kind === "check-source" ? value : { path: "valid.test.ts", text: "test" },
+                      variant: kind === "check-variant" ? value : null,
+                      assertionRequirementIds: [],
+                      profile: "vitest",
+                    },
+                    granted,
+                  )
+                  .pipe(Effect.result);
+                expect(result).toMatchObject({ _tag: "Failure", failure: { code: "TOOL_DENIED" } });
+              }
+            }).pipe(Effect.provide(layer)),
+          );
+        }
+        expect(dispatches).toBe(0);
+      } finally {
+        await rig.dispose();
+      }
+    },
+  );
+
+  it("native HTTP preserves split UTF-8 check text and rejects malformed or oversized bytes", async () => {
+    const { rig, task, source } = await setup();
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "review-native-test-"));
+    const controller = new AbortController();
+    const initialized = Promise.withResolvers<void>();
+    const rendezvous = Promise.withResolvers<{
+      endpoint: string;
+      authorization: string;
+      directory: string;
+      response: NodeHttp.ServerResponse;
+    }>();
+    const controlServer = NodeHttp.createServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const config = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        url: string;
+        headers: { Authorization: string };
+        directory: string;
+      };
+      rendezvous.resolve({
+        endpoint: config.url,
+        authorization: config.headers.Authorization,
+        directory: config.directory,
+        response,
+      });
+    });
+    let processRun: Promise<unknown> | undefined;
+    let nativeDirectory: string | undefined;
+    let nativeEndpoint: string | undefined;
+    let observedPort = -1;
+    let firstChunk: ReturnType<typeof Promise.withResolvers<Buffer>> | undefined;
+    const observeRequest = (event: unknown) => {
+      const { request } = event as { request: NodeHttp.IncomingMessage };
+      if (request.socket.localPort === observedPort && firstChunk) {
+        const waiting = firstChunk;
+        request.once("data", (chunk: Buffer) => waiting.resolve(chunk));
+      }
+    };
+    NodeDiagnosticsChannel.subscribe("http.server.request.start", observeRequest);
+    try {
+      await new Promise<void>((resolve, reject) =>
+        controlServer.once("error", reject).listen(0, "127.0.0.1", resolve),
+      );
+      const address = controlServer.address();
+      if (!address || typeof address === "string")
+        throw new Error("Synthetic control server did not bind");
+      const executable = NodePath.join(directory, "synthetic-native.cjs");
+      // Only this disposable fixture is executed. Its HOME and protocol state are synthetic.
+      const script = `#!${NodeProcess.execPath}
+const fs = require("node:fs");
+const http = require("node:http");
+const configPath = process.argv[process.argv.indexOf("--mcp-config") + 1];
+const config = JSON.parse(fs.readFileSync(configPath, "utf8")).mcpServers.review;
+function post(url, headers, body) {
+  return new Promise((resolve, reject) => {
+    const request = http.request(url, { method: "POST", headers }, response => {
+      let text = "";
+      response.setEncoding("utf8");
+      response.on("data", chunk => { text += chunk; });
+      response.on("end", () => resolve(text));
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+(async () => {
+  await post(config.url, config.headers, JSON.stringify({
+    jsonrpc: "2.0",
+    id: 0,
+    method: "initialize",
+    params: { protocolVersion: "2025-03-26" },
+  }));
+  console.log(JSON.stringify({
+    type: "system",
+    subtype: "init",
+    claude_code_version: "synthetic",
+    cwd: process.cwd(),
+    tools: ${JSON.stringify(Tools.toolDefinitions.map((tool) => `mcp__review__${tool.name}`))},
+    model: "fixture-observed",
+    permissionMode: "dontAsk",
+    mcp_servers: [{ name: "review", status: "connected", source: "dynamic" }],
+    skills: [],
+    slash_commands: [],
+    plugins: [],
+    agents: [],
+  }));
+  // The parent releases the result only after its HTTP assertions finish.
+  const result = await post("http://127.0.0.1:${address.port}", {}, JSON.stringify({
+    ...config,
+    directory: process.env.TMPDIR,
+  }));
+  console.log(result);
+  process.stdin.resume();
+})().catch(() => { process.exitCode = 1; });
+`;
+      await NodeFSP.writeFile(executable, script, { mode: 0o700 });
+      const connection: Runner.NativeConnection = {
+        kind: "claude-native",
+        id: task.route.connectionId,
+        identity: "synthetic",
+        executable,
+        home: directory,
+        runtimeVersion: "synthetic",
+        executableDigest: NodeCrypto.createHash("sha256").update(script).digest("hex"),
+      };
+      const layer = Layer.merge(
+        Claude.nodeProcessLayer.pipe(Layer.provide(Layer.succeed(HostProcessPlatform, "darwin"))),
+        Tools.layer.pipe(
+          Layer.provide(
+            Layer.succeed(Source.SourceAccess, {
+              read: () => Effect.succeed(source),
+              search: () => Effect.succeed(source),
+            }),
+          ),
+          Layer.provide(Layer.succeed(Tools.CheckDispatch, { dispatch: () => Effect.void })),
+        ),
+      );
+      processRun = rig.run(
+        Effect.gen(function* () {
+          const native = yield* Claude.NativeProcess;
+          const tools = yield* Tools.ReviewTools;
+          return yield* native.run(connection, task, tools, controller.signal, {
+            dispatched: () => {},
+            model: () => initialized.resolve(),
+            usage: () => {},
+          });
+        }).pipe(Effect.provide(layer)),
+      );
+      const ready = Promise.all([initialized.promise, rendezvous.promise]);
+      // Propagate an early fixture failure instead of leaving a readiness wait hanging.
+      const [, { endpoint, authorization, directory: ownedDirectory, response }] =
+        await Promise.race([
+          ready,
+          processRun.then(() => {
+            throw new Error("Fixture ended before initialization");
+          }),
+        ]);
+      nativeDirectory = ownedDirectory;
+      nativeEndpoint = endpoint;
+      observedPort = Number(new URL(endpoint).port);
+      const post = async (body: Buffer, splitAt?: number) => {
+        const reply = Promise.withResolvers<{ status: number; body: string }>();
+        const request = NodeHttp.request(
+          endpoint,
+          { method: "POST", headers: { Authorization: authorization } },
+          (response) => {
+            let text = "";
+            response.setEncoding("utf8");
+            response.on("data", (chunk) => {
+              text += chunk;
+            });
+            response.on("end", () => reply.resolve({ status: response.statusCode!, body: text }));
+            response.on("error", reply.reject);
+          },
+        );
+        request.on("error", (cause) =>
+          reply.reject(new Error(`Synthetic request with ${body.length} bytes failed`, { cause })),
+        );
+        if (splitAt !== undefined) {
+          firstChunk = Promise.withResolvers<Buffer>();
+          request.write(body.subarray(0, splitAt));
+          expect(await firstChunk.promise).toEqual(body.subarray(0, splitAt));
+          firstChunk = undefined;
+          request.end(body.subarray(splitAt));
+        } else request.end(body);
+        return await reply.promise;
+      };
+      const text = 'expect(message).toBe("€");';
+      const body = Buffer.from(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "check_request",
+            arguments: {
+              snapshot: "task",
+              source: { path: "review.test.ts", text },
+              variant: null,
+              assertionRequirementIds: [],
+              profile: "vitest",
+            },
+          },
+        }),
+      );
+      const reply = await post(body, body.indexOf(Buffer.from("€")) + 1);
+      expect(reply.status).toBe(200);
+      const toolReply = JSON.parse(reply.body) as { result: { content: { text: string }[] } };
+      const check = decodeCheckRequest(JSON.parse(toolReply.result.content[0]!.text));
+      const stored = await rig.run(rig.store.getArtifact(check.sourceArtifactId));
+      expect(stored?.content.text).toBe(text);
+      const pingPrefix = Buffer.from(
+        '{"jsonrpc":"2.0","id":2,"method":"ping","params":{"padding":"',
+      );
+      const pingSuffix = Buffer.from('"}}');
+      const paddingBytes = 256 * 1024 - pingPrefix.length - pingSuffix.length;
+      const atLimit = Buffer.concat([
+        pingPrefix,
+        Buffer.from("€".repeat(Math.floor(paddingBytes / 3))),
+        Buffer.alloc(paddingBytes % 3, "x"),
+        pingSuffix,
+      ]);
+      expect((await post(atLimit, pingPrefix.length + 1)).status).toBe(200);
+      expect((await post(Buffer.concat([atLimit, Buffer.from(" ")]))).status).toBe(413);
+      const malformed = Buffer.concat([pingPrefix, Buffer.from([0xc3, 0x28]), pingSuffix]);
+      expect((await post(malformed)).status).toBe(400);
+      response.end(
+        JSON.stringify({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          structured_output: {
+            role: "discovery",
+            candidates: [],
+            reviewedPaths: ["app.ts"],
+            unreviewedPaths: [],
+          },
+          usage: {
+            input_tokens: 19,
+            output_tokens: 8,
+            cache_read_input_tokens: 3,
+            private_note: "omit",
+          },
+        }),
+      );
+      const result = await processRun;
+      expect(result).toMatchObject({
+        actualModel: "fixture-observed",
+        usage: {
+          input_tokens: 19,
+          output_tokens: 8,
+          cache_read_input_tokens: 3,
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain("private_note");
+    } finally {
+      NodeDiagnosticsChannel.unsubscribe("http.server.request.start", observeRequest);
+      controller.abort();
+      controlServer.closeAllConnections();
+      await new Promise<void>((resolve) => controlServer.close(() => resolve()));
+      await processRun?.catch(() => undefined);
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+      await rig.dispose();
+      if (nativeDirectory)
+        await expect(NodeFSP.stat(nativeDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+      if (nativeEndpoint) {
+        const closedEndpoint = nativeEndpoint;
+        await expect(
+          new Promise<void>((resolve, reject) => {
+            const request = NodeHttp.get(closedEndpoint, { agent: false }, (response) => {
+              response.resume();
+              resolve();
+            });
+            request.on("error", reject);
+          }),
+        ).rejects.toMatchObject({ code: "ECONNREFUSED" });
+      }
+    }
+  });
+
+  it("native listener acquisition failure closes its server before dispatch", async () => {
+    const { rig, task } = await setup();
+    const directory = await NodeFSP.mkdtemp(
+      NodePath.join(NodeOS.tmpdir(), "review-native-listen-test-"),
+    );
+    const executable = NodePath.join(directory, "unused-synthetic-child");
+    const script = "This synthetic executable must never be spawned.";
+    await NodeFSP.writeFile(executable, script);
+    const closed = vi.spyOn(NodeHttp.Server.prototype, "close");
+    const listener = vi.spyOn(NodeHttp.Server.prototype, "listen").mockImplementationOnce(function (
+      this: NodeHttp.Server,
+    ) {
+      queueMicrotask(() => this.emit("error", new Error("Synthetic listener denial")));
+      return this;
+    });
+    let dispatched = false;
+    try {
+      const result = await rig.run(
+        Effect.gen(function* () {
+          const native = yield* Claude.NativeProcess;
+          return yield* native
+            .run(
+              {
+                kind: "claude-native",
+                id: task.route.connectionId,
+                identity: "synthetic",
+                executable,
+                home: directory,
+                runtimeVersion: "synthetic",
+                executableDigest: NodeCrypto.createHash("sha256").update(script).digest("hex"),
+              },
+              task,
+              { invoke: () => Effect.succeed({}) },
+              new AbortController().signal,
+              {
+                dispatched: () => {
+                  dispatched = true;
+                },
+                model: () => {},
+                usage: () => {},
+              },
+            )
+            .pipe(Effect.result);
+        }).pipe(
+          Effect.provide(Claude.nodeProcessLayer),
+          Effect.provideService(HostProcessPlatform, "darwin"),
+        ),
+      );
+      expect(result._tag).toBe("Failure");
+      expect(dispatched).toBe(false);
+      expect(closed).toHaveBeenCalledOnce();
+    } finally {
+      listener.mockRestore();
+      closed.mockRestore();
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+      await rig.dispose();
+    }
+  });
+
   it.effect("native inventory rejects misleading MCP names and extra capabilities", () =>
     Effect.gen(function* () {
       const connection: Runner.NativeConnection = {
@@ -430,6 +826,7 @@ describe("review engine boundary", () => {
                   dispatches++;
                   progress.dispatched();
                   progress.model("resolved-native-model");
+                  progress.usage({ input_tokens: 9, private_note: "omit", output_tokens: -1 });
                   if (outcome === "cancelled") {
                     controller.abort();
                     return Effect.never;
@@ -446,6 +843,7 @@ describe("review engine boundary", () => {
                       unreviewedPaths: [],
                     },
                     actualModel: "resolved-native-model",
+                    usage: { input_tokens: 9 },
                   });
                 },
               }),
@@ -463,10 +861,15 @@ describe("review engine boundary", () => {
           status: outcome,
           actualConnectionId: connection.id,
           actualModel: "resolved-native-model",
-          usage: { controllableDispatches: 1, nativeInternalRequests: "unknown" },
+          usage: {
+            controllableDispatches: 1,
+            nativeInternalRequests: "unknown",
+            providerUsage: { input_tokens: 9 },
+          },
         });
         expect(output.remoteStop).toBe(outcome === "completed" ? "confirmed" : "unknown");
         if (outcome !== "completed") expect(output.artifact).toBeNull();
+        else expect(output.usage?.providerUsage).toEqual({ input_tokens: 9 });
       } finally {
         await rig.dispose();
       }
