@@ -480,6 +480,32 @@ const pairLimit = (
     return "The paired snapshots have different dependency locks or controlled setup configuration.";
   return null;
 };
+/** Passing named controls may share a suite with the failed claim; suite exit status is not their case status. */
+const currentControlLimit = (
+  controls: ReadonlyArray<{
+    readonly check: C.SemanticControl;
+    readonly evidence: Evidence.VerifiedObservation;
+  }>,
+  claim: Evidence.VerifiedObservation,
+  snapshot: C.SourceSnapshot,
+): string | null => {
+  if (controls.length !== 2)
+    return "Current-only reproduction requires bound positive and negative control cases.";
+  for (const { check, evidence } of controls) {
+    const status = evidence.result.tests.tests.find(
+      (item) => item.file === check.file && item.name === check.name,
+    )?.status;
+    if (
+      evidence.result.snapshotId !== snapshot.id ||
+      evidence.result.evidence !== "executed" ||
+      status !== "passed"
+    )
+      return "Required control cases did not complete with passing case results.";
+    const compatibility = pairLimit(claim, evidence, [snapshot, snapshot]);
+    if (compatibility) return `Control compatibility is unavailable: ${compatibility}`;
+  }
+  return null;
+};
 const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
   const verification = yield* RequirementVerification;
@@ -495,6 +521,7 @@ const make = Effect.gen(function* () {
       !job ||
       !(yield* store.listCandidates(reviewId)).some((saved) => same(saved, candidate)) ||
       new Set(requirementIds).size !== requirementIds.length ||
+      !same([...requirementIds].sort(), [...candidate.requirementIds].sort()) ||
       requirementIds.some(
         (id) =>
           !candidate.requirementIds.includes(id) ||
@@ -603,12 +630,19 @@ const make = Effect.gen(function* () {
       );
     else {
       const executed = relevant.filter((item) => item.result.evidence === "executed");
-      const selected =
+      const selectedClaims =
         assessment?.checks.map((check) => ({
           check,
           evidence: relevant.find((item) => item.observation.id === check.observationId)!,
         })) ?? [];
-      const current = selected.filter(
+      const selectedControls = assessment?.controls
+        ? [assessment.controls.positive, assessment.controls.negative].map((check) => ({
+            check,
+            evidence: relevant.find((item) => item.observation.id === check.observationId)!,
+          }))
+        : [];
+      const selected = [...selectedClaims, ...selectedControls];
+      const current = selectedClaims.filter(
         (item) =>
           item.evidence.result.snapshotId === job.snapshotId &&
           item.evidence.result.evidence === "executed",
@@ -638,6 +672,27 @@ const make = Effect.gen(function* () {
             pass.evidence.result.source.contentDigest === fail.evidence.result.source.contentDigest,
         ),
       );
+      // Control references and selected baselines cannot hide contrary repetitions of an actual named claim case.
+      const contraryRecordedCase = selectedClaims.some(({ check, evidence }) => {
+        const failed =
+          evidence.result.tests.tests.find(
+            (test) => test.file === check.file && test.name === check.name,
+          )?.status === "failed";
+        if (!failed || evidence.result.evidence !== "executed") return false;
+        return relevant.some(({ result }) => {
+          if (
+            result.snapshotId !== evidence.result.snapshotId ||
+            result.evidence !== "executed" ||
+            result.source.path !== evidence.result.source.path ||
+            result.source.contentDigest !== evidence.result.source.contentDigest
+          )
+            return false;
+          const matches = result.tests.tests.filter(
+            (test) => test.file === check.file && test.name === check.name,
+          );
+          return matches.length > 1 || (matches.length === 1 && matches[0]!.status === "passed");
+        });
+      });
       const completeInterpretation =
         assessment &&
         assessment.checks.length > 0 &&
@@ -646,7 +701,7 @@ const make = Effect.gen(function* () {
         !unchecked &&
         !pendingChecks.length &&
         relevant.every((item) => item.result.evidence === "executed");
-      if (contrary || (unchecked && failing.length))
+      if (contrary || contraryRecordedCase || (unchecked && failing.length))
         limitations.push("Contrary or uninterpreted checks for this candidate remain unresolved.");
       else if (
         completeInterpretation &&
@@ -660,7 +715,7 @@ const make = Effect.gen(function* () {
         assessment.interpretation === "supports_claim" &&
         failing.length > 0
       ) {
-        const base = selected.find(
+        const base = selectedClaims.find(
           (item) =>
             item.evidence.result.snapshotId === job.baseSnapshotId &&
             item.evidence.result.evidence === "executed" &&
@@ -692,12 +747,27 @@ const make = Effect.gen(function* () {
           !baseSnapshot.files.some((file) => file.path === candidate.path) &&
           applicability.length === requirementIds.length &&
           requirementIds.length > 0 &&
-          applicability.every((item) => item.state === "current" && item.base.state === "absent")
+          applicability.every(
+            (item) =>
+              item.state === "continuing" ||
+              (item.state === "current" && item.base.state === "absent"),
+          )
         ) {
-          state = "Reproduced requirement violation";
           limitations.push(
             "Base comparison is inapplicable because the candidate path is absent from the captured base snapshot.",
           );
+          const controlLimit = currentControlLimit(
+            selectedControls,
+            failing[0]!.evidence,
+            currentSnapshot,
+          );
+          if (controlLimit) limitations.push(controlLimit);
+          else {
+            state = "Reproduced requirement violation";
+            limitations.push(
+              "Positive/negative control inputs, expectations and oracle meaning remain fallible model interpretations of named passing cases; counts or assertion locators alone cannot establish control truth.",
+            );
+          }
         } else
           limitations.push(
             "A continuing scoped obligation or justified base-inapplicability is unavailable.",

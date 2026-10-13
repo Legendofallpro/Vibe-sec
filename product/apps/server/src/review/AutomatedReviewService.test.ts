@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
@@ -36,7 +37,19 @@ const candidateProposal = {
   requirementIds: [],
 };
 const setup = async (
-  options: { filename?: string; behavior?: "normal" | "repair" | "uncertain" | "foreign" } = {},
+  options: {
+    filename?: string;
+    behavior?:
+      | "normal"
+      | "repair"
+      | "uncertain"
+      | "foreign"
+      | "check"
+      | "completed-unknown"
+      | "unreviewed";
+    onDiscovery?: (task: C.RoleTask) => Effect.Effect<void, C.ReviewError>;
+    worker?: Worker.ManagedWorker["Service"];
+  } = {},
 ) => {
   const rig = await makeReviewRig({ ...(options.filename ? { filename: options.filename } : {}) });
   const profile = Schema.decodeUnknownSync(C.ReviewProfile)({
@@ -76,9 +89,20 @@ const setup = async (
     Layer.succeed(Store.ReviewStore, rig.store),
     Layer.succeed(Engine.Profiles, { resolve: () => Effect.succeed(profile) }),
     Layer.succeed(Snapshots.SnapshotService, {
-      capture: () => {
+      capture: (repositoryId) => {
         captures++;
-        return Effect.succeed({ baseSnapshot: snapshots[0]!, snapshot: snapshots[1]! });
+        return Effect.succeed({
+          baseSnapshot: {
+            ...snapshots[0]!,
+            id: Schema.decodeUnknownSync(C.SnapshotId)(`base-${repositoryId}`),
+            repositoryId,
+          },
+          snapshot: {
+            ...snapshots[1]!,
+            id: Schema.decodeUnknownSync(C.SnapshotId)(`head-${repositoryId}`),
+            repositoryId,
+          },
+        });
       },
     }),
     Layer.succeed(Policy.RegisteredRequirementSources, { resolve: () => Effect.succeed(null) }),
@@ -89,7 +113,7 @@ const setup = async (
       select: () =>
         Effect.succeed({
           identity: "isolated-immutable-v1",
-          worker: {
+          worker: options.worker ?? {
             run: () => Effect.fail(Runner.error("WORKER_UNAVAILABLE", "No check was requested.")),
           },
         }),
@@ -125,7 +149,7 @@ const setup = async (
         }),
     }),
     Layer.succeed(Engine.RunnerDispatch, {
-      run: (task, tools) =>
+      run: (task, tools, signal) =>
         Effect.gen(function* () {
           calls++;
           const budget = yield* Runner.RequestBudget;
@@ -159,6 +183,20 @@ const setup = async (
                   task,
                 ),
               );
+              if (options.onDiscovery) {
+                const waited = yield* Runner.bounded(task, signal, () =>
+                  options.onDiscovery!(task),
+                ).pipe(Effect.result);
+                if (waited._tag === "Failure")
+                  return {
+                    status: "cancelled" as const,
+                    artifact: null,
+                    actualConnectionId: task.route.connectionId,
+                    actualModel: "observed-model",
+                    usage: { controllableRequests: 1 },
+                    remoteStop: "unknown" as const,
+                  };
+              }
               if (options.behavior === "uncertain")
                 return {
                   status: "uncertain" as const,
@@ -171,12 +209,27 @@ const setup = async (
               artifact = {
                 role: "discovery",
                 candidates: [candidate],
-                reviewedPaths: ["app.ts"],
-                unreviewedPaths: [],
+                reviewedPaths: options.behavior === "unreviewed" ? [] : ["app.ts"],
+                unreviewedPaths: options.behavior === "unreviewed" ? ["app.ts"] : [],
               };
               break;
             }
             case "investigation":
+              if (options.behavior === "check")
+                yield* tools.invoke(
+                  "check.request",
+                  {
+                    snapshot: "task",
+                    source: {
+                      path: "check.test.ts",
+                      text: "test('empty', () => expect(empty()).toEqual([]));",
+                    },
+                    variant: null,
+                    assertionRequirementIds: [],
+                    profile: "vitest",
+                  },
+                  task,
+                );
               artifact = {
                 role: "investigation",
                 findingId: candidates[0]!.id,
@@ -217,7 +270,10 @@ const setup = async (
             actualConnectionId: task.route.connectionId,
             actualModel: "observed-model",
             usage: { controllableRequests: 1 },
-            remoteStop: "confirmed" as const,
+            remoteStop:
+              options.behavior === "completed-unknown"
+                ? ("unknown" as const)
+                : ("confirmed" as const),
           };
         }),
     }),
@@ -248,6 +304,245 @@ const setup = async (
 };
 
 describe("automated review engine", () => {
+  it("check_preparation_receives_the_remaining_model_task_deadline", async () => {
+    let received: C.ReviewLimits | null = null;
+    const test = await setup({
+      behavior: "check",
+      worker: {
+        run: (_request, limits) => {
+          received = limits;
+          return Effect.fail(
+            Runner.error(
+              "FIXTURE_CHECK_INSPECTION",
+              "The isolated worker recorded its dispatch limits.",
+            ),
+          );
+        },
+      },
+    });
+    try {
+      const input = {
+        ...test.input,
+        limits: { ...test.profile.limits, taskMs: 30000, modelRequests: 2 },
+      };
+      const job = await test.run(test.service.create(input, principal, "task-check-deadline"));
+      await test.run(test.service.drain());
+      const limits = received as C.ReviewLimits | null;
+      expect(limits).not.toBeNull();
+      expect(limits!.jobMs).toBeLessThanOrEqual(limits!.taskMs);
+      expect(limits!.preparationMs).toBeLessThanOrEqual(limits!.jobMs);
+      expect(limits!.checkMs).toBeLessThanOrEqual(limits!.jobMs);
+      expect(
+        (await test.rig.events(job.id)).some(
+          (event) => event.payload.code === "FIXTURE_CHECK_INSPECTION",
+        ),
+      ).toBe(true);
+    } finally {
+      await test.dispose();
+    }
+  });
+  it("accepted_profile_and_receipt_remain_frozen_after_configuration_changes", async () => {
+    const entered = Deferred.makeUnsafe<void>();
+    const release = Deferred.makeUnsafe<void>();
+    const test = await setup({
+      onDiscovery: () =>
+        Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+    });
+    try {
+      const accepted = await test.run(test.service.create(test.input, principal, "frozen-profile"));
+      await test.run(Deferred.await(entered));
+      Object.assign(test.profile, { version: 2 });
+      Object.assign(test.profile.routes.investigation, { model: "changed-model" });
+      const replay = await test.run(test.service.create(test.input, principal, "frozen-profile"));
+      expect(replay.id).toBe(accepted.id);
+      expect(replay.profile.version).toBe(1);
+      expect(test.captures()).toBe(1);
+      await test.run(Deferred.succeed(release, undefined));
+      await test.run(test.service.drain());
+      expect(
+        (await test.rig.run(test.rig.store.listTasks(accepted.id))).every(
+          (task) => task.route.model === "fixture-model",
+        ),
+      ).toBe(true);
+      expect(
+        (
+          await test.run(
+            Effect.result(test.service.inspect(accepted.id, { ...principal, repositories: [] })),
+          )
+        )._tag,
+      ).toBe("Failure");
+    } finally {
+      await test.run(Deferred.succeed(release, undefined));
+      await test.dispose();
+    }
+  });
+  it("legacy_acceptance_without_explicit_pipeline_intent_is_not_dispatched", async () => {
+    const test = await setup();
+    try {
+      await test.rig.run(test.rig.store.putSnapshot(test.rig.snapshot()));
+      const job = await test.rig.accept(test.rig.job(), "owner", "legacy-restart", "digest");
+      await test.run(test.service.dispatchPending());
+      expect(test.calls()).toBe(0);
+      expect(test.captures()).toBe(0);
+      expect((await test.rig.get(job.id))?.state).toBe("queued");
+      expect(await test.rig.run(test.rig.store.listAttempts(job.id))).toHaveLength(0);
+    } finally {
+      await test.dispose();
+    }
+  });
+  it("completed_output_with_unknown_stop_preserves_uncertainty_and_stops_paid_work", async () => {
+    const test = await setup({ behavior: "completed-unknown" });
+    try {
+      const job = await test.run(test.service.create(test.input, principal, "completed-unknown"));
+      await test.run(test.service.drain());
+      expect((await test.run(test.service.inspect(job.id, principal))).state).toBe("partial");
+      expect(test.calls()).toBe(1);
+      expect((await test.rig.run(test.rig.store.listAttempts(job.id)))[0]).toMatchObject({
+        state: "uncertain",
+        remoteStop: "unknown",
+      });
+      expect((await test.rig.events(job.id)).some((event) => event.type === "task.completed")).toBe(
+        false,
+      );
+    } finally {
+      await test.dispose();
+    }
+  });
+  it("declared_unreviewed_scope_keeps_the_review_partial", async () => {
+    const test = await setup({ behavior: "unreviewed" });
+    try {
+      const job = await test.run(test.service.create(test.input, principal, "unreviewed"));
+      await test.run(test.service.drain());
+      expect((await test.run(test.service.inspect(job.id, principal))).state).toBe("partial");
+      const report = JSON.parse(
+        (await test.run(test.service.export(job.id, principal, "json"))).content,
+      );
+      expect(report.scope.unreviewedPaths).toContain("app.ts");
+    } finally {
+      await test.dispose();
+    }
+  });
+  it("scheduler_keeps_two_reviews_and_gives_waiting_detailed_work_the_next_slot", async () => {
+    const entered = new Map<string, Deferred.Deferred<void>>();
+    const releases = new Map<string, Deferred.Deferred<void>>();
+    const starts: string[] = [];
+    for (const repository of ["auto-a", "auto-b", "auto-c", "detail-d"]) {
+      entered.set(repository, Deferred.makeUnsafe<void>());
+      releases.set(repository, Deferred.makeUnsafe<void>());
+    }
+    const test = await setup({
+      onDiscovery: (task) =>
+        Effect.gen(function* () {
+          const job = yield* test.rig.store.get(task.reviewId);
+          const repository = job!.input.repositoryId;
+          starts.push(repository);
+          yield* Deferred.succeed(entered.get(repository)!, undefined);
+          yield* Deferred.await(releases.get(repository)!);
+        }),
+    });
+    const owner = { ...principal, repositories: ["auto-a", "auto-b", "auto-c", "detail-d"] };
+    try {
+      const create = (repositoryId: string, mode: C.ReviewMode) =>
+        test.run(test.service.create({ ...test.input, repositoryId, mode }, owner, repositoryId));
+      await create("auto-a", "automatic");
+      await create("auto-b", "automatic");
+      await test.run(Deferred.await(entered.get("auto-a")!));
+      await test.run(Deferred.await(entered.get("auto-b")!));
+      await create("auto-c", "automatic");
+      await create("detail-d", "detailed");
+      await test.run(Deferred.succeed(releases.get("auto-a")!, undefined));
+      await test.run(Deferred.await(entered.get("detail-d")!));
+      expect(starts).toEqual(["auto-a", "auto-b", "detail-d"]);
+      await test.run(Deferred.succeed(releases.get("auto-b")!, undefined));
+      await test.run(Deferred.await(entered.get("auto-c")!));
+      await test.run(Deferred.succeed(releases.get("detail-d")!, undefined));
+      await test.run(Deferred.succeed(releases.get("auto-c")!, undefined));
+      await test.run(test.service.drain());
+      expect((await test.rig.run(test.rig.store.listJobs())).jobs.map((job) => job.state)).toEqual([
+        "completed",
+        "completed",
+        "completed",
+        "completed",
+      ]);
+    } finally {
+      for (const release of releases.values()) await test.run(Deferred.succeed(release, undefined));
+      await test.dispose();
+    }
+  });
+  it("cancellation_keeps_paid_stop_uncertainty_and_registered_partial_candidates", async () => {
+    const entered = Deferred.makeUnsafe<void>();
+    const release = Deferred.makeUnsafe<void>();
+    const test = await setup({
+      onDiscovery: () =>
+        Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+    });
+    try {
+      const job = await test.run(test.service.create(test.input, principal, "cancel"));
+      await test.run(Deferred.await(entered));
+      await test.run(test.service.cancel(job.id, principal, "Owner cancelled the review."));
+      await test.run(test.service.drain());
+      expect((await test.run(test.service.inspect(job.id, principal))).state).toBe("cancelled");
+      expect((await test.rig.run(test.rig.store.listAttempts(job.id)))[0]).toMatchObject({
+        state: "uncertain",
+        remoteStop: "unknown",
+      });
+      expect(await test.rig.run(test.rig.store.listCandidates(job.id))).toHaveLength(1);
+      expect(
+        (await test.rig.events(job.id)).filter((event) => event.type === "model.request-reserved"),
+      ).toHaveLength(1);
+    } finally {
+      await test.run(Deferred.succeed(release, undefined));
+      await test.dispose();
+    }
+  });
+  it("restart_marks_the_recorded_running_model_attempt_uncertain_without_replay", async () => {
+    const directory = NodeFS.mkdtempSync(
+      NodePath.join(NodeOS.tmpdir(), "review-dispatch-recovery-"),
+    );
+    const filename = NodePath.join(directory, "state.sqlite");
+    const entered = Deferred.makeUnsafe<void>();
+    const release = Deferred.makeUnsafe<void>();
+    let test = await setup({
+      filename,
+      onDiscovery: () =>
+        Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+    });
+    try {
+      const job = await test.run(test.service.create(test.input, principal, "crash"));
+      await test.run(Deferred.await(entered));
+      await test.dispose();
+      test = await setup({ filename });
+      await test.run(test.service.dispatchPending());
+      expect(test.calls()).toBe(0);
+      expect((await test.rig.run(test.rig.store.listAttempts(job.id)))[0]).toMatchObject({
+        state: "uncertain",
+        remoteStop: "unknown",
+      });
+      expect((await test.run(test.service.inspect(job.id, principal))).state).toBe("interrupted");
+      expect(await test.rig.run(test.rig.store.listCandidates(job.id))).toHaveLength(1);
+    } finally {
+      await test.run(Deferred.succeed(release, undefined));
+      await test.dispose();
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  it("last_paid_request_can_finish_its_registered_check", async () => {
+    const test = await setup({ behavior: "check" });
+    try {
+      const input = { ...test.input, limits: { ...test.profile.limits, modelRequests: 2 } };
+      const job = await test.run(test.service.create(input, principal, "last-check"));
+      await test.run(test.service.drain());
+      const events = await test.rig.events(job.id);
+      expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(2);
+      expect(
+        events.some(
+          (event) => event.type === "check.limited" && event.payload.code === "WORKER_UNAVAILABLE",
+        ),
+      ).toBe(true);
+    } finally {
+      await test.dispose();
+    }
+  });
   it("discovery_runs_without_test_edits", async () => {
     const test = await setup();
     try {
@@ -260,6 +555,11 @@ describe("automated review engine", () => {
       await test.run(test.service.drain());
       const job = await test.run(test.service.inspect(accepted.id, principal));
       expect(job.state).toBe("completed");
+      expect(
+        (await test.rig.run(test.rig.store.listDispatches(job.id))).filter(
+          (dispatch) => dispatch.state === "pending" || dispatch.state === "running",
+        ),
+      ).toHaveLength(0);
       expect((await test.rig.run(test.rig.store.listCandidates(job.id)))[0]?.claim).toBe(
         "The empty-input branch returns null.",
       );

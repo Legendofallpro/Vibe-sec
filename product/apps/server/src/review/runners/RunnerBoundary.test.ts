@@ -76,8 +76,140 @@ const proposal = {
   requirementIds: [],
   sourceArtifactIds: ["source"],
 };
+const bindInvestigation = async (
+  rig: Awaited<ReturnType<typeof makeReviewRig>>,
+  previous: C.RoleTask,
+) => {
+  const candidate = decodeCandidate({ ...proposal, id: "check-finding" });
+  await rig.run(rig.store.putCandidate(previous.reviewId, candidate));
+  const task = decodeRoleTask({
+    ...previous,
+    id: `investigation-${previous.id}`,
+    role: "investigation",
+    contextArtifactIds: [...previous.contextArtifactIds, decodeArtifactId("source")],
+  });
+  await rig.run(rig.store.putTask(task));
+  await rig.run(Tools.bindTaskFocus(rig.store, task, [candidate.id]));
+  return task;
+};
 
 describe("review engine boundary", () => {
+  it("recorded_challenge_focus_can_request_a_bounded_countercheck", async () => {
+    const { rig, task: previous, source } = await setup();
+    let dispatches = 0;
+    try {
+      const investigation = await bindInvestigation(rig, previous);
+      const task = decodeRoleTask({
+        ...investigation,
+        id: "challenge-countercheck",
+        role: "challenge",
+      });
+      await rig.run(rig.store.putTask(task));
+      await rig.run(
+        Tools.bindTaskFocus(rig.store, task, [
+          decodeCandidate({ ...proposal, id: "check-finding" }).id,
+        ]),
+      );
+      const layer = Tools.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(Source.SourceAccess, {
+              read: () => Effect.succeed(source),
+              search: () => Effect.succeed(source),
+            }),
+            Layer.succeed(Tools.CheckDispatch, {
+              dispatch: () => {
+                dispatches++;
+                return Effect.void;
+              },
+            }),
+          ),
+        ),
+      );
+      const result = await rig.run(
+        Effect.gen(function* () {
+          const tools = yield* Tools.ReviewTools;
+          return yield* tools
+            .invoke(
+              "check.request",
+              {
+                snapshot: "task",
+                source: {
+                  path: "countercheck.test.ts",
+                  text: "test('countercheck', () => expect(1).toBe(1));",
+                },
+                variant: null,
+                assertionRequirementIds: [],
+                profile: "vitest",
+              },
+              task,
+            )
+            .pipe(Effect.result);
+        }).pipe(Effect.provide(layer)),
+      );
+      expect(result._tag).toBe("Success");
+      expect(dispatches).toBe(1);
+      expect(
+        (await rig.events(task.reviewId)).find((event) => event.type === "check.requested")
+          ?.payload,
+      ).toMatchObject({ taskId: task.id, findingIds: ["check-finding"] });
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("legacy_source_context_does_not_authorize_new_check_execution", async () => {
+    const { rig, task, source } = await setup();
+    let dispatches = 0;
+    try {
+      const layer = Tools.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(Source.SourceAccess, {
+              read: () => Effect.succeed(source),
+              search: () => Effect.succeed(source),
+            }),
+            Layer.succeed(Tools.CheckDispatch, {
+              dispatch: () => {
+                dispatches++;
+                return Effect.void;
+              },
+            }),
+          ),
+        ),
+      );
+      const result = await rig.run(
+        Effect.gen(function* () {
+          const tools = yield* Tools.ReviewTools;
+          const read = yield* tools.invoke(
+            "snapshot.read",
+            { snapshot: "task", path: "app.ts" },
+            task,
+          );
+          expect(read.artifactId).toBe(source.id);
+          return yield* tools
+            .invoke(
+              "check.request",
+              {
+                snapshot: "task",
+                source: { path: "legacy.test.ts", text: "test('legacy', () => {});" },
+                variant: null,
+                assertionRequirementIds: [],
+                profile: "vitest",
+              },
+              task,
+            )
+            .pipe(Effect.result);
+        }).pipe(Effect.provide(layer)),
+      );
+      expect(result._tag).toBe("Failure");
+      expect(dispatches).toBe(0);
+      expect(
+        (await rig.events(task.reviewId)).some((event) => event.type === "check.requested"),
+      ).toBe(false);
+    } finally {
+      await rig.dispose();
+    }
+  });
   it("persisted_focus_hides_other_candidates_and_rejects_foreign_final_judgment", async () => {
     const { rig, task, source } = await setup();
     try {
@@ -258,7 +390,8 @@ describe("review engine boundary", () => {
     }
   });
   it("check proposals store inert code and dispatch the registered request once", async () => {
-    const { rig, task, source } = await setup();
+    const { rig, task: previous, source } = await setup();
+    const task = await bindInvestigation(rig, previous);
     const dispatched: C.CheckRequest[] = [];
     try {
       const layer = Tools.layer.pipe(
@@ -373,6 +506,7 @@ describe("review engine boundary", () => {
             contextArtifactIds: [artifactId],
           };
           await rig.run(rig.store.putTask(granted));
+          const focused = await bindInvestigation(rig, granted);
           await rig.run(
             Effect.gen(function* () {
               const tools = yield* Tools.ReviewTools;
@@ -388,7 +522,7 @@ describe("review engine boundary", () => {
                       assertionRequirementIds: [],
                       profile: "vitest",
                     },
-                    granted,
+                    focused,
                   )
                   .pipe(Effect.result);
                 expect(result).toMatchObject({ _tag: "Failure", failure: { code: "TOOL_DENIED" } });
@@ -404,7 +538,8 @@ describe("review engine boundary", () => {
   );
 
   it("native HTTP preserves split UTF-8 check text and rejects malformed or oversized bytes", async () => {
-    const { rig, task, source } = await setup();
+    const { rig, task: previous, source } = await setup();
+    const task = await bindInvestigation(rig, previous);
     const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "review-native-test-"));
     const controller = new AbortController();
     const initialized = Promise.withResolvers<void>();
@@ -615,10 +750,13 @@ function post(url, headers, body) {
           subtype: "success",
           is_error: false,
           structured_output: {
-            role: "discovery",
-            candidates: [],
-            reviewedPaths: ["app.ts"],
-            unreviewedPaths: [],
+            role: "investigation",
+            findingId: "check-finding",
+            requirementIds: [],
+            sourceArtifactIds: [source.id],
+            checkRequests: [check],
+            assumptions: [],
+            conflicts: [],
           },
           usage: {
             input_tokens: 19,
@@ -790,6 +928,7 @@ function post(url, headers, body) {
         contextArtifactIds: [sourceId],
       };
       await rig.run(rig.store.putTask(granted));
+      const focused = await bindInvestigation(rig, granted);
       const dispatched: C.CheckRequest[] = [];
       const layer = Tools.layer.pipe(
         Layer.provide(
@@ -819,7 +958,7 @@ function post(url, headers, body) {
               assertionRequirementIds: [],
               profile: "vitest",
             },
-            granted,
+            focused,
           );
           expect(request.sourceArtifactId).toBe(sourceId);
           const registration = yield* rig.store.getArtifact(

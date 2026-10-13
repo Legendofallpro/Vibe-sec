@@ -97,31 +97,6 @@ const makeRequestBudget = Effect.gen(function* () {
 });
 /** Reusable accounting depends only on the durable store, including tool rounds and repairs. */
 export const requestBudgetLayer = Layer.effect(Runner.RequestBudget, makeRequestBudget);
-const limitsFor = (job: Pick<C.ReviewJob, "input" | "profile">): C.ReviewLimits => {
-  const limits = job.profile.limits;
-  const requested = job.input.limits ?? limits;
-  const jobMs = Math.min(
-    limits.jobMs,
-    requested.jobMs,
-    job.input.mode === "automatic" ? 90000 : 900000,
-  );
-  return {
-    jobMs,
-    taskMs: Math.min(limits.taskMs, requested.taskMs, 300000, jobMs),
-    checkMs: Math.min(limits.checkMs, requested.checkMs, 60000, jobMs),
-    preparationMs: Math.min(limits.preparationMs, requested.preparationMs, 300000, jobMs),
-    modelRequests: Math.min(
-      limits.modelRequests,
-      requested.modelRequests,
-      job.input.mode === "automatic" ? 6 : 24,
-    ),
-    interventionsPerCandidate: Math.min(
-      limits.interventionsPerCandidate,
-      requested.interventionsPerCandidate,
-      8,
-    ),
-  };
-};
 const authorize = (
   principal: C.ReviewPrincipal,
   repositoryId: string,
@@ -178,9 +153,13 @@ const make = Effect.gen(function* () {
       at: new Date().toISOString(),
       ...(intentId === undefined ? {} : { intentId }),
     });
-  const remaining = Effect.fnUntraced(function* (job: C.ReviewJob, task?: C.RoleTask) {
+  const remaining = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    task?: C.RoleTask,
+    needsModelRequest = true,
+  ) {
     const events = yield* store.events(job.id);
-    const limits = limitsFor(job);
+    const limits = Store.effectiveLimits(job);
     const accepted = events.find((event) => event.type === "review.accepted");
     const jobMs = limits.jobMs - Math.max(0, Date.now() - Date.parse(accepted?.at ?? ""));
     const started = task
@@ -192,13 +171,13 @@ const make = Effect.gen(function* () {
     const requests = events.filter((event) => event.type === "model.request-reserved").length;
     if (!Number.isFinite(jobMs) || jobMs <= 0 || taskMs <= 0)
       return yield* error("TIME_LIMIT", "The review or task time limit is exhausted.");
-    if (requests >= limits.modelRequests)
+    if (needsModelRequest && requests >= limits.modelRequests)
       return yield* error("REQUEST_LIMIT", "The review model request limit is exhausted.");
     return {
       ...limits,
       jobMs: Math.max(1, jobMs),
       taskMs: Math.max(1, Math.min(jobMs, taskMs, 300000)),
-      modelRequests: limits.modelRequests - requests,
+      modelRequests: Math.max(1, limits.modelRequests - requests),
     };
   });
   const contextGrants = Effect.fnUntraced(function* (
@@ -289,9 +268,20 @@ const make = Effect.gen(function* () {
         "The original check dispatch cannot be replayed.",
       );
     }
-    const outcome = yield* frozen.worker
-      .run(request, yield* remaining(job, task), signal)
-      .pipe(Effect.result);
+    const outcome = yield* Effect.gen(function* () {
+      const available = yield* remaining(job, task, false);
+      const jobMs = Math.min(available.jobMs, available.taskMs);
+      return yield* frozen.worker.run(
+        request,
+        {
+          ...available,
+          jobMs,
+          checkMs: Math.min(available.checkMs, jobMs),
+          preparationMs: Math.min(available.preparationMs, jobMs),
+        },
+        signal,
+      );
+    }).pipe(Effect.result);
     yield* store.completeDispatch(job.id, event.sequence);
     if (outcome._tag === "Failure") {
       yield* record(job, "check.limited", { checkId: request.checkId, code: outcome.failure.code });
@@ -379,19 +369,26 @@ const make = Effect.gen(function* () {
         taskId: task.id,
         role,
         code: result.failure.code,
+        reason: result.failure.message,
         remoteStop: paid ? "unknown" : "confirmed",
       });
       return {
         artifact: null,
         failure: result.failure,
         deadline: Date.parse(intent.at) + task.remaining.taskMs,
-        stop: result.failure.retry === "uncertain",
+        stop:
+          result.failure.retry === "uncertain" ||
+          (paid && result.failure.code !== "DISPATCHED_INVALID_OUTPUT"),
       };
     }
     const output = yield* strict(C.RunnerResult, result.success);
     if (output.actualConnectionId !== task.route.connectionId)
       return yield* error("INVALID_OUTPUT", "The runner used an unassigned connection.");
-    if (output.status !== "completed" || output.artifact === null) {
+    if (
+      output.status !== "completed" ||
+      output.artifact === null ||
+      output.remoteStop !== "confirmed"
+    ) {
       yield* store.putAttempt({
         ...attempt,
         state:
@@ -423,7 +420,12 @@ const make = Effect.gen(function* () {
     );
     if (validated._tag === "Failure") {
       yield* store.putAttempt({ ...attempt, state: "failed", remoteStop: output.remoteStop });
-      yield* record(job, "task.limited", { taskId: task.id, role, code: validated.failure.code });
+      yield* record(job, "task.limited", {
+        taskId: task.id,
+        role,
+        code: validated.failure.code,
+        reason: validated.failure.message,
+      });
       return {
         artifact: null,
         failure: validated.failure,
@@ -534,6 +536,21 @@ const make = Effect.gen(function* () {
       } else {
         partial ||= outcome.success.artifact === null;
         stopped ||= outcome.success.stop;
+        if (outcome.success.artifact?.role === "discovery") {
+          const snapshot = yield* store.getSnapshot(job.snapshotId);
+          const discovery = outcome.success.artifact;
+          if (!snapshot) return yield* error("NOT_FOUND", "The accepted snapshot is missing.");
+          if (
+            discovery.unreviewedPaths.length ||
+            snapshot.files.some((file) => !discovery.reviewedPaths.includes(file.path))
+          ) {
+            partial = true;
+            yield* record(job, "review.limited", {
+              code: "UNREVIEWED_SCOPE",
+              reason: "Captured paths remain unreviewed by discovery.",
+            });
+          }
+        }
       }
     });
     const time = yield* remaining(job).pipe(Effect.result);
@@ -745,7 +762,7 @@ const make = Effect.gen(function* () {
       )
     )
       return yield* error("PROFILE_INVALID", "The exact saved profile or route is unavailable.");
-    const cap = limitsFor({ input, profile });
+    const cap = Store.effectiveLimits({ input, profile });
     if (
       input.limits &&
       Object.entries(input.limits).some(
@@ -777,6 +794,14 @@ const make = Effect.gen(function* () {
     };
     const accepted = yield* store.accept(proposed, principal.id, key, requestDigest);
     if (accepted.id !== proposed.id) return accepted;
+    // Acceptance is a durable receipt, not a second pipeline dispatch. Acknowledge its legacy outbox row explicitly.
+    if (yield* store.claimDispatch(accepted.id, 1)) yield* store.completeDispatch(accepted.id, 1);
+    yield* record(
+      accepted,
+      "dispatch.acknowledged",
+      { sequence: 1, type: "review.accepted", meaning: "informational acceptance" },
+      "acceptance-information",
+    );
     yield* Policy.freezeRequirements(accepted).pipe(
       Effect.provideService(Store.ReviewStore, store),
       Effect.provideService(Source.SourceAccess, source),
@@ -855,6 +880,23 @@ const make = Effect.gen(function* () {
           ) ||
           (yield* store.listAttempts(job.id)).length > 0
         ) {
+          const tasks = yield* store.listTasks(job.id);
+          const attempts = yield* store.listAttempts(job.id);
+          for (const intent of events.filter(
+            (event) => event.type === "task.dispatch" && event.payload.handler === "dispatch",
+          )) {
+            const task = tasks.find((task) => task.id === intent.payload.taskId);
+            const attempt = attempts.find(
+              (attempt) => attempt.id === intent.payload.attemptId && attempt.taskId === task?.id,
+            );
+            if (
+              task &&
+              attempt &&
+              attempt.state === "running" &&
+              attempt.requestDigest === Result.digest(Result.canonicalJson(task))
+            )
+              yield* store.putAttempt({ ...attempt, state: "uncertain", remoteStop: "unknown" });
+          }
           yield* store.updateJob(job.id, { state: "interrupted" });
           yield* record(job, "review.limited", { code: "DISPATCH_RECONCILIATION" });
           continue;

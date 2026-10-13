@@ -3,8 +3,10 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as C from "@t3tools/contracts";
 import * as Policy from "./EvidencePolicy.ts";
+import * as Reports from "./ReportRenderer.ts";
 import * as Source from "./SourceAccess.ts";
 import * as Tools from "./runners/ReviewTools.ts";
 import * as Result from "./worker/VitestResult.ts";
@@ -36,17 +38,45 @@ const environment = Schema.decodeUnknownSync(Result.RuntimeEnvironment)({
   checkNetwork: "none",
 });
 const fixture = async (
-  options: { impact?: "high" | "low"; conflict?: boolean; challenge?: boolean } = {},
+  options: {
+    impact?: "high" | "low";
+    conflict?: boolean;
+    challenge?: boolean;
+    registered?: boolean;
+    newPath?: boolean;
+    scopePath?: string;
+    lockDivergence?: boolean;
+    retainBaseDocument?: boolean;
+    type?: C.Candidate["type"];
+    interpretation?: C.SemanticAssessment["interpretation"];
+  } = {},
 ) => {
   const rig = await makeReviewRig();
   const text = "export const empty = () => null;\n";
+  const document = JSON.stringify({
+    version: 1,
+    id: "array",
+    scopePaths: [options.scopePath ?? "app.ts"],
+    expectation: "Return an array.",
+  });
   const snapshots = ["base", "current"].map((id) =>
     Schema.decodeUnknownSync(C.SourceSnapshot)({
       ...rig.snapshot(),
       id,
       baseCommit: "base-commit",
       headCommit: id === "base" ? "base-commit" : "head-commit",
-      files: [{ path: "app.ts", digest: hash(text), mode: 0o100644, kind: "file" }],
+      files: [
+        ...(!(options.newPath && id === "base")
+          ? [{ path: "app.ts", digest: hash(text), mode: 0o100644, kind: "file" }]
+          : []),
+        ...(options.registered &&
+        (!(options.newPath && id === "base") || options.retainBaseDocument)
+          ? [{ path: "requirements.json", digest: hash(document), mode: 0o100644, kind: "file" }]
+          : []),
+        ...(options.lockDivergence
+          ? [{ path: "package-lock.json", digest: hash(id), mode: 0o100644, kind: "file" }]
+          : []),
+      ],
     }),
   );
   for (const snapshot of snapshots) await rig.run(rig.store.putSnapshot(snapshot));
@@ -59,15 +89,57 @@ const fixture = async (
       requirements: [
         {
           id: "array",
-          source: "manual",
+          source: options.registered ? "registered-source" : "manual",
           revision: "head-commit",
-          digest: hash("Return an array."),
-          text: "Return an array.",
+          digest: hash(options.registered ? document : "Return an array."),
+          text: options.registered ? document : "Return an array.",
         },
       ],
     },
   });
   await rig.accept(job, "owner", "key", "digest");
+  const documentBindings: Policy.DocumentBinding[] = [];
+  if (options.registered)
+    for (const snapshot of snapshots.filter((snapshot) =>
+      snapshot.files.some((file) => file.path === "requirements.json"),
+    )) {
+      const content = { path: "requirements.json", text: document };
+      const id = Schema.decodeUnknownSync(C.ArtifactId)(`requirement-${snapshot.id}`);
+      await rig.run(
+        rig.store.putArtifact({
+          id,
+          reviewId: null,
+          snapshotId: snapshot.id,
+          kind: "source",
+          content,
+          digest: hash(JSON.stringify(content)),
+        }),
+      );
+      documentBindings.push({
+        snapshotId: snapshot.id,
+        sourceArtifactId: id,
+        path: content.path,
+        fileDigest: hash(document),
+        revision: snapshot.headCommit!,
+        scopePaths: [options.scopePath ?? "app.ts"],
+      });
+    }
+  const publication: Policy.RequirementApplicability = options.registered
+    ? options.newPath && !options.retainBaseDocument
+      ? {
+          state: "current",
+          reason: "Current-only scoped publication.",
+          submitted: documentBindings[0]!,
+          base: { state: "absent", reason: "The registered document is absent from base." },
+          baseInapplicability: null,
+        }
+      : {
+          state: "continuing",
+          reason: "The same scoped obligation is published at both commits.",
+          base: documentBindings[0]!,
+          submitted: documentBindings[1]!,
+        }
+    : { state: "submitted", reason: "Manual expectation has no recorded history." };
   const source = {
     id: Schema.decodeUnknownSync(C.ArtifactId)("current-source"),
     reviewId: null,
@@ -79,7 +151,7 @@ const fixture = async (
   await rig.run(rig.store.putArtifact(source));
   const candidate = Schema.decodeUnknownSync(C.Candidate)({
     id: "finding",
-    type: "production_defect",
+    type: options.type ?? "production_defect",
     claim: "Empty input returns null.",
     conditions: "Empty input",
     expected: "Return an array.",
@@ -106,10 +178,19 @@ const fixture = async (
     passed: boolean,
     suffix: string,
     overrides: Partial<Result.ExecutionResultArtifact> = {},
+    caseCopies = 1,
+    assertionRequirementIds: string[] = ["array"],
+    controlCases = false,
+    controlStatuses: ("passed" | "failed")[] = ["passed", "passed"],
+    runtime: Result.RuntimeEnvironment = environment,
   ) => {
     const content = {
       path: "check.test.ts",
-      text: "import { expect, test } from 'vitest'; test('empty returns array', () => expect(empty()).toEqual([]));",
+      text:
+        "import { expect, test } from 'vitest'; test('empty returns array', () => expect(empty()).toEqual([]));" +
+        (controlCases
+          ? "test('known array passes oracle', () => expect([]).toEqual([])); test('known null is detected', () => expect(() => expect(null).toEqual([])).toThrow());"
+          : ""),
     };
     const sourceId = Schema.decodeUnknownSync(C.ArtifactId)(`check-source-${suffix}`);
     await rig.run(
@@ -128,7 +209,7 @@ const fixture = async (
       checkId: suffix,
       sourceArtifactId: sourceId,
       variantArtifactId: null,
-      assertionRequirementIds: ["array"],
+      assertionRequirementIds,
       profile: "vitest",
       targetId: null,
     });
@@ -152,9 +233,13 @@ const fixture = async (
     const snapshot = snapshots.find((item) => item.id === snapshotId)!;
     const snapshotDigest = hash(Result.canonicalJson(snapshot.files));
     const report = JSON.stringify({
-      numTotalTests: 1,
-      numPassedTests: passed ? 1 : 0,
-      numFailedTests: passed ? 0 : 1,
+      numTotalTests: caseCopies + (controlCases ? 2 : 0),
+      numPassedTests:
+        (passed ? caseCopies : 0) +
+        (controlCases ? controlStatuses.filter((status) => status === "passed").length : 0),
+      numFailedTests:
+        (passed ? 0 : caseCopies) +
+        (controlCases ? controlStatuses.filter((status) => status === "failed").length : 0),
       numPendingTests: 0,
       numTodoTests: 0,
       testResults: [
@@ -163,14 +248,25 @@ const fixture = async (
           status: passed ? "passed" : "failed",
           message: "",
           assertionResults: [
-            {
+            ...Array.from({ length: caseCopies }, () => ({
               title: "empty returns array",
               fullName: "empty returns array",
               ancestorTitles: [],
               status: passed ? "passed" : "failed",
               failureMessages: passed ? [] : ["expected null to deeply equal []"],
               duration: 2,
-            },
+            })),
+            ...(controlCases
+              ? ["known array passes oracle", "known null is detected"].map((name, index) => ({
+                  title: name,
+                  fullName: name,
+                  ancestorTitles: [],
+                  status: controlStatuses[index]!,
+                  failureMessages:
+                    controlStatuses[index] === "passed" ? [] : ["The control assertion failed"],
+                  duration: 2,
+                }))
+              : []),
           ],
         },
       ],
@@ -193,15 +289,15 @@ const fixture = async (
         stdout: output(""),
         stderr: output(""),
         result,
-        environment,
+        environment: runtime,
         stopped: true,
         integrity: {
           version: 1,
           phase: name,
-          guard: environment.metadataGuard,
+          guard: runtime.metadataGuard,
           snapshotDigest,
           overlayDigest: Result.overlayDigest(overlay, null),
-          toolsDigest: Result.toolsDigest(environment),
+          toolsDigest: Result.toolsDigest(runtime),
           resultDigest: hash(result.text),
           childExitCode: name === "preparation" || passed ? 0 : 1,
           childSignal: null,
@@ -222,8 +318,8 @@ const fixture = async (
       snapshotDigest,
       source: overlay,
       variant: null,
-      environment,
-      environmentDigest: Result.environmentDigest(environment),
+      environment: runtime,
+      environmentDigest: Result.environmentDigest(runtime),
       preparationPlan: { manager: "npm", registry: "https://registry.npmjs.org/", commands: [] },
       preparation: phase("preparation"),
       check: phase("check"),
@@ -259,7 +355,31 @@ const fixture = async (
     observations.push(observation);
     return observation;
   };
-  const completeRoles = async () => {
+  const assessment = (
+    interpretation: C.SemanticAssessment["interpretation"],
+  ): C.SemanticAssessment => ({
+    interpretation,
+    claim: candidate.claim,
+    conditions: candidate.conditions,
+    expected: candidate.expected,
+    explanation: "The named assertion compares the result under empty input with an empty array.",
+    requirementIds: ["array"],
+    sourceArtifactIds: [source.id],
+    checks: observations.map((observation) => ({
+      observationId: observation.id,
+      resultArtifactId: observation.resultArtifactId!,
+      file: "/job/check.test.ts",
+      name: "empty returns array",
+      assertion: "expect(empty()).toEqual([])",
+      inputs: "Empty input",
+      setup: "A fresh empty collection",
+    })),
+  });
+  const completeRoles = async (
+    semanticAssessment: C.SemanticAssessment | null = options.interpretation
+      ? assessment(options.interpretation)
+      : null,
+  ) => {
     const investigation: C.RoleArtifact = {
       role: "investigation",
       findingId: candidate.id,
@@ -303,6 +423,7 @@ const fixture = async (
       route: job.profile.routes.challenge,
       contextArtifactIds: [
         source.id,
+        ...documentBindings.map((binding) => binding.sourceArtifactId),
         Schema.decodeUnknownSync(C.ArtifactId)("output-investigation"),
         ...observations.flatMap((item) => [
           item.resultArtifactId!,
@@ -315,6 +436,7 @@ const fixture = async (
     await putOutput(challenge, {
       role: "challenge",
       findingId: candidate.id,
+      ...(semanticAssessment ? { semanticAssessment } : {}),
       objections: options.challenge
         ? [
             {
@@ -327,16 +449,14 @@ const fixture = async (
     });
   };
   const decide = (
-    applicability: Policy.RequirementApplicability = {
-      state: "submitted",
-      reason: "Manual expectation has no recorded history.",
-    },
+    applicability: Policy.RequirementApplicability = publication,
     observationIds = observations.map((item) => item.id),
+    requirementIds = candidate.requirementIds,
   ) =>
     rig.run(
       Effect.gen(function* () {
         const policy = yield* Policy.EvidencePolicy;
-        return yield* policy.decide(candidate, observationIds, ["array"]);
+        return yield* policy.decide(candidate, observationIds, requirementIds);
       }).pipe(
         Effect.provide(Policy.layer),
         Effect.provideService(Policy.RequirementVerification, {
@@ -355,11 +475,591 @@ const fixture = async (
     observations,
     check,
     completeRoles,
+    assessment,
+    publication,
     decide,
   };
 };
 
 describe("evidence meanings", () => {
+  it("current_only_witness_needs_both_bound_controls_even_when_publication_continues", async () => {
+    for (const retainBaseDocument of [false, true]) {
+      const test = await fixture({
+        registered: true,
+        newPath: true,
+        retainBaseDocument,
+        interpretation: "supports_claim",
+      });
+      try {
+        await test.check(test.job.snapshotId, false, "controlled-current", {}, 1, ["array"], true);
+        const claim = test.assessment("supports_claim");
+        const check = claim.checks[0]!;
+        const controls = {
+          positive: {
+            ...check,
+            name: "known array passes oracle",
+            assertion: "expect([]).toEqual([])",
+            inputs: "A known conforming empty array",
+            setup: "Test-only synthetic conforming result",
+            expected: "The empty array satisfies the published array obligation.",
+            expectationSourceArtifactIds: [
+              Schema.decodeUnknownSync(C.ArtifactId)("requirement-current"),
+            ],
+          },
+          negative: {
+            ...check,
+            name: "known null is detected",
+            assertion: "expect(() => expect(null).toEqual([])).toThrow()",
+            inputs: "A known violating null return",
+            setup: "Test-only synthetic violating result; production code is unchanged",
+            expected: "The oracle detects the known non-array result by throwing.",
+            expectationSourceArtifactIds: [
+              Schema.decodeUnknownSync(C.ArtifactId)("requirement-current"),
+            ],
+          },
+        };
+        await test.completeRoles({ ...claim, controls });
+        const decision = await test.decide();
+        expect(decision.evidenceState).toBe("Reproduced requirement violation");
+        expect(decision.observationIds).toHaveLength(1);
+        expect(decision.limitations.join(" ")).toContain("fallible");
+        await test.rig.run(test.rig.store.putDecision(test.job.id, decision));
+        const render = (format: "json" | "markdown") =>
+          test.rig.run(
+            Effect.gen(function* () {
+              const renderer = yield* Reports.ReportRenderer;
+              return yield* renderer.render(test.job, format);
+            }).pipe(Effect.provide(Reports.layer)),
+          );
+        expect(
+          JSON.parse((await render("json")).content).findings[0].semanticAssessment.controls
+            .negative.name,
+        ).toBe("known null is detected");
+        expect((await render("markdown")).content).toContain(
+          "Control meaning (model judgment), negative",
+        );
+      } finally {
+        await test.rig.dispose();
+      }
+    }
+  });
+  it.each(["failed-case", "different-runtime", "hidden-contrary"])(
+    "%s_control_evidence_keeps_the_current_only_witness_inconclusive",
+    async (problem) => {
+      const test = await fixture({
+        registered: true,
+        newPath: true,
+        interpretation: "supports_claim",
+      });
+      try {
+        await test.check(
+          test.job.snapshotId,
+          false,
+          "main-controlled",
+          {},
+          1,
+          ["array"],
+          true,
+          problem === "failed-case" ? ["passed", "failed"] : ["passed", "passed"],
+        );
+        if (problem !== "failed-case")
+          await test.check(
+            test.job.snapshotId,
+            problem === "hidden-contrary",
+            "control-repeat",
+            {},
+            1,
+            ["array"],
+            true,
+            ["passed", "passed"],
+            problem === "different-runtime"
+              ? { ...environment, architecture: "amd64" }
+              : environment,
+          );
+        const all = test.assessment("supports_claim");
+        const control = all.checks[problem === "failed-case" ? 0 : 1]!;
+        const controls = {
+          positive: {
+            ...control,
+            name: "known array passes oracle",
+            assertion: "expect([]).toEqual([])",
+            inputs: "Known conforming array",
+            setup: "Synthetic array result",
+            expected: "The oracle accepts an empty array",
+            expectationSourceArtifactIds: [
+              Schema.decodeUnknownSync(C.ArtifactId)("requirement-current"),
+            ],
+          },
+          negative: {
+            ...control,
+            name: "known null is detected",
+            assertion: "expect(() => expect(null).toEqual([])).toThrow()",
+            inputs: "Known violating null",
+            setup: "Synthetic null result",
+            expected: "The oracle detects null",
+            expectationSourceArtifactIds: [
+              Schema.decodeUnknownSync(C.ArtifactId)("requirement-current"),
+            ],
+          },
+        };
+        await test.completeRoles({ ...all, checks: [all.checks[0]!], controls });
+        const decision = await test.decide();
+        expect(decision.evidenceState).toBe("Inconclusive");
+        expect(decision.observationIds).toHaveLength(problem === "failed-case" ? 1 : 2);
+        const expectedLimit =
+          problem === "hidden-contrary"
+            ? "Contrary"
+            : problem === "different-runtime"
+              ? "compatibility"
+              : "control cases";
+        expect(decision.limitations.join(" ")).toContain(expectedLimit);
+      } finally {
+        await test.rig.dispose();
+      }
+    },
+  );
+  it("contrary_baseline_runs_cannot_choose_a_convenient_passing_control", async () => {
+    const test = await fixture({ registered: true, interpretation: "supports_claim" });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "baseline-pass");
+      await test.check(test.job.baseSnapshotId, false, "baseline-fail");
+      await test.check(test.job.snapshotId, false, "baseline-current");
+      await test.completeRoles();
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Inconclusive");
+      expect(decision.observationIds).toHaveLength(3);
+      expect(decision.limitations.join(" ")).toContain("Contrary");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it.each(["ungranted", "duplicate", "mismatched", "empty-expected", "wrong-role", "incomplete"])(
+    "%s_control_cannot_upgrade_a_current_only_witness",
+    async (mutation) => {
+      const test = await fixture({
+        registered: true,
+        newPath: true,
+        interpretation: "supports_claim",
+      });
+      try {
+        await test.check(
+          test.job.snapshotId,
+          false,
+          "invalid-controls",
+          mutation === "incomplete"
+            ? { evidence: "inconclusive", limits: ["Required completion was unavailable."] }
+            : {},
+          1,
+          ["array"],
+          true,
+        );
+        const claim = test.assessment("supports_claim");
+        const check = claim.checks[0]!;
+        const positive = {
+          ...check,
+          name: "known array passes oracle",
+          assertion: "expect([]).toEqual([])",
+          inputs: "A known empty array",
+          setup: "A synthetic conforming result",
+          expected: "A conforming result satisfies the requirement",
+          expectationSourceArtifactIds: [
+            Schema.decodeUnknownSync(C.ArtifactId)(
+              mutation === "ungranted" ? "foreign-expectation" : "requirement-current",
+            ),
+          ],
+        };
+        const negative =
+          mutation === "duplicate"
+            ? { ...positive }
+            : {
+                ...check,
+                name: mutation === "mismatched" ? "another case" : "known null is detected",
+                assertion: "expect(() => expect(null).toEqual([])).toThrow()",
+                inputs: "A known null",
+                setup: "A synthetic violating result",
+                expected: mutation === "empty-expected" ? "" : "The oracle detects the violation",
+                expectationSourceArtifactIds: [
+                  Schema.decodeUnknownSync(C.ArtifactId)("requirement-current"),
+                ],
+              };
+        await test.completeRoles({ ...claim, controls: { positive, negative } });
+        if (mutation === "wrong-role")
+          await test.rig.run(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const wrongTask = { ...test.task, role: "reporting" };
+              yield* sql`UPDATE review_tasks SET body = ${Result.canonicalJson(wrongTask)} WHERE id = ${test.task.id}`;
+            }),
+          );
+        if (mutation === "incomplete")
+          expect((await test.decide()).evidenceState).toBe("Inconclusive");
+        else await expect(test.decide()).rejects.toMatchObject({ code: "EVIDENCE_DENIED" });
+      } finally {
+        await test.rig.dispose();
+      }
+    },
+  );
+  it("selected_requirements_cannot_erase_the_focused_candidates_obligation", async () => {
+    const test = await fixture({ registered: true, interpretation: "specific_disproof" });
+    try {
+      await test.check(test.job.snapshotId, true, "omitted-obligation");
+      await test.completeRoles();
+      await expect(
+        test.decide(
+          test.publication,
+          test.observations.map((item) => item.id),
+          [],
+        ),
+      ).rejects.toMatchObject({ code: "EVIDENCE_DENIED" });
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it.each(["changed", "absent", "removed"])(
+    "real_registered_%s_document_preserves_explicit_publication_limits",
+    async (change) => {
+      const rig = await makeReviewRig();
+      try {
+        const currentText = JSON.stringify({
+          version: 1,
+          id: "array",
+          scopePaths: ["app.ts"],
+          expectation: "Return an array.",
+        });
+        const baseText =
+          change === "changed"
+            ? currentText.replace("Return an array.", "Return null.")
+            : currentText;
+        const sourceText = new Map<string, string>();
+        const snapshots = ["publication-base", "publication-current"].map((id) => {
+          const present = !(
+            (id === "publication-base" && change === "absent") ||
+            (id === "publication-current" && change === "removed")
+          );
+          const raw = id === "publication-base" ? baseText : currentText;
+          if (present) sourceText.set(id, raw);
+          return Schema.decodeUnknownSync(C.SourceSnapshot)({
+            ...rig.snapshot(),
+            id,
+            headCommit: id,
+            files: present
+              ? [{ path: "requirements.json", digest: hash(raw), mode: 0o100644, kind: "file" }]
+              : [],
+          });
+        });
+        for (const snapshot of snapshots) await rig.run(rig.store.putSnapshot(snapshot));
+        const ref = {
+          id: "array",
+          source: "registered",
+          revision: "publication-current",
+          digest: hash(currentText),
+          text: currentText,
+        };
+        const job = Schema.decodeUnknownSync(C.ReviewJob)({
+          ...rig.job(),
+          snapshotId: "publication-current",
+          baseSnapshotId: "publication-base",
+          input: { ...rig.job().input, requirements: [ref] },
+        });
+        await rig.accept(job, "owner", change, "digest");
+        const external = Layer.mergeAll(
+          Layer.succeed(Policy.RegisteredRequirementSources, {
+            resolve: () => Effect.succeed({ path: "requirements.json", registrationVersion: 3 }),
+          }),
+          Layer.succeed(Source.SourceAccess, {
+            search: () => Effect.die("Unused source search"),
+            read: (snapshotId, path) =>
+              Effect.gen(function* () {
+                const content = { path, text: sourceText.get(snapshotId)! };
+                const artifact = {
+                  id: Schema.decodeUnknownSync(C.ArtifactId)(`publication-${snapshotId}`),
+                  reviewId: null,
+                  snapshotId,
+                  kind: "source",
+                  content,
+                  digest: hash(JSON.stringify(content)),
+                };
+                yield* rig.store.putArtifact(artifact);
+                return artifact;
+              }),
+          }),
+        );
+        await rig.run(Policy.freezeRequirements(job).pipe(Effect.provide(external)));
+        const publication = await rig.run(
+          Effect.gen(function* () {
+            const verification = yield* Policy.RequirementVerification;
+            return yield* verification.verify(job, ref);
+          }).pipe(Effect.provide(Policy.requirementVerificationLayer)),
+        );
+        expect(publication).toMatchObject(
+          change === "removed"
+            ? { state: "unknown" }
+            : {
+                state: "current",
+                base: { state: change },
+                submitted: { snapshotId: job.snapshotId, scopePaths: ["app.ts"] },
+              },
+        );
+        expect(
+          (await rig.events(job.id)).filter((event) => event.type === "requirement.bound"),
+        ).toHaveLength(1);
+      } finally {
+        await rig.dispose();
+      }
+    },
+  );
+  it("unchanged_publication_does_not_supply_current_only_controls", async () => {
+    const test = await fixture({
+      registered: true,
+      newPath: true,
+      retainBaseDocument: true,
+      interpretation: "supports_claim",
+    });
+    try {
+      await test.check(test.job.snapshotId, false, "new-path-continuing");
+      await test.completeRoles();
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Inconclusive");
+      expect(decision.limitations.join(" ")).toContain("control");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("dependency_lock_divergence_blocks_an_otherwise_bound_regression", async () => {
+    const test = await fixture({
+      registered: true,
+      lockDivergence: true,
+      interpretation: "supports_claim",
+    });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "locked-base");
+      await test.check(test.job.snapshotId, false, "locked-current");
+      await test.completeRoles();
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Inconclusive");
+      expect(decision.limitations.join(" ")).toContain("dependency locks");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("manual_expectation_and_out_of_scope_publication_cannot_supply_continuity", async () => {
+    for (const options of [{}, { registered: true, scopePath: "another.ts" }]) {
+      const test = await fixture({ ...options, interpretation: "supports_claim" });
+      try {
+        await test.check(test.job.baseSnapshotId, true, "unverified-base");
+        await test.check(test.job.snapshotId, false, "unverified-current");
+        await test.completeRoles();
+        const decision = await test.decide();
+        expect(decision.evidenceState).toBe("Inconclusive");
+        expect(decision.observationIds).toHaveLength(2);
+      } finally {
+        await test.rig.dispose();
+      }
+    }
+  });
+  it("test_only_profile_cannot_report_observed_loss_of_test_protection", async () => {
+    const test = await fixture({
+      registered: true,
+      type: "test_protection_loss",
+      interpretation: "supports_claim",
+    });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "protection-base");
+      await test.check(test.job.snapshotId, false, "protection-current");
+      await test.completeRoles();
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Supported by source evidence");
+      expect(decision.limitations.join(" ")).toContain("violating production variant");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("semantic_requirements_must_be_registered_by_the_used_check", async () => {
+    const test = await fixture({ registered: true, interpretation: "specific_disproof" });
+    try {
+      await test.check(test.job.snapshotId, true, "unbound-requirement", {}, 1, []);
+      await test.completeRoles();
+      await expect(test.decide()).rejects.toMatchObject({ code: "EVIDENCE_DENIED" });
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("reproduced_regression_keeps_low_potential_impact_separate", async () => {
+    const test = await fixture({
+      registered: true,
+      impact: "low",
+      interpretation: "supports_claim",
+    });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "continuing-base");
+      await test.check(test.job.snapshotId, false, "continuing-current");
+      await test.completeRoles();
+      expect(await test.decide()).toMatchObject({
+        evidenceState: "Reproduced regression",
+        severity: "low",
+        observationIds: ["observation-continuing-base", "observation-continuing-current"],
+      });
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("counts_and_empty_objections_cannot_unlock_reproduction", async () => {
+    const test = await fixture({ registered: true });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "counts-base");
+      await test.check(test.job.snapshotId, false, "counts-current");
+      await test.completeRoles();
+      expect((await test.decide()).evidenceState).toBe("Inconclusive");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("current_only_without_controls_remains_inconclusive_despite_a_verified_new_path", async () => {
+    const test = await fixture({
+      registered: true,
+      newPath: true,
+      interpretation: "supports_claim",
+    });
+    try {
+      await test.check(test.job.snapshotId, false, "new-path");
+      await test.completeRoles();
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Inconclusive");
+      expect(decision.limitations.join(" ")).toContain("control");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("passing_without_specific_disproof_is_not_reproduced", async () => {
+    const test = await fixture();
+    try {
+      await test.check(test.job.snapshotId, true, "passing");
+      await test.completeRoles();
+      expect((await test.decide()).evidenceState).toBe("Not reproduced");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("explicit_bound_passing_disproof_can_contradict_the_claim", async () => {
+    const test = await fixture({ interpretation: "specific_disproof" });
+    try {
+      await test.check(test.job.snapshotId, true, "disproof");
+      await test.completeRoles();
+      expect((await test.decide()).evidenceState).toBe("Contradicted");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("same_focus_contrary_runs_are_retained_and_block_selected_reproduction", async () => {
+    const test = await fixture({ registered: true, interpretation: "supports_claim" });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "repeated-base");
+      await test.check(test.job.snapshotId, false, "repeated-failure");
+      await test.check(test.job.snapshotId, true, "repeated-pass");
+      await test.completeRoles();
+      const decision = await test.decide(test.publication, [
+        Schema.decodeUnknownSync(C.ObservationId)("observation-repeated-failure"),
+      ]);
+      expect(decision.evidenceState).toBe("Inconclusive");
+      expect(decision.observationIds).toHaveLength(3);
+      expect(decision.limitations.join(" ")).toContain("Contrary");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it.each(["claim", "assertion", "case", "result", "observation", "source"])(
+    "%s_mismatched_semantic_assessment_is_rejected",
+    async (mutation) => {
+      const test = await fixture({ registered: true });
+      try {
+        await test.check(test.job.snapshotId, false, `invalid-${mutation}`);
+        const assessment = test.assessment("supports_claim");
+        const check = assessment.checks[0]!;
+        const invalid =
+          mutation === "claim"
+            ? { ...assessment, claim: "An unrelated claim" }
+            : mutation === "source"
+              ? {
+                  ...assessment,
+                  sourceArtifactIds: [Schema.decodeUnknownSync(C.ArtifactId)("foreign-source")],
+                }
+              : {
+                  ...assessment,
+                  checks: [
+                    {
+                      ...check,
+                      ...(mutation === "assertion"
+                        ? { assertion: "expect(other()).toBe(true)" }
+                        : mutation === "case"
+                          ? { name: "another case" }
+                          : mutation === "result"
+                            ? {
+                                resultArtifactId: Schema.decodeUnknownSync(C.ArtifactId)(
+                                  "foreign-result",
+                                ),
+                              }
+                            : {
+                                observationId: Schema.decodeUnknownSync(C.ObservationId)(
+                                  "foreign-observation",
+                                ),
+                              }),
+                    },
+                  ],
+                };
+        await test.completeRoles(invalid);
+        await expect(test.decide()).rejects.toMatchObject({ code: "EVIDENCE_DENIED" });
+      } finally {
+        await test.rig.dispose();
+      }
+    },
+  );
+  it("duplicate_case_names_cannot_select_a_convenient_result", async () => {
+    const test = await fixture({ registered: true, interpretation: "supports_claim" });
+    try {
+      await test.check(test.job.snapshotId, false, "ambiguous", {}, 2);
+      await test.completeRoles();
+      const task = (await test.rig.run(test.rig.store.listTasks(test.job.id))).find(
+        (task) => task.role === "challenge",
+      )!;
+      const artifact = await test.rig.run(
+        test.rig.store.getArtifact(Schema.decodeUnknownSync(C.ArtifactId)("output-challenge")),
+      );
+      expect(
+        (
+          await test.rig.run(
+            Effect.flip(Tools.validateFocusedArtifact(test.rig.store, task, artifact!.content)),
+          )
+        ).code,
+      ).toBe("SEMANTIC_CASE_AMBIGUOUS");
+      await expect(test.decide()).rejects.toMatchObject({ code: "EVIDENCE_DENIED" });
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("setup_exclusion_cannot_establish_a_requirement_violation", async () => {
+    const test = await fixture({
+      registered: true,
+      newPath: true,
+      interpretation: "supports_claim",
+    });
+    try {
+      await test.check(test.job.snapshotId, false, "setup-exclusion", {
+        evidence: "inconclusive",
+        outcome: "setup_failed",
+        limits: ["Import failed before the assertion."],
+        tests: {
+          ...Result.emptyDetails(),
+          setupErrors: ["Cannot find module './fixture'"],
+          emptySelection: true,
+        },
+      });
+      // Missing a named case is rejected rather than being promoted by the failed observation envelope.
+      await test.completeRoles();
+      await expect(test.decide()).rejects.toMatchObject({ code: "EVIDENCE_DENIED" });
+    } finally {
+      await test.rig.dispose();
+    }
+  });
   it("registered_documents_reject_duplicate_keys_unsafe_scope_and_bad_utf8", () => {
     const raw =
       '{"version":1,"id":"array","scopePaths":["app.ts"],"expectation":"Return an array."}';

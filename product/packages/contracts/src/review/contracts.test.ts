@@ -29,6 +29,25 @@ describe("review wire boundaries", () => {
     expect(
       Schema.decodeUnknownSync(Contracts.RoleArtifact)({ ...challenge, semanticAssessment }),
     ).toMatchObject({ semanticAssessment: { interpretation: "supports_claim" } });
+    const control = {
+      ...semanticAssessment.checks[0],
+      expected: "A known example satisfies the obligation",
+      expectationSourceArtifactIds: ["source"],
+    };
+    expect(
+      Schema.decodeUnknownSync(Contracts.RoleArtifact)({
+        ...challenge,
+        semanticAssessment: {
+          ...semanticAssessment,
+          controls: {
+            positive: control,
+            negative: { ...control, name: "known violation is detected" },
+          },
+        },
+      }),
+    ).toMatchObject({
+      semanticAssessment: { controls: { positive: { expected: control.expected } } },
+    });
     for (const invalid of [
       { ...semanticAssessment, evidenceState: "Reproduced regression" },
       { ...semanticAssessment, interpretation: "Reproduced regression" },

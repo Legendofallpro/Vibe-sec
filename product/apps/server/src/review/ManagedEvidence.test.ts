@@ -2,10 +2,13 @@ import * as NodeCrypto from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as C from "@t3tools/contracts";
 import * as Evidence from "./ManagedEvidence.ts";
 import * as Result from "./worker/VitestResult.ts";
+import * as Tools from "./runners/ReviewTools.ts";
+import * as Source from "./SourceAccess.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const fixture = async () => {
@@ -110,6 +113,86 @@ const fixture = async () => {
   return { rig, job, task, observation, result, requestId, resultId };
 };
 describe("stored managed evidence provenance", () => {
+  it("genuine_nonempty_source_search_survives_canonical_store_ordering", async () => {
+    const rig = await makeReviewRig();
+    try {
+      const snapshot = {
+        ...rig.snapshot(),
+        files: [
+          { path: "app.ts", digest: hash("return null"), kind: "file" as const, mode: 0o100644 },
+        ],
+      };
+      await rig.run(rig.store.putSnapshot(snapshot));
+      const job = await rig.accept(rig.job(), "owner", "search", "digest");
+      const content = {
+        query: "null",
+        matches: [{ path: "app.ts", line: 1, text: "return null" }],
+      };
+      const id = Schema.decodeUnknownSync(C.ArtifactId)("source-search");
+      await rig.run(
+        rig.store.putArtifact({
+          id,
+          reviewId: null,
+          snapshotId: job.snapshotId,
+          kind: "source",
+          content,
+          digest: hash(JSON.stringify(content)),
+        }),
+      );
+      const result = await rig.run(
+        Effect.result(Evidence.verifySourceArtifact(rig.store, job, id)),
+      );
+      expect(result._tag).toBe("Success");
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("own_registered_checks_project_actual_result_detail_without_new_static_grants", async () => {
+    const test = await fixture();
+    try {
+      const content = { query: "__review_context__", matches: [] };
+      const source = {
+        id: Schema.decodeUnknownSync(C.ArtifactId)("empty-search"),
+        reviewId: null,
+        snapshotId: test.job.snapshotId,
+        kind: "source",
+        content,
+        digest: hash(JSON.stringify(content)),
+      };
+      await test.rig.run(test.rig.store.putArtifact(source));
+      const result = await test.rig.run(
+        Effect.gen(function* () {
+          const tools = yield* Tools.ReviewTools;
+          return yield* tools.invoke(
+            "snapshot.search",
+            { snapshot: "task", query: "__review_context__" },
+            test.task,
+          );
+        }).pipe(
+          Effect.provide(Tools.layer),
+          Effect.provideService(Source.SourceAccess, {
+            read: () => Effect.succeed(source),
+            search: () => Effect.succeed(source),
+          }),
+          Effect.provideService(Tools.CheckDispatch, { dispatch: () => Effect.void }),
+        ),
+      );
+      const context = Schema.decodeUnknownSync(C.JsonObject)(result.taskContext);
+      expect(context.artifacts).toContainEqual(
+        expect.objectContaining({
+          artifactId: test.resultId,
+          kind: "check-result",
+          content: expect.objectContaining({
+            evidence: "inconclusive",
+            limits: ["Execution stopped before required evidence was complete."],
+          }),
+        }),
+      );
+      expect(JSON.stringify(context)).not.toContain("/fixture/snapshot");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
   it("caller_cannot_reinterpret_the_frozen_job", async () => {
     const test = await fixture();
     try {

@@ -10,6 +10,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Schema from "effect/Schema";
 import * as Contracts from "../../../../packages/contracts/src/review/contracts.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
+import * as Tools from "./runners/ReviewTools.ts";
 
 const registered = async () => {
   const rig = await makeReviewRig();
@@ -17,6 +18,330 @@ const registered = async () => {
   return rig;
 };
 describe("durable review acceptance", () => {
+  it("legacy_task_without_recorded_focus_cannot_reserve_paid_work", async () => {
+    const rig = await registered();
+    try {
+      const job = await rig.accept(rig.job(), "owner", "legacy-budget", "digest");
+      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+        id: "legacy-discovery",
+        reviewId: job.id,
+        role: "discovery",
+        snapshotId: job.snapshotId,
+        route: job.profile.routes.discovery,
+        remaining: job.profile.limits,
+        contextArtifactIds: [],
+      });
+      await rig.run(rig.store.putTask(task));
+      expect(
+        (await rig.run(Effect.result(rig.store.reserveRequest(task, "native-dispatch"))))._tag,
+      ).toBe("Failure");
+      expect(
+        (await rig.events(job.id)).filter((event) => event.type === "model.request-reserved"),
+      ).toHaveLength(0);
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("investigation_rounds_share_the_focused_candidate_intervention_limit", async () => {
+    const rig = await registered();
+    try {
+      const job = {
+        ...rig.job(),
+        input: { ...rig.job().input, mode: "detailed" as const },
+        profile: {
+          ...rig.job().profile,
+          limits: { ...rig.job().profile.limits, modelRequests: 24 },
+        },
+      };
+      await rig.accept(job, "owner", "candidate-rounds", "digest");
+      const candidate = Schema.decodeUnknownSync(Contracts.Candidate)({
+        id: "round-finding",
+        type: "production_defect",
+        claim: "A null return",
+        conditions: "Empty input",
+        expected: "An array",
+        path: "app.ts",
+        line: 1,
+        requirementIds: [],
+        sourceArtifactIds: [],
+      });
+      await rig.run(rig.store.putCandidate(job.id, candidate));
+      const tasks = ["first-specialist", "repair-specialist"].map((id) =>
+        Schema.decodeUnknownSync(Contracts.RoleTask)({
+          id,
+          reviewId: job.id,
+          role: "investigation",
+          snapshotId: job.snapshotId,
+          route: job.profile.routes.investigation,
+          remaining: { ...job.profile.limits, interventionsPerCandidate: 2 },
+          contextArtifactIds: [],
+        }),
+      );
+      for (const task of tasks) {
+        await rig.run(rig.store.putTask(task));
+        await rig.run(Tools.bindTaskFocus(rig.store, task, [candidate.id]));
+      }
+      const results = await Promise.all(
+        [tasks[0]!, tasks[0]!, tasks[1]!, tasks[1]!].map((task) =>
+          rig.run(Effect.result(rig.store.reserveRequest(task, "responses-request"))),
+        ),
+      );
+      expect(results.filter((result) => result._tag === "Success")).toHaveLength(2);
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("automatic_request_accounting_uses_the_mode_ceiling", async () => {
+    const rig = await registered();
+    try {
+      const job = {
+        ...rig.job(),
+        profile: {
+          ...rig.job().profile,
+          limits: { ...rig.job().profile.limits, modelRequests: 24 },
+        },
+      };
+      await rig.accept(job, "owner", "mode-cap", "digest");
+      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+        id: "automatic-task",
+        reviewId: job.id,
+        role: "discovery",
+        snapshotId: job.snapshotId,
+        route: job.profile.routes.discovery,
+        remaining: { ...job.profile.limits, modelRequests: 6 },
+        contextArtifactIds: [],
+      });
+      await rig.run(rig.store.putTask(task));
+      await rig.run(Tools.bindTaskFocus(rig.store, task, []));
+      const reservations = await Promise.all(
+        Array.from({ length: 9 }, () =>
+          rig.run(Effect.result(rig.store.reserveRequest(task, "responses-request"))),
+        ),
+      );
+      expect(reservations.filter((reservation) => reservation._tag === "Success")).toHaveLength(6);
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("expired_job_cannot_reserve_another_paid_request", async () => {
+    const rig = await registered();
+    try {
+      const job = await rig.accept(rig.job(), "owner", "expired", "digest");
+      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+        id: "expired-task",
+        reviewId: job.id,
+        role: "discovery",
+        snapshotId: job.snapshotId,
+        route: job.profile.routes.discovery,
+        remaining: job.profile.limits,
+        contextArtifactIds: [],
+      });
+      await rig.run(rig.store.putTask(task));
+      await rig.run(Tools.bindTaskFocus(rig.store, task, []));
+      await rig.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{
+            body: string;
+          }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND sequence = 1`;
+          const event = JSON.parse(rows[0]!.body);
+          event.at = "1999-01-01T00:00:00Z";
+          yield* sql`UPDATE review_events SET body = ${JSON.stringify(event)} WHERE review_id = ${job.id} AND sequence = 1`;
+        }),
+      );
+      expect(
+        (await rig.run(Effect.result(rig.store.reserveRequest(task, "native-dispatch"))))._tag,
+      ).toBe("Failure");
+      expect(
+        (await rig.events(job.id)).filter((event) => event.type === "model.request-reserved"),
+      ).toHaveLength(0);
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("candidate_intervention_intent_is_atomic_and_deduplicated", async () => {
+    const rig = await registered();
+    try {
+      const job = await rig.accept(rig.job(), "owner", "interventions", "digest");
+      const candidate = Schema.decodeUnknownSync(Contracts.Candidate)({
+        id: "bounded-finding",
+        type: "production_defect",
+        claim: "A null return",
+        conditions: "Empty input",
+        expected: "An array",
+        path: "app.ts",
+        line: 1,
+        requirementIds: [],
+        sourceArtifactIds: [],
+      });
+      await rig.run(rig.store.putCandidate(job.id, candidate));
+      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+        id: "bounded-investigation",
+        reviewId: job.id,
+        role: "investigation",
+        snapshotId: job.snapshotId,
+        route: job.profile.routes.investigation,
+        remaining: { ...job.profile.limits, interventionsPerCandidate: 3 },
+        contextArtifactIds: [],
+      });
+      await rig.run(rig.store.putTask(task));
+      await rig.run(Tools.bindTaskFocus(rig.store, task, [candidate.id]));
+      const challenge = Schema.decodeUnknownSync(Contracts.RoleTask)({
+        ...task,
+        id: "bounded-challenge",
+        role: "challenge",
+      });
+      await rig.run(rig.store.putTask(challenge));
+      await rig.run(Tools.bindTaskFocus(rig.store, challenge, [candidate.id]));
+      const requests: Contracts.CheckRequest[] = [];
+      for (let index = 0; index < 9; index++) {
+        const sourceId = Schema.decodeUnknownSync(Contracts.ArtifactId)(`bounded-source-${index}`);
+        await rig.run(
+          rig.store.putArtifact({
+            id: sourceId,
+            reviewId: job.id,
+            snapshotId: job.snapshotId,
+            kind: "check-source",
+            content: { path: "check.test.ts", text: "test" },
+            digest: "fixture",
+          }),
+        );
+        const request = Schema.decodeUnknownSync(Contracts.CheckRequest)({
+          taskId: index % 2 ? challenge.id : task.id,
+          snapshotId: job.snapshotId,
+          checkId: `bounded-${index}`,
+          sourceArtifactId: sourceId,
+          variantArtifactId: null,
+          assertionRequirementIds: [],
+          profile: "vitest",
+          targetId: null,
+        });
+        await rig.run(
+          rig.store.putArtifact({
+            id: Schema.decodeUnknownSync(Contracts.ArtifactId)(`check-request-${request.checkId}`),
+            reviewId: job.id,
+            snapshotId: job.snapshotId,
+            kind: "check-request",
+            content: Schema.decodeUnknownSync(Contracts.JsonObject)(request),
+            digest: "fixture",
+          }),
+        );
+        requests.push(request);
+      }
+      const intents = await Promise.all(
+        requests.map((request) =>
+          rig.run(
+            Effect.result(
+              rig.store.registerCheckIntent(request.taskId === task.id ? task : challenge, request),
+            ),
+          ),
+        ),
+      );
+      expect(intents.filter((intent) => intent._tag === "Success")).toHaveLength(3);
+      expect(intents[1]!._tag).toBe("Success");
+      const original = intents.findIndex((intent) => intent._tag === "Success");
+      await rig.run(
+        rig.store.registerCheckIntent(
+          requests[original]!.taskId === task.id ? task : challenge,
+          requests[original]!,
+        ),
+      );
+      expect(
+        (await rig.events(job.id)).filter((event) => event.type === "check.requested"),
+      ).toHaveLength(3);
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it.each(["job", "task"])("check_intent_rejects_an_expired_%s_deadline", async (deadline) => {
+    const rig = await registered();
+    try {
+      const job = await rig.accept(rig.job(), "owner", `expired-check-${deadline}`, "digest");
+      const candidate = Schema.decodeUnknownSync(Contracts.Candidate)({
+        id: "expired-check-finding",
+        type: "production_defect",
+        claim: "Null",
+        conditions: "Empty",
+        expected: "Array",
+        path: "app.ts",
+        line: 1,
+        requirementIds: [],
+        sourceArtifactIds: [],
+      });
+      await rig.run(rig.store.putCandidate(job.id, candidate));
+      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+        id: "expired-check-task",
+        reviewId: job.id,
+        role: "investigation",
+        snapshotId: job.snapshotId,
+        route: job.profile.routes.investigation,
+        remaining: job.profile.limits,
+        contextArtifactIds: [],
+      });
+      await rig.run(rig.store.putTask(task));
+      await rig.run(Tools.bindTaskFocus(rig.store, task, [candidate.id]));
+      const sourceId = Schema.decodeUnknownSync(Contracts.ArtifactId)("expired-check-source");
+      await rig.run(
+        rig.store.putArtifact({
+          id: sourceId,
+          reviewId: job.id,
+          snapshotId: job.snapshotId,
+          kind: "check-source",
+          content: { path: "check.test.ts", text: "test" },
+          digest: "fixture",
+        }),
+      );
+      const request = Schema.decodeUnknownSync(Contracts.CheckRequest)({
+        taskId: task.id,
+        snapshotId: job.snapshotId,
+        checkId: "expired",
+        sourceArtifactId: sourceId,
+        variantArtifactId: null,
+        assertionRequirementIds: [],
+        profile: "vitest",
+        targetId: null,
+      });
+      await rig.run(
+        rig.store.putArtifact({
+          id: Schema.decodeUnknownSync(Contracts.ArtifactId)("check-request-expired"),
+          reviewId: job.id,
+          snapshotId: job.snapshotId,
+          kind: "check-request",
+          content: Schema.decodeUnknownSync(Contracts.JsonObject)(request),
+          digest: "fixture",
+        }),
+      );
+      if (deadline === "task")
+        await rig.run(
+          rig.store.appendNext(job.id, {
+            type: "task.dispatch",
+            handler: "dispatch",
+            at: "1999-01-01T00:00:00Z",
+            payload: { taskId: task.id },
+          }),
+        );
+      else
+        await rig.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{
+              body: string;
+            }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND sequence = 1`;
+            const event = JSON.parse(rows[0]!.body);
+            event.at = "1999-01-01T00:00:00Z";
+            yield* sql`UPDATE review_events SET body = ${JSON.stringify(event)} WHERE review_id = ${job.id} AND sequence = 1`;
+          }),
+        );
+      const result = await rig.run(Effect.result(rig.store.registerCheckIntent(task, request)));
+      expect(result._tag).toBe("Failure");
+      if (result._tag === "Failure") expect(result.failure.code).toBe("TIME_LIMIT");
+      expect(
+        (await rig.events(job.id)).filter((event) => event.type === "check.requested"),
+      ).toHaveLength(0);
+    } finally {
+      await rig.dispose();
+    }
+  });
   it("atomic_backend_events_and_reservations_keep_concurrent_progress", async () => {
     const rig = await registered();
     try {
@@ -31,6 +356,7 @@ describe("durable review acceptance", () => {
         contextArtifactIds: [],
       });
       await rig.run(rig.store.putTask(task));
+      await rig.run(Tools.bindTaskFocus(rig.store, task, []));
       const progress = await Promise.all(
         Array.from({ length: 8 }, (_, index) =>
           rig.run(

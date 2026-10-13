@@ -185,6 +185,25 @@ export const RoleTask = Schema.Struct({
   contextArtifactIds: Schema.Array(ArtifactId),
 });
 const judgmentText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8192));
+export const SemanticCheck = Schema.Struct({
+  observationId: ObservationId,
+  resultArtifactId: ArtifactId,
+  file: judgmentText,
+  name: judgmentText,
+  assertion: judgmentText,
+  inputs: judgmentText,
+  setup: judgmentText,
+});
+export type SemanticCheck = typeof SemanticCheck.Type;
+export const SemanticControl = Schema.Struct({
+  ...SemanticCheck.fields,
+  expected: judgmentText,
+  expectationSourceArtifactIds: Schema.Array(ArtifactId).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(64),
+  ),
+});
+export type SemanticControl = typeof SemanticControl.Type;
 /** A fallible interpretation with source/case locators, never an execution or evidence-state authority. */
 export const SemanticAssessment = Schema.Struct({
   interpretation: Schema.Literals(["supports_claim", "specific_disproof", "unresolved"]),
@@ -194,17 +213,10 @@ export const SemanticAssessment = Schema.Struct({
   explanation: judgmentText,
   requirementIds: Schema.Array(Schema.String).check(Schema.isMaxLength(64)),
   sourceArtifactIds: Schema.Array(ArtifactId).check(Schema.isMaxLength(64)),
-  checks: Schema.Array(
-    Schema.Struct({
-      observationId: ObservationId,
-      resultArtifactId: ArtifactId,
-      file: judgmentText,
-      name: judgmentText,
-      assertion: judgmentText,
-      inputs: judgmentText,
-      setup: judgmentText,
-    }),
-  ).check(Schema.isMaxLength(64)),
+  checks: Schema.Array(SemanticCheck).check(Schema.isMaxLength(64)),
+  controls: Schema.optional(
+    Schema.Struct({ positive: SemanticControl, negative: SemanticControl }),
+  ),
 });
 export type SemanticAssessment = typeof SemanticAssessment.Type;
 // Strict model output prevents worker evidence being accepted as extra model fields.

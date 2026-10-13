@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import * as Store from "./ReviewStore.ts";
 import * as Evidence from "./ManagedEvidence.ts";
 import * as Result from "./worker/VitestResult.ts";
+import * as Policy from "./EvidencePolicy.ts";
 
 export interface ExportArtifact {
   readonly format: "json" | "markdown";
@@ -228,14 +229,23 @@ const make = Effect.gen(function* () {
             ? { connectionId: route.fallback.connectionId, model: route.fallback.model }
             : null,
         })),
-        actualRoutes: completed.map(({ task, event }) => ({
-          taskId: task.id,
-          role: task.role,
-          actualConnectionId: event.payload.actualConnectionId ?? null,
-          actualModel: event.payload.actualModel ?? "unknown",
-          usage: event.payload.usage ?? null,
-          remoteStop: event.payload.remoteStop ?? "unknown",
-        })),
+        actualRoutes: tasks.map((task) => {
+          const event = events.find(
+            (event) =>
+              ["task.completed", "task.limited"].includes(event.type) &&
+              event.payload.taskId === task.id,
+          );
+          return {
+            taskId: task.id,
+            role: task.role,
+            requestedConnectionId: task.route.connectionId,
+            requestedModel: task.route.model,
+            actualConnectionId: event?.payload.actualConnectionId ?? null,
+            actualModel: event?.payload.actualModel ?? "unknown",
+            usage: event?.payload.usage ?? null,
+            remoteStop: event?.payload.remoteStop ?? "unknown",
+          };
+        }),
         executionConfiguration:
           events.find((event) => event.type === "execution.selected")?.payload.identity ?? null,
         requirementBindings: events
@@ -243,10 +253,17 @@ const make = Effect.gen(function* () {
           .map((event) => event.payload),
         requirements: job.input.requirements.map((ref) => {
           let expectation = ref.text;
+          const binding = events.find(
+            (event) =>
+              event.type === "requirement.bound" &&
+              event.payload.requirementId === ref.id &&
+              typeof event.payload.path === "string",
+          );
           try {
-            const document = JSON.parse(ref.text);
-            if (document.version === 1 && typeof document.expectation === "string")
-              expectation = document.expectation;
+            if (binding && ref.digest === Result.digest(ref.text)) {
+              const document = Policy.decodeRegisteredDocument(Buffer.from(ref.text));
+              if (document.id === ref.id) expectation = document.expectation;
+            }
           } catch {
             /* Manual expectations remain literal submitted text. */
           }
@@ -256,9 +273,10 @@ const make = Effect.gen(function* () {
             revision: ref.revision,
             digest: ref.digest,
             expectation,
+            text: ref.text,
           };
         }),
-        limits: job.input.limits ?? job.profile.limits,
+        limits: Store.effectiveLimits(job),
         requestCount: events.filter((event) => event.type === "model.request-reserved").length,
         repairAttempts: events.filter(
           (event) => event.type === "task.dispatch" && event.payload.purpose === "repair",
@@ -275,7 +293,10 @@ const make = Effect.gen(function* () {
           ...limitations,
           ...events
             .filter((event) => /\.limited$/.test(event.type))
-            .map((event) => `${event.type}: ${String(event.payload.code ?? "unavailable")}`),
+            .map(
+              (event) =>
+                `${event.type}: ${String(event.payload.code ?? "unavailable")}${event.payload.reason ? ` — ${String(event.payload.reason)}` : ""}`,
+            ),
         ],
         safetyCertified: false,
       },
@@ -312,6 +333,17 @@ const make = Effect.gen(function* () {
           ...(Array.isArray(decision?.limitations) ? decision.limitations.map(String) : []),
           "",
         );
+        const assessment = finding.semanticAssessment as C.JsonObject | null;
+        const controls = assessment?.controls as C.JsonObject | undefined;
+        if (controls) {
+          for (const kind of ["positive", "negative"]) {
+            const control = controls[kind] as C.JsonObject;
+            lines.push(
+              `Control meaning (model judgment), ${kind}: ${String(control.name)}. Expected: ${String(control.expected)}. Inputs: ${String(control.inputs)}. Setup: ${String(control.setup)}.`,
+            );
+          }
+          lines.push("");
+        }
       }
       lines.push(
         "## Checks",
@@ -323,6 +355,10 @@ const make = Effect.gen(function* () {
         "## Routes and configuration",
         ...Object.entries(job.profile.routes).map(
           ([role, route]) => `- ${role}: ${route.connectionId}, requested model ${route.model}.`,
+        ),
+        ...(json.actualRoutes as C.JsonObject[]).map(
+          (route) =>
+            `- ${String(route.role)} task ${String(route.taskId)}: observed model ${String(route.actualModel)}, connection ${String(route.actualConnectionId ?? "unknown")}, stop ${String(route.remoteStop)}.`,
         ),
         `Execution configuration: ${String(json.executionConfiguration ?? "unavailable")}.`,
         `Model requests: ${String(json.requestCount)}; repairs: ${String(json.repairAttempts)}.`,

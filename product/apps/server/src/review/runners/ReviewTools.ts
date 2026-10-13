@@ -126,12 +126,7 @@ const sourceContent = Schema.Union([
 ]);
 const denied = () =>
   Runner.error("TOOL_DENIED", "The tool proposal is not authorized for this review task.");
-export const TaskFocus = Schema.Struct({
-  version: Schema.Literal(1),
-  taskId: C.TaskId,
-  reviewId: C.ReviewId,
-  findingIds: Schema.Array(C.FindingId).check(Schema.isMaxLength(64)),
-});
+export const TaskFocus = Store.TaskFocus;
 export type TaskFocus = typeof TaskFocus.Type;
 const focusId = (task: C.RoleTask) => decodeArtifactId(`task-focus-${task.id}`);
 export const bindTaskFocus = Effect.fnUntraced(function* (
@@ -320,25 +315,60 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
             "The interpretation does not describe the focused claim.",
           );
         yield* requireSources(assessment.sourceArtifactIds);
-        yield* requireObservations(assessment.checks.map((check) => check.observationId));
-        for (const check of assessment.checks) {
+        const validateNamedCase = Effect.fnUntraced(function* (check: C.SemanticCheck) {
+          yield* requireObservations([check.observationId]);
           const observation = observations.find((item) => item.id === check.observationId)!;
           const verified = yield* Evidence.verifyObservation(store, job, observation, task);
           const matches = verified.result.tests.tests.filter(
             (item) => item.file === check.file && item.name === check.name,
           );
+          if (matches.length > 1)
+            return yield* Runner.error(
+              "SEMANTIC_CASE_AMBIGUOUS",
+              "The named check case matches multiple reported cases; its interpretation is unavailable.",
+            );
           if (
             check.resultArtifactId !== observation.resultArtifactId ||
             matches.length !== 1 ||
             !check.assertion.trim() ||
             !check.inputs.trim() ||
             !check.setup.trim() ||
+            !["investigation", "challenge"].includes(verified.producer.role) ||
+            assessment.requirementIds.some(
+              (id) => !verified.result.request.assertionRequirementIds.includes(id),
+            ) ||
             !verified.sourceText.includes(check.assertion)
           )
             return yield* Runner.error(
               "INVALID_OUTPUT",
               "The named case or assertion is not unambiguously bound to the witness.",
             );
+          return verified;
+        });
+        for (const check of assessment.checks) yield* validateNamedCase(check);
+        if (assessment.controls) {
+          const controls = [assessment.controls.positive, assessment.controls.negative];
+          const caseIdentity = (check: C.SemanticCheck) =>
+            Result.canonicalJson({ file: check.file, name: check.name });
+          if (
+            new Set(controls.map(caseIdentity)).size !== 2 ||
+            controls.some((control) =>
+              assessment.checks.some((check) => caseIdentity(check) === caseIdentity(control)),
+            )
+          )
+            return yield* Runner.error(
+              "INVALID_OUTPUT",
+              "Controls must identify distinct cases separate from the claim case.",
+            );
+          for (const control of controls) {
+            const verified = yield* validateNamedCase(control);
+            if (verified.result.snapshotId !== job.snapshotId || !control.expected.trim())
+              return yield* Runner.error(
+                "INVALID_OUTPUT",
+                "A control is not bound to the submitted snapshot and expectation.",
+              );
+            yield* requireSources(control.expectationSourceArtifactIds);
+          }
         }
       }
     }
@@ -392,7 +422,15 @@ const make = Effect.gen(function* () {
       }
     }
     const artifacts: Array<TaskContext["artifacts"][number]> = [];
-    for (const id of task.contextArtifactIds) {
+    const ownResults = observations
+      .filter((observation) => observation.request.taskId === task.id)
+      .flatMap((observation) => [
+        decodeArtifactId(`check-request-${observation.request.checkId}`),
+        observation.request.sourceArtifactId,
+        ...(observation.request.variantArtifactId ? [observation.request.variantArtifactId] : []),
+        ...(observation.resultArtifactId ? [observation.resultArtifactId] : []),
+      ]);
+    for (const id of new Set([...task.contextArtifactIds, ...ownResults])) {
       const artifact = yield* store.getArtifact(id);
       if (
         !artifact ||
@@ -447,7 +485,10 @@ const make = Effect.gen(function* () {
       role: task.role,
       focus: focus?.findingIds ?? null,
       outputInstructions:
-        "Investigation may give a bounded impactAssessment independently of evidence strength. Challenge may give a semanticAssessment bound to the focused claim, conditions, expected behavior, granted sources and exact named check cases. Assertion text is a source locator; inputs, setup and explanation are fallible interpretation. Never choose an evidence state or invent observations.",
+        (focus
+          ? ""
+          : "This legacy task has no recorded backend focus. Source reads/search and exact-provenance diagnostics remain available; new checks and paid dispatch are unavailable. ") +
+        "Investigation and challenge may request bounded focused checks under the shared candidate intervention limit. Investigation may give a bounded impactAssessment independently of evidence strength. Challenge may give a semanticAssessment bound to the focused claim, conditions, expected behavior, granted sources and exact named check cases. Current-only reproduction requires distinct positive and negative named controls with expected behavior and granted expectation sources. Positive means a known conforming input; negative means a known violating input or test-only synthetic result whose detection assertion passes. Controls may pass in the same suite as a failing claim case. Assertion text is a source locator; inputs, setup, control meaning and explanation are fallible interpretation. Never choose an evidence state or invent observations.",
       snapshot: yield* decodePublicSnapshot(snapshot).pipe(Effect.mapError(denied)),
       baseSnapshot: yield* decodePublicSnapshot(baseSnapshot).pipe(Effect.mapError(denied)),
       requirements: job.input.requirements,
@@ -538,7 +579,11 @@ const make = Effect.gen(function* () {
       case "check.request": {
         const proposal = yield* Runner.decode(CheckProposal, args);
         const focus = yield* readTaskFocus(store, task);
-        if (focus && (task.role !== "investigation" || focus.findingIds.length !== 1))
+        if (
+          !focus ||
+          !["investigation", "challenge"].includes(task.role) ||
+          focus.findingIds.length !== 1
+        )
           return yield* denied();
         if (!requirementIds(proposal.assertionRequirementIds)) return yield* denied();
         const snapshotId = proposal.snapshot === "task" ? task.snapshotId : job.baseSnapshotId;
@@ -596,18 +641,7 @@ const make = Effect.gen(function* () {
           `check-request-${request.checkId}`,
           Runner.json(request),
         );
-        yield* store.appendNext(job.id, {
-          type: "check.requested",
-          handler: "dispatch",
-          intentId: `check:${request.checkId}`,
-          at: new Date().toISOString(),
-          payload: {
-            taskId: task.id,
-            checkId: request.checkId,
-            requestArtifactId: `check-request-${request.checkId}`,
-            findingIds: focus?.findingIds ?? [],
-          },
-        });
+        yield* store.registerCheckIntent(task, request);
         yield* checks.dispatch(request);
         return Runner.json(request);
       }

@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as C from "@t3tools/contracts";
+import * as Result from "./worker/VitestResult.ts";
 
 export const ReviewReceipt = Schema.Struct({
   principalId: Schema.String,
@@ -36,6 +37,13 @@ export const DispatchIntent = Schema.Struct({
   state: Schema.Literals(["pending", "running", "completed", "interrupted"]),
 });
 export type DispatchIntent = typeof DispatchIntent.Type;
+export const TaskFocus = Schema.Struct({
+  version: Schema.Literal(1),
+  taskId: C.TaskId,
+  reviewId: C.ReviewId,
+  findingIds: Schema.Array(C.FindingId).check(Schema.isMaxLength(64)),
+});
+export type TaskFocus = typeof TaskFocus.Type;
 export interface BackendEvent {
   readonly type: string;
   readonly payload: C.JsonObject;
@@ -48,6 +56,32 @@ export interface RequestReservation {
   readonly requestCount: number;
   readonly event: C.ReviewEvent;
 }
+/** One accepted ceiling is shared by accounting, dispatch and public reports. */
+export const effectiveLimits = (job: Pick<C.ReviewJob, "input" | "profile">): C.ReviewLimits => {
+  const limits = job.profile.limits;
+  const requested = job.input.limits ?? limits;
+  const jobMs = Math.min(
+    limits.jobMs,
+    requested.jobMs,
+    job.input.mode === "automatic" ? 90000 : 900000,
+  );
+  return {
+    jobMs,
+    taskMs: Math.min(limits.taskMs, requested.taskMs, 300000, jobMs),
+    checkMs: Math.min(limits.checkMs, requested.checkMs, 60000, jobMs),
+    preparationMs: Math.min(limits.preparationMs, requested.preparationMs, 300000, jobMs),
+    modelRequests: Math.min(
+      limits.modelRequests,
+      requested.modelRequests,
+      job.input.mode === "automatic" ? 6 : 24,
+    ),
+    interventionsPerCandidate: Math.min(
+      limits.interventionsPerCandidate,
+      requested.interventionsPerCandidate,
+      8,
+    ),
+  };
+};
 
 export class ReviewStore extends Context.Service<
   ReviewStore,
@@ -71,6 +105,10 @@ export class ReviewStore extends Context.Service<
       task: C.RoleTask,
       kind: "responses-request" | "native-dispatch",
     ) => Effect.Effect<RequestReservation, C.ReviewError>;
+    readonly registerCheckIntent: (
+      task: C.RoleTask,
+      request: C.CheckRequest,
+    ) => Effect.Effect<C.ReviewEvent, C.ReviewError>;
     readonly get: (id: C.ReviewId) => Effect.Effect<C.ReviewJob | null, C.ReviewError>;
     readonly updateJob: (
       id: C.ReviewId,
@@ -297,6 +335,61 @@ const make = Effect.gen(function* () {
     return event;
   });
   const appendNext = Effect.fn("ReviewStore.appendNext")(appendNextRaw, transaction);
+  const requireTaskDeadline = Effect.fnUntraced(function* (job: C.ReviewJob, task: C.RoleTask) {
+    const limits = effectiveLimits(job);
+    const accepted = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND sequence = 1`;
+    const acceptedAt = accepted[0]
+      ? Date.parse((yield* parse(C.ReviewEvent, accepted[0].body)).at)
+      : Number.NaN;
+    if (!Number.isFinite(acceptedAt) || Date.now() >= acceptedAt + limits.jobMs)
+      return yield* error("TIME_LIMIT", "The accepted review deadline is exhausted.");
+    const taskIntent = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'task.dispatch' AND json_extract(body, '$.payload.taskId') = ${task.id}`;
+    if (taskIntent[0]) {
+      const started = yield* parse(C.ReviewEvent, taskIntent[0].body);
+      const deadline = Date.parse(started.at) + Math.min(task.remaining.taskMs, limits.taskMs);
+      if (!Number.isFinite(deadline) || Date.now() >= deadline)
+        return yield* error("TIME_LIMIT", "The registered task deadline is exhausted.");
+    }
+    return limits;
+  });
+  const requireRegisteredFocus = Effect.fnUntraced(function* (task: C.RoleTask) {
+    const saved = yield* read("review_artifacts", `task-focus-${task.id}`, StoredArtifact);
+    if (
+      !saved ||
+      saved.kind !== "task-focus" ||
+      saved.reviewId !== task.reviewId ||
+      saved.snapshotId !== task.snapshotId
+    )
+      return yield* error("TASK_DENIED", "The candidate focus is not registered for this task.");
+    const focus = yield* decode(TaskFocus, saved.content);
+    if (
+      focus.taskId !== task.id ||
+      focus.reviewId !== task.reviewId ||
+      new Set(focus.findingIds).size !== focus.findingIds.length ||
+      saved.digest !== Result.digest(Result.canonicalJson(focus)) ||
+      (task.role === "discovery" && focus.findingIds.length !== 0) ||
+      (["investigation", "challenge"].includes(task.role) && focus.findingIds.length !== 1)
+    )
+      return yield* error("TASK_DENIED", "The role focus is not an exact registered binding.");
+    for (const id of focus.findingIds) {
+      const owners = yield* sql<{
+        review_id: string;
+      }>`SELECT review_id FROM review_candidates WHERE id = ${id}`;
+      if (owners[0]?.review_id !== task.reviewId)
+        return yield* error("ownership", "The focused candidate belongs to another review.");
+    }
+    return focus;
+  });
+  const requireAssessmentFocus = Effect.fnUntraced(function* (task: C.RoleTask) {
+    const focus = yield* requireRegisteredFocus(task);
+    if (!["investigation", "challenge"].includes(task.role) || focus.findingIds.length !== 1)
+      return yield* error("TASK_DENIED", "The task does not have an exact assessment focus.");
+    return focus.findingIds[0]!;
+  });
   const reserveRequest = Effect.fn("ReviewStore.reserveRequest")(function* (
     input: C.RoleTask,
     kind: "responses-request" | "native-dispatch",
@@ -312,12 +405,41 @@ const make = Effect.gen(function* () {
       !["responses-request", "native-dispatch"].includes(kind)
     )
       return yield* error("TASK_DENIED", "The request is not an active registered task.");
-    const limit = Math.min(
-      job.profile.limits.modelRequests,
-      job.input.limits?.modelRequests ?? job.profile.limits.modelRequests,
-    );
+    yield* requireRegisteredFocus(task);
+    const limits = yield* requireTaskDeadline(job, task);
+    const limit = limits.modelRequests;
     if (task.remaining.modelRequests > limit)
       return yield* error("TASK_DENIED", "The task exceeds the accepted request limit.");
+    if (["investigation", "challenge"].includes(task.role)) {
+      const findingId = yield* requireAssessmentFocus(task);
+      const prior = yield* sql<{
+        body: string;
+      }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'model.request-reserved'`;
+      let candidateRequests = 0;
+      for (const row of prior) {
+        const event = yield* parse(C.ReviewEvent, row.body);
+        const producer =
+          typeof event.payload.taskId === "string"
+            ? yield* read("review_tasks", event.payload.taskId, C.RoleTask)
+            : null;
+        if (
+          producer &&
+          ["investigation", "challenge"].includes(producer.role) &&
+          producer.reviewId === job.id &&
+          (yield* requireAssessmentFocus(producer)) === findingId
+        )
+          candidateRequests++;
+      }
+      const interventions = Math.min(
+        limits.interventionsPerCandidate,
+        task.remaining.interventionsPerCandidate,
+      );
+      if (candidateRequests >= interventions)
+        return yield* error(
+          "INTERVENTION_LIMIT",
+          "The focused specialist request limit is exhausted.",
+        );
+    }
     const rows = yield* sql<{
       count: number;
     }>`SELECT COUNT(*) AS count FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'model.request-reserved'`;
@@ -331,6 +453,85 @@ const make = Effect.gen(function* () {
       payload: { taskId: task.id, kind, requestCount },
     });
     return { requestCount, event };
+  }, transaction);
+  const registerCheckIntent = Effect.fn("ReviewStore.registerCheckIntent")(function* (
+    input: C.RoleTask,
+    raw: C.CheckRequest,
+  ) {
+    const task = yield* decode(C.RoleTask, input);
+    const request = yield* decode(C.CheckRequest, raw);
+    const job = yield* requireJob(task.reviewId);
+    const saved = yield* read("review_tasks", task.id, C.RoleTask);
+    if (
+      !saved ||
+      canonical(saved) !== canonical(task) ||
+      !["investigation", "challenge"].includes(task.role) ||
+      job.cancellationReason !== null ||
+      !["queued", "running"].includes(job.state) ||
+      request.taskId !== task.id ||
+      request.profile !== "vitest" ||
+      request.targetId !== null
+    )
+      return yield* error("TASK_DENIED", "The check is not an active focused assessment.");
+    const findingId = yield* requireAssessmentFocus(task);
+    const owner = yield* sql<{
+      review_id: string;
+    }>`SELECT review_id FROM review_candidates WHERE id = ${findingId}`;
+    if (owner[0]?.review_id !== job.id)
+      return yield* error("ownership", "The focused candidate belongs to another review.");
+    const requestId = Schema.decodeUnknownSync(C.ArtifactId)(`check-request-${request.checkId}`);
+    const registration = yield* read("review_artifacts", requestId, StoredArtifact);
+    if (
+      !registration ||
+      registration.kind !== "check-request" ||
+      registration.reviewId !== job.id ||
+      registration.snapshotId !== request.snapshotId ||
+      canonical(registration.content) !== canonical(request)
+    )
+      return yield* error("ownership", "The check request is not registered for this producer.");
+    yield* allowedSnapshot(job, request.snapshotId);
+    yield* requireArtifacts(
+      job.id,
+      [request.sourceArtifactId, ...(request.variantArtifactId ? [request.variantArtifactId] : [])],
+      request.snapshotId,
+    );
+    const existing = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.payload.intentId') = ${`check:${request.checkId}`}`;
+    if (existing[0]) {
+      const event = yield* parse(C.ReviewEvent, existing[0].body);
+      if (
+        event.type !== "check.requested" ||
+        event.payload.taskId !== task.id ||
+        event.payload.requestArtifactId !== requestId ||
+        !Array.isArray(event.payload.findingIds) ||
+        event.payload.findingIds[0] !== findingId
+      )
+        return yield* error("conflict", "The check intent already has different ownership.");
+      return event;
+    }
+    const limits = yield* requireTaskDeadline(job, task);
+    const count = yield* sql<{
+      count: number;
+    }>`SELECT COUNT(*) AS count FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'check.requested' AND json_extract(body, '$.payload.findingIds[0]') = ${findingId}`;
+    const limit = Math.min(
+      limits.interventionsPerCandidate,
+      task.remaining.interventionsPerCandidate,
+    );
+    if (count[0]!.count >= limit)
+      return yield* error("INTERVENTION_LIMIT", "The candidate intervention limit is exhausted.");
+    return yield* appendNextRaw(job.id, {
+      type: "check.requested",
+      handler: "dispatch",
+      intentId: `check:${request.checkId}`,
+      at: new Date().toISOString(),
+      payload: {
+        taskId: task.id,
+        checkId: request.checkId,
+        requestArtifactId: requestId,
+        findingIds: [findingId],
+      },
+    });
   }, transaction);
   const accept = Effect.fn("ReviewStore.accept")(function* (
     input: C.ReviewJob,
@@ -632,6 +833,7 @@ const make = Effect.gen(function* () {
     append: (event) => transaction(appendRaw(event)),
     appendNext,
     reserveRequest,
+    registerCheckIntent,
     getSnapshot: (id) =>
       read("review_snapshots", id, C.SourceSnapshot).pipe(Effect.mapError(mapError)),
     getArtifact: (id) =>
