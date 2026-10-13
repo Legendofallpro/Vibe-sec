@@ -36,6 +36,18 @@ export const DispatchIntent = Schema.Struct({
   state: Schema.Literals(["pending", "running", "completed", "interrupted"]),
 });
 export type DispatchIntent = typeof DispatchIntent.Type;
+export interface BackendEvent {
+  readonly type: string;
+  readonly payload: C.JsonObject;
+  readonly at: string;
+  /** Information is recorded as completed; only explicit dispatch intent can be claimed. */
+  readonly handler: "information" | "dispatch";
+  readonly intentId?: string;
+}
+export interface RequestReservation {
+  readonly requestCount: number;
+  readonly event: C.ReviewEvent;
+}
 
 export class ReviewStore extends Context.Service<
   ReviewStore,
@@ -51,6 +63,14 @@ export class ReviewStore extends Context.Service<
       key: string,
     ) => Effect.Effect<ReviewReceipt | null, C.ReviewError>;
     readonly append: (event: C.ReviewEvent) => Effect.Effect<boolean, C.ReviewError>;
+    readonly appendNext: (
+      id: C.ReviewId,
+      event: BackendEvent,
+    ) => Effect.Effect<C.ReviewEvent, C.ReviewError>;
+    readonly reserveRequest: (
+      task: C.RoleTask,
+      kind: "responses-request" | "native-dispatch",
+    ) => Effect.Effect<RequestReservation, C.ReviewError>;
     readonly get: (id: C.ReviewId) => Effect.Effect<C.ReviewJob | null, C.ReviewError>;
     readonly updateJob: (
       id: C.ReviewId,
@@ -214,7 +234,10 @@ const make = Effect.gen(function* () {
     }>`SELECT principal_id AS principalId, idempotency_key AS key, request_digest AS requestDigest, review_id AS reviewId FROM review_receipts WHERE principal_id = ${principalId} AND idempotency_key = ${key}`;
     return rows[0] ? yield* decode(ReviewReceipt, rows[0]) : null;
   }, Effect.mapError(mapError));
-  const appendRaw = Effect.fnUntraced(function* (input: C.ReviewEvent) {
+  const appendRaw = Effect.fnUntraced(function* (
+    input: C.ReviewEvent,
+    dispatchState: "pending" | "completed" = "pending",
+  ) {
     const event = yield* decode(C.ReviewEvent, input);
     yield* requireJob(event.reviewId);
     const body = canonical(event);
@@ -231,9 +254,84 @@ const make = Effect.gen(function* () {
       return false;
     }
     yield* sql`INSERT INTO review_events (review_id, sequence, body) VALUES (${event.reviewId}, ${event.sequence}, ${body})`;
-    yield* sql`INSERT INTO review_dispatches (review_id, sequence, state) VALUES (${event.reviewId}, ${event.sequence}, 'pending')`;
+    yield* sql`INSERT INTO review_dispatches (review_id, sequence, state) VALUES (${event.reviewId}, ${event.sequence}, ${dispatchState})`;
     return true;
   });
+  const appendNextRaw = Effect.fnUntraced(function* (id: C.ReviewId, input: BackendEvent) {
+    yield* requireJob(id);
+    if (
+      !input.type.trim() ||
+      !["information", "dispatch"].includes(input.handler) ||
+      "handler" in input.payload ||
+      "intentId" in input.payload ||
+      (input.intentId !== undefined && !input.intentId.trim())
+    )
+      return yield* error("invalid", "Backend event intent is invalid.");
+    const payload = {
+      ...input.payload,
+      handler: input.handler,
+      ...(input.intentId === undefined ? {} : { intentId: input.intentId }),
+    };
+    if (input.intentId !== undefined) {
+      const existing = yield* sql<{
+        body: string;
+      }>`SELECT body FROM review_events WHERE review_id = ${id} AND json_extract(body, '$.payload.intentId') = ${input.intentId}`;
+      if (existing[0]) {
+        const event = yield* parse(C.ReviewEvent, existing[0].body);
+        if (event.type !== input.type || canonical(event.payload) !== canonical(payload))
+          return yield* error("conflict", "Backend intent already has different content.");
+        return event;
+      }
+    }
+    const rows = yield* sql<{
+      sequence: number;
+    }>`SELECT COALESCE(MAX(sequence), 0) + 1 AS sequence FROM review_events WHERE review_id = ${id}`;
+    const event = yield* decode(C.ReviewEvent, {
+      reviewId: id,
+      sequence: rows[0]!.sequence,
+      type: input.type,
+      payload,
+      at: input.at,
+    });
+    yield* appendRaw(event, input.handler === "dispatch" ? "pending" : "completed");
+    return event;
+  });
+  const appendNext = Effect.fn("ReviewStore.appendNext")(appendNextRaw, transaction);
+  const reserveRequest = Effect.fn("ReviewStore.reserveRequest")(function* (
+    input: C.RoleTask,
+    kind: "responses-request" | "native-dispatch",
+  ) {
+    const task = yield* decode(C.RoleTask, input);
+    const job = yield* requireJob(task.reviewId);
+    const saved = yield* read("review_tasks", task.id, C.RoleTask);
+    if (
+      !saved ||
+      canonical(saved) !== canonical(task) ||
+      !["queued", "running"].includes(job.state) ||
+      job.cancellationReason !== null ||
+      !["responses-request", "native-dispatch"].includes(kind)
+    )
+      return yield* error("TASK_DENIED", "The request is not an active registered task.");
+    const limit = Math.min(
+      job.profile.limits.modelRequests,
+      job.input.limits?.modelRequests ?? job.profile.limits.modelRequests,
+    );
+    if (task.remaining.modelRequests > limit)
+      return yield* error("TASK_DENIED", "The task exceeds the accepted request limit.");
+    const rows = yield* sql<{
+      count: number;
+    }>`SELECT COUNT(*) AS count FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'model.request-reserved'`;
+    const requestCount = rows[0]!.count + 1;
+    if (requestCount > limit)
+      return yield* error("REQUEST_LIMIT", "The review model request limit is exhausted.");
+    const event = yield* appendNextRaw(job.id, {
+      type: "model.request-reserved",
+      handler: "information",
+      at: new Date().toISOString(),
+      payload: { taskId: task.id, kind, requestCount },
+    });
+    return { requestCount, event };
+  }, transaction);
   const accept = Effect.fn("ReviewStore.accept")(function* (
     input: C.ReviewJob,
     principalId: string,
@@ -532,6 +630,8 @@ const make = Effect.gen(function* () {
     completeDispatch,
     listJobs,
     append: (event) => transaction(appendRaw(event)),
+    appendNext,
+    reserveRequest,
     getSnapshot: (id) =>
       read("review_snapshots", id, C.SourceSnapshot).pipe(Effect.mapError(mapError)),
     getArtifact: (id) =>

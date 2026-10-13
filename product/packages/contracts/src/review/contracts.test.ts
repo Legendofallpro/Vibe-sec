@@ -3,6 +3,43 @@ import * as Schema from "effect/Schema";
 import * as Contracts from "./contracts.ts";
 
 describe("review wire boundaries", () => {
+  it("optional_impact_judgment_preserves_legacy_output_and_rejects_evidence_labels", () => {
+    const investigation = {
+      role: "investigation",
+      findingId: "finding",
+      requirementIds: [],
+      sourceArtifactIds: [],
+      checkRequests: [],
+      assumptions: [],
+      conflicts: [],
+    };
+    expect(Schema.decodeUnknownSync(Contracts.RoleArtifact)(investigation)).toEqual(investigation);
+    expect(
+      Schema.decodeUnknownSync(Contracts.RoleArtifact)({
+        ...investigation,
+        impactAssessment: { impact: "Allows private records to be read.", severity: "high" },
+      }),
+    ).toMatchObject({ impactAssessment: { severity: "high" } });
+    for (const impactAssessment of [
+      { impact: "", severity: "high" },
+      { impact: "Risk", severity: "unknown" },
+      { impact: "Risk", severity: "high", evidenceState: "Reproduced regression" },
+    ])
+      expect(() =>
+        Schema.decodeUnknownSync(Contracts.RoleArtifact)({ ...investigation, impactAssessment }),
+      ).toThrow();
+    expect(
+      Schema.decodeUnknownSync(Contracts.FindingDecision)({
+        findingId: "finding",
+        type: "production_defect",
+        severity: "unknown",
+        evidenceState: "Inconclusive",
+        requirementIds: [],
+        observationIds: [],
+        limitations: [],
+      }).severity,
+    ).toBe("unknown");
+  });
   it("rejects empty identifiers and nonpositive limits", () => {
     expect(() => Schema.decodeUnknownSync(Contracts.ReviewId)("")).toThrow();
     expect(() =>

@@ -200,6 +200,14 @@ const roleArtifactShape = Schema.Union([
     checkRequests: Schema.Array(CheckRequest),
     assumptions: Schema.Array(Schema.String),
     conflicts: Schema.Array(Schema.String),
+    impactAssessment: Schema.optionalKey(
+      Schema.NullOr(
+        Schema.Struct({
+          impact: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8192)),
+          severity: Schema.Literals(["critical", "high", "medium", "low", "info"]),
+        }),
+      ),
+    ),
   }),
   Schema.Struct({
     role: Schema.Literal("challenge"),
@@ -257,7 +265,7 @@ export const EvidenceState = Schema.Literals([
 export const FindingDecision = Schema.Struct({
   findingId: FindingId,
   type: FindingType,
-  severity: Schema.Literals(["critical", "high", "medium", "low", "info"]),
+  severity: Schema.Literals(["critical", "high", "medium", "low", "info", "unknown"]),
   evidenceState: EvidenceState,
   requirementIds: Schema.Array(Schema.String),
   observationIds: Schema.Array(ObservationId),

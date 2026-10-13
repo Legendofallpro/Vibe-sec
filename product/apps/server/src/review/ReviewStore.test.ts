@@ -17,6 +17,79 @@ const registered = async () => {
   return rig;
 };
 describe("durable review acceptance", () => {
+  it("atomic_backend_events_and_reservations_keep_concurrent_progress", async () => {
+    const rig = await registered();
+    try {
+      const job = await rig.accept(rig.job(), "principal", "key", "digest");
+      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+        id: "accounted-task",
+        reviewId: job.id,
+        role: "discovery",
+        snapshotId: job.snapshotId,
+        route: job.profile.routes.discovery,
+        remaining: job.profile.limits,
+        contextArtifactIds: [],
+      });
+      await rig.run(rig.store.putTask(task));
+      const progress = await Promise.all(
+        Array.from({ length: 8 }, (_, index) =>
+          rig.run(
+            rig.store.appendNext(job.id, {
+              type: "review.progress",
+              payload: { index },
+              at: "2026-10-13T00:00:00Z",
+              handler: "information",
+            }),
+          ),
+        ),
+      );
+      expect(new Set(progress.map((event) => event.sequence)).size).toBe(8);
+      const reservations = await Promise.all(
+        Array.from({ length: 9 }, () =>
+          rig.run(Effect.result(rig.store.reserveRequest(task, "responses-request"))),
+        ),
+      );
+      expect(reservations.filter((result) => result._tag === "Success")).toHaveLength(6);
+      expect(
+        (await rig.events(job.id)).filter((event) => event.type === "model.request-reserved"),
+      ).toHaveLength(6);
+      const dispatches = await rig.run(rig.store.listDispatches(job.id));
+      expect(dispatches.filter((dispatch) => dispatch.state === "pending")).toHaveLength(1);
+      expect(dispatches.filter((dispatch) => dispatch.state === "completed")).toHaveLength(14);
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("uncertain_attempt_cannot_be_reset_to_running", async () => {
+    const rig = await registered();
+    try {
+      const job = await rig.accept(rig.job(), "principal", "key", "digest");
+      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+        id: "uncertain-task",
+        reviewId: job.id,
+        role: "discovery",
+        snapshotId: job.snapshotId,
+        route: job.profile.routes.discovery,
+        remaining: job.profile.limits,
+        contextArtifactIds: [],
+      });
+      await rig.run(rig.store.putTask(task));
+      const attempt = {
+        id: "paid-attempt",
+        taskId: task.id,
+        state: "uncertain" as const,
+        requestDigest: "exact-request",
+        remoteStop: "unknown" as const,
+      };
+      await rig.run(rig.store.putAttempt(attempt));
+      expect(
+        (await rig.run(Effect.flip(rig.store.putAttempt({ ...attempt, state: "running" })))).code,
+      ).toBe("conflict");
+      expect(await rig.run(rig.store.listAttempts(job.id))).toEqual([attempt]);
+    } finally {
+      await rig.dispose();
+    }
+  });
   it("idempotent_acceptance_preserves_original_resolution", async () => {
     const rig = await registered();
     try {
