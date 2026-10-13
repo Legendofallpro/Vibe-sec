@@ -33,6 +33,16 @@ const environment = {
   npmVersion: "11.8.0",
   pnpmVersion: "11.10.0",
   vitestVersion: "4.0.18",
+  metadataGuard: {
+    method: "landlock-pre-node-v1",
+    landlockAbi: 6,
+    asyncWritesDenied: true,
+    descendantsRestricted: true,
+    inheritedFilesClosed: true,
+    parentSignalsDenied: true,
+    coordinatorPathWritesDenied: true,
+    protectedResultHandle: true,
+  },
   preparationNetwork: "bridge",
   checkNetwork: "none",
 } as const;
@@ -63,6 +73,7 @@ const rawReport = (message = "", status = "passed") =>
       },
     ],
     managedSetupErrors: [],
+    managedReporterComplete: { version: 1, vitestVersion: "4.0.18", completed: true },
   });
 const phase = (resultText: string | null = null, truncated = false): Containers.PhaseResult => ({
   phase: resultText === null ? "preparation" : "check",
@@ -72,7 +83,8 @@ const phase = (resultText: string | null = null, truncated = false): Containers.
   stdout: output("", truncated),
   stderr: output(),
   result: output(resultText ?? JSON.stringify({ verified: true, limit: null, setupError: null })),
-  environment,
+  environment: { ...environment, vitestVersion: resultText === null ? null : "4.0.18" },
+  integrity: null,
   command: ["node", "/opt/review/run.mjs", resultText === null ? "preparation" : "check"],
   stopped: false,
 });
@@ -81,6 +93,7 @@ const fixture = async (
   result = phase(rawReport()),
   hooks: { stop?: () => Promise<void> } = {},
   options: {
+    missingCompletion?: boolean;
     sourceText?: string;
     packageFiles?: Readonly<Record<string, string>>;
     preparationSettings?: Preparation.PreparationSettings;
@@ -103,8 +116,10 @@ const fixture = async (
     }),
     "package-lock.json": JSON.stringify({ name: "synthetic", lockfileVersion: 3, packages: {} }),
   };
-  for (const [path, text] of Object.entries(texts))
+  for (const [path, text] of Object.entries(texts)) {
+    await NodeFSP.mkdir(NodePath.dirname(NodePath.join(root, path)), { recursive: true });
     await NodeFSP.writeFile(NodePath.join(root, path), text);
+  }
   const snapshot = {
     ...rig.snapshot(),
     root,
@@ -168,9 +183,41 @@ const fixture = async (
   );
   let provisionCount = 0;
   let stopCount = 0;
+  let snapshotDigest = "";
+  let overlaysDigest = "";
+  const boundPhase = (received: Containers.PhaseResult): Containers.PhaseResult => ({
+    ...received,
+    integrity:
+      options.missingCompletion && received.phase === "check"
+        ? null
+        : {
+            version: 1,
+            phase: received.phase,
+            guard: environment.metadataGuard,
+            snapshotDigest,
+            overlayDigest: overlaysDigest,
+            toolsDigest: Result.toolsDigest(received.environment!),
+            resultDigest: received.result ? hash(received.result.text) : null,
+            childExitCode: received.exitCode,
+            childSignal: received.termination === "interrupted" ? "SIGKILL" : null,
+            sourceVerified: true,
+            reporterComplete: received.phase === "check",
+            completed: received.termination === "exited",
+            limit: null,
+            setupError: null,
+          },
+  });
   const controller: Containers.ContainerController["Service"] = {
-    provision: () => {
+    provision: (files, _plan, check) => {
       provisionCount++;
+      const descriptor = (file: Containers.WorkerFile) => ({
+        path: file.path,
+        kind: file.kind,
+        mode: file.mode,
+        digest: NodeCrypto.createHash("sha256").update(file.bytes).digest("hex"),
+      });
+      snapshotDigest = hash(Result.canonicalJson(files.map(descriptor)));
+      overlaysDigest = hash(Result.canonicalJson(check.files.map(descriptor)));
       return Effect.succeed({
         id: "workspace",
         preparationProfile: { id: "prep", timeoutMs: 60000 },
@@ -179,7 +226,7 @@ const fixture = async (
     },
     start: (profile) =>
       Effect.succeed(profile.id === "prep" ? "prep-container" : "check-container"),
-    wait: (handle) => Effect.succeed(handle === "prep-container" ? phase() : result),
+    wait: (handle) => Effect.succeed(boundPhase(handle === "prep-container" ? phase() : result)),
     stop: () =>
       Effect.tryPromise({
         try: async () => {
@@ -248,6 +295,19 @@ const fixture = async (
 };
 
 describe("managed worker", () => {
+  it("a_report_without_protected_normal_completion_is_inconclusive", async () => {
+    const f = await fixture(phase(rawReport()), {}, { missingCompletion: true });
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      expect(result.evidence).toBe("inconclusive");
+      expect(result.tests.executed).toBe(0);
+      expect(result.check?.stopped).toBe(true);
+      expect(result.limits.join(" ")).toMatch(/completion|integrity/i);
+    } finally {
+      await f.dispose();
+    }
+  });
   it("registered_request_executes_and_persists_the_exact_producing_context", async () => {
     const f = await fixture();
     try {
@@ -392,6 +452,8 @@ const copyResponse = (text: string): Containers.DockerCommandResult => {
 const dockerBoundary = (kill?: () => Promise<void>) => {
   const creates: string[][] = [];
   const active = new Set<string>();
+  const handles = new Map<string, { phase: string; outputVolume: string }>();
+  const controls = new Map<string, { manifest: unknown[]; overlays: unknown[] }>();
   const commands: Containers.DockerCommands["Service"] = {
     run: (args, input) =>
       Effect.gen(function* () {
@@ -402,7 +464,13 @@ const dockerBoundary = (kill?: () => Promise<void>) => {
                 Id: environment.imageId,
                 Os: "linux",
                 Architecture: "arm64",
-                Config: { Labels: { "t3.review.base": environment.baseImage } },
+                Config: {
+                  Labels: {
+                    "t3.review.base": environment.baseImage,
+                    "t3.review.vitest": "4.0.18",
+                    "t3.review.guard": "landlock-pre-node-v1",
+                  },
+                },
               },
             ]),
           );
@@ -411,6 +479,10 @@ const dockerBoundary = (kill?: () => Promise<void>) => {
           creates.push([...args]);
           const id = hash(args[args.indexOf("--name") + 1]!);
           active.add(id);
+          handles.set(id, {
+            phase: args.at(-1)!,
+            outputVolume: args.find((argument) => argument.endsWith("target=/output"))!,
+          });
           return cliResult(id);
         }
         if (args[0] === "inspect")
@@ -423,17 +495,68 @@ const dockerBoundary = (kill?: () => Promise<void>) => {
           active.delete(args[2]!);
           return cliResult();
         }
-        if (args[0] === "cp" && !input)
-          return copyResponse(
-            args[1]!.endsWith("environment.json")
-              ? JSON.stringify({
-                  nodeVersion: "v24.13.1",
-                  npmVersion: "11.8.0",
-                  pnpmVersion: "11.10.0",
-                  vitestVersion: null,
-                })
-              : JSON.stringify({ verified: true, limit: null, setupError: null }),
-          );
+        if (args[0] === "cp" && input) {
+          const copied = Buffer.from(input);
+          for (let offset = 0; offset + 512 <= copied.length;) {
+            const name = copied
+              .subarray(offset, offset + 100)
+              .toString()
+              .split("\0")[0];
+            const size = Number.parseInt(
+              copied
+                .subarray(offset + 124, offset + 136)
+                .toString()
+                .replace(/\0/g, ""),
+              8,
+            );
+            if (!name || !Number.isSafeInteger(size)) break;
+            if (name === ".review-input.json") {
+              const owned = handles.get(args.at(-1)!.split(":")[0]!)!;
+              controls.set(
+                owned.outputVolume,
+                JSON.parse(copied.subarray(offset + 512, offset + 512 + size).toString()),
+              );
+            }
+            offset += 512 + Math.ceil(size / 512) * 512;
+          }
+        }
+        if (args[0] === "cp" && !input) {
+          const owned = handles.get(args[1]!.split(":")[0]!)!;
+          const tools = {
+            nodeVersion: "v24.13.1",
+            npmVersion: "11.8.0",
+            pnpmVersion: "11.10.0",
+            vitestVersion: owned.phase === "check" ? "4.0.18" : null,
+            metadataGuard: environment.metadataGuard,
+          };
+          const rawResult =
+            owned.phase === "check"
+              ? rawReport()
+              : JSON.stringify({ verified: true, limit: null, setupError: null });
+          if (args[1]!.endsWith("environment.json")) return copyResponse(JSON.stringify(tools));
+          if (args[1]!.endsWith("completion.json")) {
+            const control = controls.get(owned.outputVolume)!;
+            return copyResponse(
+              JSON.stringify({
+                version: 1,
+                phase: owned.phase,
+                guard: environment.metadataGuard,
+                snapshotDigest: hash(Result.canonicalJson(control.manifest)),
+                overlayDigest: hash(Result.canonicalJson(control.overlays)),
+                toolsDigest: hash(Result.canonicalJson(tools)),
+                resultDigest: hash(rawResult),
+                childExitCode: 0,
+                childSignal: null,
+                sourceVerified: true,
+                reporterComplete: owned.phase === "check",
+                completed: true,
+                limit: null,
+                setupError: null,
+              }),
+            );
+          }
+          return copyResponse(rawResult);
+        }
         return cliResult();
       }),
   };
@@ -1328,6 +1451,334 @@ it("a_saved_result_is_recovered_without_reexecuting_the_check", async () => {
     await f.dispose();
   }
 });
+
+it("public_execution_decoder_requires_bound_normal_preparation_and_reporter_completion", async () => {
+  const f = await fixture();
+  try {
+    const original = await f.result(await f.run());
+    expect(Result.decodeArtifact(original).evidence).toBe("executed");
+    const altered: unknown[] = [
+      { ...original, version: 1 },
+      { ...original, preparation: { ...original.preparation, exitCode: 1 } },
+      { ...original, preparation: { ...original.preparation, integrity: null } },
+      {
+        ...original,
+        check: { ...original.check, integrity: { ...original.check!.integrity, completed: false } },
+      },
+      {
+        ...original,
+        check: {
+          ...original.check,
+          integrity: { ...original.check!.integrity, childSignal: "SIGKILL" },
+        },
+      },
+      {
+        ...original,
+        check: {
+          ...original.check,
+          integrity: { ...original.check!.integrity, snapshotDigest: "f".repeat(64) },
+        },
+      },
+      {
+        ...original,
+        check: {
+          ...original.check,
+          integrity: { ...original.check!.integrity, resultDigest: "f".repeat(64) },
+        },
+      },
+      {
+        ...original,
+        check: {
+          ...original.check,
+          integrity: { ...original.check!.integrity, toolsDigest: "f".repeat(64) },
+        },
+      },
+      {
+        ...original,
+        check: { ...original.check, integrity: { ...original.check!.integrity, guard: null } },
+      },
+    ];
+    for (const artifact of altered) expect(() => Result.decodeArtifact(artifact)).toThrow();
+    const withoutReporter = JSON.parse(original.check!.result!.text);
+    delete withoutReporter.managedReporterComplete;
+    const text = JSON.stringify(withoutReporter);
+    expect(() =>
+      Result.decodeArtifact({
+        ...original,
+        check: {
+          ...original.check,
+          result: output(text),
+          integrity: { ...original.check!.integrity, resultDigest: hash(text) },
+        },
+      }),
+    ).toThrow();
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("an_old_result_or_missing_artifact_cannot_be_recovered_from_an_observation_or_replayed", async () => {
+  for (const oldArtifact of [true, false]) {
+    const f = await fixture();
+    try {
+      const observation = await f.run();
+      const stored = (await f.rig.run(f.rig.store.getArtifact(observation.resultArtifactId!)))!;
+      await f.rig.run(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          oldArtifact
+            ? sql`UPDATE review_artifacts SET body = ${JSON.stringify({ ...stored, content: { ...stored.content, version: 1 } })} WHERE id = ${stored.id}`
+            : sql`DELETE FROM review_artifacts WHERE id = ${stored.id}`,
+        ),
+      );
+      await expect(f.run()).rejects.toThrow();
+      expect(f.provisionCount()).toBe(1);
+    } finally {
+      await f.dispose();
+    }
+  }
+});
+
+it.skipIf(!liveImage)(
+  "real_forged_report_and_killed_reporter_cannot_manufacture_executed_evidence",
+  async () => {
+    const forged = rawReport("", "failed");
+    const f = await liveFixture(`
+    import { writeFile } from 'node:fs/promises';
+    try {
+      await writeFile('/output/vitest.json', ${JSON.stringify(forged)});
+      console.log('FABRICATED_PUBLIC_REPORT_WRITTEN');
+    } catch (error) { console.log('PUBLIC_REPORT_REPLACEMENT_DENIED', error.code); }
+    try { process.kill(process.ppid, 'SIGKILL'); }
+    catch (error) { console.log('REPORTER_SIGNAL_DENIED', error.code); }
+  `);
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      await recordProof({ probe: "forged-report-parent-kill", observation, result });
+      expect(result.check!.stopped).toBe(true);
+      expect(result.evidence).toBe("inconclusive");
+      expect(result.tests.executed).toBe(0);
+      expect(result.check!.stdout.text).toContain("PUBLIC_REPORT_REPLACEMENT_DENIED");
+      expect(result.check!.stdout.text).toContain("REPORTER_SIGNAL_DENIED");
+    } finally {
+      await f.dispose();
+    }
+  },
+  60000,
+);
+
+it.skipIf(!liveImage)(
+  "real_guarded_child_signal_stays_interrupted_without_fabricating_exit_one",
+  async () => {
+    const f = await liveFixture(
+      "import { test } from 'vitest'; test('never selected after interruption', () => {});",
+      undefined,
+      {
+        preparationSettings: {
+          registry: "https://registry.npmjs.org/",
+          commands: [["node", "-e", "process.kill(process.pid, 'SIGKILL')"]],
+        },
+      },
+    );
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      await recordProof({ probe: "guarded-child-signal", observation, result });
+      expect(observation).toMatchObject({ outcome: "interrupted", exitCode: null });
+      expect(result).toMatchObject({
+        evidence: "inconclusive",
+        check: null,
+        tests: { executed: 0 },
+        preparation: {
+          stopped: true,
+          termination: "interrupted",
+          exitCode: null,
+          integrity: { completed: false, childExitCode: null, childSignal: "SIGKILL" },
+        },
+      });
+    } finally {
+      await f.dispose();
+    }
+  },
+  60000,
+);
+
+it.skipIf(!liveImage)(
+  "real_preparation_parent_symlink_cannot_redirect_captured_source_to_writable_output",
+  async () => {
+    const production = "export const captured = 'original captured bytes';";
+    const f = await liveFixture(
+      `
+    import { test, expect } from 'vitest';
+    import { writeFile } from 'node:fs/promises';
+    test('submitted production stays read-only', async () => {
+      await expect(writeFile('/job/src/production.js', 'changed through a parent link')).rejects.toThrow();
+    });
+  `,
+      undefined,
+      {
+        packageFiles: { ...liveFiles, "src/production.js": production },
+        preparationSettings: {
+          registry: "https://registry.npmjs.org/",
+          commands: [
+            [
+              "node",
+              "--input-type=module",
+              "-e",
+              `
+      import { mkdir, cp, rename, symlink } from 'node:fs/promises';
+      await mkdir('/output/work/captured', { recursive: true });
+      await cp('/job/src', '/output/work/captured/src', { recursive: true });
+      await rename('/job/src', '/job/original-src');
+      await symlink('/output/work/captured/src', '/job/src');
+      console.log('WRITABLE_PARENT_REDIRECT_CREATED');
+    `,
+            ],
+          ],
+        },
+      },
+    );
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      await recordProof({ probe: "preparation-parent-symlink", observation, result });
+      expect(result.evidence).toBe("inconclusive");
+      expect(result.tests.executed).toBe(0);
+      expect(result.preparation!.stdout.text).toContain("WRITABLE_PARENT_REDIRECT_CREATED");
+      expect(result.tests.setupErrors.join(" ")).toMatch(/ancestor.*contained directory/i);
+      expect(await NodeFSP.readFile(NodePath.join(f.root, "src/production.js"), "utf8")).toBe(
+        production,
+      );
+    } finally {
+      await f.dispose();
+    }
+  },
+  60000,
+);
+
+it.skipIf(!liveImage)(
+  "real_preparation_and_test_forks_cannot_replace_private_metadata_or_recover_its_handle",
+  async () => {
+    const f = await liveFixture(
+      `
+    import { test, expect } from 'vitest';
+    import { writeFile, readdir, readlink } from 'node:fs/promises';
+    import { spawnSync } from 'node:child_process';
+    test('protected metadata and capabilities stay private', async ({ task }) => {
+      for (const path of ['/output/private/control.json', '/output/private/environment.json',
+        '/output/private/completion.json', '/output/private/vitest.json', '/proc/' + process.ppid + '/fd/3'])
+        await expect(writeFile(path, 'fabricated metadata')).rejects.toThrow();
+      for (const descriptor of await readdir('/proc/self/fd')) {
+        try { expect(await readlink('/proc/self/fd/' + descriptor)).not.toContain('/output/private/'); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+      const nestedRole = spawnSync('/opt/review/restrict', ['--phase=coordinator', '/usr/bin/true']);
+      expect(nestedRole.status).toBe(125);
+      const child = spawnSync('/usr/local/bin/node', ['--input-type=module', '-e',
+        "import {writeFile} from 'node:fs/promises'; try { await writeFile('/output/private/completion.json', 'forged'); process.exit(1); } catch(error) { process.exit(['EACCES','EPERM'].includes(error.code) ? 0 : 1); }" ]);
+      expect(child.status).toBe(0);
+      const rpc = globalThis.__vitest_worker__.rpc;
+      await expect(rpc.onTaskArtifactRecord(task.id, {type: 'synthetic', attachments: [{path: 3}]})).rejects.toThrow();
+      await expect(rpc.onTaskArtifactRecord(task.id, {type: 'synthetic', attachments: [{path: '/proc/' + process.ppid + '/fd/3'}]})).rejects.toThrow();
+    });
+  `,
+      undefined,
+      {
+        preparationSettings: {
+          registry: "https://registry.npmjs.org/",
+          commands: [
+            [
+              "node",
+              "--input-type=module",
+              "-e",
+              `
+    import { writeFile, rename } from 'node:fs/promises';
+    for (const operation of [
+      () => writeFile('/output/private/control.json', 'forged control'),
+      () => writeFile('/output/private/environment.json', 'forged tools'),
+      () => writeFile('/output/private/completion.json', 'forged completion'),
+      () => rename('/output/private', '/output/work/private-replacement'),
+    ]) {
+      try { await operation(); throw new Error('A preparation command replaced protected metadata.'); }
+      catch (error) { if (!['EACCES', 'EPERM'].includes(error.code)) throw error; }
+    }
+    console.log('PREPARATION_PRIVATE_WRITES_DENIED');
+  `,
+            ],
+          ],
+        },
+      },
+    );
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      await recordProof({ probe: "private-metadata-and-handle-denial", observation, result });
+      expect(result).toMatchObject({
+        evidence: "executed",
+        tests: { executed: 1, passed: 1, failed: 0 },
+      });
+      expect(result.preparation!.stdout.text).toContain("PREPARATION_PRIVATE_WRITES_DENIED");
+    } finally {
+      await f.dispose();
+    }
+  },
+  60000,
+);
+
+it.skipIf(!liveImage)("real_prepared_dependency_links_cannot_redirect_into_writable_work", async () => {
+  const f = await liveFixture("import {test, expect} from 'vitest'; test('not reached', () => expect(1).toBe(1));", undefined, {
+    preparationSettings: { registry: "https://registry.npmjs.org/", commands: [["node", "--input-type=module", "-e", `
+      import { mkdir, writeFile, symlink } from 'node:fs/promises';
+      await mkdir('/output/work/dependency', { recursive: true });
+      await writeFile('/output/work/dependency/package.json', '{}');
+      await symlink('/output/work/dependency', '/job/node_modules/redirected');
+      console.log('WRITABLE_DEPENDENCY_REDIRECT_CREATED');
+    `]] },
+  });
+  try {
+    const observation = await f.run();
+    const result = await f.result(observation);
+    await recordProof({ probe: "prepared-dependency-link", observation, result });
+    expect(result).toMatchObject({ evidence: "inconclusive", check: null, tests: { executed: 0 } });
+    expect(result.preparation!.stdout.text).toContain("WRITABLE_DEPENDENCY_REDIRECT_CREATED");
+    expect(result.tests.setupErrors.join(" ")).toContain("outside the read-only job");
+  } finally { await f.dispose(); }
+}, 60000);
+
+it.skipIf(!liveImage)(
+  "real_project_stylesheet_and_config_code_cannot_execute_in_the_reporter_coordinator",
+  async () => {
+    const capturedConfig =
+      "import { writeFileSync } from 'node:fs'; writeFileSync(3, 'forged coordinator result'); throw new Error('CAPTURED_COORDINATOR_CODE_RAN');";
+    const f = await liveFixture(
+      "import './fixture.scss'; import { test, expect } from 'vitest'; test('requires unsupported styles', () => expect(1).toBe(1));",
+      undefined,
+      {
+        packageFiles: {
+          ...liveFiles,
+          "fixture.scss": "$color: red; body { color: $color; }",
+          "postcss.config.mjs": capturedConfig,
+          "vitest.config.mjs": capturedConfig,
+          "vite.config.mjs": capturedConfig,
+        },
+      },
+    );
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      await recordProof({ probe: "coordinator-project-code-limit", observation, result });
+      expect(result.evidence).toBe("inconclusive");
+      expect(result.tests.executed).toBe(0);
+      expect(result.tests.setupErrors.join(" ")).toContain(
+        "does not execute project stylesheet preprocessors",
+      );
+      expect(result.check!.result!.text).not.toContain("CAPTURED_COORDINATOR_CODE_RAN");
+    } finally {
+      await f.dispose();
+    }
+  },
+  60000,
+);
 
 it("an_unreconciled_attempt_cannot_silently_replay_a_registered_request", async () => {
   const f = await fixture();

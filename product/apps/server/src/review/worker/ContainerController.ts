@@ -283,6 +283,7 @@ const runtimeTools = Schema.Struct({
   npmVersion: Schema.String,
   pnpmVersion: Schema.Literal("11.10.0"),
   vitestVersion: Schema.NullOr(Schema.Literal("4.0.18")),
+  metadataGuard: Schema.NullOr(Result.MetadataGuard),
 });
 const preparationReport = Result.PreparationDetails;
 const safeArchivePath = (path: string) =>
@@ -467,7 +468,9 @@ const make = Effect.gen(function* () {
           identities.length !== 1 ||
           !identity ||
           identity.Id !== image ||
-          identity.Config.Labels["t3.review.base"] !== Result.BASE_IMAGE
+          identity.Config.Labels["t3.review.base"] !== Result.BASE_IMAGE ||
+          identity.Config.Labels["t3.review.vitest"] !== "4.0.18" ||
+          identity.Config.Labels["t3.review.guard"] !== "landlock-pre-node-v1"
         )
           return yield* failure(
             "WORKER_CONFIGURATION",
@@ -749,13 +752,20 @@ const make = Effect.gen(function* () {
           const manifest = workspace.files.map((file) => ({
             path: file.path,
             kind: file.kind,
+            mode: file.mode,
+            digest: NodeCrypto.createHash("sha256").update(file.bytes).digest("hex"),
+          }));
+          const overlays = workspace.check.files.map((file) => ({
+            path: file.path,
+            kind: file.kind,
+            mode: file.mode,
             digest: NodeCrypto.createHash("sha256").update(file.bytes).digest("hex"),
           }));
           const control: WorkerFile = {
             path: ".review-input.json",
             kind: "file",
             mode: 0o444,
-            bytes: Buffer.from(JSON.stringify({ manifest, plan: workspace.plan })),
+            bytes: Buffer.from(JSON.stringify({ manifest, overlays, plan: workspace.plan })),
           };
           yield* copy(captured, [...workspace.files, control], {
             ...workspace.check,
@@ -784,17 +794,20 @@ const make = Effect.gen(function* () {
             Math.max(1, owned.deadline - Date.now()),
             signal,
           );
-    if (execution.termination !== "exited") yield* halt(owned);
+    // Confirm that preparation descendants cannot write before copying overlays.
+    // The next read-only check container revalidates the final layout and digests.
+    yield* halt(owned);
     const { identity, dockerVersion } = yield* initialize();
     let exitCode: number | null = null;
     let environment: Result.RuntimeEnvironment | null = null;
     let result: Result.CapturedOutput | null = null;
+    let integrity: Result.CompletionProof | null = null;
     {
       const status = yield* command(["inspect", "--format", "{{.State.ExitCode}}", id]);
       exitCode = Number(Buffer.from(status.stdout.data).toString().trim());
       if (!Number.isSafeInteger(exitCode))
         return yield* failure("WORKER_RESULT", "The container exit code is invalid.");
-      const toolFile = yield* read(id, "/output/environment.json");
+      const toolFile = yield* read(id, "/output/private/environment.json");
       if (toolFile && !toolFile.truncated) {
         const tools = yield* decode(runtimeTools, yield* parse(toolFile.text));
         environment = {
@@ -810,8 +823,13 @@ const make = Effect.gen(function* () {
       }
       result = yield* read(
         id,
-        owned.phase === "check" ? "/output/vitest.json" : "/output/preparation.json",
+        owned.phase === "check"
+          ? "/output/private/vitest.json"
+          : "/output/private/preparation.json",
       );
+      const completed = yield* read(id, "/output/private/completion.json");
+      if (completed && !completed.truncated)
+        integrity = yield* decode(Result.CompletionProof, yield* parse(completed.text));
       if (
         execution.termination === "exited" &&
         owned.phase === "preparation" &&
@@ -820,21 +838,64 @@ const make = Effect.gen(function* () {
         !result.truncated
       ) {
         const prepared = yield* decode(preparationReport, yield* parse(result.text));
-        if (prepared.verified && prepared.limit === null && prepared.setupError === null) {
+        const snapshotDigest = Result.digest(
+          Result.canonicalJson(
+            owned.workspace.files.map((file) => ({
+              path: file.path,
+              kind: file.kind,
+              mode: file.mode,
+              digest: NodeCrypto.createHash("sha256").update(file.bytes).digest("hex"),
+            })),
+          ),
+        );
+        const overlaysDigest = Result.digest(
+          Result.canonicalJson(
+            owned.workspace.check.files.map((file) => ({
+              path: file.path,
+              kind: file.kind,
+              mode: file.mode,
+              digest: NodeCrypto.createHash("sha256").update(file.bytes).digest("hex"),
+            })),
+          ),
+        );
+        const phase: Result.PhaseArtifact = {
+          phase: owned.phase,
+          handle: id,
+          termination: execution.termination,
+          exitCode,
+          stdout: textOutput(execution.stdout),
+          stderr: textOutput(execution.stderr),
+          result,
+          environment,
+          integrity,
+          command: owned.command,
+          stopped: false,
+        };
+        if (
+          prepared.verified &&
+          prepared.limit === null &&
+          prepared.setupError === null &&
+          Result.completionLimit(phase, snapshotDigest, overlaysDigest) === null
+        ) {
           yield* copy(id, owned.workspace.check.files, owned.workspace.check);
           owned.workspace.verified = true;
         }
       }
     }
+    const termination: Result.PhaseArtifact["termination"] =
+      execution.termination === "exited" && integrity?.childSignal
+        ? "interrupted"
+        : execution.termination;
     return {
       phase: owned.phase,
       handle: id,
-      termination: execution.termination,
-      exitCode,
+      termination,
+      exitCode: integrity?.childSignal ? null : exitCode,
       stdout: textOutput(execution.stdout),
       stderr: textOutput(execution.stderr),
       result,
       environment,
+      integrity,
       command: owned.command,
       stopped: false,
     };

@@ -14,6 +14,33 @@ export const CapturedOutput = Schema.Struct({
   truncated: Schema.Boolean,
 });
 export type CapturedOutput = typeof CapturedOutput.Type;
+export const MetadataGuard = Schema.Struct({
+  method: Schema.Literal("landlock-pre-node-v1"),
+  landlockAbi: Schema.Int.check(Schema.isGreaterThanOrEqualTo(6)),
+  asyncWritesDenied: Schema.Literal(true),
+  descendantsRestricted: Schema.Literal(true),
+  inheritedFilesClosed: Schema.Literal(true),
+  parentSignalsDenied: Schema.Literal(true),
+  coordinatorPathWritesDenied: Schema.Literal(true),
+  protectedResultHandle: Schema.Literal(true),
+});
+export const CompletionProof = Schema.Struct({
+  version: Schema.Literal(1),
+  phase: Schema.Literals(["preparation", "check"]),
+  guard: Schema.NullOr(MetadataGuard),
+  snapshotDigest: sha256,
+  overlayDigest: sha256,
+  toolsDigest: sha256,
+  resultDigest: Schema.NullOr(sha256),
+  childExitCode: Schema.NullOr(Schema.Int),
+  childSignal: Schema.NullOr(shortText),
+  sourceVerified: Schema.Boolean,
+  reporterComplete: Schema.Boolean,
+  completed: Schema.Boolean,
+  limit: Schema.NullOr(shortText),
+  setupError: Schema.NullOr(shortText),
+});
+export type CompletionProof = typeof CompletionProof.Type;
 export const RuntimeEnvironment = Schema.Struct({
   imageId: Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/)),
   baseImage: Schema.Literal(BASE_IMAGE),
@@ -24,6 +51,7 @@ export const RuntimeEnvironment = Schema.Struct({
   npmVersion: shortText,
   pnpmVersion: Schema.Literal("11.10.0"),
   vitestVersion: Schema.NullOr(Schema.Literal("4.0.18")),
+  metadataGuard: Schema.NullOr(MetadataGuard),
   preparationNetwork: Schema.Literal("bridge"),
   checkNetwork: Schema.Literal("none"),
 });
@@ -55,6 +83,7 @@ export const PhaseArtifact = Schema.Struct({
   stderr: CapturedOutput,
   result: Schema.NullOr(CapturedOutput),
   environment: Schema.NullOr(RuntimeEnvironment),
+  integrity: Schema.NullOr(CompletionProof),
   stopped: Schema.Boolean,
 });
 export type PhaseArtifact = typeof PhaseArtifact.Type;
@@ -77,11 +106,12 @@ const Overlay = Schema.Struct({
   artifactId: C.ArtifactId,
   path: shortText,
   digest: sha256,
+  contentDigest: sha256,
   replacedDigest: Schema.NullOr(sha256),
 });
 /** Backend-issued content. Counts describe Vitest test cases, never individual expect calls. */
 export const ExecutionResultArtifact = Schema.Struct({
-  version: Schema.Literal(1),
+  version: Schema.Literal(2),
   reviewId: C.ReviewId,
   taskId: C.TaskId,
   snapshotId: C.SnapshotId,
@@ -130,7 +160,7 @@ const strict = <S extends Schema.Top & { readonly DecodingServices: never }>(
   schema: S,
   raw: unknown,
 ) => Schema.decodeUnknownSync(schema, { onExcessProperty: "error" })(raw);
-/** Stable v1 encoding is also the digest input for persisted result artifacts. */
+/** Stable sorted-object JSON encoding; arrays retain their producer order. */
 export const canonicalJson = (value: unknown): string =>
   JSON.stringify(value, (_key, item: unknown) =>
     item !== null && typeof item === "object" && !Array.isArray(item)
@@ -145,6 +175,64 @@ export const artifactDigest = (artifact: ExecutionResultArtifact) =>
   NodeCrypto.createHash("sha256").update(canonicalJson(artifact)).digest("hex");
 export const environmentDigest = (environment: RuntimeEnvironment | null) =>
   NodeCrypto.createHash("sha256").update(canonicalJson(environment)).digest("hex");
+export const digest = (value: string) =>
+  NodeCrypto.createHash("sha256").update(value).digest("hex");
+export const overlayDigest = (
+  source: ExecutionResultArtifact["source"],
+  variant: ExecutionResultArtifact["variant"],
+) =>
+  digest(
+    canonicalJson(
+      [source, ...(variant ? [variant] : [])].map((overlay) => ({
+        path: overlay.path,
+        kind: "file",
+        mode: 0o444,
+        digest: overlay.contentDigest,
+      })),
+    ),
+  );
+export const toolsDigest = (environment: RuntimeEnvironment) =>
+  digest(
+    canonicalJson({
+      nodeVersion: environment.nodeVersion,
+      npmVersion: environment.npmVersion,
+      pnpmVersion: environment.pnpmVersion,
+      vitestVersion: environment.vitestVersion,
+      metadataGuard: environment.metadataGuard,
+    }),
+  );
+/** Protected completion proves the tool finished normally, not witness semantics. */
+export const completionLimit = (
+  phase: PhaseArtifact,
+  snapshotDigest: string,
+  overlaysDigest: string,
+): string | null => {
+  const proof = phase.integrity;
+  if (!proof) return "Protected execution completion metadata is missing.";
+  if (!phase.environment?.metadataGuard || !proof.guard)
+    return proof.limit ?? "Managed metadata integrity is unavailable in this runtime.";
+  if (proof.childSignal !== null)
+    return "The producing child was interrupted by " + proof.childSignal + ".";
+  if (!proof.completed || !proof.sourceVerified)
+    return proof.limit ?? proof.setupError ?? "Protected execution completion is incomplete.";
+  if (
+    proof.phase !== phase.phase ||
+    proof.snapshotDigest !== snapshotDigest ||
+    proof.overlayDigest !== overlaysDigest ||
+    proof.toolsDigest !== toolsDigest(phase.environment) ||
+    canonicalJson(proof.guard) !== canonicalJson(phase.environment.metadataGuard) ||
+    !phase.result ||
+    phase.result.truncated ||
+    proof.resultDigest !== digest(phase.result.text) ||
+    phase.termination !== "exited" ||
+    phase.exitCode !== proof.childExitCode ||
+    (phase.phase === "preparation"
+      ? phase.exitCode !== 0
+      : ![0, 1].includes(phase.exitCode ?? -1) || !proof.reporterComplete)
+  )
+    return "Protected completion does not match its source, tools or result.";
+  return null;
+};
 export const emptyDetails = (): TestDetails => ({
   executed: 0,
   passed: 0,
@@ -256,10 +344,21 @@ export const decodeArtifact = (raw: unknown): ExecutionResultArtifact => {
       tests.runtimeErrors.length !== 0 ||
       artifact.limits.length !== 0 ||
       !artifact.environment ||
+      !artifact.environment.metadataGuard ||
       artifact.environment.vitestVersion !== "4.0.18" ||
       !artifact.preparationPlan ||
       !artifact.check ||
       !artifact.preparation ||
+      completionLimit(
+        artifact.preparation,
+        artifact.snapshotDigest,
+        overlayDigest(artifact.source, artifact.variant),
+      ) !== null ||
+      completionLimit(
+        artifact.check,
+        artifact.snapshotDigest,
+        overlayDigest(artifact.source, artifact.variant),
+      ) !== null ||
       artifact.check.termination !== "exited" ||
       ![0, 1].includes(artifact.check.exitCode ?? -1) ||
       (artifact.check.exitCode === 0 && tests.failed !== 0) ||
@@ -271,5 +370,24 @@ export const decodeArtifact = (raw: unknown): ExecutionResultArtifact => {
       ))
   )
     throw new Error("Incomplete execution cannot support executed evidence.");
+  if (artifact.evidence === "executed") {
+    const prepared = strict(PreparationDetails, JSON.parse(artifact.preparation!.result!.text));
+    const reported = JSON.parse(artifact.check!.result!.text);
+    strict(
+      Schema.Struct({
+        version: Schema.Literal(1),
+        vitestVersion: Schema.Literal("4.0.18"),
+        completed: Schema.Literal(true),
+      }),
+      reported.managedReporterComplete,
+    );
+    if (
+      !prepared.verified ||
+      prepared.limit ||
+      prepared.setupError ||
+      canonicalJson(decodeDetails(reported)) !== canonicalJson(tests)
+    )
+      throw new Error("Protected result details do not match their execution evidence.");
+  }
   return artifact;
 };

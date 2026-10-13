@@ -157,6 +157,7 @@ const make = Effect.gen(function* () {
           artifactId: id,
           path: content.path,
           digest: artifact.digest,
+          contentDigest: hash(content.text),
           replacedDigest: replaced?.digest ?? null,
         },
       };
@@ -238,6 +239,8 @@ const make = Effect.gen(function* () {
   ) {
     const startedAt = new Date(started).toISOString();
     const { request, job, snapshot, checkSource, variant } = bound;
+    const snapshotDigest = hash(Result.canonicalJson(snapshot.files));
+    const overlaysDigest = Result.overlayDigest(checkSource.metadata, variant?.metadata ?? null);
 
     const progress: {
       preparation: Result.PhaseArtifact | null;
@@ -302,6 +305,17 @@ const make = Effect.gen(function* () {
                   outcome = terminated(progress.preparation);
                   return;
                 }
+                const preparationIntegrity = Result.completionLimit(
+                  progress.preparation,
+                  snapshotDigest,
+                  overlaysDigest,
+                );
+                if (preparationIntegrity) {
+                  limits.push(preparationIntegrity);
+                  if (progress.preparation.integrity?.setupError)
+                    tests = { ...tests, setupErrors: [progress.preparation.integrity.setupError] };
+                  return;
+                }
                 if (!progress.preparation.result || progress.preparation.result.truncated) {
                   limits.push("Dependency preparation did not produce complete verified source.");
                   return;
@@ -358,6 +372,18 @@ const make = Effect.gen(function* () {
                 );
                 outcome = terminated(progress.check);
                 if (progress.check.termination !== "exited") return;
+                const checkIntegrity = Result.completionLimit(
+                  progress.check,
+                  snapshotDigest,
+                  overlaysDigest,
+                );
+                if (checkIntegrity) {
+                  outcome = "setup_failed";
+                  limits.push(checkIntegrity);
+                  if (progress.check.integrity?.setupError)
+                    tests = { ...tests, setupErrors: [progress.check.integrity.setupError] };
+                  return;
+                }
                 if (!progress.check.result || progress.check.result.truncated) {
                   outcome = "setup_failed";
                   limits.push("The required Vitest result is missing or truncated.");
@@ -410,12 +436,12 @@ const make = Effect.gen(function* () {
     const result = yield* Effect.try({
       try: () =>
         Result.decodeArtifact({
-          version: 1,
+          version: 2,
           reviewId: job.id,
           taskId: request.taskId,
           snapshotId: request.snapshotId,
           request,
-          snapshotDigest: hash(Result.canonicalJson(snapshot.files)),
+          snapshotDigest,
           source: checkSource.metadata,
           variant: variant?.metadata ?? null,
           environment,
@@ -477,7 +503,6 @@ const make = Effect.gen(function* () {
         );
         if (existing) {
           if (!sameRequest(existing.request, bound.request)) return yield* denied();
-          return existing;
         }
         const resultId = Schema.decodeUnknownSync(C.ArtifactId)(`check-result-${request.checkId}`);
         const saved = yield* store.getArtifact(resultId);
@@ -513,9 +538,19 @@ const make = Effect.gen(function* () {
             environmentDigest: result.environmentDigest,
             truncated: phaseTruncated(result.preparation) || phaseTruncated(result.check),
           });
+          if (existing) {
+            if (Result.canonicalJson(existing) !== Result.canonicalJson(recovered))
+              return yield* denied();
+            return existing;
+          }
           yield* store.putObservation(bound.job.id, recovered);
           return recovered;
         }
+        if (existing)
+          return yield* error(
+            "WORKER_RESULT",
+            "The saved observation has no valid protected result; replay is denied.",
+          );
         const attemptId = `check-execution-${request.checkId}`;
         if ((yield* store.listAttempts(bound.job.id)).some((attempt) => attempt.id === attemptId))
           return yield* new C.ReviewError({
