@@ -482,6 +482,99 @@ const fixture = async (
 };
 
 describe("evidence meanings", () => {
+  it.each(["synthetic-control", "assertion", "inputs", "setup"])(
+    "%s_baseline_must_correspond_to_the_failed_claim_case",
+    async (difference) => {
+      const test = await fixture({ registered: true, interpretation: "supports_claim" });
+      try {
+        await test.check(
+          test.job.baseSnapshotId,
+          difference !== "synthetic-control",
+          "case-base",
+          {},
+          1,
+          ["array"],
+          true,
+        );
+        await test.check(test.job.snapshotId, false, "case-current", {}, 1, ["array"], true);
+        const assessment = test.assessment("supports_claim");
+        const base = assessment.checks[0]!;
+        const changed =
+          difference === "synthetic-control"
+            ? {
+                name: "known array passes oracle",
+                assertion: "expect([]).toEqual([])",
+                inputs: "A known conforming array",
+                setup: "A synthetic return value",
+              }
+            : difference === "assertion"
+              ? { assertion: "expect([]).toEqual([])" }
+              : difference === "inputs"
+                ? { inputs: "A different nonempty input" }
+                : { setup: "A prepopulated collection" };
+        await test.completeRoles({
+          ...assessment,
+          checks: [{ ...base, ...changed }, assessment.checks[1]!],
+        });
+        const decision = await test.decide();
+        expect(decision.evidenceState).toBe("Inconclusive");
+        expect(decision.observationIds).toHaveLength(2);
+        expect(decision.limitations.join(" ")).toContain("correspond");
+      } finally {
+        await test.rig.dispose();
+      }
+    },
+  );
+  it("control_references_cannot_hide_a_failed_claim_from_specific_disproof", async () => {
+    const test = await fixture({ registered: true, interpretation: "specific_disproof" });
+    try {
+      await test.check(test.job.snapshotId, true, "disproof-pass", {}, 1, ["array"], true);
+      await test.check(
+        test.job.snapshotId,
+        false,
+        "disproof-failed-repeat",
+        {},
+        1,
+        ["array"],
+        true,
+      );
+      const assessment = test.assessment("specific_disproof");
+      const repeat = assessment.checks[1]!;
+      const expectationSourceArtifactIds = [
+        Schema.decodeUnknownSync(C.ArtifactId)("requirement-current"),
+      ];
+      await test.completeRoles({
+        ...assessment,
+        checks: [assessment.checks[0]!],
+        controls: {
+          positive: {
+            ...repeat,
+            name: "known array passes oracle",
+            assertion: "expect([]).toEqual([])",
+            inputs: "Known conforming array",
+            setup: "Synthetic conforming result",
+            expected: "The oracle accepts an array",
+            expectationSourceArtifactIds,
+          },
+          negative: {
+            ...repeat,
+            name: "known null is detected",
+            assertion: "expect(() => expect(null).toEqual([])).toThrow()",
+            inputs: "Known violating null",
+            setup: "Synthetic violating result",
+            expected: "The oracle detects null",
+            expectationSourceArtifactIds,
+          },
+        },
+      });
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Inconclusive");
+      expect(decision.observationIds).toHaveLength(2);
+      expect(decision.limitations.join(" ")).toContain("Contrary");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
   it("current_only_witness_needs_both_bound_controls_even_when_publication_continues", async () => {
     for (const retainBaseDocument of [false, true]) {
       const test = await fixture({
@@ -715,7 +808,7 @@ describe("evidence meanings", () => {
       await test.rig.dispose();
     }
   });
-  it.each(["changed", "absent", "removed"])(
+  it.each(["changed", "absent", "removed", "unavailable-base", "malformed-base"])(
     "real_registered_%s_document_preserves_explicit_publication_limits",
     async (change) => {
       const rig = await makeReviewRig();
@@ -727,9 +820,11 @@ describe("evidence meanings", () => {
           expectation: "Return an array.",
         });
         const baseText =
-          change === "changed"
-            ? currentText.replace("Return an array.", "Return null.")
-            : currentText;
+          change === "malformed-base"
+            ? '{"version":'
+            : change === "changed"
+              ? currentText.replace("Return an array.", "Return null.")
+              : currentText;
         const sourceText = new Map<string, string>();
         const snapshots = ["publication-base", "publication-current"].map((id) => {
           const present = !(
@@ -770,6 +865,13 @@ describe("evidence meanings", () => {
             search: () => Effect.die("Unused source search"),
             read: (snapshotId, path) =>
               Effect.gen(function* () {
+                if (snapshotId === "publication-base" && change === "unavailable-base")
+                  return yield* new C.ReviewError({
+                    code: "SOURCE_UNAVAILABLE",
+                    message: "Base source is unavailable.",
+                    field: null,
+                    retry: "none",
+                  });
                 const content = { path, text: sourceText.get(snapshotId)! };
                 const artifact = {
                   id: Schema.decodeUnknownSync(C.ArtifactId)(`publication-${snapshotId}`),
@@ -796,13 +898,31 @@ describe("evidence meanings", () => {
             ? { state: "unknown" }
             : {
                 state: "current",
-                base: { state: change },
+                base: { state: change.endsWith("-base") ? "unknown" : change },
                 submitted: { snapshotId: job.snapshotId, scopePaths: ["app.ts"] },
               },
         );
         expect(
           (await rig.events(job.id)).filter((event) => event.type === "requirement.bound"),
         ).toHaveLength(1);
+        if (change.endsWith("-base")) {
+          const binding = (await rig.events(job.id)).find(
+            (event) => event.type === "requirement.bound",
+          )!;
+          expect(binding.payload).toMatchObject({
+            path: "requirements.json",
+            registrationVersion: 3,
+            applicability: {
+              state: "current",
+              submitted: { sourceArtifactId: "publication-publication-current" },
+              base: { state: "unknown" },
+            },
+          });
+          expect(
+            (publication as Extract<Policy.RequirementApplicability, { state: "current" }>).base
+              .reason,
+          ).toContain("could not be verified");
+        }
       } finally {
         await rig.dispose();
       }

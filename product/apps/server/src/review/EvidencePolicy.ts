@@ -300,28 +300,43 @@ const bindingForNewJob = Effect.fnUntraced(function* (
       sourceArtifactIds: [current.binding.sourceArtifactId],
     };
   else {
-    const base = yield* readDocument(store, job, job.baseSnapshotId, registration.path);
+    const baseRead = yield* readDocument(store, job, job.baseSnapshotId, registration.path).pipe(
+      Effect.result,
+    );
+    const base = baseRead._tag === "Success" ? baseRead.success : null;
     applicability =
-      base && base.raw === current.raw && same(base.document, current.document)
+      baseRead._tag === "Failure"
         ? {
-            state: "continuing",
-            reason: "The same scoped obligation is published at both captured commits.",
-            base: base.binding,
-            submitted: current.binding,
-          }
-        : {
             state: "current",
             reason:
-              "The scoped obligation is verified at the submitted commit; historical continuity is unavailable.",
+              "The scoped obligation is verified at the submitted commit; base publication is unknown.",
             submitted: current.binding,
             base: {
-              state: base ? "changed" : "absent",
-              reason: base
-                ? "The base document changed its publication."
-                : "The base snapshot has no registered document.",
+              state: "unknown",
+              reason: `Base publication could not be verified (${baseRead.failure.code}).`,
             },
             baseInapplicability: null,
-          };
+          }
+        : base && base.raw === current.raw && same(base.document, current.document)
+          ? {
+              state: "continuing",
+              reason: "The same scoped obligation is published at both captured commits.",
+              base: base.binding,
+              submitted: current.binding,
+            }
+          : {
+              state: "current",
+              reason:
+                "The scoped obligation is verified at the submitted commit; historical continuity is unavailable.",
+              submitted: current.binding,
+              base: {
+                state: base ? "changed" : "absent",
+                reason: base
+                  ? "The base document changed its publication."
+                  : "The base snapshot has no registered document.",
+              },
+              baseInapplicability: null,
+            };
   }
   return {
     path: registration.path,
@@ -674,11 +689,11 @@ const make = Effect.gen(function* () {
       );
       // Control references and selected baselines cannot hide contrary repetitions of an actual named claim case.
       const contraryRecordedCase = selectedClaims.some(({ check, evidence }) => {
-        const failed =
-          evidence.result.tests.tests.find(
-            (test) => test.file === check.file && test.name === check.name,
-          )?.status === "failed";
-        if (!failed || evidence.result.evidence !== "executed") return false;
+        const status = evidence.result.tests.tests.find(
+          (test) => test.file === check.file && test.name === check.name,
+        )?.status;
+        if (!["passed", "failed"].includes(status ?? "") || evidence.result.evidence !== "executed")
+          return false;
         return relevant.some(({ result }) => {
           if (
             result.snapshotId !== evidence.result.snapshotId ||
@@ -690,7 +705,12 @@ const make = Effect.gen(function* () {
           const matches = result.tests.tests.filter(
             (test) => test.file === check.file && test.name === check.name,
           );
-          return matches.length > 1 || (matches.length === 1 && matches[0]!.status === "passed");
+          return (
+            matches.length > 1 ||
+            (matches.length === 1 &&
+              ["passed", "failed"].includes(matches[0]!.status) &&
+              matches[0]!.status !== status)
+          );
         });
       });
       const completeInterpretation =
@@ -719,10 +739,22 @@ const make = Effect.gen(function* () {
           (item) =>
             item.evidence.result.snapshotId === job.baseSnapshotId &&
             item.evidence.result.evidence === "executed" &&
+            item.check.file === failing[0]!.check.file &&
+            item.check.name === failing[0]!.check.name &&
+            item.check.assertion === failing[0]!.check.assertion &&
+            item.check.inputs === failing[0]!.check.inputs &&
+            item.check.setup === failing[0]!.check.setup &&
             item.evidence.result.tests.tests.find(
               (test) => test.file === item.check.file && test.name === item.check.name,
             )?.status === "passed",
         );
+        if (
+          !base &&
+          selectedClaims.some((item) => item.evidence.result.snapshotId === job.baseSnapshotId)
+        )
+          limitations.push(
+            "No passing baseline case corresponds to the failed current case, assertion, inputs and setup.",
+          );
         const baseSnapshot = yield* store.getSnapshot(job.baseSnapshotId);
         const currentSnapshot = yield* store.getSnapshot(job.snapshotId);
         if (!baseSnapshot || !currentSnapshot) return yield* denied();
