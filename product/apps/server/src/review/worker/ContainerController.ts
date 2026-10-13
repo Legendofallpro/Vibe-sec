@@ -1,7 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
-import { Context, Effect, Layer, Schema, Semaphore } from "effect";
+import { Context, Effect, Exit, Layer, Schema, Semaphore } from "effect";
 import * as C from "@t3tools/contracts";
 import * as Result from "./VitestResult.ts";
 import type { PreparationPlan } from "./DependencyPreparation.ts";
@@ -240,15 +240,16 @@ export class ContainerController extends Context.Service<
     readonly discard: (workspaceId: string) => Effect.Effect<void, C.ReviewError>;
   }
 >()("t3/review/ContainerController") {}
-const cancellation = (signal: AbortSignal | undefined, deadline: number) =>
+const cancellation = (
+  signal: AbortSignal | undefined,
+  deadline: number,
+  activity = "waiting for execution capacity",
+) =>
   Effect.callback<never, C.ReviewError>((resume) => {
     const cancel = () =>
       resume(
         Effect.fail(
-          failure(
-            "WORKER_CANCELLED",
-            "The managed check was cancelled while waiting for execution capacity.",
-          ),
+          failure("WORKER_CANCELLED", `The managed check was cancelled while ${activity}.`),
         ),
       );
     const timer = setTimeout(
@@ -371,8 +372,36 @@ const make = Effect.gen(function* () {
     Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/)),
     runtime.imageId,
   );
-  const command = Effect.fnUntraced(function* (args: ReadonlyArray<string>, input?: Uint8Array) {
-    const result = yield* docker.run(args, input);
+  const ensureActive = (scope: CheckMaterial | undefined) =>
+    Effect.suspend(() => {
+      if (scope?.signal?.aborted)
+        return Effect.fail(
+          failure("WORKER_CANCELLED", "The managed check was cancelled during provisioning."),
+        );
+      if (scope?.deadline !== undefined && Date.now() >= scope.deadline)
+        return Effect.fail(
+          failure("WORKER_TIMEOUT", "The managed check reached its provisioning deadline."),
+        );
+      return Effect.void;
+    });
+  const command = Effect.fnUntraced(function* (
+    args: ReadonlyArray<string>,
+    input?: Uint8Array,
+    scope?: CheckMaterial,
+  ) {
+    yield* ensureActive(scope);
+    const timeoutMs = Math.max(
+      1,
+      Math.min(15000, (scope?.deadline ?? Number.POSITIVE_INFINITY) - Date.now()),
+    );
+    const result = yield* docker.run(args, input, timeoutMs, scope?.signal);
+    if (scope && result.termination !== "exited")
+      return yield* failure(
+        result.termination === "cancelled" ? "WORKER_CANCELLED" : "WORKER_TIMEOUT",
+        "The managed provisioning operation did not complete within its budget.",
+      );
+    // A normal CLI close can race cancellation or the remaining deadline.
+    yield* ensureActive(scope);
     if (
       result.termination !== "exited" ||
       result.exitCode !== 0 ||
@@ -385,20 +414,25 @@ const make = Effect.gen(function* () {
   type ImageIdentity = typeof identitySchema.Type;
   let initialized: { identity: ImageIdentity; dockerVersion: string } | null = null;
   const initialization = yield* Semaphore.make(1);
-  const initialize = Effect.fnUntraced(function* () {
-    return yield* initialization.withPermit(
+  const initialize = Effect.fnUntraced(function* (scope?: CheckMaterial) {
+    yield* ensureActive(scope);
+    const available = initialization.withPermit(
       Effect.gen(function* () {
         if (initialized) return initialized;
         // A fresh runtime cannot assume old containers are stopped or reclaim their leases.
-        const orphans = yield* command([
-          "ps",
-          "--all",
-          "--no-trunc",
-          "--format",
-          "{{json .}}",
-          "--filter",
-          "label=t3.review.worker=true",
-        ]);
+        const orphans = yield* command(
+          [
+            "ps",
+            "--all",
+            "--no-trunc",
+            "--format",
+            "{{json .}}",
+            "--filter",
+            "label=t3.review.worker=true",
+          ],
+          undefined,
+          scope,
+        );
         for (const line of Buffer.from(orphans.stdout.data)
           .toString()
           .split("\n")
@@ -420,7 +454,7 @@ const make = Effect.gen(function* () {
               "uncertain",
             );
         }
-        const inspected = yield* command(["image", "inspect", image]);
+        const inspected = yield* command(["image", "inspect", image], undefined, scope);
         const identities = yield* Schema.decodeUnknownEffect(Schema.Array(identitySchema))(
           yield* parse(Buffer.from(inspected.stdout.data).toString()),
         ).pipe(
@@ -439,12 +473,26 @@ const make = Effect.gen(function* () {
             "WORKER_CONFIGURATION",
             "The managed image does not match the pinned runtime.",
           );
-        const version = yield* command(["version", "--format", "{{.Server.Version}}"]);
+        const version = yield* command(
+          ["version", "--format", "{{.Server.Version}}"],
+          undefined,
+          scope,
+        );
         const dockerVersion = Buffer.from(version.stdout.data).toString().trim();
         initialized = { identity, dockerVersion };
         return initialized;
       }),
     );
+    return yield* scope
+      ? Effect.raceFirst(
+          available,
+          cancellation(
+            scope.signal,
+            scope.deadline ?? Date.now() + 15000,
+            "checking container availability",
+          ),
+        )
+      : available;
   });
   interface OwnedWorkspace {
     id: string;
@@ -468,7 +516,11 @@ const make = Effect.gen(function* () {
   const workspaces = new Map<string, OwnedWorkspace>();
   const profiles = new Map<string, { workspace: OwnedWorkspace; phase: "preparation" | "check" }>();
   const handles = new Map<string, OwnedHandle>();
-  const copy = Effect.fnUntraced(function* (handle: string, files: ReadonlyArray<WorkerFile>) {
+  const copy = Effect.fnUntraced(function* (
+    handle: string,
+    files: ReadonlyArray<WorkerFile>,
+    scope?: CheckMaterial,
+  ) {
     const bytes = yield* Effect.try({
       try: () => archive(files),
       catch: (cause) =>
@@ -476,7 +528,7 @@ const make = Effect.gen(function* () {
           ? cause
           : failure("WORKER_COPY", "The snapshot could not be copied."),
     });
-    yield* command(["cp", "--archive", "-", `${handle}:/job`], bytes);
+    yield* command(["cp", "--archive", "-", `${handle}:/job`], bytes, scope);
   });
   const read = Effect.fnUntraced(function* (handle: string, path: string) {
     const result = yield* docker.run(["cp", `${handle}:${path}`, "-"]);
@@ -494,7 +546,7 @@ const make = Effect.gen(function* () {
     plan: PreparationPlan,
     check: CheckMaterial,
   ) {
-    yield* initialize();
+    yield* initialize(check);
     const id = NodeCrypto.randomUUID();
     const workspace: OwnedWorkspace = {
       id,
@@ -505,22 +557,42 @@ const make = Effect.gen(function* () {
       check,
       verified: false,
     };
-    workspaces.set(id, workspace);
-    yield* command([
-      "volume",
-      "create",
-      "--label",
-      "t3.review.worker=true",
-      workspace.sourceVolume,
-    ]);
-    yield* command([
-      "volume",
-      "create",
-      "--label",
-      "t3.review.worker=true",
-      workspace.outputVolume,
-    ]).pipe(
-      Effect.onError(() => command(["volume", "rm", workspace.sourceVolume]).pipe(Effect.ignore)),
+    // Useful acquisition remains interruptible; cleanup records exact names before each request.
+    yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        workspaces.set(id, workspace);
+        const attemptedVolumes: string[] = [];
+        const created = yield* Effect.exit(
+          restore(
+            Effect.gen(function* () {
+              for (const name of [workspace.sourceVolume, workspace.outputVolume]) {
+                yield* ensureActive(check);
+                attemptedVolumes.push(name);
+                yield* command(
+                  ["volume", "create", "--label", "t3.review.worker=true", name],
+                  undefined,
+                  check,
+                );
+              }
+            }),
+          ),
+        );
+        if (Exit.isFailure(created)) {
+          for (const name of attemptedVolumes.toReversed()) {
+            yield* command(["volume", "rm", name]).pipe(
+              Effect.mapError(() =>
+                failure(
+                  "WORKER_RECONCILIATION",
+                  "Provisioned storage cleanup could not be confirmed.",
+                  "uncertain",
+                ),
+              ),
+            );
+          }
+          workspaces.delete(id);
+          return yield* Effect.failCause(created.cause);
+        }
+      }),
     );
     const preparationId = NodeCrypto.randomUUID();
     const checkId = NodeCrypto.randomUUID();
@@ -657,9 +729,10 @@ const make = Effect.gen(function* () {
           image,
           ...args,
         ];
-        const created = yield* command(createArgs).pipe(
-          Effect.catch((cause) => stop(id).pipe(Effect.andThen(Effect.fail(cause)))),
-        );
+        const created = yield* command(createArgs, undefined, {
+          ...workspace.check,
+          deadline,
+        }).pipe(Effect.catch((cause) => stop(id).pipe(Effect.andThen(Effect.fail(cause)))));
         const captured = Buffer.from(created.stdout.data).toString().trim();
         if (!/^[a-f0-9]{64}$/.test(captured)) {
           yield* stop(id);
@@ -684,9 +757,10 @@ const make = Effect.gen(function* () {
             mode: 0o444,
             bytes: Buffer.from(JSON.stringify({ manifest, plan: workspace.plan })),
           };
-          yield* copy(captured, [...workspace.files, control]).pipe(
-            Effect.catch((cause) => stop(captured).pipe(Effect.andThen(Effect.fail(cause)))),
-          );
+          yield* copy(captured, [...workspace.files, control], {
+            ...workspace.check,
+            deadline,
+          }).pipe(Effect.catch((cause) => stop(captured).pipe(Effect.andThen(Effect.fail(cause)))));
         }
         return captured;
       }),
@@ -747,7 +821,7 @@ const make = Effect.gen(function* () {
       ) {
         const prepared = yield* decode(preparationReport, yield* parse(result.text));
         if (prepared.verified && prepared.limit === null && prepared.setupError === null) {
-          yield* copy(id, owned.workspace.check.files);
+          yield* copy(id, owned.workspace.check.files, owned.workspace.check);
           owned.workspace.verified = true;
         }
       }

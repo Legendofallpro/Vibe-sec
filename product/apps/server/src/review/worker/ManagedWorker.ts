@@ -273,13 +273,15 @@ const make = Effect.gen(function* () {
             outcome = "timeout";
             return;
           }
-          const workspace = yield* containers.provision(files, plan, {
-            reviewId: job.id,
-            files: [checkSource.file, ...(variant ? [variant.file] : [])],
-            sourcePath: checkSource.file.path,
-            signal,
-            deadline: started + budget,
-          });
+          const workspace = yield* restore(
+            containers.provision(files, plan, {
+              reviewId: job.id,
+              files: [checkSource.file, ...(variant ? [variant.file] : [])],
+              sourcePath: checkSource.file.path,
+              signal,
+              deadline: started + budget,
+            }),
+          );
           const execution = yield* Effect.exit(
             restore(
               Effect.gen(function* () {

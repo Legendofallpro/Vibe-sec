@@ -2,7 +2,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, Fiber, Layer, Schema } from "effect";
@@ -447,7 +447,7 @@ const dockerBoundary = (kill?: () => Promise<void>) => {
       }),
     ),
   );
-  return { creates, layer };
+  return { creates, commands, layer };
 };
 const plan: Preparation.PreparationPlan = {
   manager: "npm",
@@ -679,6 +679,79 @@ describe("container controller", () => {
       for (const workspace of [one]) yield* first.discard(workspace.id);
       for (const workspace of [two, three]) yield* second.discard(workspace.id);
     }).pipe(Effect.provide(Containers.capacityLayer)),
+  );
+});
+
+describe("bounded provisioning", () => {
+  it.each(["timeout", "cancelled"] as const)(
+    "stops_useful_provisioning_after_%s_and_cleans_exact_acquired_volumes",
+    async (kind) => {
+      let now = 1000;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const entered = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const abort = new AbortController();
+      const boundary = dockerBoundary();
+      const operations: string[][] = [];
+      const volumes = new Set<string>();
+      let availabilityTimeout: number | undefined;
+      const commands: Containers.DockerCommands["Service"] = {
+        run: (args, input, timeoutMs, signal) =>
+          Effect.gen(function* () {
+            operations.push([...args]);
+            if (args[0] === "image") availabilityTimeout = timeoutMs;
+            if (args[0] === "volume" && args[1] === "create") volumes.add(args.at(-1)!);
+            if (args[0] === "volume" && args[1] === "rm")
+              for (const name of args.slice(2)) volumes.delete(name);
+            const result = yield* boundary.commands.run(args, input, timeoutMs, signal);
+            if (
+              (kind === "timeout" && args[0] === "image") ||
+              (kind === "cancelled" && args[0] === "volume" && args[1] === "create")
+            ) {
+              entered.resolve();
+              yield* Effect.promise(() => finish.promise);
+              if (kind === "timeout") now = 1100;
+            }
+            return result;
+          }),
+      };
+      const layer = Containers.layer.pipe(
+        Layer.provide(Layer.succeed(Containers.DockerCommands, commands)),
+        Layer.provide(
+          Layer.succeed(Containers.ContainerRuntime, {
+            imageId: environment.imageId,
+            dockerPath: "/usr/local/bin/docker",
+            dockerHost: "unix:///synthetic.sock",
+          }),
+        ),
+      );
+      const f = await fixture(phase(), {}, { containerLayer: layer });
+      try {
+        const running = f.run(f.request, { ...f.job.profile.limits, jobMs: 50 }, abort.signal);
+        await entered.promise;
+        if (kind === "cancelled") abort.abort();
+        finish.resolve();
+        const observation = await running;
+        expect(observation.outcome).toBe(kind);
+        expect(availabilityTimeout).toBeGreaterThan(0);
+        expect(availabilityTimeout).toBeLessThanOrEqual(50);
+        const createdVolumes = operations.filter(
+          (args) => args[0] === "volume" && args[1] === "create",
+        );
+        expect(createdVolumes).toHaveLength(kind === "cancelled" ? 1 : 0);
+        expect(boundary.creates).toHaveLength(0);
+        expect(volumes.size).toBe(0);
+        if (kind === "cancelled") {
+          expect(operations.filter((args) => args[0] === "volume" && args[1] === "rm")).toEqual([
+            ["volume", "rm", createdVolumes[0]!.at(-1)!],
+          ]);
+        } else expect(operations.some((args) => args[0] === "version")).toBe(false);
+      } finally {
+        finish.resolve();
+        await f.dispose();
+        clock.mockRestore();
+      }
+    },
   );
 });
 
