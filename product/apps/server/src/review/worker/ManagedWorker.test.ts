@@ -1,0 +1,1147 @@
+import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { describe, expect, it } from "@effect/vitest";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Effect, Fiber, Layer, Schema } from "effect";
+import * as C from "@t3tools/contracts";
+import * as Source from "../SourceAccess.ts";
+import * as Reader from "../ContainedSourceReader.ts";
+import { makeReviewRig } from "../testkit/ReviewRig.ts";
+import * as Worker from "./ManagedWorker.ts";
+import * as Containers from "./ContainerController.ts";
+import * as Preparation from "./DependencyPreparation.ts";
+import * as Result from "./VitestResult.ts";
+import * as Tools from "../runners/ReviewTools.ts";
+
+const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+const output = (text = "", truncated = false) => ({
+  text,
+  bytes: Buffer.byteLength(text),
+  truncated,
+});
+const environment = {
+  imageId: `sha256:${"a".repeat(64)}`,
+  baseImage:
+    "node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2",
+  dockerVersion: "29.4.3",
+  platform: "linux",
+  architecture: "arm64",
+  nodeVersion: "v24.13.1",
+  npmVersion: "11.8.0",
+  pnpmVersion: "11.10.0",
+  vitestVersion: "4.0.18",
+  preparationNetwork: "bridge",
+  checkNetwork: "none",
+} as const;
+const rawReport = (message = "", status = "passed") =>
+  JSON.stringify({
+    numTotalTests: message ? 0 : 1,
+    numPassedTests: message || status !== "passed" ? 0 : 1,
+    numFailedTests: status === "failed" ? 1 : 0,
+    numPendingTests: 0,
+    numTodoTests: 0,
+    testResults: [
+      {
+        name: "/job/check.test.ts",
+        status: message || status === "failed" ? "failed" : "passed",
+        message,
+        assertionResults: message
+          ? []
+          : [
+              {
+                title: "works",
+                fullName: "works",
+                ancestorTitles: [],
+                status,
+                failureMessages: status === "failed" ? ["expected 1 to be 2"] : [],
+                duration: 2,
+              },
+            ],
+      },
+    ],
+    managedSetupErrors: [],
+  });
+const phase = (resultText: string | null = null, truncated = false): Containers.PhaseResult => ({
+  phase: resultText === null ? "preparation" : "check",
+  handle: "recorded-container",
+  termination: "exited",
+  exitCode: 0,
+  stdout: output("", truncated),
+  stderr: output(),
+  result: output(resultText ?? JSON.stringify({ verified: true, limit: null, setupError: null })),
+  environment,
+  command: ["node", "/opt/review/run.mjs", resultText === null ? "preparation" : "check"],
+  stopped: false,
+});
+
+const fixture = async (
+  result = phase(rawReport()),
+  hooks: { stop?: () => Promise<void> } = {},
+  options: {
+    sourceText?: string;
+    packageFiles?: Readonly<Record<string, string>>;
+    preparationSettings?: Preparation.PreparationSettings;
+    containerLayer?: Layer.Layer<
+      Containers.ContainerController,
+      C.ReviewError,
+      Containers.ExecutionCapacity
+    >;
+  } = {},
+) => {
+  const rig = await makeReviewRig();
+  const root = await NodeFSP.realpath(
+    await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "managed-worker-unit-")),
+  );
+  const texts = options.packageFiles ?? {
+    "package.json": JSON.stringify({
+      name: "synthetic",
+      engines: { node: "^24.0.0" },
+      devDependencies: { vitest: "4.0.18" },
+    }),
+    "package-lock.json": JSON.stringify({ name: "synthetic", lockfileVersion: 3, packages: {} }),
+  };
+  for (const [path, text] of Object.entries(texts))
+    await NodeFSP.writeFile(NodePath.join(root, path), text);
+  const snapshot = {
+    ...rig.snapshot(),
+    root,
+    files: Object.entries(texts).map(([path, text]) => ({
+      path,
+      digest: hash(text),
+      mode: 33188,
+      kind: "file" as const,
+    })),
+  };
+  await rig.run(rig.store.putSnapshot(snapshot));
+  const job = rig.job();
+  await rig.accept(job, "principal", "key", "digest");
+  const task = Schema.decodeUnknownSync(C.RoleTask)({
+    id: "worker-task",
+    reviewId: job.id,
+    role: "investigation",
+    snapshotId: snapshot.id,
+    route: job.profile.routes.investigation,
+    remaining: job.profile.limits,
+    contextArtifactIds: [],
+  });
+  await rig.run(rig.store.putTask(task));
+  const checkId = NodeCrypto.randomUUID();
+  const request = Schema.decodeUnknownSync(C.CheckRequest)({
+    taskId: task.id,
+    snapshotId: snapshot.id,
+    checkId,
+    sourceArtifactId: `check-source-${NodeCrypto.randomUUID()}`,
+    variantArtifactId: null,
+    assertionRequirementIds: [],
+    profile: "vitest",
+    targetId: null,
+  });
+  const sourceContent = {
+    path: "check.test.ts",
+    text:
+      options.sourceText ??
+      "import { test, expect } from 'vitest'; test('works', () => expect(1).toBe(1));",
+  };
+  await rig.run(
+    rig.store.putArtifact({
+      id: request.sourceArtifactId,
+      reviewId: job.id,
+      snapshotId: snapshot.id,
+      kind: "check-source",
+      content: sourceContent,
+      digest: hash(JSON.stringify(sourceContent)),
+    }),
+  );
+  const requestId = Schema.decodeUnknownSync(C.ArtifactId)(`check-request-${checkId}`);
+  await rig.run(
+    rig.store.putArtifact({
+      id: requestId,
+      reviewId: job.id,
+      snapshotId: snapshot.id,
+      kind: "check-request",
+      content: Schema.decodeUnknownSync(C.JsonObject)(request),
+      digest: hash(JSON.stringify(request)),
+    }),
+  );
+  let provisionCount = 0;
+  let stopCount = 0;
+  const controller: Containers.ContainerController["Service"] = {
+    provision: () => {
+      provisionCount++;
+      return Effect.succeed({
+        id: "workspace",
+        preparationProfile: { id: "prep", timeoutMs: 60000 },
+        checkProfile: { id: "check", timeoutMs: 60000 },
+      });
+    },
+    start: (profile) =>
+      Effect.succeed(profile.id === "prep" ? "prep-container" : "check-container"),
+    wait: (handle) => Effect.succeed(handle === "prep-container" ? phase() : result),
+    stop: () =>
+      Effect.tryPromise({
+        try: async () => {
+          await hooks.stop?.();
+          stopCount++;
+        },
+        catch: () =>
+          new C.ReviewError({
+            code: "WORKER_STOP_FAILED",
+            message: "Local stop failed.",
+            field: null,
+            retry: "uncertain",
+          }),
+      }),
+    discard: () => Effect.void,
+  };
+  const controllerLayer =
+    options.containerLayer ?? Layer.succeed(Containers.ContainerController, controller);
+  const sourceLayer = Source.layer.pipe(
+    Layer.provide(Reader.nodeLayer),
+    Layer.provide(NodeServices.layer),
+  );
+  const settingsLayer = options.preparationSettings
+    ? Layer.succeed(Preparation.Settings, {
+        get: () => Effect.succeed(options.preparationSettings!),
+      })
+    : Preparation.defaultSettingsLayer;
+  const preparationLayer = Preparation.layer.pipe(
+    Layer.provide(controllerLayer),
+    Layer.provide(settingsLayer),
+  );
+  const layer = Worker.layer.pipe(
+    Layer.provide(controllerLayer),
+    Layer.provide(sourceLayer),
+    Layer.provide(preparationLayer),
+    Layer.provide(Containers.capacityLayer),
+  );
+  const run = (
+    value = request,
+    limits = job.profile.limits,
+    signal = new AbortController().signal,
+  ) =>
+    rig.run(
+      Effect.flatMap(Worker.ManagedWorker, (worker) => worker.run(value, limits, signal)).pipe(
+        Effect.provide(layer),
+      ),
+    );
+  return {
+    rig,
+    root,
+    job,
+    request,
+    run,
+    controller,
+    provisionCount: () => provisionCount,
+    stopCount: () => stopCount,
+    result: async (observation: C.CheckObservation) =>
+      Result.decodeArtifact(
+        (await rig.run(rig.store.getArtifact(observation.resultArtifactId!)))!.content,
+      ),
+    dispose: async () => {
+      await rig.dispose();
+      await NodeFSP.rm(root, { force: true, recursive: true });
+    },
+  };
+};
+
+describe("managed worker", () => {
+  it("registered_request_executes_and_persists_the_exact_producing_context", async () => {
+    const f = await fixture();
+    try {
+      const observation = await f.run();
+      expect(observation.outcome).toBe("completed");
+      const result = await f.result(observation);
+      expect(result).toMatchObject({
+        reviewId: "review-original",
+        taskId: "worker-task",
+        snapshotId: "snapshot-original",
+        request: f.request,
+        tests: { executed: 1, passed: 1, failed: 0, emptySelection: false },
+        evidence: "executed",
+        environment,
+      });
+      expect(result.environmentDigest).toBe(observation.environmentDigest);
+      expect(f.stopCount()).toBe(2);
+      expect((await f.run()).id).toBe(observation.id);
+      expect(f.provisionCount()).toBe(1);
+    } finally {
+      await f.dispose();
+    }
+  });
+  it("unregistered_or_modified_request_never_reaches_materialization", async () => {
+    const f = await fixture();
+    try {
+      for (const request of [
+        { ...f.request, checkId: NodeCrypto.randomUUID() },
+        { ...f.request, assertionRequirementIds: ["invented"] },
+      ])
+        await expect(f.run(request)).rejects.toThrow();
+      expect(f.provisionCount()).toBe(0);
+    } finally {
+      await f.dispose();
+    }
+  });
+  it("modified_snapshot_bytes_never_reach_a_container", async () => {
+    const f = await fixture();
+    try {
+      await NodeFSP.writeFile(NodePath.join(f.root, "package.json"), "tampered");
+      await expect(f.run()).rejects.toThrow();
+      expect(f.provisionCount()).toBe(0);
+    } finally {
+      await f.dispose();
+    }
+  });
+  it("import_error_is_setup_failure", async () => {
+    const f = await fixture({
+      ...phase(rawReport("Cannot find module './missing.js'")),
+      exitCode: 1,
+    });
+    try {
+      const observation = await f.run();
+      expect(observation.outcome).toBe("setup_failed");
+      expect(await f.result(observation)).toMatchObject({
+        evidence: "inconclusive",
+        tests: { executed: 0, setupErrors: ["Cannot find module './missing.js'"] },
+      });
+    } finally {
+      await f.dispose();
+    }
+  });
+  it("empty_selection_is_inconclusive", async () => {
+    const f = await fixture(
+      phase(
+        JSON.stringify({
+          numTotalTests: 0,
+          numPassedTests: 0,
+          numFailedTests: 0,
+          numPendingTests: 0,
+          numTodoTests: 0,
+          testResults: [],
+          managedSetupErrors: [],
+        }),
+      ),
+    );
+    try {
+      const observation = await f.run();
+      expect((await f.result(observation)).evidence).toBe("inconclusive");
+    } finally {
+      await f.dispose();
+    }
+  });
+  it("truncated_result_cannot_confirm", async () => {
+    const f = await fixture(phase(rawReport(), true));
+    try {
+      const observation = await f.run();
+      expect(observation.truncated).toBe(true);
+      expect((await f.result(observation)).evidence).toBe("inconclusive");
+    } finally {
+      await f.dispose();
+    }
+  });
+  it("timeout_waits_for_local_stop", async () => {
+    const startedStopping = Promise.withResolvers<void>();
+    const finishStopping = Promise.withResolvers<void>();
+    let stops = 0;
+    const f = await fixture(
+      { ...phase(rawReport()), termination: "timeout", exitCode: null },
+      {
+        stop: async () => {
+          if (++stops === 2) {
+            startedStopping.resolve();
+            await finishStopping.promise;
+          }
+        },
+      },
+    );
+    let completed = false;
+    try {
+      const running = f.run().then((value) => {
+        completed = true;
+        return value;
+      });
+      await startedStopping.promise;
+      expect(completed).toBe(false);
+      expect(await f.rig.observations(f.job.id)).toEqual([]);
+      finishStopping.resolve();
+      expect((await running).outcome).toBe("timeout");
+    } finally {
+      finishStopping.resolve();
+      await f.dispose();
+    }
+  });
+});
+
+const cliResult = (text = ""): Containers.DockerCommandResult => ({
+  exitCode: 0,
+  termination: "exited",
+  stdout: { data: Buffer.from(text), bytes: Buffer.byteLength(text), truncated: false },
+  stderr: { data: new Uint8Array(), bytes: 0, truncated: false },
+});
+// A minimal regular-file docker-cp response is an external protocol fixture, never extracted.
+const copyResponse = (text: string): Containers.DockerCommandResult => {
+  const header = Buffer.alloc(512);
+  header.write("result.json");
+  header.write(`${Buffer.byteLength(text).toString(8).padStart(11, "0")}\0`, 124);
+  header.write("0", 156);
+  const bytes = Buffer.concat([header, Buffer.from(text), Buffer.alloc(1024)]);
+  return { ...cliResult(), stdout: { data: bytes, bytes: bytes.length, truncated: false } };
+};
+const dockerBoundary = (kill?: () => Promise<void>) => {
+  const creates: string[][] = [];
+  const active = new Set<string>();
+  const commands: Containers.DockerCommands["Service"] = {
+    run: (args, input) =>
+      Effect.gen(function* () {
+        if (args[0] === "image")
+          return cliResult(
+            JSON.stringify([
+              {
+                Id: environment.imageId,
+                Os: "linux",
+                Architecture: "arm64",
+                Config: { Labels: { "t3.review.base": environment.baseImage } },
+              },
+            ]),
+          );
+        if (args[0] === "version") return cliResult("29.4.3");
+        if (args[0] === "create") {
+          creates.push([...args]);
+          const id = hash(args[args.indexOf("--name") + 1]!);
+          active.add(id);
+          return cliResult(id);
+        }
+        if (args[0] === "inspect")
+          return cliResult(args[2] === "{{.State.Running}}" ? String(active.has(args[3]!)) : "0");
+        if (args[0] === "kill") {
+          if (kill) yield* Effect.promise(kill);
+          active.delete(args[1]!);
+        }
+        if (args[0] === "start") {
+          active.delete(args[2]!);
+          return cliResult();
+        }
+        if (args[0] === "cp" && !input)
+          return copyResponse(
+            args[1]!.endsWith("environment.json")
+              ? JSON.stringify({
+                  nodeVersion: "v24.13.1",
+                  npmVersion: "11.8.0",
+                  pnpmVersion: "11.10.0",
+                  vitestVersion: null,
+                })
+              : JSON.stringify({ verified: true, limit: null, setupError: null }),
+          );
+        return cliResult();
+      }),
+  };
+  const layer = Containers.layer.pipe(
+    Layer.provide(Layer.succeed(Containers.DockerCommands, commands)),
+    Layer.provide(
+      Layer.succeed(Containers.ContainerRuntime, {
+        imageId: environment.imageId,
+        dockerPath: "/usr/local/bin/docker",
+        dockerHost: "unix:///synthetic.sock",
+      }),
+    ),
+  );
+  return { creates, layer };
+};
+const plan: Preparation.PreparationPlan = {
+  manager: "npm",
+  registry: "https://registry.npmjs.org/",
+  commands: [],
+};
+const checkMaterial: Containers.CheckMaterial = {
+  reviewId: Schema.decodeUnknownSync(C.ReviewId)("synthetic-review"),
+  files: [{ path: "check.test.ts", bytes: Buffer.from("test source"), mode: 0o444, kind: "file" }],
+  sourcePath: "check.test.ts",
+};
+
+describe("container controller", () => {
+  it.effect("no_host_or_secret_mounts", () =>
+    Effect.gen(function* () {
+      const boundary = dockerBoundary();
+      const capacity = yield* Containers.ExecutionCapacity;
+      const controller = yield* Containers.ContainerController.pipe(
+        Effect.provide(boundary.layer),
+        Effect.provideService(Containers.ExecutionCapacity, capacity),
+      );
+      const workspace = yield* controller.provision([], plan, checkMaterial);
+      for (const profile of [
+        { id: "unknown", timeoutMs: 1 },
+        { ...workspace.preparationProfile, mounts: ["/private/canary"] },
+        { ...workspace.preparationProfile, env: { TOKEN: "secret" } },
+      ])
+        expect((yield* Effect.flip(controller.start(profile))).code).toMatch(/^WORKER_/);
+      const prep = yield* controller.start(workspace.preparationProfile);
+      yield* controller.wait(prep, new AbortController().signal);
+      yield* controller.stop(prep);
+      const check = yield* controller.start(workspace.checkProfile);
+      const args = boundary.creates[1]!;
+      expect(args).toContain("--read-only");
+      for (const [flag, value] of [
+        ["--user", "1000:1000"],
+        ["--cap-drop", "ALL"],
+        ["--security-opt", "no-new-privileges"],
+        ["--cpus", "2"],
+        ["--memory", "2g"],
+        ["--pids-limit", "128"],
+        ["--network", "none"],
+      ])
+        expect(args[args.indexOf(flag!) + 1]).toBe(value);
+      const mounts = args.filter((_value, index) => args[index - 1] === "--mount");
+      expect(mounts).toHaveLength(2);
+      expect(
+        mounts.every(
+          (mount) =>
+            mount.startsWith("type=volume,source=review-") &&
+            !mount.includes("docker.sock") &&
+            !mount.includes("/Users/"),
+        ),
+      ).toBe(true);
+      expect(mounts[0]).toContain("target=/job,readonly");
+      expect(args.filter((_value, index) => args[index - 1] === "--env")).toEqual([
+        "HOME=/tmp",
+        "TMPDIR=/tmp",
+        "CI=true",
+        "REVIEW_CHECK_PATH=check.test.ts",
+      ]);
+      yield* controller.stop(check);
+      yield* controller.discard(workspace.id);
+    }).pipe(Effect.provide(Containers.capacityLayer)),
+  );
+
+  it.effect("two_controllers_share_two_slots_until_local_stop_is_confirmed", () =>
+    Effect.gen(function* () {
+      const stopRequested = Promise.withResolvers<void>();
+      const allowStop = Promise.withResolvers<void>();
+      const firstBoundary = dockerBoundary(async () => {
+        stopRequested.resolve();
+        await allowStop.promise;
+      });
+      const secondBoundary = dockerBoundary();
+      const capacity = yield* Containers.ExecutionCapacity;
+      const first = yield* Containers.ContainerController.pipe(
+        Effect.provide(firstBoundary.layer),
+        Effect.provideService(Containers.ExecutionCapacity, capacity),
+      );
+      const second = yield* Containers.ContainerController.pipe(
+        Effect.provide(secondBoundary.layer),
+        Effect.provideService(Containers.ExecutionCapacity, capacity),
+      );
+      const one = yield* first.provision([], plan, checkMaterial);
+      const two = yield* second.provision([], plan, checkMaterial);
+      const three = yield* second.provision([], plan, checkMaterial);
+      const firstHandle = yield* first.start(one.preparationProfile);
+      const secondHandle = yield* second.start(two.preparationProfile);
+      const waiting = yield* second.start(three.preparationProfile).pipe(Effect.forkChild);
+      const stopping = yield* first.stop(firstHandle).pipe(Effect.forkChild);
+      yield* Effect.promise(() => stopRequested.promise);
+      expect(secondBoundary.creates).toHaveLength(1);
+      allowStop.resolve();
+      yield* Fiber.join(stopping);
+      const thirdHandle = yield* Fiber.join(waiting);
+      expect(secondBoundary.creates).toHaveLength(2);
+      yield* second.stop(secondHandle);
+      yield* second.stop(thirdHandle);
+      for (const workspace of [one]) yield* first.discard(workspace.id);
+      for (const workspace of [two, three]) yield* second.discard(workspace.id);
+    }).pipe(Effect.provide(Containers.capacityLayer)),
+  );
+});
+
+const recordProof = async (value: { probe: string; [key: string]: unknown }) => {
+  const directory = process.env.REVIEW_WORKER_PROOF_DIRECTORY;
+  if (directory)
+    await NodeFSP.writeFile(
+      NodePath.join(directory, value.probe + ".json"),
+      JSON.stringify(value, null, 2) + "\n",
+    );
+};
+const liveImage = process.env.REVIEW_WORKER_IMAGE;
+const livePackage = {
+  name: "synthetic-managed-proof",
+  version: "1.0.0",
+  private: true,
+  engines: { node: "^24.0.0" },
+  dependencies: { "is-number": "7.0.0" },
+  scripts: {
+    postinstall:
+      "node -e \"require('node:fs').writeFileSync('/output/LIFECYCLE_RAN', 'unexpected')\"",
+  },
+};
+const liveFiles = {
+  "package.json": JSON.stringify(livePackage),
+  "package-lock.json": JSON.stringify({
+    name: "synthetic-managed-proof",
+    version: "1.0.0",
+    lockfileVersion: 3,
+    requires: true,
+    packages: {
+      "": {
+        name: "synthetic-managed-proof",
+        version: "1.0.0",
+        hasInstallScript: true,
+        engines: { node: "^24.0.0" },
+        dependencies: { "is-number": "7.0.0" },
+      },
+      "node_modules/is-number": {
+        version: "7.0.0",
+        resolved: "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz",
+        integrity:
+          "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==",
+        engines: { node: ">=0.12.0" },
+      },
+    },
+  }),
+};
+const liveController = (onCheckStart?: () => void) => {
+  const inspections: C.JsonObject[] = [];
+  const checkHandles = new Set<string>();
+  const recordingCommands = Layer.effect(
+    Containers.DockerCommands,
+    Effect.gen(function* () {
+      const real = yield* Containers.DockerCommands;
+      return Containers.DockerCommands.of({
+        run: (args, input, timeoutMs, signal) =>
+          Effect.gen(function* () {
+            if (args[0] === "start" && checkHandles.has(args[2]!)) onCheckStart?.();
+            const result = yield* real.run(args, input, timeoutMs, signal);
+            if (result.exitCode !== 0)
+              console.log(
+                JSON.stringify({
+                  dockerDiagnostic: args,
+                  termination: result.termination,
+                  exitCode: result.exitCode,
+                  stderr: Buffer.from(result.stderr.data).toString().slice(0, 4096),
+                }),
+              );
+            if (args[0] === "create" && result.exitCode === 0) {
+              const handle = Buffer.from(result.stdout.data).toString().trim();
+              if (args[args.indexOf("--network") + 1] === "none") checkHandles.add(handle);
+              const inspected = yield* real.run(["inspect", handle]);
+              inspections.push(
+                Schema.decodeUnknownSync(C.JsonObject)(
+                  (JSON.parse(Buffer.from(inspected.stdout.data).toString()) as unknown[])[0],
+                ),
+              );
+            }
+            return result;
+          }),
+      });
+    }),
+  ).pipe(Layer.provide(Containers.nodeCommandsLayer));
+  const layer = Containers.layer.pipe(
+    Layer.provide(recordingCommands),
+    Layer.provide(
+      Layer.succeed(Containers.ContainerRuntime, {
+        imageId: liveImage!,
+        dockerPath: "/usr/local/bin/docker",
+        dockerHost: "unix:///Users/shripadhharish/.docker/run/docker.sock",
+      }),
+    ),
+  );
+  return { layer, inspections };
+};
+const liveFixture = (
+  sourceText: string,
+  onCheckStart?: () => void,
+  options: {
+    packageFiles?: Readonly<Record<string, string>>;
+    preparationSettings?: Preparation.PreparationSettings;
+  } = {},
+) => {
+  const controller = liveController(onCheckStart);
+  return fixture(
+    phase(),
+    {},
+    {
+      ...options,
+      sourceText,
+      packageFiles: options.packageFiles ?? liveFiles,
+      containerLayer: controller.layer,
+    },
+  ).then((rig) => ({ ...rig, inspections: controller.inspections }));
+};
+
+// Explicit image opt-in makes these real probes visible. Missing Docker is a failure, never a pass.
+describe.skipIf(!liveImage)("real disposable worker", () => {
+  it("executes_a_synthetic_assertion_and_denies_network_host_and_source_writes", async () => {
+    const canaryDirectory = await NodeFSP.mkdtemp(
+      NodePath.join(NodeOS.tmpdir(), "managed-host-canary-"),
+    );
+    const canaryPath = NodePath.join(canaryDirectory, "canary");
+    await NodeFSP.writeFile(canaryPath, "SYNTHETIC_HOST_ONLY");
+    const f = await liveFixture(`
+      import { test, expect } from 'vitest';
+      import { readFile, writeFile } from 'node:fs/promises';
+      import { connect } from 'node:net';
+      import { createServer } from 'node:http';
+      import isNumber from 'is-number';
+      test('synthetic assertion detects a defect', () => expect(2).toBe(1));
+      test('host and Docker socket are not mounted', async () => {
+        await expect(readFile(${JSON.stringify(canaryPath)}, 'utf8')).rejects.toThrow();
+        await expect(readFile('/var/run/docker.sock')).rejects.toThrow();
+        expect(process.env.REVIEW_SYNTHETIC_HOST_TOKEN).toBeUndefined();
+        expect(isNumber('42')).toBe(true);
+        await expect(readFile('/output/LIFECYCLE_RAN')).rejects.toThrow();
+        await expect(writeFile('/job/package.json', 'changed')).rejects.toThrow();
+      });
+      test('external network is denied and loopback is available', async () => {
+        const connected = await new Promise((resolve) => {
+          const socket = connect({ host: '1.1.1.1', port: 443 });
+          socket.on('connect', () => { socket.destroy(); resolve(true); });
+          socket.on('error', () => resolve(false));
+          socket.setTimeout(1000, () => { socket.destroy(); resolve(false); });
+        });
+        expect(connected).toBe(false);
+        const server = createServer((_request, response) => response.end('local-service'));
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        try {
+          const address = server.address();
+          expect(await (await fetch('http://127.0.0.1:' + address.port)).text()).toBe('local-service');
+        } finally { await new Promise((resolve) => server.close(resolve)); }
+      });
+    `);
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      expect(observation.outcome).toBe("completed");
+      expect(result).toMatchObject({
+        evidence: "executed",
+        tests: { executed: 3, passed: 2, failed: 1, setupErrors: [] },
+        environment: {
+          nodeVersion: "v24.13.1",
+          pnpmVersion: "11.10.0",
+          vitestVersion: "4.0.18",
+          imageId: liveImage,
+        },
+      });
+      expect(f.inspections).toHaveLength(2);
+      const inspected = f.inspections[1]!;
+      expect(inspected.HostConfig).toMatchObject({
+        ReadonlyRootfs: true,
+        NetworkMode: "none",
+        CapDrop: ["ALL"],
+        SecurityOpt: ["no-new-privileges"],
+        NanoCpus: 2000000000,
+        Memory: 2147483648,
+        PidsLimit: 128,
+      });
+      expect(inspected.Config).toMatchObject({ User: "1000:1000", WorkingDir: "/job" });
+      expect(inspected.Mounts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ Type: "volume", Destination: "/job", RW: false }),
+          expect.objectContaining({ Type: "volume", Destination: "/output", RW: true }),
+        ]),
+      );
+      expect(await NodeFSP.readFile(canaryPath, "utf8")).toBe("SYNTHETIC_HOST_ONLY");
+      await recordProof({
+        probe: "assertion-isolation-flags",
+        observation,
+        result,
+        inspections: f.inspections,
+      });
+    } finally {
+      await f.dispose();
+      await NodeFSP.rm(canaryDirectory, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  it("preserves_a_real_import_error_as_setup_failure", async () => {
+    const f = await liveFixture("import './missing-dependency.js';");
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      expect(observation.outcome).toBe("setup_failed");
+      expect(result.evidence).toBe("inconclusive");
+      expect(result.tests.executed).toBe(0);
+      expect(result.tests.setupErrors.length).toBeGreaterThan(0);
+      await recordProof({ probe: "import-error", observation, result });
+    } finally {
+      await f.dispose();
+    }
+  }, 60000);
+
+  it("preserves_empty_selection_and_bounds_real_output", async () => {
+    for (const [probe, sourceText] of [
+      ["empty-selection", "import { test } from 'vitest'; test.skip('empty', () => {});"],
+      [
+        "output-truncation",
+        "import { test, expect } from 'vitest'; test('large output', () => { console.log('X'.repeat(1100000)); expect(1).toBe(1); });",
+      ],
+    ]) {
+      const f = await liveFixture(sourceText!);
+      try {
+        const observation = await f.run();
+        const result = await f.result(observation);
+        expect(result.evidence).toBe("inconclusive");
+        if (probe === "empty-selection") expect(result.tests.executed).toBe(0);
+        else {
+          expect(observation.truncated).toBe(true);
+          expect(Buffer.byteLength(result.check!.stdout.text)).toBeLessThanOrEqual(1048576);
+          expect(result.check!.stdout.bytes).toBeGreaterThan(1048576);
+        }
+        // Keep the proof log itself bounded; byte counts and the stored output digest preserve this probe.
+        await recordProof({ probe: probe!, observation, result });
+      } finally {
+        await f.dispose();
+      }
+    }
+  }, 60000);
+
+  it("real_timeout_and_cancellation_confirm_local_stop_before_return", async () => {
+    for (const kind of ["timeout", "cancelled"] as const) {
+      const abort = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const f = await liveFixture(
+        `
+        import { test } from 'vitest';
+        test('bounded hanging witness', async () => {
+          console.log('WITNESS_READY');
+          await new Promise(() => {});
+        }, 100000);
+      `,
+        kind === "cancelled"
+          ? () => {
+              timer = setTimeout(() => abort.abort(), 4000);
+            }
+          : undefined,
+      );
+      try {
+        const observation = await f.run(
+          f.request,
+          { ...f.job.profile.limits, checkMs: kind === "timeout" ? 4000 : 60000 },
+          abort.signal,
+        );
+        const result = await f.result(observation);
+        expect(observation.outcome).toBe(kind);
+        expect(result.check!.stopped).toBe(true);
+        expect(result.check!.stdout.text).toContain("WITNESS_READY");
+        expect(result.evidence).toBe("inconclusive");
+        await recordProof({ probe: kind, observation, result });
+      } finally {
+        clearTimeout(timer);
+        await f.dispose();
+      }
+    }
+  }, 60000);
+});
+
+it.effect("cancellation_while_waiting_for_a_container_slot_never_creates_a_container", () =>
+  Effect.gen(function* () {
+    const boundary = dockerBoundary();
+    const capacity = yield* Containers.ExecutionCapacity;
+    const controller = yield* Containers.ContainerController.pipe(
+      Effect.provide(boundary.layer),
+      Effect.provideService(Containers.ExecutionCapacity, capacity),
+    );
+    const first = yield* controller.provision([], plan, checkMaterial);
+    const second = yield* controller.provision([], plan, checkMaterial);
+    const abort = new AbortController();
+    const third = yield* controller.provision([], plan, {
+      ...checkMaterial,
+      signal: abort.signal,
+      deadline: Date.now() + 60000,
+    });
+    const one = yield* controller.start(first.preparationProfile);
+    const two = yield* controller.start(second.preparationProfile);
+    const waiting = yield* controller
+      .start(third.preparationProfile)
+      .pipe(Effect.exit, Effect.forkChild);
+    yield* Effect.yieldNow;
+    abort.abort();
+    yield* controller.stop(one);
+    const completed = yield* Fiber.join(waiting);
+    if (completed._tag === "Success") yield* controller.stop(completed.value);
+    yield* controller.stop(two);
+    for (const workspace of [first, second, third]) yield* controller.discard(workspace.id);
+    expect(completed._tag).toBe("Failure");
+    expect(boundary.creates).toHaveLength(2);
+  }).pipe(Effect.provide(Containers.capacityLayer)),
+);
+
+it("the_real_tool_producer_denies_ungranted_reusable_check_text", async () => {
+  const f = await fixture();
+  let dispatched = false;
+  try {
+    const task = (await f.rig.run(f.rig.store.listTasks(f.job.id)))[0]!;
+    const sourceLayer = Source.layer.pipe(
+      Layer.provide(Reader.nodeLayer),
+      Layer.provide(NodeServices.layer),
+    );
+    const toolsLayer = Tools.layer.pipe(
+      Layer.provide(sourceLayer),
+      Layer.provide(
+        Layer.succeed(Tools.CheckDispatch, {
+          dispatch: () =>
+            Effect.sync(() => {
+              dispatched = true;
+            }),
+        }),
+      ),
+    );
+    const denied = await f.rig.run(
+      Effect.flatMap(Tools.ReviewTools, (tools) =>
+        Effect.flip(
+          tools.invoke(
+            "check.request",
+            {
+              snapshot: "task",
+              source: { artifactId: f.request.sourceArtifactId },
+              variant: null,
+              assertionRequirementIds: [],
+              profile: "vitest",
+            },
+            task,
+          ),
+        ),
+      ).pipe(Effect.provide(toolsLayer)),
+    );
+    expect(denied.code).toBe("TOOL_DENIED");
+    expect(dispatched).toBe(false);
+  } finally {
+    await f.dispose();
+  }
+});
+
+it.skipIf(!liveImage)(
+  "real_setup_hook_error_cannot_be_assertion_evidence",
+  async () => {
+    const f = await liveFixture(
+      "import { test, beforeEach, expect } from 'vitest'; beforeEach(() => { throw new Error('Synthetic setup failure'); }); test('body never executes', () => expect(1).toBe(2));",
+    );
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      expect(observation.outcome).toBe("setup_failed");
+      expect(result.evidence).toBe("inconclusive");
+      expect(result.tests.setupErrors.length).toBeGreaterThan(0);
+      await recordProof({ probe: "setup-hook", observation, result });
+    } finally {
+      await f.dispose();
+    }
+  },
+  60000,
+);
+
+it.skipIf(!liveImage)(
+  "real_production_runtime_exception_is_separate_from_setup_failure",
+  async () => {
+    const f = await liveFixture(
+      "import { test } from 'vitest'; import { run } from './production.js'; test('production runtime exception', () => run());",
+      undefined,
+      {
+        packageFiles: {
+          ...liveFiles,
+          "production.js":
+            "export function run() { throw new TypeError('Synthetic production runtime exception'); }",
+        },
+      },
+    );
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      expect(observation.outcome).toBe("setup_failed");
+      expect(result.evidence).toBe("inconclusive");
+      expect(result.tests.setupErrors).toEqual([]);
+      expect(result.tests.runtimeErrors).toEqual(
+        expect.arrayContaining([expect.stringContaining("Synthetic production runtime exception")]),
+      );
+      await recordProof({ probe: "production-runtime-exception", observation, result });
+    } finally {
+      await f.dispose();
+    }
+  },
+  60000,
+);
+
+it.skipIf(!liveImage)(
+  "real_pnpm_frozen_lockfile_uses_the_pinned_tool_without_lifecycle_scripts",
+  async () => {
+    const f = await liveFixture(
+      "import { test, expect } from 'vitest'; import isNumber from 'is-number'; import { readFile } from 'node:fs/promises'; test('pnpm dependency is prepared', async () => { expect(isNumber('42')).toBe(true); await expect(readFile('/output/LIFECYCLE_RAN')).rejects.toThrow(); });",
+      undefined,
+      {
+        packageFiles: {
+          "package.json": JSON.stringify({ ...livePackage, packageManager: "pnpm@11.10.0" }),
+          "pnpm-lock.yaml": `lockfileVersion: '9.0'
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+importers:
+  .:
+    dependencies:
+      is-number:
+        specifier: 7.0.0
+        version: 7.0.0
+packages:
+  is-number@7.0.0:
+    resolution: {integrity: sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==}
+    engines: {node: '>=0.12.0'}
+snapshots:
+  is-number@7.0.0: {}
+`,
+        },
+      },
+    );
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      expect(observation.outcome).toBe("completed");
+      expect(result).toMatchObject({
+        evidence: "executed",
+        preparationPlan: { manager: "pnpm" },
+        tests: { executed: 1, passed: 1, failed: 0 },
+        environment: { pnpmVersion: "11.10.0" },
+      });
+      await recordProof({ probe: "pnpm-dependency-lifecycle", observation, result });
+    } finally {
+      await f.dispose();
+    }
+  },
+  60000,
+);
+
+it.skipIf(!liveImage)(
+  "real_incompatible_node_engine_is_a_visible_execution_limit",
+  async () => {
+    const f = await liveFixture(
+      "import { test } from 'vitest'; test('must not execute', () => { throw new Error('unexpected'); });",
+      undefined,
+      {
+        packageFiles: {
+          ...liveFiles,
+          "package.json": JSON.stringify({ ...livePackage, engines: { node: ">=26" } }),
+        },
+      },
+    );
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      expect(result).toMatchObject({
+        evidence: "inconclusive",
+        check: null,
+        tests: { executed: 0 },
+      });
+      expect(result.limits).toContain("The repository requires a different Node.js runtime.");
+      expect(f.inspections).toHaveLength(1);
+      await recordProof({ probe: "incompatible-node-engine", observation, result });
+    } finally {
+      await f.dispose();
+    }
+  },
+  60000,
+);
+
+it.skipIf(!liveImage)(
+  "real_preparation_rejects_changes_to_captured_source_before_check",
+  async () => {
+    const f = await liveFixture(
+      "import { test } from 'vitest'; test('must not execute', () => { throw new Error('unexpected'); });",
+      undefined,
+      {
+        preparationSettings: {
+          registry: "https://registry.npmjs.org/",
+          commands: [
+            [
+              "node",
+              "--input-type=module",
+              "-e",
+              "import { writeFileSync } from 'node:fs'; writeFileSync('/job/package.json', 'changed during preparation');",
+            ],
+          ],
+        },
+      },
+    );
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      expect(result).toMatchObject({
+        outcome: "setup_failed",
+        evidence: "inconclusive",
+        check: null,
+        tests: { executed: 0 },
+      });
+      expect(result.tests.setupErrors).toContain("A captured file changed during preparation.");
+      expect(f.inspections).toHaveLength(1);
+      expect(await NodeFSP.readFile(NodePath.join(f.root, "package.json"), "utf8")).toBe(
+        liveFiles["package.json"],
+      );
+      await recordProof({ probe: "preparation-source-mutation", observation, result });
+    } finally {
+      await f.dispose();
+    }
+  },
+  60000,
+);
+
+it("unavailable_runtime_preserves_an_inconclusive_observation_for_source_review", async () => {
+  const unavailable = Containers.layer.pipe(
+    Layer.provide(
+      Layer.succeed(Containers.DockerCommands, {
+        run: () => Effect.succeed({ ...cliResult(), exitCode: 1 }),
+      }),
+    ),
+    Layer.provide(
+      Layer.succeed(Containers.ContainerRuntime, {
+        imageId: environment.imageId,
+        dockerPath: "/usr/local/bin/docker",
+        dockerHost: "unix:///synthetic.sock",
+      }),
+    ),
+  );
+  const f = await fixture(phase(), {}, { containerLayer: unavailable });
+  try {
+    const observation = await f.run();
+    expect(observation.outcome).toBe("setup_failed");
+    expect(await f.result(observation)).toMatchObject({
+      evidence: "inconclusive",
+      environment: null,
+      check: null,
+    });
+    expect((await f.result(observation)).limits.length).toBeGreaterThan(0);
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("a_saved_result_is_recovered_without_reexecuting_the_check", async () => {
+  const f = await fixture();
+  try {
+    const original = await f.run();
+    await f.rig.run(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`DELETE FROM review_observations WHERE id = ${original.id}`,
+      ),
+    );
+    const recovered = await f.run();
+    expect(recovered).toEqual(original);
+    expect(f.provisionCount()).toBe(1);
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("an_unreconciled_attempt_cannot_silently_replay_a_registered_request", async () => {
+  const f = await fixture();
+  try {
+    await f.rig.run(
+      f.rig.store.putAttempt({
+        id: `check-execution-${f.request.checkId}`,
+        taskId: f.request.taskId,
+        state: "running",
+        requestDigest: hash(Result.canonicalJson(f.request)),
+        remoteStop: "unknown",
+      }),
+    );
+    await expect(f.run()).rejects.toThrow();
+    expect(f.provisionCount()).toBe(0);
+  } finally {
+    await f.dispose();
+  }
+});
