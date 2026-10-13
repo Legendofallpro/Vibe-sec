@@ -3,6 +3,45 @@ import * as Schema from "effect/Schema";
 import * as Contracts from "./contracts.ts";
 
 describe("review wire boundaries", () => {
+  it("optional_semantic_judgment_is_closed_and_cannot_supply_an_evidence_state", () => {
+    const challenge = { role: "challenge", findingId: "finding", objections: [] };
+    expect(Schema.decodeUnknownSync(Contracts.RoleArtifact)(challenge)).toEqual(challenge);
+    const semanticAssessment = {
+      interpretation: "supports_claim",
+      claim: "Null is returned.",
+      conditions: "Empty input",
+      expected: "An array",
+      explanation: "The named assertion compares the result with an empty array.",
+      requirementIds: ["array"],
+      sourceArtifactIds: ["source"],
+      checks: [
+        {
+          observationId: "observation",
+          resultArtifactId: "result",
+          file: "/job/check.test.ts",
+          name: "returns an array",
+          assertion: "expect(empty()).toEqual([])",
+          inputs: "Empty input",
+          setup: "A fresh empty collection",
+        },
+      ],
+    };
+    expect(
+      Schema.decodeUnknownSync(Contracts.RoleArtifact)({ ...challenge, semanticAssessment }),
+    ).toMatchObject({ semanticAssessment: { interpretation: "supports_claim" } });
+    for (const invalid of [
+      { ...semanticAssessment, evidenceState: "Reproduced regression" },
+      { ...semanticAssessment, interpretation: "Reproduced regression" },
+      { ...semanticAssessment, checks: [{ ...semanticAssessment.checks[0], assertion: "" }] },
+    ]) {
+      expect(() =>
+        Schema.decodeUnknownSync(Contracts.RoleArtifact)({
+          ...challenge,
+          semanticAssessment: invalid,
+        }),
+      ).toThrow();
+    }
+  });
   it("optional_impact_judgment_preserves_legacy_output_and_rejects_evidence_labels", () => {
     const investigation = {
       role: "investigation",

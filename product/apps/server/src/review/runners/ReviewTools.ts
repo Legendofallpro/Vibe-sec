@@ -4,6 +4,8 @@ import { Context, Effect, Layer, Schema } from "effect";
 import * as Store from "../ReviewStore.ts";
 import * as Source from "../SourceAccess.ts";
 import * as Runner from "./ReviewRunner.ts";
+import * as Evidence from "../ManagedEvidence.ts";
+import * as Result from "../worker/VitestResult.ts";
 
 const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
 const decodePublicSnapshot = Schema.decodeUnknownEffect(C.PublicSourceSnapshot);
@@ -100,6 +102,8 @@ export const inputSchema = (schema: Schema.Top): C.JsonObject => {
 /** This projection contains only registered review data, never raw job/profile or host paths. */
 export interface TaskContext {
   readonly role: C.ReviewRole;
+  readonly focus: ReadonlyArray<C.FindingId> | null;
+  readonly outputInstructions: string;
   readonly snapshot: C.PublicSourceSnapshot;
   readonly baseSnapshot: C.PublicSourceSnapshot;
   readonly requirements: ReadonlyArray<C.RequirementRef>;
@@ -122,6 +126,225 @@ const sourceContent = Schema.Union([
 ]);
 const denied = () =>
   Runner.error("TOOL_DENIED", "The tool proposal is not authorized for this review task.");
+export const TaskFocus = Schema.Struct({
+  version: Schema.Literal(1),
+  taskId: C.TaskId,
+  reviewId: C.ReviewId,
+  findingIds: Schema.Array(C.FindingId).check(Schema.isMaxLength(64)),
+});
+export type TaskFocus = typeof TaskFocus.Type;
+const focusId = (task: C.RoleTask) => decodeArtifactId(`task-focus-${task.id}`);
+export const bindTaskFocus = Effect.fnUntraced(function* (
+  store: Store.ReviewStore["Service"],
+  task: C.RoleTask,
+  ids: ReadonlyArray<C.FindingId>,
+) {
+  const saved = (yield* store.listTasks(task.reviewId)).find((entry) => entry.id === task.id);
+  const candidates = yield* store.listCandidates(task.reviewId);
+  if (
+    !saved ||
+    Result.canonicalJson(saved) !== Result.canonicalJson(task) ||
+    new Set(ids).size !== ids.length ||
+    ids.some((id) => !candidates.some((candidate) => candidate.id === id))
+  )
+    return yield* denied();
+  const content = yield* Runner.decode(TaskFocus, {
+    version: 1,
+    taskId: task.id,
+    reviewId: task.reviewId,
+    findingIds: [...ids],
+  });
+  yield* store.putArtifact({
+    id: focusId(task),
+    reviewId: task.reviewId,
+    snapshotId: task.snapshotId,
+    kind: "task-focus",
+    content: Runner.json(content),
+    digest: Result.digest(Result.canonicalJson(content)),
+  });
+});
+export const readTaskFocus = Effect.fnUntraced(function* (
+  store: Store.ReviewStore["Service"],
+  task: C.RoleTask,
+) {
+  const artifact = yield* store.getArtifact(focusId(task));
+  if (!artifact) return null;
+  const focus = yield* Runner.decode(TaskFocus, artifact.content);
+  if (
+    artifact.kind !== "task-focus" ||
+    artifact.reviewId !== task.reviewId ||
+    artifact.snapshotId !== task.snapshotId ||
+    focus.taskId !== task.id ||
+    focus.reviewId !== task.reviewId ||
+    artifact.digest !== Result.digest(Result.canonicalJson(focus)) ||
+    new Set(focus.findingIds).size !== focus.findingIds.length
+  )
+    return yield* denied();
+  const candidates = yield* store.listCandidates(task.reviewId);
+  if (focus.findingIds.some((id) => !candidates.some((candidate) => candidate.id === id)))
+    return yield* denied();
+  return focus;
+});
+/** Apply the same recorded focus and grants to final output, including optional model judgments. */
+export const validateFocusedArtifact = Effect.fnUntraced(function* (
+  store: Store.ReviewStore["Service"],
+  task: C.RoleTask,
+  value: unknown,
+) {
+  const job = yield* store.get(task.reviewId);
+  const savedTask = (yield* store.listTasks(task.reviewId)).find((entry) => entry.id === task.id);
+  if (!job || !savedTask || Result.canonicalJson(savedTask) !== Result.canonicalJson(task))
+    return yield* Runner.error("INVALID_OUTPUT", "The output task is not registered.");
+  const artifact = yield* Runner.decode(C.RoleArtifact, value).pipe(
+    Effect.mapError(() => Runner.error("INVALID_OUTPUT", "The role output is invalid.")),
+  );
+  const focus = yield* readTaskFocus(store, task);
+  // Legacy tasks retain their original validation. New engine tasks always persist explicit focus.
+  if (!focus) return yield* Runner.validateArtifact(store, task, value);
+  if (artifact.role !== task.role)
+    return yield* Runner.error("INVALID_OUTPUT", "The role does not match the assigned task.");
+  const candidates = yield* store.listCandidates(job.id);
+  const observations = yield* store.listObservations(job.id);
+  const events = yield* store.events(job.id);
+  const granted = (id: C.ArtifactId) =>
+    task.contextArtifactIds.includes(id) ||
+    events.some(
+      (event) =>
+        event.type === "task.source-granted" &&
+        event.payload.handler === "information" &&
+        event.payload.taskId === task.id &&
+        event.payload.artifactId === id,
+    );
+  const requireSources = Effect.fnUntraced(function* (ids: ReadonlyArray<C.ArtifactId>) {
+    for (const id of ids) {
+      if (!granted(id))
+        return yield* Runner.error("INVALID_OUTPUT", "The source is not granted to this task.");
+      yield* Evidence.verifySourceArtifact(store, job, id).pipe(
+        Effect.mapError(() => Runner.error("INVALID_OUTPUT", "The source binding is invalid.")),
+      );
+    }
+  });
+  const requireObservations = Effect.fnUntraced(function* (ids: ReadonlyArray<C.ObservationId>) {
+    for (const id of ids) {
+      const observation = observations.find((entry) => entry.id === id);
+      if (!observation)
+        return yield* Runner.error("INVALID_OUTPUT", "The observation is not registered.");
+      const verified = yield* Evidence.verifyObservation(store, job, observation, task).pipe(
+        Effect.mapError(() =>
+          Runner.error("INVALID_OUTPUT", "The observation is not granted to this task."),
+        ),
+      );
+      const producerFocus = yield* readTaskFocus(store, verified.producer);
+      if (!producerFocus?.findingIds.some((id) => focus.findingIds.includes(id)))
+        return yield* Runner.error(
+          "INVALID_OUTPUT",
+          "The observation belongs to another candidate task.",
+        );
+    }
+  });
+  if (artifact.role === "discovery") {
+    if (
+      artifact.candidates.some(
+        (candidate) =>
+          !candidates.some(
+            (saved) => Result.canonicalJson(saved) === Result.canonicalJson(candidate),
+          ),
+      )
+    )
+      return yield* Runner.error(
+        "INVALID_OUTPUT",
+        "Candidates must be registered before final output.",
+      );
+    const snapshot = yield* store.getSnapshot(job.snapshotId);
+    if (
+      [...artifact.reviewedPaths, ...artifact.unreviewedPaths].some(
+        (path) => !Runner.safePath(path) || !snapshot?.files.some((file) => file.path === path),
+      )
+    )
+      return yield* Runner.error("INVALID_OUTPUT", "A reviewed source path is unknown.");
+  } else if (artifact.role === "reporting") {
+    if (artifact.findingIds.some((id) => !focus.findingIds.includes(id)))
+      return yield* Runner.error("INVALID_OUTPUT", "Reporting references an unrelated candidate.");
+    yield* requireObservations(artifact.observationIds);
+  } else {
+    if (!focus.findingIds.includes(artifact.findingId))
+      return yield* Runner.error(
+        "INVALID_OUTPUT",
+        "The finding is outside the recorded task focus.",
+      );
+    if (artifact.role === "investigation") {
+      yield* requireSources(artifact.sourceArtifactIds);
+      if (
+        artifact.requirementIds.some((id) => !job.input.requirements.some((ref) => ref.id === id))
+      )
+        return yield* Runner.error("INVALID_OUTPUT", "The requirement is unknown.");
+      for (const request of artifact.checkRequests) {
+        const registration = yield* store.getArtifact(
+          decodeArtifactId(`check-request-${request.checkId}`),
+        );
+        if (
+          request.taskId !== task.id ||
+          !registration ||
+          registration.kind !== "check-request" ||
+          registration.reviewId !== job.id ||
+          registration.snapshotId !== request.snapshotId ||
+          Result.canonicalJson(registration.content) !== Result.canonicalJson(request)
+        )
+          return yield* Runner.error(
+            "INVALID_OUTPUT",
+            "The check was not registered by this task.",
+          );
+      }
+    } else {
+      for (const objection of artifact.objections) {
+        for (const id of objection.artifactIds)
+          if (!granted(id))
+            return yield* Runner.error(
+              "INVALID_OUTPUT",
+              "The objection references ungranted evidence.",
+            );
+        yield* requireObservations(objection.observationIds);
+      }
+      const assessment = artifact.semanticAssessment;
+      if (assessment) {
+        const candidate = candidates.find((candidate) => candidate.id === artifact.findingId)!;
+        if (
+          assessment.claim !== candidate.claim ||
+          assessment.conditions !== candidate.conditions ||
+          assessment.expected !== candidate.expected ||
+          !assessment.explanation.trim() ||
+          assessment.requirementIds.some((id) => !candidate.requirementIds.includes(id))
+        )
+          return yield* Runner.error(
+            "INVALID_OUTPUT",
+            "The interpretation does not describe the focused claim.",
+          );
+        yield* requireSources(assessment.sourceArtifactIds);
+        yield* requireObservations(assessment.checks.map((check) => check.observationId));
+        for (const check of assessment.checks) {
+          const observation = observations.find((item) => item.id === check.observationId)!;
+          const verified = yield* Evidence.verifyObservation(store, job, observation, task);
+          const matches = verified.result.tests.tests.filter(
+            (item) => item.file === check.file && item.name === check.name,
+          );
+          if (
+            check.resultArtifactId !== observation.resultArtifactId ||
+            matches.length !== 1 ||
+            !check.assertion.trim() ||
+            !check.inputs.trim() ||
+            !check.setup.trim() ||
+            !verified.sourceText.includes(check.assertion)
+          )
+            return yield* Runner.error(
+              "INVALID_OUTPUT",
+              "The named case or assertion is not unambiguously bound to the witness.",
+            );
+        }
+      }
+    }
+  }
+  return artifact;
+});
 const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
   const source = yield* Source.SourceAccess;
@@ -148,6 +371,26 @@ const make = Effect.gen(function* () {
     const snapshot = yield* store.getSnapshot(task.snapshotId);
     const baseSnapshot = yield* store.getSnapshot(job.baseSnapshotId);
     if (!snapshot || !baseSnapshot) return yield* denied();
+    const focus = yield* readTaskFocus(store, task);
+    const observations: C.CheckObservation[] = [];
+    for (const observation of yield* store.listObservations(task.reviewId)) {
+      const tasks = yield* store.listTasks(job.id);
+      const producer = tasks.find((entry) => entry.id === observation.request.taskId);
+      if (!producer) return yield* denied();
+      const producerFocus = yield* readTaskFocus(store, producer);
+      const relevant =
+        !focus ||
+        (task.role === "discovery" && producer.id === task.id) ||
+        producerFocus?.findingIds.some((id) => focus.findingIds.includes(id));
+      const granted =
+        producer.id === task.id ||
+        (observation.resultArtifactId !== null &&
+          task.contextArtifactIds.includes(observation.resultArtifactId));
+      if (relevant && granted) {
+        yield* Evidence.verifyObservation(store, job, observation, task);
+        observations.push(observation);
+      }
+    }
     const artifacts: Array<TaskContext["artifacts"][number]> = [];
     for (const id of task.contextArtifactIds) {
       const artifact = yield* store.getArtifact(id);
@@ -162,6 +405,7 @@ const make = Effect.gen(function* () {
       // Unknown artifact kinds fail closed rather than exposing arbitrary backend payloads.
       switch (artifact.kind) {
         case "source":
+          if (focus) yield* Evidence.verifySourceArtifact(store, job, artifact.id);
           content = Runner.json(yield* Runner.decode(sourceContent, artifact.content));
           break;
         case "check-source":
@@ -177,8 +421,17 @@ const make = Effect.gen(function* () {
           content = Runner.json(yield* Runner.decode(C.CheckRequest, artifact.content));
           break;
         case "role-artifact":
+          if (artifact.digest !== Result.digest(Result.canonicalJson(artifact.content)))
+            return yield* denied();
           content = Runner.json(yield* Runner.decode(C.RoleArtifact, artifact.content));
           break;
+        case "check-result": {
+          const observation = observations.find((item) => item.resultArtifactId === artifact.id);
+          if (!observation) return yield* denied();
+          const verified = yield* Evidence.verifyObservation(store, job, observation, task);
+          content = Evidence.project(verified, [snapshot.root, baseSnapshot.root]);
+          break;
+        }
         default:
           return yield* denied();
       }
@@ -192,11 +445,17 @@ const make = Effect.gen(function* () {
     // PublicSourceSnapshot deliberately strips the internal canonical storage root.
     const context: TaskContext = {
       role: task.role,
+      focus: focus?.findingIds ?? null,
+      outputInstructions:
+        "Investigation may give a bounded impactAssessment independently of evidence strength. Challenge may give a semanticAssessment bound to the focused claim, conditions, expected behavior, granted sources and exact named check cases. Assertion text is a source locator; inputs, setup and explanation are fallible interpretation. Never choose an evidence state or invent observations.",
       snapshot: yield* decodePublicSnapshot(snapshot).pipe(Effect.mapError(denied)),
       baseSnapshot: yield* decodePublicSnapshot(baseSnapshot).pipe(Effect.mapError(denied)),
       requirements: job.input.requirements,
-      candidates: yield* store.listCandidates(task.reviewId),
-      observations: yield* store.listObservations(task.reviewId),
+      candidates: (yield* store.listCandidates(task.reviewId)).filter(
+        (candidate) =>
+          !focus || task.role === "discovery" || focus.findingIds.includes(candidate.id),
+      ),
+      observations,
       artifacts,
     };
     return Runner.json(context);
@@ -218,6 +477,13 @@ const make = Effect.gen(function* () {
         const snapshot = yield* store.getSnapshot(snapshotId);
         if (!snapshot?.files.some((file) => file.path === proposal.path)) return yield* denied();
         const result = yield* source.read(snapshotId, proposal.path);
+        yield* store.appendNext(job.id, {
+          type: "task.source-granted",
+          handler: "information",
+          intentId: `source:${task.id}:${result.id}`,
+          at: new Date().toISOString(),
+          payload: { taskId: task.id, artifactId: result.id },
+        });
         return { artifactId: result.id, snapshotId: result.snapshotId, content: result.content };
       }
       case "snapshot.search": {
@@ -226,6 +492,13 @@ const make = Effect.gen(function* () {
           proposal.snapshot === "task" ? task.snapshotId : job.baseSnapshotId,
           proposal.query,
         );
+        yield* store.appendNext(job.id, {
+          type: "task.source-granted",
+          handler: "information",
+          intentId: `source:${task.id}:${result.id}`,
+          at: new Date().toISOString(),
+          payload: { taskId: task.id, artifactId: result.id },
+        });
         const response = {
           artifactId: result.id,
           snapshotId: result.snapshotId,
@@ -264,6 +537,9 @@ const make = Effect.gen(function* () {
       }
       case "check.request": {
         const proposal = yield* Runner.decode(CheckProposal, args);
+        const focus = yield* readTaskFocus(store, task);
+        if (focus && (task.role !== "investigation" || focus.findingIds.length !== 1))
+          return yield* denied();
         if (!requirementIds(proposal.assertionRequirementIds)) return yield* denied();
         const snapshotId = proposal.snapshot === "task" ? task.snapshotId : job.baseSnapshotId;
         const storeSource = Effect.fnUntraced(function* (
@@ -320,6 +596,18 @@ const make = Effect.gen(function* () {
           `check-request-${request.checkId}`,
           Runner.json(request),
         );
+        yield* store.appendNext(job.id, {
+          type: "check.requested",
+          handler: "dispatch",
+          intentId: `check:${request.checkId}`,
+          at: new Date().toISOString(),
+          payload: {
+            taskId: task.id,
+            checkId: request.checkId,
+            requestArtifactId: `check-request-${request.checkId}`,
+            findingIds: focus?.findingIds ?? [],
+          },
+        });
         yield* checks.dispatch(request);
         return Runner.json(request);
       }

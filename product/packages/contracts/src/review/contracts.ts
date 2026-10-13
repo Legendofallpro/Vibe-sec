@@ -184,6 +184,29 @@ export const RoleTask = Schema.Struct({
   remaining: ReviewLimits,
   contextArtifactIds: Schema.Array(ArtifactId),
 });
+const judgmentText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8192));
+/** A fallible interpretation with source/case locators, never an execution or evidence-state authority. */
+export const SemanticAssessment = Schema.Struct({
+  interpretation: Schema.Literals(["supports_claim", "specific_disproof", "unresolved"]),
+  claim: judgmentText,
+  conditions: judgmentText,
+  expected: judgmentText,
+  explanation: judgmentText,
+  requirementIds: Schema.Array(Schema.String).check(Schema.isMaxLength(64)),
+  sourceArtifactIds: Schema.Array(ArtifactId).check(Schema.isMaxLength(64)),
+  checks: Schema.Array(
+    Schema.Struct({
+      observationId: ObservationId,
+      resultArtifactId: ArtifactId,
+      file: judgmentText,
+      name: judgmentText,
+      assertion: judgmentText,
+      inputs: judgmentText,
+      setup: judgmentText,
+    }),
+  ).check(Schema.isMaxLength(64)),
+});
+export type SemanticAssessment = typeof SemanticAssessment.Type;
 // Strict model output prevents worker evidence being accepted as extra model fields.
 const roleArtifactShape = Schema.Union([
   Schema.Struct({
@@ -212,6 +235,7 @@ const roleArtifactShape = Schema.Union([
   Schema.Struct({
     role: Schema.Literal("challenge"),
     findingId: FindingId,
+    semanticAssessment: Schema.optionalKey(Schema.NullOr(SemanticAssessment)),
     objections: Schema.Array(
       Schema.Struct({
         claim: Schema.String,
