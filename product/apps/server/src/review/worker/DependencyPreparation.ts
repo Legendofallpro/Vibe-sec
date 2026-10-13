@@ -49,30 +49,123 @@ const configuredSettings = (raw: unknown) =>
   Schema.decodeUnknownEffect(settingSchema, { onExcessProperty: "error" })(raw).pipe(
     Effect.mapError(() => limit("Dependency preparation settings are invalid.")),
   );
-const validateSources = (value: unknown, registry: URL): void => {
-  if (typeof value === "string") {
-    if (/^(?:git(?:\+|:)|github:|file:|link:|workspace:|ssh:|http:)/i.test(value))
-      throw limit("Local, Git and insecure package sources are outside this execution profile.");
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
-      const source = new URL(value);
-      if (
-        source.hostname !== registry.hostname ||
-        source.port !== registry.port ||
-        source.username ||
-        source.password ||
-        source.protocol !== "https:" ||
-        source.search
-      )
-        throw limit("A lockfile package source is outside the configured registry.");
+const dependencyFields = [
+  "dependencies",
+  "devDependencies",
+  "optionalDependencies",
+  "peerDependencies",
+];
+const record = (value: unknown): Record<string, unknown> => {
+  if (value === undefined) return {};
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw limit("A dependency source field has an unsupported layout.");
+  return value as Record<string, unknown>;
+};
+const validateRegistryUrl = (value: unknown, registry: URL): void => {
+  if (typeof value !== "string") throw limit("A dependency resolution URL is invalid.");
+  const source = new URL(value);
+  if (
+    source.protocol !== "https:" ||
+    source.hostname !== registry.hostname ||
+    source.port !== registry.port ||
+    source.username ||
+    source.password ||
+    source.search ||
+    source.hash
+  )
+    throw limit("A dependency source is outside the configured registry.");
+};
+const validateSpecification = (value: unknown, registry: URL): void => {
+  if (typeof value !== "string" || value.length === 0)
+    throw limit("A dependency specification is invalid.");
+  if (/^https:\/\//i.test(value)) return validateRegistryUrl(value, registry);
+  if (/^npm:/i.test(value)) {
+    const alias = /^npm:(?:@[^/@\s:]+\/)?[^/@\s:]+(?:@(.+))?$/.exec(value);
+    if (!alias) throw limit("A registry dependency alias is unsupported.");
+    if (alias[1]) validateSpecification(alias[1], registry);
+    return;
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(value) || /[\\/]/.test(value) || value.startsWith("."))
+    throw limit("Local, Git and insecure package sources are outside this execution profile.");
+};
+const validateDependencyMaps = (value: Record<string, unknown>, registry: URL): void => {
+  for (const field of dependencyFields)
+    for (const specification of Object.values(record(value[field])))
+      validateSpecification(specification, registry);
+};
+const validateOverrides = (value: unknown, registry: URL): void => {
+  for (const override of Object.values(record(value))) {
+    if (typeof override === "string") {
+      // npm's $name override refers to an already validated declared dependency.
+      if (!/^\$[^\s/:]+$/.test(override)) validateSpecification(override, registry);
+    } else validateOverrides(override, registry);
+  }
+};
+const validateManifestSources = (value: unknown, registry: URL): void => {
+  const manifest = record(value);
+  validateDependencyMaps(manifest, registry);
+  validateOverrides(manifest.overrides, registry);
+  const pnpm = record(manifest.pnpm);
+  validateOverrides(pnpm.overrides, registry);
+  if (pnpm.patchedDependencies !== undefined)
+    throw limit("Local dependency patches are outside this execution profile.");
+};
+const validateNpmLockSources = (value: Record<string, unknown>, registry: URL): void => {
+  const packageSources = (entry: Record<string, unknown>) => {
+    if (entry.link === true) throw limit("Local package links are outside this execution profile.");
+    if (entry.resolved !== undefined) validateRegistryUrl(entry.resolved, registry);
+    if (entry.version !== undefined) validateSpecification(entry.version, registry);
+    validateDependencyMaps(entry, registry);
+  };
+  for (const packageEntry of Object.values(record(value.packages)))
+    packageSources(record(packageEntry));
+  // npm lockfile v2 also retains the older nested dependency-resolution map.
+  const legacyDependencies = (dependencies: unknown): void => {
+    for (const dependency of Object.values(record(dependencies))) {
+      const entry = record(dependency);
+      if (entry.resolved !== undefined) validateRegistryUrl(entry.resolved, registry);
+      if (entry.version !== undefined) validateSpecification(entry.version, registry);
+      legacyDependencies(entry.dependencies);
     }
-    return;
+  };
+  legacyDependencies(value.dependencies);
+};
+const validatePnpmLockSources = (value: Record<string, unknown>, registry: URL): void => {
+  for (const importer of Object.values(record(value.importers))) {
+    const entry = record(importer);
+    for (const field of dependencyFields)
+      for (const dependency of Object.values(record(entry[field]))) {
+        const reference = record(dependency);
+        validateSpecification(reference.specifier, registry);
+        validatePnpmReference(reference.version, registry);
+      }
   }
-  if (Array.isArray(value)) {
-    for (const item of value) validateSources(item, registry);
-    return;
+  for (const [identity, packageEntry] of Object.entries(record(value.packages))) {
+    validatePnpmReference(identity, registry);
+    const entry = record(packageEntry);
+    const resolution = record(entry.resolution);
+    if (
+      resolution.repo !== undefined ||
+      resolution.directory !== undefined ||
+      (resolution.type !== undefined && resolution.type !== "tarball")
+    )
+      throw limit("Git and local package resolutions are outside this execution profile.");
+    if (resolution.tarball !== undefined) validateRegistryUrl(resolution.tarball, registry);
+    validateDependencyMaps(entry, registry);
   }
-  if (value !== null && typeof value === "object")
-    for (const item of Object.values(value)) validateSources(item, registry);
+  for (const [identity, snapshot] of Object.entries(record(value.snapshots))) {
+    validatePnpmReference(identity, registry);
+    const entry = record(snapshot);
+    for (const field of dependencyFields)
+      for (const reference of Object.values(record(entry[field])))
+        validatePnpmReference(reference, registry);
+  }
+};
+const validatePnpmReference = (value: unknown, registry: URL): void => {
+  if (typeof value !== "string") throw limit("A pnpm dependency reference is invalid.");
+  // Peer suffixes are lock references, not package URLs. Protocol references still select fetch sources.
+  const protocol = /(?:^|@)([a-z][a-z0-9+.-]*:.*)/i.exec(value)?.[1];
+  if (protocol) validateSpecification(protocol, registry);
 };
 const make = Effect.gen(function* () {
   const settings = yield* Settings;
@@ -140,8 +233,9 @@ const make = Effect.gen(function* () {
         const version = (value as Record<string, unknown>).lockfileVersion;
         if (manager === "npm" ? version !== 2 && version !== 3 : version !== "9.0" && version !== 9)
           throw limit("The dependency lockfile version is unsupported.");
-        validateSources(value, registry);
-        validateSources(packageRaw, registry);
+        validateManifestSources(packageRaw, registry);
+        if (manager === "npm") validateNpmLockSources(value as Record<string, unknown>, registry);
+        else validatePnpmLockSources(value as Record<string, unknown>, registry);
       },
       catch: (cause) =>
         cause instanceof C.ReviewError

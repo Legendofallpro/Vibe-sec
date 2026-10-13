@@ -460,6 +460,135 @@ const checkMaterial: Containers.CheckMaterial = {
   sourcePath: "check.test.ts",
 };
 
+const dependencyPlan = (files: Readonly<Record<string, string>>) => {
+  const boundary = dockerBoundary();
+  const preparationLayer = Preparation.layer.pipe(
+    Layer.provide(boundary.layer),
+    Layer.provide(Preparation.defaultSettingsLayer),
+    Layer.provide(Containers.capacityLayer),
+  );
+  return Effect.flatMap(Preparation.DependencyPreparation, (preparation) =>
+    preparation.plan(
+      "synthetic-repository",
+      Object.entries(files).map(([path, text]) => ({
+        path,
+        bytes: Buffer.from(text),
+        mode: 0o644,
+        kind: "file" as const,
+      })),
+    ),
+  ).pipe(Effect.provide(preparationLayer));
+};
+
+describe("dependency source fields", () => {
+  it.effect("accepts_npm_metadata_without_treating_it_as_a_package_fetch_source", () =>
+    Effect.gen(function* () {
+      const manifest = {
+        name: "synthetic-metadata",
+        homepage: "https://example.com/project",
+        repository: { type: "git", url: "git+https://github.com/example/project.git" },
+        funding: { url: "https://example.com/funding" },
+        dependencies: { "is-number": "7.0.0" },
+      };
+      expect(
+        yield* dependencyPlan({
+          "package.json": JSON.stringify(manifest),
+          "package-lock.json": JSON.stringify({
+            lockfileVersion: 3,
+            packages: {
+              "": manifest,
+              "node_modules/is-number": {
+                version: "7.0.0",
+                resolved: "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz",
+                funding: { url: "https://example.org/package-funding" },
+              },
+            },
+          }),
+        }),
+      ).toEqual({ manager: "npm", registry: "https://registry.npmjs.org/", commands: [] });
+    }),
+  );
+
+  it.effect("accepts_pnpm_metadata_with_registry_only_resolution_fields", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* dependencyPlan({
+          "package.json": JSON.stringify({
+            name: "synthetic-metadata",
+            packageManager: "pnpm@11.10.0",
+            homepage: "https://example.com/project",
+            repository: "git+https://github.com/example/project.git",
+            dependencies: { "is-number": "7.0.0" },
+          }),
+          "pnpm-lock.yaml": `lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      is-number:
+        specifier: 7.0.0
+        version: 7.0.0
+packages:
+  is-number@7.0.0:
+    resolution: {tarball: https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz}
+    funding: {url: https://example.org/package-funding}
+snapshots:
+  is-number@7.0.0: {}
+`,
+        }),
+      ).toEqual({ manager: "pnpm", registry: "https://registry.npmjs.org/", commands: [] });
+    }),
+  );
+
+  it.effect.each([
+    "https://example.com/foreign-package.tgz",
+    "git+https://github.com/example/project.git",
+    "github:example/project",
+    "file:../local-package",
+    "link:../local-package",
+    "workspace:*",
+  ])("denies_an_actual_dependency_specification_%s", (specification) =>
+    Effect.gen(function* () {
+      const denied = yield* Effect.flip(
+        dependencyPlan({
+          "package.json": JSON.stringify({ dependencies: { foreign: specification } }),
+          "package-lock.json": JSON.stringify({ lockfileVersion: 3, packages: {} }),
+        }),
+      );
+      expect(denied.code).toBe("EXECUTION_LIMIT");
+    }),
+  );
+
+  it.effect("denies_external_npm_tarballs_and_pnpm_resolution_sources", () =>
+    Effect.gen(function* () {
+      for (const files of [
+        {
+          "package.json": JSON.stringify({ dependencies: { foreign: "1.0.0" } }),
+          "package-lock.json": JSON.stringify({
+            lockfileVersion: 3,
+            packages: {
+              "node_modules/foreign": {
+                version: "1.0.0",
+                resolved: "https://example.com/foreign.tgz",
+              },
+            },
+          }),
+        },
+        {
+          "package.json": JSON.stringify({ dependencies: { foreign: "1.0.0" } }),
+          "pnpm-lock.yaml":
+            "lockfileVersion: '9.0'\npackages:\n  foreign@1.0.0:\n    resolution: {tarball: https://example.com/foreign.tgz}\n",
+        },
+        {
+          "package.json": JSON.stringify({ dependencies: { foreign: "1.0.0" } }),
+          "pnpm-lock.yaml":
+            "lockfileVersion: '9.0'\npackages:\n  foreign@1.0.0:\n    resolution: {type: git, repo: https://github.com/example/project.git, commit: abc123}\n",
+        },
+      ])
+        expect((yield* Effect.flip(dependencyPlan(files))).code).toBe("EXECUTION_LIMIT");
+    }),
+  );
+});
+
 describe("container controller", () => {
   it.effect("no_host_or_secret_mounts", () =>
     Effect.gen(function* () {
