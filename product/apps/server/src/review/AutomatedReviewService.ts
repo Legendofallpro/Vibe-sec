@@ -425,6 +425,10 @@ const make = Effect.gen(function* () {
         role,
         code: validated.failure.code,
         reason: validated.failure.message,
+        actualConnectionId: output.actualConnectionId,
+        actualModel: output.actualModel,
+        usage: output.usage,
+        remoteStop: output.remoteStop,
       });
       return {
         artifact: null,
@@ -604,6 +608,36 @@ const make = Effect.gen(function* () {
         } else yield* store.putDecision(job.id, decision.success);
       }
       yield* attemptRole("reporting", primaryIds.slice(0, 64));
+      // Tools can register findings after discovery. Retain additions without starting an unbounded paid loop.
+      const groupingEvents = yield* store.events(job.id);
+      for (const group of candidateGroups(yield* store.listCandidates(job.id))) {
+        const primary = group.find((candidate) => primaryIds.includes(candidate.id)) ?? group[0]!;
+        const duplicateFindingIds = group
+          .filter((candidate) => candidate.id !== primary.id)
+          .map((candidate) => candidate.id);
+        const previous = groupingEvents.findLast(
+          (event) => event.type === "candidate.grouped" && event.payload.findingId === primary.id,
+        );
+        if (
+          !previous ||
+          Result.canonicalJson(previous.payload.duplicateFindingIds) !==
+            Result.canonicalJson(duplicateFindingIds)
+        )
+          yield* record(job, "candidate.grouped", {
+            findingId: primary.id,
+            duplicateFindingIds,
+            path: primary.path,
+          });
+        if (!primaryIds.includes(primary.id)) {
+          partial = true;
+          yield* record(job, "candidate.limited", {
+            findingId: primary.id,
+            code: "LATE_CANDIDATE",
+            reason:
+              "Backend-registered candidate is missing required investigation, challenge, decision and reporting work.",
+          });
+        }
+      }
       const current = yield* store.get(job.id);
       if (!current) return yield* error("NOT_FOUND", "The accepted review is missing.");
       const final = yield* store.updateJob(job.id, {

@@ -131,9 +131,16 @@ const make = Effect.gen(function* () {
       if (!investigation) missingWork.push(`investigation for ${candidate.id} is missing`);
       if (!challenge) missingWork.push(`challenge for ${candidate.id} is missing`);
       if (!decision) missingWork.push(`evidence decision for ${candidate.id} is missing`);
+      if (
+        !completed.some(
+          (item) =>
+            item.artifact.role === "reporting" && item.artifact.findingIds.includes(candidate.id),
+        )
+      )
+        missingWork.push(`reporting for ${candidate.id} is missing`);
       const impact =
         investigation?.role === "investigation" ? (investigation.impactAssessment ?? null) : null;
-      const group = events.find(
+      const group = events.findLast(
         (event) => event.type === "candidate.grouped" && event.payload.findingId === candidate.id,
       );
       return {
@@ -306,21 +313,45 @@ const make = Effect.gen(function* () {
     let content: string;
     if (format === "json") content = JSON.stringify(json, null, 2);
     else {
+      // Markdown presents the same sanitized records as JSON; formatting never derives evidence labels.
+      const publicProfile = json.profile as C.JsonObject;
+      const publicScope = json.scope as C.JsonObject;
       const lines = [
-        `# Review ${job.id}`,
-        `State: ${job.state}. Profile: ${job.profile.id} v${job.profile.version}.`,
+        `# Review ${String(json.reviewId)}`,
+        `State: ${String(json.state)}. Profile: ${String(publicProfile.id)} v${String(publicProfile.version)}.`,
         `No review result certifies repository safety. This report does not certify repository safety.`,
-        `Reviewed paths: ${reviewedPaths.length}; unreviewed paths: ${unreviewedPaths.length}.`,
+        `Reviewed paths: ${(publicScope.reviewedPaths as string[]).length}; unreviewed paths: ${(publicScope.unreviewedPaths as string[]).length}.`,
         "",
-        "## Findings",
+        "## Requirements",
       ];
-      if (findings.length === 0)
+      const writeRecord = (label: string, value: unknown) => {
+        lines.push(`${label}:`, "```json", JSON.stringify(value, null, 2) ?? "null", "```", "");
+      };
+      const publicRequirements = json.requirements as C.JsonObject[];
+      const bindings = json.requirementBindings as C.JsonObject[];
+      if (publicRequirements.length === 0) lines.push("None recorded.", "");
+      for (const requirement of publicRequirements) {
+        const binding = bindings.find((item) => item.requirementId === requirement.id);
+        const form =
+          binding && requirement.expectation !== requirement.text
+            ? "registered parsed expectation"
+            : "literal submitted expectation";
+        lines.push(
+          `### ${String(requirement.id)}`,
+          `Expectation (${form}): ${String(requirement.expectation)}`,
+          `Source: ${String(requirement.source)}. Revision: ${String(requirement.revision)}. Digest: ${String(requirement.digest)}.`,
+        );
+        writeRecord("Complete submitted text", requirement.text);
+        if (binding) writeRecord("Recorded publication binding and history limits", binding);
+        else lines.push("No verified historical publication binding is recorded.", "");
+      }
+      lines.push("## Findings");
+      const publicFindings = json.findings as C.JsonObject[];
+      if (publicFindings.length === 0)
         lines.push(
           "No findings were recorded. This does not establish that the repository is safe.",
         );
-      const publicFindings = Array.isArray(json.findings) ? json.findings : [];
       for (const finding of publicFindings) {
-        if (finding === null || typeof finding !== "object" || Array.isArray(finding)) continue;
         const candidate = finding.candidate as C.JsonObject;
         const decision = finding.decision as C.JsonObject | null;
         const impact = finding.potentialImpact as C.JsonObject;
@@ -335,38 +366,98 @@ const make = Effect.gen(function* () {
         );
         const assessment = finding.semanticAssessment as C.JsonObject | null;
         const controls = assessment?.controls as C.JsonObject | undefined;
+        if (assessment) {
+          lines.push(
+            `Model interpretation (fallible judgment): ${String(assessment.interpretation)}. ${String(assessment.explanation)}`,
+          );
+          for (const check of assessment.checks as C.JsonObject[]) {
+            lines.push(
+              `Claim check: ${String(check.file)} :: ${String(check.name)}. Observation: ${String(check.observationId)}. Result: ${String(check.resultArtifactId)}.`,
+              `assertion locator: ${String(check.assertion)}. Inputs: ${String(check.inputs)}. Setup: ${String(check.setup)}.`,
+            );
+          }
+        }
         if (controls) {
           for (const kind of ["positive", "negative"]) {
             const control = controls[kind] as C.JsonObject;
             lines.push(
               `Control meaning (model judgment), ${kind}: ${String(control.name)}. Expected: ${String(control.expected)}. Inputs: ${String(control.inputs)}. Setup: ${String(control.setup)}.`,
+              `Control locator: ${String(control.file)} :: ${String(control.name)}. Observation: ${String(control.observationId)}. Result: ${String(control.resultArtifactId)}. assertion locator: ${String(control.assertion)}.`,
+              `Expectation source artifacts: ${(control.expectationSourceArtifactIds as string[]).join(", ")}.`,
             );
           }
           lines.push("");
         }
       }
+      lines.push("## Checks");
+      for (const check of json.checks as C.JsonObject[]) {
+        lines.push(
+          `### ${String(check.checkId)}`,
+          `Outcome: ${String(check.outcome ?? "unavailable")}; execution completeness: ${String(check.executionCompleteness ?? "inconclusive")}.`,
+          `Observation: ${String(check.observationId ?? "unavailable")}. Result: ${String(check.resultArtifactId ?? "unavailable")}. Snapshot: ${String(check.snapshotId ?? "unavailable")}.`,
+        );
+        if (check.limitation) lines.push(String(check.limitation));
+        const details = check.tests as C.JsonObject | undefined;
+        if (details) {
+          lines.push(
+            `Reported cases: ${String(details.executed)} executed, ${String(details.passed)} passed, ${String(details.failed)} failed. Empty selection: ${String(details.emptySelection)}.`,
+          );
+          for (const test of details.tests as C.JsonObject[]) {
+            lines.push(`- ${String(test.file)} :: ${String(test.name)}: ${String(test.status)}`);
+            for (const failure of test.failureMessages as string[])
+              lines.push(`  Failure: ${failure}`);
+          }
+          for (const error of details.setupErrors as string[]) lines.push(`Setup error: ${error}`);
+          for (const error of details.runtimeErrors as string[])
+            lines.push(`Runtime error: ${error}`);
+        }
+        for (const limit of (check.limits as string[] | undefined) ?? [])
+          lines.push(`Execution limit: ${limit}`);
+        writeRecord("Actual environment (Node/Vitest and guard)", check.environment ?? null);
+        writeRecord("Recorded preparation plan", check.preparationPlan ?? null);
+        for (const phase of (check.phases as (C.JsonObject | null)[] | undefined) ?? []) {
+          if (!phase) continue;
+          lines.push(
+            `Phase ${String(phase.phase)}: ${String(phase.termination)}, exit code: ${String(phase.exitCode)}, stopped: ${String(phase.stopped)}.`,
+          );
+          writeRecord("Completion and exclusion facts", phase.completion);
+          for (const name of ["stdout", "stderr", "result"] as const) {
+            const stream = phase[name] as C.JsonObject | null;
+            if (stream)
+              lines.push(
+                `${name}: ${String(stream.bytes)} bytes, truncated: ${String(stream.truncated)}.`,
+                "```text",
+                String(stream.text),
+                "```",
+              );
+          }
+        }
+        lines.push("");
+      }
       lines.push(
-        "## Checks",
-        ...checks.map(
-          (check) =>
-            `- ${String(check.checkId)}: ${String(check.outcome ?? "unavailable")} (${String(check.executionCompleteness ?? "inconclusive")}).`,
-        ),
-        "",
         "## Routes and configuration",
-        ...Object.entries(job.profile.routes).map(
-          ([role, route]) => `- ${role}: ${route.connectionId}, requested model ${route.model}.`,
+        ...(json.routes as C.JsonObject[]).map(
+          (route) =>
+            `- ${String(route.role)}: ${String(route.connectionId)}, requested model ${String(route.model)}.`,
         ),
         ...(json.actualRoutes as C.JsonObject[]).map(
           (route) =>
-            `- ${String(route.role)} task ${String(route.taskId)}: observed model ${String(route.actualModel)}, connection ${String(route.actualConnectionId ?? "unknown")}, stop ${String(route.remoteStop)}.`,
+            `- ${String(route.role)} task ${String(route.taskId)}: observed model ${String(route.actualModel)}, connection ${String(route.actualConnectionId ?? "unknown")}, stop ${String(route.remoteStop)}.\nUsage for task ${String(route.taskId)}: ${JSON.stringify(route.usage ?? null)}`,
         ),
         `Execution configuration: ${String(json.executionConfiguration ?? "unavailable")}.`,
         `Model requests: ${String(json.requestCount)}; repairs: ${String(json.repairAttempts)}.`,
         "",
         "## Missing work",
-        ...(missingWork.length ? missingWork.map((item) => `- ${item}`) : ["None recorded."]),
+        ...((json.missingWork as string[]).length
+          ? (json.missingWork as string[]).map((item) => `- ${item}`)
+          : ["None recorded."]),
         "",
-        "## Limits",
+        "## Effective limits",
+        `Job time limit: ${String((json.limits as C.JsonObject).jobMs)} ms; task time limit: ${String((json.limits as C.JsonObject).taskMs)} ms.`,
+        `Check time limit: ${String((json.limits as C.JsonObject).checkMs)} ms; preparation time limit: ${String((json.limits as C.JsonObject).preparationMs)} ms.`,
+        `Model request limit: ${String((json.limits as C.JsonObject).modelRequests)}; candidate intervention limit: ${String((json.limits as C.JsonObject).interventionsPerCandidate)}.`,
+        "",
+        "## Limitations",
         ...(json.limitations as string[]).map((limit) => `- ${limit}`),
       );
       content = sanitize(lines.join("\n"), [snapshot.root, base.root]) as string;

@@ -80,6 +80,12 @@ describe("recorded review reports", () => {
       );
       expect(markdown.content).toContain("observed-model");
       expect(markdown.content).toContain("stop unknown");
+      expect(markdown.content).toContain(rawExpectation);
+      expect(markdown.content).toContain("literal submitted expectation");
+      expect(markdown.content).toContain("submitted-digest");
+      expect(markdown.content).toContain("external-manual");
+      expect(markdown.content).not.toContain("sk-private-token-value");
+      expect(markdown.content).not.toContain("/fixture/snapshot");
     } finally {
       await rig.dispose();
     }
@@ -121,6 +127,15 @@ describe("recorded review reports", () => {
         preparationMs: 90000,
         modelRequests: 6,
       });
+      const markdown = await rig.run(
+        Effect.gen(function* () {
+          const renderer = yield* Reports.ReportRenderer;
+          return yield* renderer.render(job, "markdown");
+        }).pipe(Effect.provide(Reports.layer)),
+      );
+      expect(markdown.content).toContain("Job time limit: 90000 ms");
+      expect(markdown.content).toContain("Model request limit: 6");
+      expect(markdown.content).toContain("Check time limit: 60000 ms");
     } finally {
       await rig.dispose();
     }

@@ -49,6 +49,8 @@ const setup = async (
       | "unreviewed";
     onDiscovery?: (task: C.RoleTask) => Effect.Effect<void, C.ReviewError>;
     worker?: Worker.ManagedWorker["Service"];
+    submitDuring?: C.ReviewRole;
+    duplicateSubmission?: boolean;
   } = {},
 ) => {
   const rig = await makeReviewRig({ ...(options.filename ? { filename: options.filename } : {}) });
@@ -165,6 +167,24 @@ const setup = async (
           const candidates = Schema.decodeUnknownSync(Schema.Array(C.Candidate))(
             context.candidates,
           );
+          if (options.submitDuring === task.role) {
+            const source = yield* tools.invoke(
+              "snapshot.read",
+              { snapshot: "task", path: "app.ts" },
+              task,
+            );
+            yield* tools.invoke(
+              "finding.submit",
+              {
+                ...candidateProposal,
+                claim: options.duplicateSubmission
+                  ? candidateProposal.claim
+                  : "A newly discovered branch violates the obligation.",
+                sourceArtifactIds: [Schema.decodeUnknownSync(C.ArtifactId)(source.artifactId)],
+              },
+              task,
+            );
+          }
           let artifact: C.RoleArtifact;
           switch (task.role) {
             case "discovery": {
@@ -304,6 +324,58 @@ const setup = async (
 };
 
 describe("automated review engine", () => {
+  it.each(["investigation", "challenge", "reporting"] as const)(
+    "candidate_submitted_during_%s_is_retained_as_missing_work_and_partial",
+    async (role) => {
+      const test = await setup({ submitDuring: role });
+      try {
+        const job = await test.run(test.service.create(test.input, principal, `late-${role}`));
+        await test.run(test.service.drain());
+        expect((await test.run(test.service.inspect(job.id, principal))).state).toBe("partial");
+        const report = JSON.parse(
+          (await test.run(test.service.export(job.id, principal, "json"))).content,
+        );
+        const late = report.findings.find(
+          (finding: { candidate: { claim: string } }) =>
+            finding.candidate.claim === "A newly discovered branch violates the obligation.",
+        );
+        expect(late).toBeDefined();
+        expect(late.decision).toBeNull();
+        expect(report.missingWork).toContain(`investigation for ${late.candidate.id} is missing`);
+        expect(report.missingWork).toContain(`challenge for ${late.candidate.id} is missing`);
+        expect(report.missingWork).toContain(
+          `evidence decision for ${late.candidate.id} is missing`,
+        );
+        expect(
+          (await test.rig.events(job.id)).some(
+            (event) =>
+              event.type === "candidate.limited" && event.payload.findingId === late.candidate.id,
+          ),
+        ).toBe(true);
+        expect(test.calls()).toBe(4);
+      } finally {
+        await test.dispose();
+      }
+    },
+  );
+  it("late_duplicate_uses_the_existing_backend_group_without_extra_paid_work", async () => {
+    const test = await setup({ submitDuring: "reporting", duplicateSubmission: true });
+    try {
+      const job = await test.run(test.service.create(test.input, principal, "late-duplicate"));
+      await test.run(test.service.drain());
+      expect((await test.run(test.service.inspect(job.id, principal))).state).toBe("completed");
+      expect(await test.rig.run(test.rig.store.listCandidates(job.id))).toHaveLength(2);
+      const report = JSON.parse(
+        (await test.run(test.service.export(job.id, principal, "json"))).content,
+      );
+      expect(report.findings).toHaveLength(1);
+      expect(report.findings[0].groupedCandidateIds).toHaveLength(1);
+      expect(report.missingWork).toEqual([]);
+      expect(test.calls()).toBe(4);
+    } finally {
+      await test.dispose();
+    }
+  });
   it("check_preparation_receives_the_remaining_model_task_deadline", async () => {
     let received: C.ReviewLimits | null = null;
     const test = await setup({
@@ -629,6 +701,25 @@ describe("automated review engine", () => {
           (event) => event.type === "task.limited" && event.payload.code === "INVALID_OUTPUT",
         ),
       ).toBe(true);
+      const reporting = (await test.rig.run(test.rig.store.listTasks(job.id))).find(
+        (task) => task.role === "reporting",
+      )!;
+      const json = JSON.parse(
+        (await test.run(test.service.export(job.id, principal, "json"))).content,
+      );
+      expect(
+        json.actualRoutes.find((route: { taskId: string }) => route.taskId === reporting.id),
+      ).toMatchObject({
+        actualConnectionId: reporting.route.connectionId,
+        actualModel: "observed-model",
+        remoteStop: "confirmed",
+        usage: { controllableRequests: 1 },
+      });
+      const markdown = (await test.run(test.service.export(job.id, principal, "markdown"))).content;
+      expect(markdown).toContain(
+        `reporting task ${reporting.id}: observed model observed-model, connection ${reporting.route.connectionId}, stop confirmed.`,
+      );
+      expect(markdown).toContain(`Usage for task ${reporting.id}: {"controllableRequests":1}`);
     } finally {
       await test.dispose();
     }

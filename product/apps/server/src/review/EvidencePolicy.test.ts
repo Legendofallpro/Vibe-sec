@@ -349,7 +349,10 @@ const fixture = async (
       exitCode: result.check?.exitCode ?? null,
       resultArtifactId: resultId,
       environmentDigest: result.environmentDigest,
-      truncated: false,
+      truncated: [result.preparation, result.check].some(
+        (phase) =>
+          phase && [phase.stdout, phase.stderr, phase.result].some((stream) => stream?.truncated),
+      ),
     });
     await rig.run(rig.store.putObservation(job.id, observation));
     observations.push(observation);
@@ -617,6 +620,21 @@ describe("evidence meanings", () => {
         expect(decision.observationIds).toHaveLength(1);
         expect(decision.limitations.join(" ")).toContain("fallible");
         await test.rig.run(test.rig.store.putDecision(test.job.id, decision));
+        await test.rig.run(
+          test.rig.store.appendNext(test.job.id, {
+            type: "requirement.bound",
+            handler: "information",
+            at: "2026-10-13T00:00:00Z",
+            payload: Schema.decodeUnknownSync(C.JsonObject)({
+              version: 1,
+              requirementId: "array",
+              sourceId: "registered-source",
+              path: "requirements.json",
+              registrationVersion: 1,
+              applicability: test.publication,
+            }),
+          }),
+        );
         const render = (format: "json" | "markdown") =>
           test.rig.run(
             Effect.gen(function* () {
@@ -628,12 +646,67 @@ describe("evidence meanings", () => {
           JSON.parse((await render("json")).content).findings[0].semanticAssessment.controls
             .negative.name,
         ).toBe("known null is detected");
-        expect((await render("markdown")).content).toContain(
-          "Control meaning (model judgment), negative",
-        );
+        const markdown = (await render("markdown")).content;
+        expect(markdown).toContain("Control meaning (model judgment), negative");
+        expect(markdown).toContain("Return an array.");
+        expect(markdown).toContain("registered parsed expectation");
+        expect(markdown).toContain(test.job.input.requirements[0]!.digest);
+        expect(markdown).toContain("head-commit");
+        expect(markdown).toContain("requirement-current");
+        expect(markdown).toContain("empty returns array: failed");
+        expect(markdown).toContain("known array passes oracle: passed");
+        expect(markdown).toContain("known null is detected: passed");
+        expect(markdown).toContain("expected null to deeply equal []");
+        expect(markdown).toContain("assertion locator: expect(empty()).toEqual([])");
+        expect(markdown).toContain("Vitest");
+        expect(markdown).toContain("4.0.18");
+        expect(markdown).toContain(environment.imageId);
+        expect(markdown).toContain(environment.nodeVersion);
+        expect(markdown).toContain("exit code: 1");
+        expect(markdown).toContain("truncated: false");
+        expect(markdown).not.toContain("/fixture/snapshot");
       } finally {
         await test.rig.dispose();
       }
+    }
+  });
+  it("markdown_retains_unsuccessful_check_errors_empty_selection_and_truncation", async () => {
+    const test = await fixture();
+    try {
+      const original = await test.check(test.job.snapshotId, false, "diagnostic-reference");
+      const originalArtifact = await test.rig.run(
+        test.rig.store.getArtifact(original.resultArtifactId!),
+      );
+      const originalResult = Result.decodeArtifact(originalArtifact!.content);
+      await test.check(test.job.snapshotId, false, "diagnostic-markdown", {
+        evidence: "inconclusive",
+        outcome: "setup_failed",
+        limits: ["Dependency setup failed before assertions."],
+        tests: {
+          ...Result.emptyDetails(),
+          setupErrors: ["Cannot find fixture module"],
+          runtimeErrors: ["Runtime failed before the test body"],
+          emptySelection: true,
+        },
+        check: {
+          ...originalResult.check!,
+          stderr: { text: "Diagnostic output was cut short", bytes: 2048, truncated: true },
+        },
+      });
+      const markdown = await test.rig.run(
+        Effect.gen(function* () {
+          const renderer = yield* Reports.ReportRenderer;
+          return yield* renderer.render(test.job, "markdown");
+        }).pipe(Effect.provide(Reports.layer)),
+      );
+      expect(markdown.content).toContain("Cannot find fixture module");
+      expect(markdown.content).toContain("Runtime failed before the test body");
+      expect(markdown.content).toContain("Empty selection: true");
+      expect(markdown.content).toContain("Dependency setup failed before assertions.");
+      expect(markdown.content).toContain("truncated: true");
+      expect(markdown.content).toContain("setup_failed");
+    } finally {
+      await test.rig.dispose();
     }
   });
   it.each(["failed-case", "different-runtime", "hidden-contrary"])(
