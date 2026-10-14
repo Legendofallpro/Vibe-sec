@@ -1,0 +1,364 @@
+import * as NodeFSP from "node:fs/promises";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import * as C from "@t3tools/contracts";
+import { Effect, Layer, Schema } from "effect";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Auth from "../auth/EnvironmentAuth.ts";
+import * as Secrets from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import * as Authority from "./ReviewAuthority.ts";
+import * as Reviews from "./ReviewStore.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as Credentials from "./CredentialStore.ts";
+import * as Settings from "./ReviewSettingsService.ts";
+
+const projectId = Schema.decodeUnknownSync(C.ProjectId)("project-one");
+const principal = C.EnvironmentAuthenticatedPrincipal.of({
+  sessionId: Schema.decodeUnknownSync(C.AuthSessionId)("settings-owner"),
+  subject: "owner",
+  method: "bearer-access-token",
+  scopes: new Set(["access:write"]),
+});
+const capture = { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 };
+const direct: Settings.TrustedReviewConnection = {
+  kind: "openai-responses",
+  label: "Direct",
+  endpoint: "https://api.openai.com/v1/responses",
+};
+const runtime = {
+  imageId: `sha256:${"a".repeat(64)}`,
+  dockerPath: "/fixture/private/docker",
+  dockerHost: "unix:///fixture/private/docker.sock",
+};
+const fixture = Effect.gen(function* () {
+  const directory = yield* Effect.acquireRelease(
+    Effect.promise(() => NodeFSP.mkdtemp("/private/tmp/task6a-settings-")),
+    (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
+  );
+  const projects = new Map<C.ProjectId, { path: string; active: boolean }>();
+  const entries = new Map<string, string>();
+  let credentialAcquisitions = 0;
+  const credentials = Credentials.layer.pipe(
+    Layer.provide(
+      Layer.succeed(Credentials.Keyring, {
+        platform: "darwin",
+        entry: (_service, account) => ({
+          setPassword: async (value) => {
+            entries.set(account, value);
+          },
+          getPassword: async () => entries.get(account),
+          deleteCredential: async () => entries.delete(account),
+        }),
+      }),
+    ),
+  );
+  const access = Layer.succeed(Settings.CredentialAccess, {
+    get: () =>
+      Effect.gen(function* () {
+        credentialAcquisitions++;
+        return yield* Credentials.CredentialStore.pipe(Effect.provide(credentials));
+      }),
+  });
+  const configLayer = ServerConfig.layerTest("/fixture", directory);
+  const authLayer = Auth.layer.pipe(
+    Layer.provideMerge(Secrets.layer),
+    Layer.provideMerge(SqlitePersistenceMemory),
+    Layer.provideMerge(ServerEnvironment.identityLayer),
+    Layer.provideMerge(configLayer),
+  );
+  const dependencies = Layer.mergeAll(Configuration.layer, Reviews.layer).pipe(
+    Layer.provideMerge(authLayer),
+  );
+  const layer = Settings.layer.pipe(
+    Layer.provideMerge(Authority.layer),
+    Layer.provideMerge(dependencies),
+    Layer.provideMerge(access),
+    Layer.provideMerge(
+      Layer.succeed(Settings.ActiveProjects, {
+        get: (id) => Effect.succeed(projects.get(id) ?? null),
+      }),
+    ),
+  );
+  return {
+    directory,
+    projects,
+    entries,
+    layer,
+    credentialAcquisitions: () => credentialAcquisitions,
+  };
+});
+
+it.layer(NodeServices.layer)("review owner settings", (it) => {
+  it.effect("status and acquisition never open credentials or require source activation", () =>
+    Effect.gen(function* () {
+      const rig = yield* fixture;
+      yield* Effect.gen(function* () {
+        const settings = yield* Settings.ReviewSettingsService;
+        const status = yield* settings.status();
+        expect(status.storage.code).toBe("SOURCE_NOT_ACTIVATED");
+        expect(rig.credentialAcquisitions()).toBe(0);
+        const ordinary = {
+          ...principal,
+          scopes: new Set<C.AuthEnvironmentScope>(["review:write"]),
+        };
+        expect(
+          (yield* Effect.flip(
+            settings
+              .status()
+              .pipe(Effect.provideService(C.EnvironmentAuthenticatedPrincipal, ordinary)),
+          )).code,
+        ).toBe("FORBIDDEN");
+      }).pipe(
+        Effect.provide(rig.layer),
+        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+      );
+    }),
+  );
+  it.effect(
+    "connection edits allocate identities, retirement retains old keys and public status masks roots",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const first = yield* settings.saveConnection(direct);
+          const second = yield* settings.saveConnection(direct);
+          expect(first.id).not.toBe(second.id);
+          const secret = "settings-key-canary";
+          yield* settings.putCredential(first.id, secret);
+          yield* settings.saveConnection({
+            kind: "claude-native",
+            label: "Native",
+            executable: "/fixture/private/claude",
+            home: "/fixture/private/HOME",
+            runtimeVersion: "fixture-version",
+            executableDigest: "b".repeat(64),
+          });
+          yield* settings.saveExecution({ runtime });
+          yield* settings.retireConnection(first.id);
+          const before = rig.credentialAcquisitions();
+          const status = yield* settings.status();
+          expect(status.connections.some((connection) => connection.id === first.id)).toBe(false);
+          expect(
+            status.connections.find((connection) => connection.id === second.id)?.availability.code,
+          ).toBe("CREDENTIAL_NOT_CHECKED");
+          expect(
+            status.connections.find((connection) => connection.kind === "claude-native")
+              ?.availability.code,
+          ).toBe("NATIVE_POLICY_UNVERIFIED");
+          expect(rig.entries.get(first.id)).toBe(secret);
+          expect(rig.credentialAcquisitions()).toBe(before);
+          expect((yield* store.getConnection(first.id))?.retired).toBe(true);
+          expect(
+            Schema.decodeUnknownSync(C.PublicReviewSettings, { onExcessProperty: "error" })(status),
+          ).toEqual(status);
+          expect(JSON.stringify(status)).not.toContain(secret);
+          expect(JSON.stringify(status)).not.toContain("/fixture/private");
+          const sql = yield* SqlClient.SqlClient;
+          expect(
+            JSON.stringify(yield* sql`SELECT body FROM review_configuration_connections`),
+          ).not.toContain(secret);
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect("saves exact model routing and freezes default preparation with the profile", () =>
+    Effect.gen(function* () {
+      const rig = yield* fixture;
+      yield* Effect.gen(function* () {
+        const settings = yield* Settings.ReviewSettingsService;
+        const store = yield* Configuration.ReviewConfigurationStore;
+        const connection = yield* settings.saveConnection(direct);
+        const executionId = yield* settings.saveExecution({ runtime });
+        const route = {
+          connectionId: connection.id,
+          model: "exact-model@version",
+          options: {},
+          fallback: null,
+        };
+        const edit = Schema.decodeUnknownSync(C.ReviewProfileEdit)({
+          id: "owner-profile",
+          expectedVersion: 0,
+          executionId,
+          routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+          limits: {
+            jobMs: 900000,
+            taskMs: 300000,
+            checkMs: 60000,
+            preparationMs: 300000,
+            modelRequests: 24,
+            interventionsPerCandidate: 8,
+          },
+        });
+        const saved = yield* settings.saveProfile(edit);
+        expect(saved.routes.discovery.model).toBe("exact-model@version");
+        expect(saved.version).toBe(1);
+        expect((yield* store.getExecution(executionId))?.value.preparation).toEqual({
+          registry: "https://registry.npmjs.org/",
+          commands: [],
+        });
+        expect((yield* store.getExecution(executionId))?.value.scripts).toBe(false);
+        yield* settings.saveExecution({
+          runtime: { ...runtime, imageId: `sha256:${"c".repeat(64)}` },
+          preparation: {
+            registry: "https://packages.example/",
+            commands: [["node", "prepare.mjs"]],
+          },
+        });
+        expect((yield* store.getProfile(saved.id, 1))?.value.executionId).toBe(executionId);
+        expect((yield* Effect.flip(settings.saveProfile(edit))).code).toBe(
+          "CONFIGURATION_CONFLICT",
+        );
+        expect(
+          (yield* Effect.flip(
+            settings.saveProfile({
+              ...edit,
+              id: Schema.decodeUnknownSync(C.ProfileId)("missing-route"),
+              routes: {
+                ...edit.routes,
+                challenge: {
+                  ...route,
+                  connectionId: Schema.decodeUnknownSync(C.ConnectionId)("missing"),
+                },
+              },
+            }),
+          )).code,
+        ).toBe("CONFIGURATION_UNAVAILABLE");
+      }).pipe(
+        Effect.provide(rig.layer),
+        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+      );
+    }),
+  );
+  it.effect("canonical registration retains the physical root after an alias is replaced", () =>
+    Effect.gen(function* () {
+      const rig = yield* fixture;
+      const first = `${rig.directory}/physical-one`;
+      const second = `${rig.directory}/physical-two`;
+      const alias = `${rig.directory}/project-alias`;
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(`${first}/.git`, { recursive: true });
+        await NodeFSP.mkdir(`${second}/.git`, { recursive: true });
+        await NodeFSP.symlink(first, alias);
+      });
+      rig.projects.set(projectId, { path: alias, active: true });
+      yield* Effect.gen(function* () {
+        const settings = yield* Settings.ReviewSettingsService;
+        const registered = yield* settings.registerRepository({
+          projectId,
+          untrackedPaths: ["requirements/api.json"],
+          capture,
+        });
+        const sources = yield* settings.activateSources();
+        expect((yield* sources.get(registered.id))?.root).toBe(first);
+        yield* Effect.promise(async () => {
+          await NodeFSP.unlink(alias);
+          await NodeFSP.symlink(second, alias);
+        });
+        expect((yield* sources.get(registered.id))?.root).toBe(first);
+        expect((yield* sources.get(registered.id))?.captureSettings).toMatchObject({
+          registrationId: registered.id,
+          registrationVersion: 1,
+          capture,
+        });
+        expect(JSON.stringify(yield* settings.status())).not.toContain(rig.directory);
+        rig.projects.set(projectId, { path: second, active: true });
+        expect((yield* Effect.flip(sources.get(registered.id))).code).toBe(
+          "PROJECT_REGISTRATION_CHANGED",
+        );
+        const replacement = yield* settings.registerRepository({
+          projectId,
+          untrackedPaths: [],
+          capture,
+        });
+        expect(replacement.id).not.toBe(registered.id);
+        const store = yield* Configuration.ReviewConfigurationStore;
+        expect((yield* store.getRepository(registered.id))?.value.root).toBe(first);
+      }).pipe(
+        Effect.provide(rig.layer),
+        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+      );
+    }),
+  );
+  it.effect("storage mismatch is visible and never relocates saved evidence", () =>
+    Effect.gen(function* () {
+      const rig = yield* fixture;
+      yield* Effect.gen(function* () {
+        const settings = yield* Settings.ReviewSettingsService;
+        const config = yield* ServerConfig.ServerConfig;
+        const initial = yield* settings.activateSources();
+        const wrong = yield* Effect.gen(function* () {
+          const changed = yield* Settings.ReviewSettingsService;
+          expect((yield* changed.status()).storage.code).toBe("STORAGE_ROOT_MISMATCH");
+          return yield* Effect.flip(changed.sources());
+        }).pipe(
+          Effect.provide(Layer.fresh(Settings.layer)),
+          Effect.provideService(ServerConfig.ServerConfig, {
+            ...config,
+            stateDir: `${rig.directory}/changed-state`,
+          }),
+        );
+        expect(wrong.code).toBe("STORAGE_ROOT_MISMATCH");
+        expect((yield* settings.sources()).storageRoot).toBe(initial.storageRoot);
+      }).pipe(
+        Effect.provide(rig.layer),
+        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+      );
+    }),
+  );
+  it.effect(
+    "active registered requirement source selection advances without rewriting old versions",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        const root = `${rig.directory}/project`;
+        yield* Effect.promise(() => NodeFSP.mkdir(`${root}/.git`, { recursive: true }));
+        rig.projects.set(projectId, { path: root, active: true });
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const repository = yield* settings.registerRepository({
+            projectId,
+            untrackedPaths: [],
+            capture,
+          });
+          yield* settings.saveSource({
+            repositoryId: repository.id,
+            sourceId: "api-v1",
+            expectedVersion: 0,
+            path: "requirements/old.json",
+          });
+          yield* settings.saveSource({
+            repositoryId: repository.id,
+            sourceId: "api-v1",
+            expectedVersion: 1,
+            path: "requirements/new.json",
+          });
+          expect(yield* settings.resolveRequirementSource(repository.id, "api-v1")).toEqual({
+            path: "requirements/new.json",
+            registrationVersion: 2,
+          });
+          yield* settings.retireSource(repository.id, "api-v1");
+          expect(yield* settings.resolveRequirementSource(repository.id, "api-v1")).toBeNull();
+          expect((yield* store.getSource(repository.id, "api-v1", 1))?.value.path).toBe(
+            "requirements/old.json",
+          );
+          rig.projects.set(projectId, { path: root, active: false });
+          expect(
+            (yield* Effect.flip(
+              settings.registerRepository({ projectId, untrackedPaths: [], capture }),
+            )).code,
+          ).toBe("PROJECT_UNAVAILABLE");
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+});
