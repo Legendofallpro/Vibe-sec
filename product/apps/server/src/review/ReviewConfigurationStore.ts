@@ -66,9 +66,15 @@ export const RepositoryConfiguration = Schema.Struct({
   projectPath: hostPath,
   root: hostPath,
   untrackedPaths: C.ReviewRepositoryRegistration.fields.untrackedPaths,
-  capture: C.ReviewCaptureSettings,
+  capture: C.RetainedReviewCaptureSettings,
 });
 export type RepositoryConfiguration = typeof RepositoryConfiguration.Type;
+/** New writes use supported input settings, independently of retained-record compatibility. */
+export const RepositoryRegistrationConfiguration = Schema.Struct({
+  ...RepositoryConfiguration.fields,
+  capture: C.ReviewCaptureSettings,
+});
+export type RepositoryRegistrationConfiguration = typeof RepositoryRegistrationConfiguration.Type;
 export const ProfileConfiguration = Schema.Struct({
   profile: C.SavedReviewProfile,
   executionId: C.ReviewConfigurationId,
@@ -126,7 +132,9 @@ export class ReviewConfigurationStore extends Context.Service<
       C.ReviewError
     >;
     readonly retireProfile: (id: C.ProfileId) => Effect.Effect<void, C.ReviewError>;
-    readonly putRepository: (value: RepositoryConfiguration) => Effect.Effect<void, C.ReviewError>;
+    readonly putRepository: (
+      value: RepositoryRegistrationConfiguration,
+    ) => Effect.Effect<void, C.ReviewError>;
     readonly getRepository: (
       id: string,
     ) => Effect.Effect<ConfigurationRecord<RepositoryConfiguration> | null, C.ReviewError>;
@@ -296,9 +304,9 @@ const make = Effect.gen(function* () {
     );
   });
   const putRepository = Effect.fn("ReviewConfigurationStore.putRepository")(function* (
-    input: RepositoryConfiguration,
+    input: RepositoryRegistrationConfiguration,
   ) {
-    const value = yield* decode(RepositoryConfiguration, input);
+    const value = yield* decode(RepositoryRegistrationConfiguration, input);
     const body = canonical(value);
     yield* immutable(
       "repositories",

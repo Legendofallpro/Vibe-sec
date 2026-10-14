@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
 import { DateTime, Effect, Layer, Schema } from "effect";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Auth from "../auth/EnvironmentAuth.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
 import * as Sessions from "../auth/SessionStore.ts";
@@ -26,7 +27,7 @@ const seed = Effect.gen(function* () {
   const store = yield* Configuration.ReviewConfigurationStore;
   for (const id of ["repo-one", "repo-two"])
     yield* store.putRepository(
-      Schema.decodeUnknownSync(Configuration.RepositoryConfiguration)({
+      Schema.decodeUnknownSync(Configuration.RepositoryRegistrationConfiguration)({
         id,
         projectId: "project",
         version: 1,
@@ -213,6 +214,103 @@ it.layer(Authority.layer.pipe(Layer.provideMerge(services), Layer.provide(NodeSe
               .pipe(Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal)),
           )).code,
         ).toBe("FORBIDDEN");
+      }),
+    );
+    it.effect("legacy jobs retain exact read evidence and cancel authority after retirement", () =>
+      Effect.gen(function* () {
+        const configuration = yield* seed;
+        const authority = yield* Authority.ReviewAuthority;
+        const reviews = yield* Reviews.ReviewStore;
+        const sql = yield* SqlClient.SqlClient;
+        const principal = yield* owner;
+        const otherSession = yield* owner;
+        const repositoryId = "legacy-repository";
+        const body = JSON.stringify({
+          id: repositoryId,
+          projectId: "project",
+          version: 1,
+          projectPath: "/fixture/private/legacy-alias",
+          root: "/fixture/private/legacy-root",
+          untrackedPaths: [],
+          capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 1 },
+        });
+        yield* sql`INSERT INTO review_configuration_repositories (id, project_id, body) VALUES (${repositoryId}, ${"project"}, ${body})`;
+        // These exact grants existed before the schema change; this is retained history, not issuance.
+        for (const operation of ["read", "evidence", "cancel"])
+          yield* sql`INSERT INTO review_configuration_grants (session_id, repository_id, operation) VALUES (${principal.sessionId}, ${repositoryId}, ${operation})`;
+        const route = { connectionId: "direct", model: "owner-model", options: {}, fallback: null };
+        const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+          id: "legacy-snapshot",
+          repositoryId,
+          root: "/fixture/private/retained-snapshot",
+          baseCommit: "base",
+          headCommit: "head",
+          files: [],
+          requirementsDigest: "legacy-requirements-digest",
+          configDigest: "original-legacy-capture-digest",
+        });
+        const job = Schema.decodeUnknownSync(C.ReviewJob)({
+          id: "legacy-job",
+          state: "queued",
+          input: {
+            repositoryId,
+            mode: "automatic",
+            input: { kind: "committed", baseRef: "base", headRef: "head" },
+            profileId: "profile",
+            profileVersion: 1,
+            requirements: [],
+            exclusions: [],
+            limits: null,
+            targetProfileId: null,
+          },
+          snapshotId: snapshot.id,
+          baseSnapshotId: snapshot.id,
+          profile: {
+            id: "profile",
+            version: 1,
+            routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+            limits: {
+              jobMs: 90000,
+              taskMs: 90000,
+              checkMs: 60000,
+              preparationMs: 90000,
+              modelRequests: 6,
+              interventionsPerCandidate: 8,
+            },
+          },
+          cancellationReason: null,
+        });
+        yield* reviews.putSnapshot(snapshot);
+        yield* reviews.accept(job, principal.sessionId, "legacy-idempotency", "legacy-digest");
+        for (const retired of [false, true]) {
+          if (retired) yield* configuration.retireRepository(repositoryId);
+          for (const operation of ["read", "evidence", "cancel"] as const) {
+            const authorized = yield* authority
+              .forJob(job.id, operation)
+              .pipe(Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal));
+            expect(authorized.id).toBe(principal.sessionId);
+            expect(authorized.repositories).toEqual([repositoryId]);
+            expect(authorized.scopes).toEqual(
+              operation === "evidence" ? ["read", "evidence"] : [operation],
+            );
+            expect(
+              (yield* Effect.flip(
+                authority
+                  .forJob(job.id, operation)
+                  .pipe(Effect.provideService(C.EnvironmentAuthenticatedPrincipal, otherSession)),
+              )).code,
+            ).toBe("FORBIDDEN");
+          }
+        }
+        expect((yield* configuration.getRepository(repositoryId))?.value.capture.retries).toBe(1);
+        expect(yield* reviews.get(job.id)).toEqual(job);
+        expect(yield* reviews.getSnapshot(snapshot.id)).toEqual(snapshot);
+        expect(
+          (yield* sql<{
+            body: string;
+          }>`SELECT body FROM review_configuration_repositories WHERE id = ${repositoryId}`)[0]
+            ?.body,
+        ).toBe(body);
       }),
     );
     it.effect(

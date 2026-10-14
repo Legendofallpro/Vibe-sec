@@ -24,7 +24,7 @@ const execution = Schema.decodeUnknownSync(Configuration.ExecutionConfiguration)
   preparation: { registry: "https://registry.npmjs.org/", commands: [] },
   scripts: false,
 });
-const repository = Schema.decodeUnknownSync(Configuration.RepositoryConfiguration)({
+const repository = Schema.decodeUnknownSync(Configuration.RepositoryRegistrationConfiguration)({
   id: "repo-one",
   projectId: "project-one",
   version: 1,
@@ -108,6 +108,77 @@ it.effect("reopens immutable saved versions with their original worker and conne
       filename,
     );
   }),
+);
+it.effect("reopens exact bounded legacy repository bodies without rewriting history", () =>
+  Effect.gen(function* () {
+    const directory = yield* Effect.acquireRelease(
+      Effect.promise(() => NodeFSP.mkdtemp("/private/tmp/task6a-legacy-config-")),
+      (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
+    );
+    const filename = `${directory}/configuration.sqlite`;
+    const originals = [
+      { ...repository.capture, retries: 1 },
+      { ...repository.capture, retries: 2 },
+      { ...repository.capture, settlingMs: 1 },
+      { ...repository.capture, maximumCoalescingMs: 1 },
+    ].map((capture, index) => ({
+      id: `legacy-${index}`,
+      value: { ...repository, id: `legacy-${index}`, capture },
+      body: JSON.stringify({ ...repository, id: `legacy-${index}`, capture }, null, 2),
+    }));
+    yield* database(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        for (const original of originals)
+          yield* sql`INSERT INTO review_configuration_repositories (id, project_id, body) VALUES (${original.id}, ${repository.projectId}, ${original.body})`;
+      }),
+      filename,
+    );
+    yield* database(
+      Effect.gen(function* () {
+        const store = yield* Configuration.ReviewConfigurationStore;
+        const sql = yield* SqlClient.SqlClient;
+        for (const original of originals) {
+          expect((yield* store.getRepository(original.id))?.value).toEqual(original.value);
+          expect(
+            (yield* sql<{
+              body: string;
+            }>`SELECT body FROM review_configuration_repositories WHERE id = ${original.id}`)[0]
+              ?.body,
+          ).toBe(original.body);
+        }
+        expect((yield* store.listRepositories()).map((record) => record.value)).toEqual(
+          originals.map((original) => original.value),
+        );
+      }),
+      filename,
+    );
+  }),
+);
+it.effect("new repository writes reject unsupported capture settings", () =>
+  database(
+    Effect.gen(function* () {
+      const store = yield* Configuration.ReviewConfigurationStore;
+      for (const capture of [
+        { ...repository.capture, retries: 1 },
+        { ...repository.capture, retries: 2 },
+        { ...repository.capture, settlingMs: 749 },
+        { ...repository.capture, maximumCoalescingMs: 4999 },
+      ]) {
+        const input: unknown = { ...repository, capture };
+        // Exercise malformed input at the actual persisted write boundary.
+        const failure = yield* Effect.flip(
+          store.putRepository(
+            input as Parameters<
+              Configuration.ReviewConfigurationStore["Service"]["putRepository"]
+            >[0],
+          ),
+        );
+        expect(failure.code).toBe("CONFIGURATION_INVALID");
+      }
+      expect(yield* store.listRepositories()).toEqual([]);
+    }),
+  ),
 );
 it.effect("concurrent edits admit exactly one immutable successor", () =>
   database(

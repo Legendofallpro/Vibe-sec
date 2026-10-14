@@ -131,6 +131,10 @@ export class ReviewSettingsService extends Context.Service<
 >()("t3/review/ReviewSettingsService") {}
 const error = (code: string, message: string) =>
   new C.ReviewError({ code, message, field: null, retry: "none" });
+const supportedCapture = Schema.is(C.ReviewCaptureSettings);
+const unsupportedCaptureMessage =
+  "Register a new repository with 750 ms settling, 5000 ms coalescing and 3 retries, then grant access explicitly.";
+const unsupportedCapture = () => error("CAPTURE_SETTINGS_UNSUPPORTED", unsupportedCaptureMessage);
 const secretSchema = Schema.String.check(
   Schema.isMaxLength(16384),
   Schema.makeFilter((value) => value.trim().length > 0 && !/[\r\n\0]/.test(value)),
@@ -241,18 +245,21 @@ const make = Effect.gen(function* () {
             "Register an active repository for future reviews.",
             "retired",
           )
-        : project._tag === "Failure"
-          ? availability(project.failure.code, project.failure.message)
-          : availability(
-              "REPOSITORY_CONFIGURED",
-              "Capture retains the authorized pathname; relocation and changed aliases require explicit registration.",
-              "configured",
-            ),
+        : !supportedCapture(record.value.capture)
+          ? availability("CAPTURE_SETTINGS_UNSUPPORTED", unsupportedCaptureMessage)
+          : project._tag === "Failure"
+            ? availability(project.failure.code, project.failure.message)
+            : availability(
+                "REPOSITORY_CONFIGURED",
+                "Capture retains the authorized pathname; relocation and changed aliases require explicit registration.",
+                "configured",
+              ),
     };
   });
   const getRegistered = Effect.fnUntraced(function* (repositoryId: string) {
     const record = yield* store.getRepository(repositoryId);
     if (!record || record.retired) return null;
+    if (!supportedCapture(record.value.capture)) return yield* unsupportedCapture();
     yield* projectFor(record.value);
     return {
       root: record.value.root,
@@ -439,7 +446,7 @@ const make = Effect.gen(function* () {
         error("PROJECT_UNAVAILABLE", "The project repository could not be authorized."),
       ),
     );
-    const value = yield* strict(Configuration.RepositoryConfiguration, {
+    const value = yield* strict(Configuration.RepositoryRegistrationConfiguration, {
       id: `repository-${NodeCrypto.randomUUID()}`,
       projectId: decoded.projectId,
       version: 1,

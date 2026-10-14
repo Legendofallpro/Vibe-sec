@@ -47,6 +47,45 @@ describe("saved review configuration", () => {
     ])
       expect(() => decodeRegistration({ ...registration, capture: unsupported })).toThrow();
   });
+  it("public retained repository facts preserve bounded legacy capture values", () => {
+    const capture = { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 };
+    const repository = {
+      id: "legacy-repository",
+      projectId: "project",
+      version: 1,
+      untrackedPaths: [],
+      capture,
+      retired: false,
+      availability: {
+        status: "limited",
+        code: "CAPTURE_SETTINGS_UNSUPPORTED",
+        message: "Register a supported repository and grant it explicitly.",
+      },
+    };
+    const decodeRepository = (value: unknown) =>
+      Schema.decodeUnknownSync(Configuration.PublicReviewRepository, {
+        onExcessProperty: "error",
+      })(value);
+    for (const retained of [
+      { ...capture, retries: 1 },
+      { ...capture, retries: 2 },
+      { ...capture, settlingMs: 1 },
+      { ...capture, maximumCoalescingMs: 1 },
+    ])
+      expect(decodeRepository({ ...repository, capture: retained }).capture).toEqual(retained);
+    for (const invalid of [
+      { ...capture, retries: 0 },
+      { ...capture, retries: 4 },
+      { ...capture, retries: 1.5 },
+      { ...capture, settlingMs: 0 },
+      { ...capture, settlingMs: 751 },
+      { ...capture, maximumCoalescingMs: 0 },
+      { ...capture, maximumCoalescingMs: 5001 },
+      { ...capture, retries: "1" },
+      { ...capture, extra: true },
+    ])
+      expect(() => decodeRepository({ ...repository, capture: invalid })).toThrow();
+  });
   it("preserves the exact owner model and disabled fallback", () => {
     expect(decode(profile).routes.discovery).toEqual(route);
   });

@@ -2,7 +2,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
-import { Effect, Layer, Schema } from "effect";
+import { Effect, FileSystem, Layer, Schema } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Auth from "../auth/EnvironmentAuth.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
@@ -97,6 +97,97 @@ const fixture = Effect.gen(function* () {
 });
 
 it.layer(NodeServices.layer)("review owner settings", (it) => {
+  it.effect("legacy status retains capture facts while future source publication fails", () =>
+    Effect.gen(function* () {
+      const rig = yield* fixture;
+      const filesystem = yield* FileSystem.FileSystem;
+      let sourceProbes = 0;
+      const probe = Effect.sync(() => sourceProbes++).pipe(
+        Effect.andThen(Effect.die("Legacy source paths must not be probed.")),
+      );
+      const root = "/fixture/private/legacy-project";
+      rig.projects.set(projectId, { path: root, active: true });
+      yield* Effect.gen(function* () {
+        const settings = yield* Settings.ReviewSettingsService;
+        const store = yield* Configuration.ReviewConfigurationStore;
+        const sql = yield* SqlClient.SqlClient;
+        const config = yield* ServerConfig.ServerConfig;
+        const originals = [
+          { ...capture, retries: 1 },
+          { ...capture, retries: 2 },
+          { ...capture, settlingMs: 1 },
+          { ...capture, maximumCoalescingMs: 1 },
+        ].map((capture, index) => ({
+          id: `legacy-${index}`,
+          capture,
+          body: JSON.stringify({
+            id: `legacy-${index}`,
+            projectId,
+            version: 1,
+            projectPath: root,
+            root,
+            untrackedPaths: ["requirements/legacy.json"],
+            capture,
+          }),
+        }));
+        for (const original of originals)
+          yield* sql`INSERT INTO review_configuration_repositories (id, project_id, body) VALUES (${original.id}, ${projectId}, ${original.body})`;
+        yield* store.initializeStorage({
+          configuredPath: `${config.stateDir}/review-snapshots`,
+          root: "/fixture/private/legacy-storage",
+        });
+        const status = yield* settings.status();
+        expect(status.repositories).toHaveLength(originals.length);
+        for (const original of originals) {
+          const repository = status.repositories.find((value) => value.id === original.id);
+          expect(repository?.capture).toEqual(original.capture);
+          expect(repository?.availability).toMatchObject({
+            status: "limited",
+            code: "CAPTURE_SETTINGS_UNSUPPORTED",
+          });
+          expect(repository?.availability.message).toContain("Register a new repository");
+          expect(repository?.availability.message).toContain("grant access explicitly");
+        }
+        expect(JSON.stringify(status)).not.toContain("/fixture/private");
+        const sources = yield* settings.sources();
+        for (const original of originals) {
+          expect((yield* Effect.flip(sources.get(original.id))).code).toBe(
+            "CAPTURE_SETTINGS_UNSUPPORTED",
+          );
+          expect(
+            (yield* Effect.flip(settings.resolveRequirementSource(original.id, "legacy-api"))).code,
+          ).toBe("CAPTURE_SETTINGS_UNSUPPORTED");
+          expect(
+            (yield* Effect.flip(
+              settings.saveSource({
+                repositoryId: original.id,
+                sourceId: "legacy-api",
+                expectedVersion: 0,
+                path: "requirements/legacy.json",
+              }),
+            )).code,
+          ).toBe("CAPTURE_SETTINGS_UNSUPPORTED");
+          expect(
+            (yield* sql<{
+              body: string;
+            }>`SELECT body FROM review_configuration_repositories WHERE id = ${original.id}`)[0]
+              ?.body,
+          ).toBe(original.body);
+        }
+        expect(yield* store.listSources()).toEqual([]);
+        expect(sourceProbes).toBe(0);
+        expect(rig.credentialAcquisitions()).toBe(0);
+      }).pipe(
+        Effect.provide(rig.layer),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...filesystem,
+          realPath: () => probe,
+          stat: () => probe,
+        }),
+        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+      );
+    }),
+  );
   it.effect(
     "owner registration rejects unsupported capture settings without saving producing facts",
     () =>

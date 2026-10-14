@@ -65,6 +65,13 @@ export const ReviewCaptureSettings = Schema.Struct({
   retries: Schema.Literal(3),
 });
 export type ReviewCaptureSettings = typeof ReviewCaptureSettings.Type;
+/** Original bounded capture facts remain readable; only ReviewCaptureSettings may select new capture. */
+export const RetainedReviewCaptureSettings = Schema.Struct({
+  settlingMs: bounded(750),
+  maximumCoalescingMs: bounded(5000),
+  retries: bounded(3),
+});
+export type RetainedReviewCaptureSettings = typeof RetainedReviewCaptureSettings.Type;
 export const ReviewRepositoryRegistration = Schema.Struct({
   projectId: ProjectId,
   untrackedPaths: Schema.Array(ReviewDocumentPath).check(Schema.isMaxLength(1024)),
@@ -115,7 +122,7 @@ export const PublicReviewRepository = Schema.Struct({
   projectId: ProjectId,
   version: PositiveInt,
   untrackedPaths: ReviewRepositoryRegistration.fields.untrackedPaths,
-  capture: ReviewCaptureSettings,
+  capture: RetainedReviewCaptureSettings,
   retired: Schema.Boolean,
   availability: ReviewAvailability,
 });
