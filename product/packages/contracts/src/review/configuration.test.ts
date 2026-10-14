@@ -1,0 +1,96 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
+import * as Configuration from "./configuration.ts";
+
+const route = {
+  connectionId: "direct-one",
+  model: "owner-model@2026",
+  options: {},
+  fallback: null,
+};
+const profile = {
+  id: "main-profile",
+  version: 1,
+  routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+  limits: {
+    jobMs: 900000,
+    taskMs: 300000,
+    checkMs: 60000,
+    preparationMs: 300000,
+    modelRequests: 24,
+    interventionsPerCandidate: 8,
+  },
+};
+const decode = (value: unknown) =>
+  Schema.decodeUnknownSync(Configuration.SavedReviewProfile, { onExcessProperty: "error" })(value);
+
+describe("saved review configuration", () => {
+  it("preserves the exact owner model and disabled fallback", () => {
+    expect(decode(profile).routes.discovery).toEqual(route);
+  });
+  it("refuses nonempty route options, unsafe ids and invalid exact models", () => {
+    for (const invalid of [
+      { ...route, options: { image: "untrusted" } },
+      { ...route, connectionId: "*" },
+      { ...route, connectionId: "/private/connection" },
+      { ...route, model: " padded " },
+      { ...route, model: "model\nother" },
+      { ...route, model: "" },
+    ])
+      expect(() =>
+        decode({ ...profile, routes: { ...profile.routes, investigation: invalid } }),
+      ).toThrow();
+  });
+  it("bounds every limit by the reviewed detailed profile", () => {
+    for (const [name, invalid] of [
+      ["jobMs", 900001],
+      ["taskMs", 300001],
+      ["checkMs", 60001],
+      ["preparationMs", 300001],
+      ["modelRequests", 25],
+      ["interventionsPerCandidate", 9],
+    ])
+      expect(() =>
+        decode({ ...profile, limits: { ...profile.limits, [name!]: invalid } }),
+      ).toThrow();
+  });
+  it("rejects traversal, wildcards and authority fields at the wire boundary", () => {
+    const strict = <S extends Schema.Top & { readonly DecodingServices: never }>(
+      schema: S,
+      value: unknown,
+    ) => Schema.decodeUnknownSync(schema, { onExcessProperty: "error" })(value);
+    for (const path of ["../private", "/private/root", ".git/config", "a//b", "a\\b", "a/../b"])
+      expect(() => strict(Configuration.ReviewDocumentPath, path)).toThrow();
+    expect(strict(Configuration.ReviewDocumentPath, "requirements/api-v1.json")).toBe(
+      "requirements/api-v1.json",
+    );
+    for (const grants of [
+      [{ repositoryId: "*", operations: ["read"] }],
+      [{ repositoryId: "repo", operations: ["*"] }],
+      [{ repositoryId: "repo", operations: ["terminal:operate"] }],
+    ])
+      expect(() => strict(Configuration.ReviewGrants, grants)).toThrow();
+    expect(() =>
+      strict(Configuration.ReviewTokenInput, {
+        label: "CI",
+        ttlMs: 60000,
+        grants: [],
+        scopes: ["access:write"],
+      }),
+    ).toThrow();
+    expect(() =>
+      strict(Configuration.PublicReviewConnection, {
+        id: "direct",
+        kind: "openai-responses",
+        label: "Direct",
+        retired: false,
+        availability: {
+          status: "limited",
+          code: "CREDENTIAL_NOT_CHECKED",
+          message: "Set a credential.",
+        },
+        key: "secret",
+      }),
+    ).toThrow();
+  });
+});

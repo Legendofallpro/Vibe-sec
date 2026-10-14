@@ -1,0 +1,156 @@
+import * as Schema from "effect/Schema";
+import * as Review from "./contracts.ts";
+import { AuthSessionId, NonNegativeInt, PositiveInt, ProjectId } from "../baseSchemas.ts";
+
+/** Opaque local identities never select a pathname or a wildcard grant. */
+export const ReviewConfigurationId = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$/),
+);
+export const ReviewDocumentPath = Schema.String.check(
+  Schema.isMaxLength(1024),
+  Schema.makeFilter(
+    (value) =>
+      value.length > 0 &&
+      !/[\\:\0]/.test(value) &&
+      value
+        .split("/")
+        .every(
+          (part) => part !== "" && part !== "." && part !== ".." && part.toLowerCase() !== ".git",
+        ),
+  ),
+);
+const exactModel = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(512),
+  Schema.makeFilter((value) => value.trim() === value && !/[\r\n\0]/.test(value)),
+);
+const route = Schema.Struct({
+  connectionId: Review.ConnectionId.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$/)),
+  model: exactModel,
+  options: Review.JsonObject.check(Schema.makeFilter((value) => Object.keys(value).length === 0)),
+});
+export const SavedReviewRoute = Schema.Struct({ ...route.fields, fallback: Schema.NullOr(route) });
+const bounded = (maximum: number) => PositiveInt.check(Schema.isLessThanOrEqualTo(maximum));
+export const SavedReviewLimits = Schema.Struct({
+  jobMs: bounded(900000),
+  taskMs: bounded(300000),
+  checkMs: bounded(60000),
+  preparationMs: bounded(300000),
+  modelRequests: bounded(24),
+  interventionsPerCandidate: bounded(8),
+});
+export const SavedReviewProfile = Schema.Struct({
+  id: Review.ProfileId.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$/)),
+  version: PositiveInt,
+  routes: Schema.Struct({
+    discovery: SavedReviewRoute,
+    investigation: SavedReviewRoute,
+    challenge: SavedReviewRoute,
+    reporting: SavedReviewRoute,
+  }),
+  limits: SavedReviewLimits,
+});
+export type SavedReviewProfile = typeof SavedReviewProfile.Type;
+export const ReviewProfileEdit = Schema.Struct({
+  id: SavedReviewProfile.fields.id,
+  expectedVersion: NonNegativeInt,
+  routes: SavedReviewProfile.fields.routes,
+  limits: SavedReviewLimits,
+  executionId: ReviewConfigurationId,
+});
+export type ReviewProfileEdit = typeof ReviewProfileEdit.Type;
+export const ReviewCaptureSettings = Schema.Struct({
+  settlingMs: bounded(750),
+  maximumCoalescingMs: bounded(5000),
+  retries: bounded(3),
+});
+export type ReviewCaptureSettings = typeof ReviewCaptureSettings.Type;
+export const ReviewRepositoryRegistration = Schema.Struct({
+  projectId: ProjectId,
+  untrackedPaths: Schema.Array(ReviewDocumentPath).check(Schema.isMaxLength(1024)),
+  capture: ReviewCaptureSettings,
+});
+export type ReviewRepositoryRegistration = typeof ReviewRepositoryRegistration.Type;
+export const ReviewSourceEdit = Schema.Struct({
+  repositoryId: ReviewConfigurationId,
+  sourceId: ReviewConfigurationId,
+  expectedVersion: NonNegativeInt,
+  path: ReviewDocumentPath,
+});
+export type ReviewSourceEdit = typeof ReviewSourceEdit.Type;
+export const ReviewOperation = Schema.Literals(["create", "read", "cancel", "evidence"]);
+export type ReviewOperation = typeof ReviewOperation.Type;
+export const ReviewGrant = Schema.Struct({
+  repositoryId: ReviewConfigurationId,
+  operations: Schema.Array(ReviewOperation).check(Schema.isMinLength(1), Schema.isMaxLength(4)),
+});
+export type ReviewGrant = typeof ReviewGrant.Type;
+export const ReviewGrants = Schema.Array(ReviewGrant).check(Schema.isMaxLength(128));
+export const ReviewTokenInput = Schema.Struct({
+  label: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(128),
+    Schema.isPattern(/^[^\r\n\0/\\]+$/),
+  ),
+  ttlMs: bounded(2678400000),
+  grants: ReviewGrants,
+});
+export type ReviewTokenInput = typeof ReviewTokenInput.Type;
+export const ReviewAvailability = Schema.Struct({
+  status: Schema.Literals(["configured", "limited", "retired"]),
+  code: ReviewConfigurationId,
+  message: Schema.String,
+});
+export type ReviewAvailability = typeof ReviewAvailability.Type;
+export const PublicReviewConnection = Schema.Struct({
+  id: Review.ConnectionId,
+  kind: Schema.Literals(["claude-native", "openai-responses"]),
+  label: ReviewTokenInput.fields.label,
+  retired: Schema.Boolean,
+  availability: ReviewAvailability,
+});
+export type PublicReviewConnection = typeof PublicReviewConnection.Type;
+export const PublicReviewRepository = Schema.Struct({
+  id: ReviewConfigurationId,
+  projectId: ProjectId,
+  version: PositiveInt,
+  untrackedPaths: ReviewRepositoryRegistration.fields.untrackedPaths,
+  capture: ReviewCaptureSettings,
+  retired: Schema.Boolean,
+  availability: ReviewAvailability,
+});
+export type PublicReviewRepository = typeof PublicReviewRepository.Type;
+export const PublicReviewProfile = Schema.Struct({
+  profile: SavedReviewProfile,
+  executionId: ReviewConfigurationId,
+  retired: Schema.Boolean,
+});
+export const PublicReviewSource = Schema.Struct({
+  repositoryId: ReviewConfigurationId,
+  sourceId: ReviewConfigurationId,
+  version: PositiveInt,
+  path: ReviewDocumentPath,
+  retired: Schema.Boolean,
+});
+export const PublicReviewSettings = Schema.Struct({
+  connections: Schema.Array(PublicReviewConnection),
+  repositories: Schema.Array(PublicReviewRepository),
+  profiles: Schema.Array(PublicReviewProfile),
+  sources: Schema.Array(PublicReviewSource),
+  storage: ReviewAvailability,
+  execution: Schema.Array(
+    Schema.Struct({
+      id: ReviewConfigurationId,
+      retired: Schema.Boolean,
+      availability: ReviewAvailability,
+    }),
+  ),
+});
+export type PublicReviewSettings = typeof PublicReviewSettings.Type;
+/** Token plaintext is returned only by issuance and is never persisted in review configuration. */
+export const IssuedReviewToken = Schema.Struct({
+  sessionId: AuthSessionId,
+  token: Schema.String,
+  expiresAt: Schema.String,
+});
+export type IssuedReviewToken = typeof IssuedReviewToken.Type;

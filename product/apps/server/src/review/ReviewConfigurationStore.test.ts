@@ -1,0 +1,233 @@
+import * as NodeFSP from "node:fs/promises";
+import { expect, it } from "@effect/vitest";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as C from "@t3tools/contracts";
+import { Effect, Layer, Schema } from "effect";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Migrations from "../persistence/Migrations.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
+
+const direct = Schema.decodeUnknownSync(Configuration.ConnectionConfiguration)({
+  id: "direct-one",
+  identity: "direct-one",
+  label: "Direct",
+  kind: "openai-responses",
+  endpoint: "https://api.openai.com/v1/responses",
+});
+const execution = Schema.decodeUnknownSync(Configuration.ExecutionConfiguration)({
+  id: "execution-one",
+  runtime: {
+    imageId: `sha256:${"a".repeat(64)}`,
+    dockerPath: "/fixture/docker",
+    dockerHost: "unix:///fixture/docker.sock",
+  },
+  preparation: { registry: "https://registry.npmjs.org/", commands: [] },
+  scripts: false,
+});
+const repository = Schema.decodeUnknownSync(Configuration.RepositoryConfiguration)({
+  id: "repo-one",
+  projectId: "project-one",
+  version: 1,
+  projectPath: "/fixture/alias",
+  root: "/fixture/physical",
+  untrackedPaths: ["notes.json"],
+  capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+});
+const route = { connectionId: direct.id, model: "owner-model@2026", options: {}, fallback: null };
+const profile = Schema.decodeUnknownSync(Configuration.ProfileConfiguration)({
+  executionId: execution.id,
+  profile: {
+    id: "main-profile",
+    version: 1,
+    routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+    limits: {
+      jobMs: 900000,
+      taskMs: 300000,
+      checkMs: 60000,
+      preparationMs: 300000,
+      modelRequests: 24,
+      interventionsPerCandidate: 8,
+    },
+  },
+});
+const session = Schema.decodeUnknownSync(C.AuthSessionId)("session-one");
+const database = <A, E>(
+  effect: Effect.Effect<A, E, Configuration.ReviewConfigurationStore | SqlClient.SqlClient>,
+  filename = ":memory:",
+) =>
+  Effect.gen(function* () {
+    yield* Migrations.runMigrations();
+    return yield* effect;
+  }).pipe(
+    Effect.provide(
+      Configuration.layer.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename }))),
+    ),
+  );
+const seed = Effect.gen(function* () {
+  const store = yield* Configuration.ReviewConfigurationStore;
+  yield* store.putConnection(direct);
+  yield* store.putExecution(execution);
+  yield* store.putRepository(repository);
+  return store;
+});
+
+it.effect("reopens immutable saved versions with their original worker and connection", () =>
+  Effect.gen(function* () {
+    const directory = yield* Effect.acquireRelease(
+      Effect.promise(() => NodeFSP.mkdtemp("/private/tmp/task6a-config-")),
+      (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
+    );
+    const filename = `${directory}/configuration.sqlite`;
+    yield* database(
+      Effect.gen(function* () {
+        const store = yield* seed;
+        yield* store.appendProfile(profile, 0);
+        yield* store.appendSource(
+          {
+            repositoryId: "repo-one",
+            sourceId: "api-v1",
+            version: 1,
+            path: "requirements/api.json",
+          },
+          0,
+        );
+      }),
+      filename,
+    );
+    yield* database(
+      Effect.gen(function* () {
+        const store = yield* Configuration.ReviewConfigurationStore;
+        expect((yield* store.getProfile(profile.profile.id, 1))?.value).toEqual(profile);
+        expect((yield* store.getExecution(execution.id))?.value.preparation.commands).toEqual([]);
+        expect((yield* store.getConnection(direct.id))?.value).toEqual(direct);
+        expect((yield* store.getRepository("repo-one"))?.value.root).toBe("/fixture/physical");
+        expect((yield* store.getSource("repo-one", "api-v1"))?.value.path).toBe(
+          "requirements/api.json",
+        );
+      }),
+      filename,
+    );
+  }),
+);
+it.effect("concurrent edits admit exactly one immutable successor", () =>
+  database(
+    Effect.gen(function* () {
+      const store = yield* seed;
+      yield* store.appendProfile(profile, 0);
+      const successor = { ...profile, profile: { ...profile.profile, version: 2 } };
+      const results = yield* Effect.all(
+        [store.appendProfile(successor, 1), store.appendProfile(successor, 1)].map(Effect.result),
+        { concurrency: "unbounded" },
+      );
+      expect(results.map((result) => result._tag).sort()).toEqual(["Failure", "Success"]);
+      expect(results.find((result) => result._tag === "Failure")?.failure.code).toBe(
+        "CONFIGURATION_CONFLICT",
+      );
+      expect((yield* store.getProfile(profile.profile.id, 1))?.value).toEqual(profile);
+      expect((yield* store.getProfile(profile.profile.id, 2))?.value.profile.version).toBe(2);
+    }),
+  ),
+);
+it.effect("retirement retains original values and denies new bindings", () =>
+  database(
+    Effect.gen(function* () {
+      const store = yield* seed;
+      yield* store.appendProfile(profile, 0);
+      yield* store.retireConnection(direct.id);
+      yield* store.retireExecution(execution.id);
+      expect((yield* store.getConnection(direct.id))?.value).toMatchObject({
+        kind: "openai-responses",
+        endpoint: "https://api.openai.com/v1/responses",
+      });
+      expect((yield* store.getExecution(execution.id))?.retired).toBe(true);
+      expect((yield* store.getProfile(profile.profile.id, 1))?.value.executionId).toBe(
+        "execution-one",
+      );
+      expect(
+        (yield* Effect.flip(
+          store.appendProfile({ ...profile, profile: { ...profile.profile, version: 2 } }, 1),
+        )).code,
+      ).toBe("CONFIGURATION_UNAVAILABLE");
+      expect(
+        (yield* Effect.flip(store.putConnection({ ...direct, identity: "replacement" }))).code,
+      ).toBe("CONFIGURATION_CONFLICT");
+    }),
+  ),
+);
+it.effect("source edits retain exact old paths and retired versions", () =>
+  database(
+    Effect.gen(function* () {
+      const store = yield* seed;
+      yield* store.appendSource(
+        { repositoryId: "repo-one", sourceId: "api-v1", version: 1, path: "requirements/one.json" },
+        0,
+      );
+      yield* store.appendSource(
+        { repositoryId: "repo-one", sourceId: "api-v1", version: 2, path: "requirements/two.json" },
+        1,
+      );
+      yield* store.retireSource("repo-one", "api-v1");
+      expect((yield* store.getSource("repo-one", "api-v1", 1))?.value.path).toBe(
+        "requirements/one.json",
+      );
+      expect((yield* store.getSource("repo-one", "api-v1"))?.retired).toBe(true);
+      expect(
+        (yield* Effect.flip(
+          store.appendSource(
+            { repositoryId: "unknown", sourceId: "api", version: 1, path: "api.json" },
+            0,
+          ),
+        )).code,
+      ).toBe("CONFIGURATION_UNAVAILABLE");
+    }),
+  ),
+);
+it.effect("grant replacement is atomic and never broadens repository operations", () =>
+  database(
+    Effect.gen(function* () {
+      const store = yield* seed;
+      yield* store.putRepository({ ...repository, id: "repo-two" });
+      yield* store.replaceGrants(session, [
+        { repositoryId: "repo-one", operations: ["create"] },
+        { repositoryId: "repo-two", operations: ["read", "evidence"] },
+      ]);
+      expect(yield* store.grants(session)).toEqual([
+        { repositoryId: "repo-one", operations: ["create"] },
+        { repositoryId: "repo-two", operations: ["evidence", "read"] },
+      ]);
+      expect(
+        (yield* Effect.flip(
+          store.replaceGrants(session, [{ repositoryId: "missing", operations: ["read"] }]),
+        )).code,
+      ).toBe("CONFIGURATION_UNAVAILABLE");
+      expect(yield* store.grants(session)).toHaveLength(2);
+      yield* store.revokeGrants(session);
+      expect(yield* store.grants(session)).toEqual([]);
+    }),
+  ),
+);
+it.effect("retains one storage root and rejects secret fields at persistence", () =>
+  database(
+    Effect.gen(function* () {
+      const store = yield* seed;
+      const root = {
+        configuredPath: "/fixture/state/review-snapshots",
+        root: "/physical/state/review-snapshots",
+      };
+      yield* store.initializeStorage(root);
+      expect(yield* store.getStorage()).toEqual(root);
+      expect(
+        (yield* Effect.flip(store.initializeStorage({ ...root, root: "/other/root" }))).code,
+      ).toBe("CONFIGURATION_CONFLICT");
+      const secret = "never-persist-this-key";
+      const invalid: unknown = { ...direct, key: secret };
+      expect(
+        (yield* Effect.flip(store.putConnection(invalid as Configuration.ConnectionConfiguration)))
+          .code,
+      ).toBe("CONFIGURATION_INVALID");
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql`SELECT body FROM review_configuration_connections`;
+      expect(JSON.stringify(rows)).not.toContain(secret);
+    }),
+  ),
+);
