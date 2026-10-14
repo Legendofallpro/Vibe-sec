@@ -7,6 +7,8 @@ import * as HttpApiGroup from "effect/unstable/httpapi/HttpApiGroup";
 import * as HttpApiMiddleware from "effect/unstable/httpapi/HttpApiMiddleware";
 import * as HttpServerRespondable from "effect/unstable/http/HttpServerRespondable";
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
+import * as Review from "./review/contracts.ts";
+import * as ReviewConfiguration from "./review/configuration.ts";
 
 import {
   AuthAccessTokenResult,
@@ -651,10 +653,293 @@ class EnvironmentConnectHttpApi extends HttpApiGroup.make("connect")
     }),
   ) {}
 
+/** Owner commands may contain transient secrets/private paths; none are public settings DTOs. */
+export const ReviewConnectionCommand = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("openai-responses"),
+    label: Schema.String,
+    endpoint: Schema.String,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("claude-native"),
+    label: Schema.String,
+    executable: Schema.String,
+    home: Schema.String,
+    runtimeVersion: Schema.String,
+    executableDigest: Schema.String,
+  }),
+]);
+export type ReviewConnectionCommand = typeof ReviewConnectionCommand.Type;
+export const ReviewExecutionCommand = Schema.Struct({
+  runtime: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        imageId: Schema.String,
+        dockerPath: Schema.String,
+        dockerHost: Schema.String,
+      }),
+    ),
+  ),
+  preparation: Schema.optional(
+    Schema.Struct({ registry: Schema.String, commands: Schema.Array(Schema.Array(Schema.String)) }),
+  ),
+  scripts: Schema.optional(Schema.Literal(false)),
+});
+export type ReviewExecutionCommand = typeof ReviewExecutionCommand.Type;
+export const ReviewPreparationInput = Schema.Struct({
+  repositoryId: ReviewConfiguration.ReviewConfigurationId,
+  input: Review.ReviewInput.members[0],
+  sourceIds: Schema.Array(ReviewConfiguration.ReviewConfigurationId).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(64),
+  ),
+});
+export type ReviewPreparationInput = typeof ReviewPreparationInput.Type;
+export const PreparedReviewRequirements = Schema.Struct({
+  input: Review.ReviewInput.members[0],
+  requirements: Schema.Array(Review.RequirementRef),
+});
+export type PreparedReviewRequirements = typeof PreparedReviewRequirements.Type;
+export const PublicReviewArtifact = Schema.Struct({
+  id: Review.ArtifactId,
+  reviewId: Schema.NullOr(Review.ReviewId),
+  snapshotId: Review.SnapshotId,
+  kind: Schema.String,
+  content: Review.JsonObject,
+  digest: Schema.String,
+});
+export type PublicReviewArtifact = typeof PublicReviewArtifact.Type;
+export const ReviewExport = Schema.Struct({
+  format: Schema.Literals(["json", "markdown"]),
+  mediaType: Schema.String,
+  filename: Schema.String,
+  content: Schema.String,
+});
+export type ReviewExport = typeof ReviewExport.Type;
+const reviewErrorFields = {
+  code: Schema.String,
+  message: Schema.String,
+  retry: Review.ReviewError.fields.retry,
+};
+export class ReviewHttpError extends Schema.TaggedError<ReviewHttpError>()(
+  "ReviewHttpError",
+  reviewErrorFields,
+  { httpApiStatus: 400 },
+) {}
+export class ReviewHttpForbiddenError extends Schema.TaggedError<ReviewHttpForbiddenError>()(
+  "ReviewHttpForbiddenError",
+  reviewErrorFields,
+  { httpApiStatus: 403 },
+) {}
+const reviewErrors = [ReviewHttpError, ReviewHttpForbiddenError] as const;
+const reviewParams = Schema.Struct({ reviewId: Review.ReviewId });
+const identityParams = Schema.Struct({ id: ReviewConfiguration.ReviewConfigurationId });
+const reviewEndpointOptions = { headers: OptionalBearerHeaders, error: reviewErrors };
+const successVoid = Schema.Struct({ ok: Schema.Literal(true) });
+class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
+  .add(
+    HttpApiEndpoint.post("create", "/api/reviews", {
+      ...reviewEndpointOptions,
+      payload: Schema.Struct({
+        input: Review.CreateReviewInput,
+        idempotencyKey: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(512)),
+      }),
+      success: Review.ReviewJob,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("list", "/api/reviews", {
+      ...reviewEndpointOptions,
+      query: Schema.Struct({
+        cursor: Schema.optionalKey(Schema.String),
+        limit: Schema.optionalKey(Schema.NumberFromString),
+      }),
+      success: Review.ReviewPageResult,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("prepare", "/api/reviews/requirements/prepare", {
+      ...reviewEndpointOptions,
+      payload: ReviewPreparationInput,
+      success: PreparedReviewRequirements,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("inspect", "/api/reviews/:reviewId", {
+      ...reviewEndpointOptions,
+      params: reviewParams,
+      success: Review.ReviewJob,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("findings", "/api/reviews/:reviewId/findings", {
+      ...reviewEndpointOptions,
+      params: reviewParams,
+      success: Schema.Array(Review.FindingDecision),
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("events", "/api/reviews/:reviewId/events", {
+      ...reviewEndpointOptions,
+      params: reviewParams,
+      query: Schema.Struct({ afterSequence: Schema.optionalKey(Schema.NumberFromString) }),
+      success: Schema.Array(Review.ReviewEvent),
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("evidence", "/api/reviews/:reviewId/evidence/:artifactId", {
+      ...reviewEndpointOptions,
+      params: Schema.Struct({ ...reviewParams.fields, artifactId: Review.ArtifactId }),
+      success: PublicReviewArtifact,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("cancel", "/api/reviews/:reviewId/cancel", {
+      ...reviewEndpointOptions,
+      params: reviewParams,
+      payload: Schema.Struct({ reason: Schema.String }),
+      success: Review.ReviewJob,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("export", "/api/reviews/:reviewId/export", {
+      ...reviewEndpointOptions,
+      params: reviewParams,
+      query: Schema.Struct({ format: Schema.Literals(["json", "markdown"]) }),
+      success: ReviewExport,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("settings", "/api/reviews/settings/status", {
+      ...reviewEndpointOptions,
+      success: ReviewConfiguration.PublicReviewSettings,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("saveConnection", "/api/reviews/settings/connections", {
+      ...reviewEndpointOptions,
+      payload: Schema.Struct({
+        connection: ReviewConnectionCommand,
+        secret: Schema.optional(Schema.String),
+      }),
+      success: ReviewConfiguration.PublicReviewConnection,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("putCredential", "/api/reviews/settings/connections/:id/credential", {
+      ...reviewEndpointOptions,
+      params: identityParams,
+      payload: Schema.Struct({ secret: Schema.String }),
+      success: ReviewConfiguration.PublicReviewConnection,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post(
+      "removeCredential",
+      "/api/reviews/settings/connections/:id/remove-credential",
+      { ...reviewEndpointOptions, params: identityParams, success: successVoid },
+    ),
+  )
+  .add(
+    HttpApiEndpoint.post("retireConnection", "/api/reviews/settings/connections/:id/retire", {
+      ...reviewEndpointOptions,
+      params: identityParams,
+      success: successVoid,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("saveExecution", "/api/reviews/settings/execution", {
+      ...reviewEndpointOptions,
+      payload: ReviewExecutionCommand,
+      success: Schema.Struct({ id: ReviewConfiguration.ReviewConfigurationId }),
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("retireExecution", "/api/reviews/settings/execution/:id/retire", {
+      ...reviewEndpointOptions,
+      params: identityParams,
+      success: successVoid,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("saveProfile", "/api/reviews/settings/profiles", {
+      ...reviewEndpointOptions,
+      payload: ReviewConfiguration.ReviewProfileEdit,
+      success: ReviewConfiguration.SavedReviewProfile,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("retireProfile", "/api/reviews/settings/profiles/:id/retire", {
+      ...reviewEndpointOptions,
+      params: identityParams,
+      success: successVoid,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("registerRepository", "/api/reviews/settings/repositories", {
+      ...reviewEndpointOptions,
+      payload: ReviewConfiguration.ReviewRepositoryRegistration,
+      success: ReviewConfiguration.PublicReviewRepository,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("retireRepository", "/api/reviews/settings/repositories/:id/retire", {
+      ...reviewEndpointOptions,
+      params: identityParams,
+      success: successVoid,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("saveSource", "/api/reviews/settings/sources", {
+      ...reviewEndpointOptions,
+      payload: ReviewConfiguration.ReviewSourceEdit,
+      success: ReviewConfiguration.PublicReviewSource,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("retireSource", "/api/reviews/settings/sources/retire", {
+      ...reviewEndpointOptions,
+      payload: Schema.Struct({
+        repositoryId: ReviewConfiguration.ReviewConfigurationId,
+        sourceId: ReviewConfiguration.ReviewConfigurationId,
+      }),
+      success: successVoid,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("activateSources", "/api/reviews/settings/sources/activate", {
+      ...reviewEndpointOptions,
+      success: successVoid,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("grantCurrentSession", "/api/reviews/grants", {
+      ...reviewEndpointOptions,
+      payload: ReviewConfiguration.ReviewGrants,
+      success: successVoid,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("issueToken", "/api/reviews/tokens", {
+      ...reviewEndpointOptions,
+      payload: ReviewConfiguration.ReviewTokenInput,
+      success: ReviewConfiguration.IssuedReviewToken,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("revokeToken", "/api/reviews/tokens/revoke", {
+      ...reviewEndpointOptions,
+      payload: Schema.Struct({ sessionId: AuthSessionId }),
+      success: successVoid,
+    }),
+  )
+  .middleware(EnvironmentAuthenticatedAuth) {}
+
 export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentMetadataHttpApi)
   .add(EnvironmentAuthHttpApi)
   .add(EnvironmentOrchestrationHttpApi)
   .add(EnvironmentPullRequestsHttpApi)
   .add(EnvironmentProjectsHttpApi)
-  .add(EnvironmentConnectHttpApi) {}
+  .add(EnvironmentConnectHttpApi)
+  .add(EnvironmentReviewsHttpApi) {}

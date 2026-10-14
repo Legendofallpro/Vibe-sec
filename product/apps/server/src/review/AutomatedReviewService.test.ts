@@ -324,6 +324,45 @@ const setup = async (
 };
 
 describe("automated review engine", () => {
+  it("public_reads_redact_private_transport_fields_while_retaining_original_artifacts", async () => {
+    const test = await setup();
+    try {
+      const job = await test.run(test.service.create(test.input, principal, "public-reads"));
+      await test.run(test.service.drain());
+      const content = {
+        text: "/fixture/snapshot/app.ts Bearer transport-canary sk-fixtureprivatekey",
+        privateMcpToken: "private-mcp-canary",
+        hiddenReasoning: "private-reasoning-canary",
+      };
+      const id = C.ArtifactId.make("private-diagnostic");
+      await test.rig.run(
+        test.rig.store.putArtifact({
+          id,
+          reviewId: job.id,
+          snapshotId: job.snapshotId,
+          kind: "diagnostic",
+          content,
+          digest: hash(JSON.stringify(content)),
+        }),
+      );
+      const publicArtifact = await test.run(test.service.evidence(job.id, id, principal));
+      expect(JSON.stringify(publicArtifact)).not.toContain("private-mcp-canary");
+      expect(JSON.stringify(publicArtifact)).not.toContain("private-reasoning-canary");
+      expect(JSON.stringify(publicArtifact)).not.toContain("/fixture/snapshot");
+      expect(JSON.stringify(publicArtifact)).not.toContain("transport-canary");
+      expect((await test.rig.run(test.rig.store.getArtifact(id)))?.content).toEqual(content);
+      expect((await test.run(test.service.list(principal, null, 1))).jobs[0]?.id).toBe(job.id);
+      const readOnly = { ...principal, scopes: ["read"] as const };
+      expect((await test.run(test.service.export(job.id, readOnly, "json"))).content).toContain(
+        job.id,
+      );
+      expect((await test.run(Effect.flip(test.service.evidence(job.id, id, readOnly)))).code).toBe(
+        "FORBIDDEN",
+      );
+    } finally {
+      await test.dispose();
+    }
+  });
   it.each(["investigation", "challenge", "reporting"] as const)(
     "candidate_submitted_during_%s_is_retained_as_missing_work_and_partial",
     async (role) => {

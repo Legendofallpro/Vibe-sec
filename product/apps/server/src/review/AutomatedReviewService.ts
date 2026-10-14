@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import * as Store from "./ReviewStore.ts";
 import * as Snapshots from "./SnapshotService.ts";
 import * as Source from "./SourceAccess.ts";
@@ -62,6 +63,30 @@ export class AutomatedReviewService extends Context.Service<
       id: C.ReviewId,
       principal: C.ReviewPrincipal,
     ) => Effect.Effect<C.ReviewJob, C.ReviewError>;
+    readonly list: (
+      principal: C.ReviewPrincipal,
+      cursor: string | null,
+      limit: number,
+    ) => Effect.Effect<C.ReviewPageResult, C.ReviewError>;
+    readonly findings: (
+      id: C.ReviewId,
+      principal: C.ReviewPrincipal,
+    ) => Effect.Effect<ReadonlyArray<C.FindingDecision>, C.ReviewError>;
+    /** A finite ordered replay. Transports resume using the last recorded sequence. */
+    readonly events: (
+      id: C.ReviewId,
+      principal: C.ReviewPrincipal,
+      afterSequence: number,
+    ) => Stream.Stream<C.ReviewEvent, C.ReviewError>;
+    readonly evidence: (
+      id: C.ReviewId,
+      artifactId: C.ArtifactId,
+      principal: C.ReviewPrincipal,
+    ) => Effect.Effect<C.PublicReviewArtifact, C.ReviewError>;
+    readonly prepareRequirements: (
+      input: C.ReviewPreparationInput,
+      principal: C.ReviewPrincipal,
+    ) => Effect.Effect<C.PreparedReviewRequirements, C.ReviewError>;
     readonly cancel: (
       id: C.ReviewId,
       principal: C.ReviewPrincipal,
@@ -89,6 +114,26 @@ const strict = <S extends Schema.Top & { readonly DecodingServices: never }>(
 const id = Schema.decodeUnknownSync(C.ReviewId);
 const artifactId = Schema.decodeUnknownSync(C.ArtifactId);
 const taskId = Schema.decodeUnknownSync(C.TaskId);
+/** Public reads retain recorded facts, while removing backend-only metadata and known secrets. */
+const publicValue = (value: unknown, roots: ReadonlyArray<string>): unknown => {
+  if (typeof value === "string")
+    return roots
+      .reduce((text, root) => (root ? text.replaceAll(root, "[snapshot]") : text), value)
+      .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|Bearer\s+[^\s"']+)/g, "[redacted]");
+  if (Array.isArray(value)) return value.map((item) => publicValue(item, roots));
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(
+          ([key]) =>
+            !/^(?:root|home|executable|dockerPath|dockerHost|handle|authorization|password|secret|apiKey|(?:private)?(?:access|bearer|transport|mcp)?Token|hiddenReasoning|reasoning)$/i.test(
+              key,
+            ),
+        )
+        .map(([key, item]) => [key, publicValue(item, roots)]),
+    );
+  return value;
+};
 const makeRequestBudget = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
   return Runner.RequestBudget.of({
@@ -135,6 +180,12 @@ const make = Effect.gen(function* () {
   const execution = yield* ExecutionSelection;
   const evidence = yield* Policy.EvidencePolicy;
   const renderer = yield* Reports.ReportRenderer;
+  const rootsFor = (job: C.ReviewJob) =>
+    Effect.all([store.getSnapshot(job.snapshotId), store.getSnapshot(job.baseSnapshotId)]).pipe(
+      Effect.map((values) => values.flatMap((value) => (value ? [value.root] : []))),
+    );
+  const publicJob = (job: C.ReviewJob) =>
+    rootsFor(job).pipe(Effect.flatMap((roots) => strict(C.ReviewJob, publicValue(job, roots))));
   const budget = yield* Runner.RequestBudget.pipe(
     Effect.provide(requestBudgetLayer),
     Effect.provideService(Store.ReviewStore, store),
@@ -746,7 +797,137 @@ const make = Effect.gen(function* () {
     const job = yield* store.get(yield* strict(C.ReviewId, reviewId));
     if (!job) return yield* error("NOT_FOUND", "The review does not exist.");
     yield* authorize(principal, job.input.repositoryId, "read");
-    return job;
+    return yield* publicJob(job);
+  });
+  const list = Effect.fn("AutomatedReviewService.list")(function* (
+    raw: C.ReviewPrincipal,
+    cursor: string | null,
+    limit: number,
+  ) {
+    const principal = yield* strict(C.ReviewPrincipal, raw);
+    if (!principal.id.trim() || !principal.scopes.includes("read"))
+      return yield* error("FORBIDDEN", "This session cannot read review history.");
+    if (cursor !== null && (cursor.length > 512 || /[\r\n\0]/.test(cursor)))
+      return yield* error("INVALID_INPUT", "The history cursor is invalid.");
+    const page = yield* store.listJobs({ repositoryIds: principal.repositories, cursor, limit });
+    return { ...page, jobs: yield* Effect.forEach(page.jobs, publicJob) };
+  });
+  const findings = Effect.fn("AutomatedReviewService.findings")(function* (
+    reviewId: C.ReviewId,
+    principal: C.ReviewPrincipal,
+  ) {
+    const job = yield* inspect(reviewId, principal);
+    return yield* strict(
+      Schema.Array(C.FindingDecision),
+      publicValue(yield* store.listDecisions(job.id), yield* rootsFor(job)),
+    );
+  });
+  const events = (reviewId: C.ReviewId, principal: C.ReviewPrincipal, afterSequence: number) =>
+    Stream.fromEffect(
+      Effect.gen(function* () {
+        const job = yield* inspect(reviewId, principal);
+        if (!Number.isSafeInteger(afterSequence) || afterSequence < 0)
+          return yield* error("INVALID_INPUT", "The event sequence is invalid.");
+        const recorded = (yield* store.events(job.id)).filter(
+          (event) => event.sequence > afterSequence,
+        );
+        return yield* strict(
+          Schema.Array(C.ReviewEvent),
+          publicValue(recorded, yield* rootsFor(job)),
+        );
+      }),
+    ).pipe(Stream.flatMap(Stream.fromIterable));
+  const evidenceRead = Effect.fn("AutomatedReviewService.evidence")(function* (
+    reviewId: C.ReviewId,
+    requestedArtifact: C.ArtifactId,
+    principal: C.ReviewPrincipal,
+  ) {
+    const job = yield* inspect(reviewId, principal);
+    yield* authorize(principal, job.input.repositoryId, "evidence");
+    const artifact = yield* store.getArtifact(yield* strict(C.ArtifactId, requestedArtifact));
+    if (
+      !artifact ||
+      (artifact.reviewId !== null && artifact.reviewId !== job.id) ||
+      ![job.snapshotId, job.baseSnapshotId].includes(artifact.snapshotId)
+    )
+      return yield* error("FORBIDDEN", "This artifact does not belong to the authorized review.");
+    return yield* strict(C.PublicReviewArtifact, publicValue(artifact, yield* rootsFor(job)));
+  });
+  const prepareRequirements = Effect.fn("AutomatedReviewService.prepareRequirements")(function* (
+    raw: C.ReviewPreparationInput,
+    rawPrincipal: C.ReviewPrincipal,
+  ) {
+    const input = yield* strict(C.ReviewPreparationInput, raw);
+    const principal = yield* strict(C.ReviewPrincipal, rawPrincipal);
+    yield* authorize(principal, input.repositoryId, "read");
+    yield* authorize(principal, input.repositoryId, "evidence");
+    if (
+      new Set(input.sourceIds).size !== input.sourceIds.length ||
+      [input.input.baseRef, input.input.headRef].some((ref) => !ref.trim() || ref.length > 512)
+    )
+      return yield* error("INVALID_INPUT", "The registered requirement selection is invalid.");
+    const mappings = yield* Effect.forEach(input.sourceIds, (sourceId) =>
+      registeredSources
+        .resolve(input.repositoryId, sourceId)
+        .pipe(
+          Effect.flatMap((mapping) =>
+            mapping
+              ? Effect.succeed({ sourceId, ...mapping })
+              : Effect.fail(
+                  error("SOURCE_DENIED", "The selected registered document is unavailable."),
+                ),
+          ),
+        ),
+    );
+    // Capture once, then read these immutable bytes. Returning commits pins all later Create retries.
+    const captured = yield* snapshots.capture(input.repositoryId, input.input, [], []);
+    const current = captured.snapshot;
+    if (!current.headCommit)
+      return yield* error(
+        "SOURCE_DENIED",
+        "Committed requirement preparation requires a resolved submitted commit.",
+      );
+    const requirements = yield* Effect.forEach(mappings, (mapping) =>
+      Effect.gen(function* () {
+        if (!current.files.some((file) => file.path === mapping.path && file.kind === "file"))
+          return yield* error(
+            "SOURCE_DENIED",
+            "The registered document is not an ordinary submitted file.",
+          );
+        const artifact = yield* source.read(current.id, mapping.path);
+        if (typeof artifact.content.text !== "string")
+          return yield* error(
+            "SOURCE_DENIED",
+            "The registered document must be complete UTF-8 text.",
+          );
+        const bytes = Buffer.from(artifact.content.text, "utf8");
+        const document = yield* Effect.try({
+          try: () => Policy.decodeRegisteredDocument(bytes),
+          catch: () =>
+            error(
+              "INVALID_INPUT",
+              "The registered normative document is invalid or exceeds its bound.",
+            ),
+        });
+        return {
+          id: document.id,
+          source: mapping.sourceId,
+          revision: current.headCommit!,
+          digest: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+          text: artifact.content.text,
+        };
+      }),
+    );
+    if (new Set(requirements.map((ref) => ref.id)).size !== requirements.length)
+      return yield* error("INVALID_INPUT", "Registered document identities must be distinct.");
+    return {
+      input: {
+        kind: "committed" as const,
+        baseRef: current.baseCommit,
+        headRef: current.headCommit,
+      },
+      requirements,
+    };
   });
   const create = Effect.fn("AutomatedReviewService.create")(function* (
     raw: C.CreateReviewInput,
@@ -776,7 +957,7 @@ const make = Effect.gen(function* () {
         return yield* error("conflict", "The idempotency key has a different request.");
       const original = yield* store.get(receipt.reviewId);
       if (!original) return yield* error("NOT_FOUND", "The accepted review is missing.");
-      return original;
+      return yield* publicJob(original);
     }
     const profile = yield* strict(
       C.ReviewProfile,
@@ -827,7 +1008,7 @@ const make = Effect.gen(function* () {
       cancellationReason: null,
     };
     const accepted = yield* store.accept(proposed, principal.id, key, requestDigest);
-    if (accepted.id !== proposed.id) return accepted;
+    if (accepted.id !== proposed.id) return yield* publicJob(accepted);
     // Acceptance is a durable receipt, not a second pipeline dispatch. Acknowledge its legacy outbox row explicitly.
     if (yield* store.claimDispatch(accepted.id, 1)) yield* store.completeDispatch(accepted.id, 1);
     yield* record(
@@ -851,7 +1032,7 @@ const make = Effect.gen(function* () {
       yield* record(accepted, "review.limited", {
         code: frozen._tag === "Failure" ? frozen.failure.code : "EXECUTION_CONFIGURATION_INVALID",
       });
-      return yield* store.updateJob(accepted.id, { state: "partial" });
+      return yield* publicJob(yield* store.updateJob(accepted.id, { state: "partial" }));
     }
     yield* record(
       accepted,
@@ -867,7 +1048,7 @@ const make = Effect.gen(function* () {
       payload: { operation: "review.pipeline", executionIdentity: frozen.success.identity },
     });
     yield* enqueue(accepted, frozen.success);
-    return accepted;
+    return yield* publicJob(accepted);
   });
   const cancel = Effect.fn("AutomatedReviewService.cancel")(function* (
     reviewId: C.ReviewId,
@@ -880,7 +1061,7 @@ const make = Effect.gen(function* () {
     yield* authorize(principal, job.input.repositoryId, "cancel");
     if (!reason.trim() || Buffer.byteLength(reason) > 8192)
       return yield* error("INVALID_INPUT", "A bounded cancellation reason is required.");
-    if (!["queued", "running", "cancelling"].includes(job.state)) return job;
+    if (!["queued", "running", "cancelling"].includes(job.state)) return yield* publicJob(job);
     const running = active.get(job.id);
     const cancelled = yield* store.updateJob(job.id, {
       state: running ? "cancelling" : "cancelled",
@@ -890,7 +1071,7 @@ const make = Effect.gen(function* () {
     running?.controller.abort();
     waiting.delete(job.id);
     yield* pump();
-    return cancelled;
+    return yield* publicJob(cancelled);
   });
   const dispatchPending = Effect.fn("AutomatedReviewService.dispatchPending")(function* () {
     let cursor: string | null = null;
@@ -954,13 +1135,19 @@ const make = Effect.gen(function* () {
   return AutomatedReviewService.of({
     create,
     inspect,
+    list,
+    findings,
+    events,
+    evidence: evidenceRead,
+    prepareRequirements,
     cancel,
     dispatchPending,
     drain: () => Deferred.await(idle),
     export: (reviewId, principal, format) =>
       Effect.gen(function* () {
-        const job = yield* inspect(reviewId, principal);
-        yield* authorize(principal, job.input.repositoryId, "evidence");
+        yield* inspect(reviewId, principal);
+        const job = yield* store.get(reviewId);
+        if (!job) return yield* error("NOT_FOUND", "The review does not exist.");
         return yield* renderer.render(job, format);
       }),
   });

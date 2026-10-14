@@ -9,12 +9,17 @@ import * as NodeHttp from "node:http";
 
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts";
+import {
+  EnvironmentHttpApi,
+  ReviewError as CReviewError,
+  type RepositoryIdentity,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as Schedule from "effect/Schedule";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/unstable/http";
@@ -173,6 +178,11 @@ import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { disableTailscaleServe, ensureTailscaleServe } from "@t3tools/tailscale";
 import * as ServerActivation from "./serverActivation.ts";
+import * as ReviewApplication from "./review/ReviewApplication.ts";
+import * as ReviewSettings from "./review/ReviewSettingsService.ts";
+import * as ReviewResponses from "./review/runners/OpenAIResponsesRunner.ts";
+import * as ReviewNative from "./review/runners/ClaudeReviewRunner.ts";
+import { reviewHttpApiLayer } from "./review/http.ts";
 
 // MCP handoff thread IDs include escaped provenance and can exceed find-my-way's
 // 100-character default for one path segment.
@@ -621,6 +631,44 @@ const commandReadinessLayer = HttpRouter.middleware(
   { global: true },
 );
 
+const reviewActiveProjectsLayer = Layer.effect(
+  ReviewSettings.ActiveProjects,
+  Effect.gen(function* () {
+    const projects = yield* ProjectStore.ProjectStoreV2;
+    return ReviewSettings.ActiveProjects.of({
+      get: (projectId) =>
+        projects.get(projectId).pipe(
+          Effect.map((project) =>
+            Option.isNone(project)
+              ? null
+              : { path: project.value.workspaceRoot, active: project.value.deletedAt === null },
+          ),
+          Effect.mapError(
+            () =>
+              new CReviewError({
+                code: "PROJECT_UNAVAILABLE",
+                message: "The active registered project is unavailable.",
+                field: null,
+                retry: "none",
+              }),
+          ),
+        ),
+    });
+  }),
+).pipe(Layer.provide(ProjectStore.layer));
+const automatedReviewLayerLive = ReviewApplication.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      reviewActiveProjectsLayer,
+      ReviewApplication.sourceReaderLayer,
+      ReviewApplication.credentialAccessLayer,
+      ReviewResponses.httpLayer,
+      ReviewNative.unverifiedPolicyLayer,
+      ReviewNative.nodeProcessLayer,
+    ),
+  ),
+);
+
 const makeRoutesLayer = Layer.mergeAll(
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
@@ -629,6 +677,7 @@ const makeRoutesLayer = Layer.mergeAll(
       Layer.provide(orchestrationHttpApiLayer),
       Layer.provide(pullRequestHttpApiLayer),
       Layer.provide(projectHttpApiLayer),
+      Layer.provide(reviewHttpApiLayer),
       Layer.provide(serverEnvironmentHttpApiLayer),
       Layer.provide(environmentAuthenticatedAuthLayer),
     ),
@@ -653,6 +702,7 @@ const makeRoutesLayer = Layer.mergeAll(
   // Both transports consume the same service instance, so caches single-flight across clients
   // and mutations observed on WebSocket invalidate patches subsequently read over HTTP.
   Layer.provide(PullRequestServiceLive),
+  Layer.provide(automatedReviewLayerLive),
   Layer.provide(PreviewAutomationBroker.layer),
   Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(DesktopAppUpdateLayerLive))),
   Layer.provide(commandReadinessLayer),

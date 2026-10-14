@@ -16,10 +16,15 @@ modified tree.
 
 ## Changed upstream files
 
-| Upstream path | Purpose |
-| --- | --- |
-| `packages/contracts/src/index.ts` | Export version-one review contracts and schemas. |
-| `apps/server/src/persistence/Migrations.ts` | Register additive migration 057 for review persistence. |
+| Upstream path                                                     | Purpose                                                                                                                          |
+| ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/contracts/src/index.ts`                                 | Export review and sanitized immutable configuration contracts.                                                                   |
+| `packages/contracts/src/environmentHttp.ts`                       | Register authenticated typed review operations and separate owner command inputs from public DTOs.                               |
+| `apps/server/src/persistence/Migrations.ts`                       | Register additive migrations 057 and 058 for review persistence and immutable configuration.                                     |
+| `apps/server/src/persistence/reconcileV2PreviewMigration.test.ts` | Preserve preview reconciliation regression coverage with additive 057/058 history expectations.                                  |
+| `apps/server/src/server.ts`                                       | Compose the shared automated-review application and HTTP graph, preserving upstream diff preview and ordinary provider services. |
+| `packages/client-runtime/package.json`                            | Expose the existing selected-environment authenticated HTTP helper through a package subpath.                                    |
+| `packages/client-runtime/src/state/environmentHttpAuth.ts`        | Re-export the existing connection authorization service tag for consumers of that helper; authentication behavior is unchanged.  |
 
 M1.1 adds contracts under `packages/contracts/src/review`, the backend review
 store and testkit, and migration `057_ReviewFoundation.ts`. Native T3 records,
