@@ -1161,7 +1161,7 @@ it.live("registered_preparation_refuses_bytes_that_disagree_with_captured_manife
   }).pipe(Effect.scoped),
 );
 
-it.live("registered_preparation_transports_complete_bom_bytes_and_raw_manifest_sha256", () =>
+it.live("bom_prepare_create_freezes_raw_publication_and_renders_parsed_expectation", () =>
   Effect.gen(function* () {
     const rawDocument = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(documentText)]);
     const fixture = yield* applicationFixture({ rawDocument });
@@ -1192,7 +1192,7 @@ it.live("registered_preparation_transports_complete_bom_bytes_and_raw_manifest_s
       );
       yield* fixture.run(
         fixture.configuration.replaceGrants(fixture.principal.sessionId, [
-          { repositoryId: repository.id, operations: ["read", "evidence"] },
+          { repositoryId: repository.id, operations: ["create", "read", "evidence"] },
         ]),
       );
       const response = yield* Effect.promise(() =>
@@ -1239,6 +1239,97 @@ it.live("registered_preparation_transports_complete_bom_bytes_and_raw_manifest_s
       expect(fixture.counts().requests).toBe(0);
       expect(fixture.counts().nativeCalls).toBe(0);
       expect(fixture.counts().dockerCalls).toBe(0);
+      const connection = yield* fixture.asOwner(
+        fixture.settings.saveConnection({
+          kind: "openai-responses",
+          label: "BOM publication fixture",
+          endpoint: "https://api.example.invalid/v1/responses",
+        }),
+      );
+      const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+      const assigned = {
+        connectionId: connection.id,
+        model: "fixture",
+        options: {},
+        fallback: null,
+      };
+      yield* fixture.asOwner(
+        fixture.settings.saveProfile({
+          id: C.ProfileId.make("profile"),
+          expectedVersion: 0,
+          executionId,
+          routes: {
+            discovery: assigned,
+            investigation: assigned,
+            challenge: assigned,
+            reporting: assigned,
+          },
+          limits,
+        }),
+      );
+      const created = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/reviews",
+            {
+              input: {
+                ...input,
+                repositoryId: repository.id,
+                input: prepared.input,
+                requirements: prepared.requirements,
+              },
+              idempotencyKey: "bom-publication",
+            },
+            fixture.issued.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(created.status).toBe(200);
+      const job = Schema.decodeUnknownSync(C.ReviewJob)(
+        yield* Effect.promise(() => created.json()),
+      );
+      expect(job.input.requirements).toEqual(prepared.requirements);
+      const events = yield* fixture.run(fixture.reviews.events(job.id));
+      const binding = events.find((event) => event.type === "requirement.bound")!;
+      expect(binding.payload).toMatchObject({
+        path: "spec.json",
+        registrationVersion: 1,
+        applicability: {
+          state: "continuing",
+          base: { snapshotId: job.baseSnapshotId, fileDigest: rawDigest, revision: fixture.commit },
+          submitted: {
+            snapshotId: job.snapshotId,
+            fileDigest: rawDigest,
+            revision: fixture.commit,
+          },
+        },
+      });
+      const references = binding.payload.applicability as C.JsonObject;
+      for (const side of ["base", "submitted"]) {
+        const source = yield* fixture.run(
+          fixture.reviews.getArtifact(
+            C.ArtifactId.make(String((references[side] as C.JsonObject).sourceArtifactId)),
+          ),
+        );
+        expect(source?.content.text).toBe(`\ufeff${documentText}`);
+      }
+      const exported = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/reviews/${job.id}/export?format=json`, fixture.issued.token),
+          fixture.context,
+        ),
+      );
+      expect(exported.status).toBe(200);
+      const report = JSON.parse(
+        Schema.decodeUnknownSync(C.ReviewExport)(yield* Effect.promise(() => exported.json()))
+          .content,
+      );
+      expect(report.requirements[0]).toMatchObject({
+        expectation: "Return an array for empty input.",
+        text: `\ufeff${documentText}`,
+        digest: rawDigest,
+      });
     } finally {
       observeSnapshot.mockRestore();
       yield* Effect.promise(() => fixture.dispose());

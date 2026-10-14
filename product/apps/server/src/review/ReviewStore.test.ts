@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
-import { readFileSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { runMigrations } from "../persistence/Migrations.ts";
 import { describe, expect, it } from "@effect/vitest";
@@ -525,12 +525,14 @@ describe("durable review acceptance", () => {
   });
   it("source_lock_identifies_original_upstream_base", () => {
     const root = new URL("../../../../", import.meta.url);
-    const lock = JSON.parse(readFileSync(new URL("source-lock.json", root), "utf8"));
-    const bytes = readFileSync(new URL("upstream-base-manifest.json", root));
+    const lock = JSON.parse(NodeFS.readFileSync(new URL("source-lock.json", root), "utf8"));
+    const bytes = NodeFS.readFileSync(new URL("upstream-base-manifest.json", root));
     const manifest = JSON.parse(bytes.toString());
     expect(lock.upstream.repository).toBe("https://github.com/pingdotgg/t3code");
     expect(lock.upstream.revision).toBe("fed41fa88bb27cb4325cb208d571393850bc63c2");
-    expect(lock.upstream.baseManifestSha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+    expect(lock.upstream.baseManifestSha256).toBe(
+      NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+    );
     expect(Object.keys(manifest.files)).not.toContain("packages/contracts/src/review/contracts.ts");
     expect(Object.keys(manifest.files)).toContain("LICENSE");
     // Pinned from archive bytes, independent of the edited working tree.
@@ -544,7 +546,7 @@ describe("durable review acceptance", () => {
       "54300473a4fe1d750514bc43d4b2e1ed7b3d0b2b92eb561f9d5c3a54abe4a30c",
     );
     expect(manifest.files[".claude/skills"]).toBe(
-      createHash("sha256").update("../.agents/skills").digest("hex"),
+      NodeCrypto.createHash("sha256").update("../.agents/skills").digest("hex"),
     );
     expect(Object.keys(manifest.files)).toHaveLength(24068);
     expect(Object.keys(manifest.files)).not.toContain("upstream-base-manifest.json");
@@ -576,8 +578,8 @@ describe("durable review acceptance", () => {
     }
   });
   it("receipt_and_events_survive_database_reopen", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "review-store-"));
-    const filename = join(directory, "state.sqlite");
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "review-store-"));
+    const filename = NodePath.join(directory, "state.sqlite");
     let rig = await makeReviewRig({ filename });
     try {
       await rig.run(rig.store.putSnapshot(rig.snapshot()));
@@ -590,7 +592,7 @@ describe("durable review acceptance", () => {
       expect(await rig.events(receipt!.reviewId)).toHaveLength(1);
     } finally {
       await rig.dispose();
-      rmSync(directory, { recursive: true, force: true });
+      NodeFS.rmSync(directory, { recursive: true, force: true });
     }
   });
   it("invalid_acceptance_rolls_back_all_durable_work", async () => {
@@ -754,23 +756,22 @@ describe("durable review acceptance", () => {
       await rig.dispose();
     }
   });
-  it("migration_preserves_legacy_t3_fixture_records", async () => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        yield* runMigrations({ toMigrationInclusive: 56 });
-        yield* sql`INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at, consumed_at, revoked_at) VALUES ('legacy-link', 'synthetic-token', 'fixture', '["read"]', 'legacy-subject', '2026-01-01', '2026-01-02', NULL, NULL)`;
-        const before = yield* sql`SELECT * FROM auth_pairing_links WHERE id = 'legacy-link'`;
-        const migrations = yield* runMigrations();
-        expect(migrations).toEqual([[57, "ReviewFoundation"]]);
-        expect(yield* sql`SELECT * FROM auth_pairing_links WHERE id = 'legacy-link'`).toEqual(
-          before,
-        );
-        expect(yield* sql`PRAGMA foreign_key_check`).toEqual([]);
-        expect(yield* runMigrations()).toEqual([]);
-      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
-    );
-  });
+  it.effect("migration_preserves_legacy_t3_fixture_records", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 56 });
+      yield* sql`INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at, consumed_at, revoked_at) VALUES ('legacy-link', 'synthetic-token', 'fixture', '["read"]', 'legacy-subject', '2026-01-01', '2026-01-02', NULL, NULL)`;
+      const before = yield* sql`SELECT * FROM auth_pairing_links WHERE id = 'legacy-link'`;
+      const migrations = yield* runMigrations();
+      expect(migrations).toEqual([
+        [57, "ReviewFoundation"],
+        [58, "ReviewConfiguration"],
+      ]);
+      expect(yield* sql`SELECT * FROM auth_pairing_links WHERE id = 'legacy-link'`).toEqual(before);
+      expect(yield* sql`PRAGMA foreign_key_check`).toEqual([]);
+      expect(yield* runMigrations()).toEqual([]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
   it("named_scenarios_drive_real_store_and_registry_is_per_instance", async () => {
     const rig = await makeReviewRig({ fixtures: { custom: { label: "fixture" } } });
     try {

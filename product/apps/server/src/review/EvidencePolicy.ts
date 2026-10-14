@@ -175,7 +175,8 @@ const readDocument = Effect.fnUntraced(function* (
     content.path !== path ||
     artifact.snapshotId !== snapshotId ||
     file.kind !== "file" ||
-    new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(content.text)) !== content.text
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.from(content.text)) !==
+      content.text
   )
     return yield* denied();
   const document = yield* Effect.try({

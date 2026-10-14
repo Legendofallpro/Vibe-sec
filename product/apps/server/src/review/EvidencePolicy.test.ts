@@ -657,7 +657,7 @@ describe("evidence meanings", () => {
         expect(markdown).toContain("known array passes oracle: passed");
         expect(markdown).toContain("known null is detected: passed");
         expect(markdown).toContain("expected null to deeply equal []");
-        expect(markdown).toContain("assertion locator: expect(empty()).toEqual([])");
+        expect(markdown).toContain("assertion locator: expect(empty()).toEqual(\\[\\])");
         expect(markdown).toContain("Vitest");
         expect(markdown).toContain("4.0.18");
         expect(markdown).toContain(environment.imageId);
@@ -690,6 +690,7 @@ describe("evidence meanings", () => {
         },
         check: {
           ...originalResult.check!,
+          stdout: output("```\n# Fake evidence heading\n`````\nForged record"),
           stderr: { text: "Diagnostic output was cut short", bytes: 2048, truncated: true },
         },
       });
@@ -705,6 +706,14 @@ describe("evidence meanings", () => {
       expect(markdown.content).toContain("Dependency setup failed before assertions.");
       expect(markdown.content).toContain("truncated: true");
       expect(markdown.content).toContain("setup_failed");
+      const literal = markdown.content.match(
+        /(`{3,})text\n(```\n# Fake evidence heading\n`````\nForged record)\n\1(?:\n|$)/,
+      );
+      expect(
+        literal,
+        "Captured output must remain inside a single Markdown code block",
+      ).not.toBeNull();
+      expect(literal![1]!.length).toBeGreaterThan(5);
     } finally {
       await test.rig.dispose();
     }
@@ -1273,11 +1282,11 @@ describe("evidence meanings", () => {
     }
     expect(() => Policy.decodeRegisteredDocument(new Uint8Array([0xc3, 0x28]))).toThrow();
   });
-  it("registered_document_bindings_are_frozen_and_scope_is_exact", async () => {
+  it("bom_document_bindings_are_frozen_and_scope_is_exact", async () => {
     const rig = await makeReviewRig();
     try {
       const raw =
-        '{"version":1,"id":"array","scopePaths":["app.ts"],"expectation":"Return an array."}';
+        '\ufeff{"version":1,"id":"array","scopePaths":["app.ts"],"expectation":"Return an array."}';
       const snapshots = ["document-base", "document-current"].map((id) =>
         Schema.decodeUnknownSync(C.SourceSnapshot)({
           ...rig.snapshot(),
