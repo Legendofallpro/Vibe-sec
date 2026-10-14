@@ -25,6 +25,28 @@ const decode = (value: unknown) =>
   Schema.decodeUnknownSync(Configuration.SavedReviewProfile, { onExcessProperty: "error" })(value);
 
 describe("saved review configuration", () => {
+  it("registration records only the supported M1 capture values", () => {
+    const capture = { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 };
+    const registration = { projectId: "project", untrackedPaths: [], capture };
+    const decodeRegistration = (value: unknown) =>
+      Schema.decodeUnknownSync(Configuration.ReviewRepositoryRegistration, {
+        onExcessProperty: "error",
+      })(value);
+    expect(decodeRegistration(registration).capture).toEqual({
+      settlingMs: 750,
+      maximumCoalescingMs: 5000,
+      retries: 3,
+    });
+    for (const unsupported of [
+      { ...capture, retries: 1 },
+      { ...capture, retries: 2 },
+      { ...capture, settlingMs: 1 },
+      { ...capture, settlingMs: 749 },
+      { ...capture, maximumCoalescingMs: 1 },
+      { ...capture, maximumCoalescingMs: 4999 },
+    ])
+      expect(() => decodeRegistration({ ...registration, capture: unsupported })).toThrow();
+  });
   it("preserves the exact owner model and disabled fallback", () => {
     expect(decode(profile).routes.discovery).toEqual(route);
   });

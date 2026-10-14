@@ -60,9 +60,9 @@ export const ReviewProfileEdit = Schema.Struct({
 });
 export type ReviewProfileEdit = typeof ReviewProfileEdit.Type;
 export const ReviewCaptureSettings = Schema.Struct({
-  settlingMs: bounded(750),
-  maximumCoalescingMs: bounded(5000),
-  retries: bounded(3),
+  settlingMs: Schema.Literal(750),
+  maximumCoalescingMs: Schema.Literal(5000),
+  retries: Schema.Literal(3),
 });
 export type ReviewCaptureSettings = typeof ReviewCaptureSettings.Type;
 export const ReviewRepositoryRegistration = Schema.Struct({

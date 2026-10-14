@@ -197,8 +197,25 @@ export const layer = Layer.effect(ReviewRunnerResolver, make);
 export const profilesLayer = Layer.effect(
   Engine.Profiles,
   Effect.gen(function* () {
-    const resolver = yield* ReviewRunnerResolver;
-    return Engine.Profiles.of({ resolve: resolver.resolveProfile });
+    const configuration = yield* Configuration.ReviewConfigurationStore;
+    // New acceptance requires active producing records. Historical resolution stays in the resolver.
+    const resolve = Effect.fn("Profiles.resolve")(function* (id: C.ProfileId, version: number) {
+      const record = yield* configuration.getProfile(id, version);
+      if (!record || record.retired) return yield* profileUnavailable();
+      const execution = yield* configuration.getExecution(record.value.executionId);
+      if (!execution || execution.retired) return yield* profileUnavailable();
+      const connectionIds = new Set<C.ConnectionId>();
+      for (const route of Object.values(record.value.profile.routes)) {
+        connectionIds.add(route.connectionId);
+        if (route.fallback) connectionIds.add(route.fallback.connectionId);
+      }
+      for (const connectionId of connectionIds) {
+        const connection = yield* configuration.getConnection(connectionId);
+        if (!connection || connection.retired) return yield* profileUnavailable();
+      }
+      return record.value.profile;
+    });
+    return Engine.Profiles.of({ resolve });
   }),
 );
 export const connectionsLayer = Layer.effect(

@@ -3,6 +3,7 @@ import * as C from "@t3tools/contracts";
 import { Effect, Layer, Schema, Stream } from "effect";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as Engine from "./AutomatedReviewService.ts";
 import * as Reviews from "./ReviewStore.ts";
 import * as Settings from "./ReviewSettingsService.ts";
 import * as Resolver from "./ReviewRunnerResolver.ts";
@@ -257,6 +258,81 @@ it.effect(
   },
 );
 it.effect(
+  "new profile selection keeps the requested active version without probing integrations",
+  () => {
+    const rig = fixture();
+    return Effect.gen(function* () {
+      const { configuration } = yield* seed;
+      yield* configuration.appendProfile(
+        {
+          profile: {
+            ...profile,
+            version: 2,
+            routes: { ...profile.routes, discovery: { ...route, model: "new-owner-model" } },
+          },
+          executionId: execution.id,
+        },
+        1,
+      );
+      const selected = yield* Effect.gen(function* () {
+        return yield* (yield* Engine.Profiles).resolve(profile.id, 1);
+      }).pipe(Effect.provide(Resolver.profilesLayer));
+      expect(selected.version).toBe(1);
+      expect(selected.routes.discovery.model).toBe("owner-selected@2026");
+      expect(rig.builds).toEqual([]);
+      expect(rig.requests).toEqual([]);
+      expect(rig.credentialAcquisitions()).toBe(0);
+      expect(rig.nativeProcesses()).toBe(0);
+    }).pipe(Effect.provide(rig.layer));
+  },
+);
+it.effect.each(["profile", "primary", "fallback", "execution"] as const)(
+  "new profile selection denies retired %s configuration",
+  (retired) => {
+    const rig = fixture();
+    return Effect.gen(function* () {
+      const { configuration } = yield* seed;
+      const other = {
+        ...connection,
+        id: Schema.decodeUnknownSync(C.ConnectionId)("other-direct"),
+        identity: "other-direct",
+      };
+      yield* configuration.putConnection(other);
+      const changed = {
+        ...profile,
+        version: 2,
+        routes: {
+          ...profile.routes,
+          reporting: retired === "primary" ? { ...route, connectionId: other.id } : route,
+          challenge:
+            retired === "fallback"
+              ? {
+                  ...route,
+                  fallback: { connectionId: other.id, model: "fallback-owner-model", options: {} },
+                }
+              : route,
+        },
+      };
+      yield* configuration.appendProfile({ profile: changed, executionId: execution.id }, 1);
+      const resolve = () =>
+        Effect.gen(function* () {
+          return yield* (yield* Engine.Profiles).resolve(changed.id, 2);
+        }).pipe(Effect.provide(Resolver.profilesLayer));
+      expect((yield* resolve()).version).toBe(2);
+      if (retired === "profile") yield* configuration.retireProfile(changed.id);
+      else if (retired === "execution") yield* configuration.retireExecution(execution.id);
+      else yield* configuration.retireConnection(other.id);
+      const result = yield* Effect.result(resolve());
+      expect(result._tag).toBe("Failure");
+      if (result._tag === "Failure") expect(result.failure.code).toBe("PROFILE_UNAVAILABLE");
+      expect(rig.builds).toEqual([]);
+      expect(rig.requests).toEqual([]);
+      expect(rig.credentialAcquisitions()).toBe(0);
+      expect(rig.nativeProcesses()).toBe(0);
+    }).pipe(Effect.provide(rig.layer));
+  },
+);
+it.effect(
   "initial and recovered execution use the immutable producing version and one shared capacity",
   () => {
     const rig = fixture();
@@ -283,6 +359,11 @@ it.effect(
       yield* configuration.retireExecution(execution.id);
       yield* configuration.retireConnection(connection.id);
       yield* configuration.retireProfile(profile.id);
+      expect(yield* resolver.resolveConnection(connection.id)).toMatchObject({
+        id: connection.id,
+        identity: "direct-old",
+        endpoint: "https://api.openai.com/v1/responses",
+      });
       expect(yield* resolver.select(job, selected.identity)).toBe(selected);
       expect(rig.builds).toHaveLength(1);
       const nextJob = {

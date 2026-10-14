@@ -22,7 +22,7 @@ const principal = C.EnvironmentAuthenticatedPrincipal.of({
   method: "bearer-access-token",
   scopes: new Set(["access:write"]),
 });
-const capture = { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 };
+const capture = { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 } as const;
 const direct: Settings.TrustedReviewConnection = {
   kind: "openai-responses",
   label: "Direct",
@@ -97,6 +97,38 @@ const fixture = Effect.gen(function* () {
 });
 
 it.layer(NodeServices.layer)("review owner settings", (it) => {
+  it.effect(
+    "owner registration rejects unsupported capture settings without saving producing facts",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        const root = `${rig.directory}/project`;
+        yield* Effect.promise(() => NodeFSP.mkdir(`${root}/.git`, { recursive: true }));
+        rig.projects.set(projectId, { path: root, active: true });
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          for (const unsupported of [
+            { ...capture, retries: 1 },
+            { ...capture, retries: 2 },
+            { ...capture, settlingMs: 749 },
+            { ...capture, maximumCoalescingMs: 4999 },
+          ]) {
+            const input: unknown = { projectId, untrackedPaths: [], capture: unsupported };
+            const result = yield* Effect.result(
+              settings.registerRepository(input as C.ReviewRepositoryRegistration),
+            );
+            expect(result._tag).toBe("Failure");
+            if (result._tag === "Failure")
+              expect(result.failure.code).toBe("CONFIGURATION_INVALID");
+          }
+          expect(yield* store.listRepositories()).toEqual([]);
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
   it.effect(
     "default source only configuration is explicit and status needs no optional runtime",
     () =>
