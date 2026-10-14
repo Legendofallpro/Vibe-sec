@@ -1,0 +1,730 @@
+import * as C from "@t3tools/contracts";
+import { Schema } from "effect";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
+import { ReviewClient } from "./ReviewClient";
+
+const limits: C.ReviewLimits = {
+  jobMs: 900000,
+  taskMs: 300000,
+  checkMs: 60000,
+  preparationMs: 300000,
+  modelRequests: 24,
+  interventionsPerCandidate: 8,
+};
+const value = (data: FormData, name: string) => String(data.get(name) ?? "");
+const roles = ["discovery", "investigation", "challenge", "reporting"] as const;
+const operations = ["create", "read", "cancel", "evidence"] as const;
+const decodeGrants = Schema.decodeUnknownSync(C.ReviewGrants);
+const decodeProfileEdit = Schema.decodeUnknownSync(C.ReviewProfileEdit);
+const decodeExecutionCommand = Schema.decodeUnknownSync(C.ReviewExecutionCommand);
+function GrantFields({ repositories }: { repositories: ReadonlyArray<C.PublicReviewRepository> }) {
+  return (
+    <fieldset>
+      <legend>Exact repository and operation grants</legend>
+      {repositories
+        .filter((repository) => !repository.retired)
+        .map((repository) => (
+          <div key={repository.id}>
+            <span>{repository.id}</span>
+            {operations.map((operation) => (
+              <label key={operation}>
+                <input type="checkbox" name={`${repository.id}:operation`} value={operation} />
+                {operation}
+              </label>
+            ))}
+          </div>
+        ))}
+    </fieldset>
+  );
+}
+const grantsFrom = (data: FormData, repositories: ReadonlyArray<C.PublicReviewRepository>) =>
+  decodeGrants(
+    repositories
+      .filter((repository) => !repository.retired)
+      .map((repository) => ({
+        repositoryId: repository.id,
+        operations: data.getAll(`${repository.id}:operation`),
+      }))
+      .filter((grant) => grant.operations.length),
+  );
+
+/** Private command inputs are entered afresh; status never repopulates secrets or backend paths. */
+export function ReviewSettings({
+  environmentId,
+  client: supplied,
+}: {
+  environmentId: C.EnvironmentId;
+  client?: ReviewClient;
+}) {
+  const client = useMemo(
+    () => supplied ?? new ReviewClient(environmentId),
+    [environmentId, supplied],
+  );
+  const [settings, setSettings] = useState<C.PublicReviewSettings | null>(null);
+  const [projects, setProjects] = useState<ReadonlyArray<{ id: C.ProjectId; title: string }>>([]);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [kind, setKind] = useState<"openai-responses" | "claude-native">("openai-responses");
+  const [editing, setEditing] = useState<C.PublicReviewSettings["profiles"][number] | null>(null);
+  const [issued, setIssued] = useState<C.IssuedReviewToken | null>(null);
+  const root = useRef<HTMLElement>(null);
+  const load = useCallback(async () => setSettings(await client.settings()), [client]);
+  useEffect(() => {
+    if (client.environmentId !== environmentId) return;
+    let active = true;
+    void Promise.all([client.settings(), client.projects()])
+      .then(([status, activeProjects]) => {
+        if (active) {
+          setSettings(status);
+          setProjects(activeProjects);
+        }
+      })
+      .catch(() => {
+        if (active)
+          setError(
+            "Owner access and a connected selected environment are required for review setup.",
+          );
+      });
+    return () => {
+      active = false;
+    };
+  }, [client, environmentId]);
+  useEffect(() => {
+    const element = root.current;
+    return () => {
+      for (const input of element?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+        'input[type="password"],textarea[readonly]',
+      ) ?? [])
+        input.value = "";
+    };
+  }, []);
+  const save = async (operation: () => Promise<string | void>, form?: HTMLFormElement) => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const message = await operation();
+      form?.reset();
+      setNotice(message ?? "Review setup saved.");
+      await load();
+    } catch {
+      setError(
+        "Review setup could not be saved. Check owner access, exact versions and input values. Private values were not returned by status.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  const submit = (
+    event: FormEvent<HTMLFormElement>,
+    operation: (data: FormData) => Promise<string | void>,
+  ) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    void save(() => operation(data), form);
+  };
+  const retire = (operation: () => Promise<unknown>) =>
+    void save(async () => {
+      await operation();
+    });
+  if (client.environmentId !== environmentId)
+    return <p role="alert">Select and reconnect the intended review environment.</p>;
+  return (
+    <section ref={root} aria-label="Review setup" className="flex flex-col gap-5 p-6">
+      <div>
+        <h2 className="text-lg font-semibold">Review setup</h2>
+        <p>
+          Setup requires owner access. Connections, execution and profiles are immutable revisions;
+          save a new profile version to choose a new connection. Existing jobs retain their original
+          choices.
+        </p>
+        <p className="text-sm text-muted-foreground">
+          M1 supports direct Responses and the Claude native route. Native startup policy remains
+          unverified and refuses work. Source-only execution is useful; optional checks remain
+          unavailable until a supported managed runtime is configured.
+        </p>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
+      {settings && (
+        <>
+          <section>
+            <h3>Availability</h3>
+            <p>
+              {settings.storage.code}: {settings.storage.message}
+            </p>
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => retire(() => client.activateSources())}
+            >
+              Activate retained source storage
+            </Button>
+            <p className="text-sm text-muted-foreground">
+              Canonical registered roots are retained. Saved symlinks are unsupported; pathname/Git
+              containment has recorded limits. Capture uses 750 ms settling, 5000 ms coalescing and
+              three retries.
+            </p>
+          </section>
+          <form
+            aria-label="Save review connection"
+            onSubmit={(event) =>
+              submit(event, async (data) => {
+                const connection: C.ReviewConnectionCommand =
+                  kind === "openai-responses"
+                    ? { kind, label: value(data, "label"), endpoint: value(data, "endpoint") }
+                    : {
+                        kind,
+                        label: value(data, "label"),
+                        executable: value(data, "executable"),
+                        home: value(data, "home"),
+                        runtimeVersion: value(data, "runtimeVersion"),
+                        executableDigest: value(data, "executableDigest"),
+                      };
+                const secret = value(data, "secret");
+                const result = await client.saveConnection(
+                  connection,
+                  kind === "openai-responses" && secret ? secret : undefined,
+                );
+                setKind("openai-responses");
+                return `Saved new connection ${result.id}. Select this ID in a new profile version.`;
+              })
+            }
+            className="flex flex-col gap-2"
+          >
+            <fieldset disabled={busy}>
+              <legend>New immutable connection</legend>
+              <label>
+                Review route
+                <select
+                  value={kind}
+                  onChange={(event) =>
+                    setKind(
+                      event.target.value === "claude-native" ? "claude-native" : "openai-responses",
+                    )
+                  }
+                >
+                  <option value="openai-responses">Direct Responses</option>
+                  <option value="claude-native">Claude native · unverified</option>
+                </select>
+              </label>
+              <label>
+                Connection label
+                <Input name="label" required />
+              </label>
+              {kind === "openai-responses" ? (
+                <>
+                  <label>
+                    Responses HTTPS endpoint
+                    <Input name="endpoint" type="url" required />
+                  </label>
+                  <label>
+                    Provider API key
+                    <Input nativeInput name="secret" type="password" autoComplete="off" />
+                  </label>
+                </>
+              ) : (
+                <>
+                  <label>
+                    Owner-entered native executable
+                    <Input name="executable" required />
+                  </label>
+                  <label>
+                    Owner-entered native HOME
+                    <Input name="home" required />
+                  </label>
+                  <label>
+                    Native runtime version
+                    <Input name="runtimeVersion" required />
+                  </label>
+                  <label>
+                    Native executable SHA-256
+                    <Input name="executableDigest" required />
+                  </label>
+                  <p>
+                    These private command inputs are not loaded from status. Native accounts retain
+                    their existing integration mechanism.
+                  </p>
+                </>
+              )}
+            </fieldset>
+            <Button type="submit" disabled={busy}>
+              Save connection
+            </Button>
+          </form>
+          <ul>
+            {settings.connections.map((connection) => (
+              <li key={connection.id}>
+                {connection.label} · {connection.id} · {connection.kind}
+                <p>
+                  {connection.availability.code}: {connection.availability.message}
+                </p>
+                {!connection.retired && (
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => retire(() => client.retireConnection(connection.id))}
+                  >
+                    Retire connection {connection.id}
+                  </Button>
+                )}
+                {connection.kind === "openai-responses" && (
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => retire(() => client.removeCredential(connection.id))}
+                  >
+                    Remove credential {connection.id}
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+          <form
+            aria-label="Revise provider credential"
+            onSubmit={(event) =>
+              submit(event, async (data) => {
+                const result = await client.putCredential(
+                  value(data, "connectionId"),
+                  value(data, "secret"),
+                );
+                return `Saved credential as new connection ${result.id}. Original profiles are unchanged; choose the new ID explicitly.`;
+              })
+            }
+          >
+            <fieldset disabled={busy}>
+              <legend>Provider-key revision</legend>
+              <label>
+                Original direct connection ID
+                <Input name="connectionId" required />
+              </label>
+              <label>
+                Replacement provider key
+                <Input nativeInput name="secret" type="password" autoComplete="off" required />
+              </label>
+            </fieldset>
+            <Button type="submit" disabled={busy}>
+              Save credential revision
+            </Button>
+          </form>
+          <form
+            aria-label="Save execution configuration"
+            onSubmit={(event) =>
+              submit(event, async (data) => {
+                const imageId = value(data, "imageId");
+                const result = await client.saveExecution(
+                  imageId
+                    ? decodeExecutionCommand({
+                        runtime: {
+                          imageId,
+                          dockerPath: value(data, "dockerPath"),
+                          dockerHost: value(data, "dockerHost"),
+                        },
+                        preparation: {
+                          registry: value(data, "registry"),
+                          commands: value(data, "commands")
+                            ? JSON.parse(value(data, "commands"))
+                            : [],
+                        },
+                        scripts: false,
+                      })
+                    : {},
+                );
+                return `Saved execution ${result.id}. ${imageId ? "Runtime eligibility is checked when used." : "Source-only; requested checks will be recorded as unavailable."}`;
+              })
+            }
+          >
+            <fieldset disabled={busy}>
+              <legend>Immutable check execution</legend>
+              <p>
+                Leave runtime fields empty to save source-only execution. Configured workers receive
+                no provider keys or application tokens. Preparation uses a credentials-free bridge
+                with source validation, which is not an egress firewall.
+              </p>
+              <label>
+                Immutable managed image SHA-256 (optional)
+                <Input name="imageId" />
+              </label>
+              <label>
+                Owner-entered Docker executable
+                <Input name="dockerPath" />
+              </label>
+              <label>
+                Owner-entered local Docker socket URL
+                <Input name="dockerHost" />
+              </label>
+              <label>
+                HTTPS npm registry
+                <Input name="registry" defaultValue="https://registry.npmjs.org/" />
+              </label>
+              <label>
+                Explicit preparation commands as JSON arrays (optional)
+                <textarea name="commands" />
+              </label>
+              <p>Lifecycle scripts remain disabled. Preparation commands default empty.</p>
+            </fieldset>
+            <Button type="submit" disabled={busy}>
+              Save execution
+            </Button>
+          </form>
+          <ul>
+            {settings.execution.map((execution) => (
+              <li key={execution.id}>
+                {execution.id} · {execution.availability.code}
+                <p>{execution.availability.message}</p>
+                {!execution.retired && (
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => retire(() => client.retireExecution(execution.id))}
+                  >
+                    Retire execution {execution.id}
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+          <form
+            key={editing ? `${editing.profile.id}:${editing.profile.version}` : "new-profile"}
+            aria-label="Save review profile"
+            onSubmit={(event) =>
+              submit(event, async (data) => {
+                const routes = Object.fromEntries(
+                  roles.map((role) => [
+                    role,
+                    {
+                      connectionId: value(data, `${role}:connection`),
+                      model: value(data, `${role}:model`),
+                      options: {},
+                      fallback: null,
+                    },
+                  ]),
+                );
+                const edit = decodeProfileEdit({
+                  id: value(data, "profileId"),
+                  expectedVersion: editing?.profile.version ?? 0,
+                  executionId: value(data, "executionId"),
+                  routes,
+                  limits: Object.fromEntries(
+                    Object.keys(limits).map((name) => [name, Number(value(data, name))]),
+                  ),
+                });
+                const saved = await client.saveProfile(edit);
+                setEditing(null);
+                return `Saved profile ${saved.id} version ${saved.version}.`;
+              })
+            }
+          >
+            <fieldset disabled={busy}>
+              <legend>
+                {editing ? `New version after ${editing.profile.version}` : "New four-role profile"}
+              </legend>
+              <label>
+                Profile ID
+                <Input name="profileId" defaultValue={editing?.profile.id ?? ""} required />
+              </label>
+              <label>
+                Execution ID
+                <select name="executionId" defaultValue={editing?.executionId ?? ""} required>
+                  <option value="" disabled>
+                    Select execution
+                  </option>
+                  {settings.execution
+                    .filter((record) => !record.retired)
+                    .map((record) => (
+                      <option key={record.id} value={record.id}>
+                        {record.id} · {record.availability.code}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              {roles.map((role) => (
+                <div key={role}>
+                  <label>
+                    {role} connection
+                    <select
+                      name={`${role}:connection`}
+                      defaultValue={editing?.profile.routes[role].connectionId ?? ""}
+                      required
+                    >
+                      <option value="" disabled>
+                        Select connection
+                      </option>
+                      {settings.connections
+                        .filter((connection) => !connection.retired)
+                        .map((connection) => (
+                          <option key={connection.id} value={connection.id}>
+                            {connection.label} · {connection.id} · {connection.availability.code}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                  <label>
+                    {role} exact model
+                    <Input
+                      name={`${role}:model`}
+                      defaultValue={editing?.profile.routes[role].model ?? ""}
+                      required
+                    />
+                  </label>
+                </div>
+              ))}
+              {Object.entries(limits).map(([name, maximum]) => (
+                <label key={name}>
+                  {name}
+                  <Input
+                    type="number"
+                    min="1"
+                    max={maximum}
+                    name={name}
+                    defaultValue={editing?.profile.limits[name as keyof C.ReviewLimits] ?? maximum}
+                    required
+                  />
+                </label>
+              ))}
+              <p>
+                Automatic mode additionally caps jobs at 90 seconds and six controllable requests.
+                Fallback is disabled; no route options or eligibility switch are offered.
+              </p>
+            </fieldset>
+            <Button type="submit" disabled={busy}>
+              Save profile version
+            </Button>
+            {editing && (
+              <Button type="button" variant="outline" onClick={() => setEditing(null)}>
+                New profile
+              </Button>
+            )}
+          </form>
+          <ul>
+            {settings.profiles.map((record) => (
+              <li key={`${record.profile.id}:${record.profile.version}`}>
+                {record.profile.id} version {record.profile.version} · execution{" "}
+                {record.executionId}
+                {!record.retired && (
+                  <>
+                    <Button variant="outline" disabled={busy} onClick={() => setEditing(record)}>
+                      Edit profile {record.profile.id}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => retire(() => client.retireProfile(record.profile.id))}
+                    >
+                      Retire profile {record.profile.id}
+                    </Button>
+                  </>
+                )}
+              </li>
+            ))}
+          </ul>
+          <form
+            aria-label="Register review repository"
+            onSubmit={(event) =>
+              submit(event, async (data) => {
+                const result = await client.registerRepository({
+                  projectId: C.ProjectId.make(value(data, "projectId")),
+                  untrackedPaths: value(data, "untrackedPaths").split("\n").filter(Boolean),
+                  capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+                });
+                return `Registered repository ${result.id}. Grant this new ID explicitly.`;
+              })
+            }
+          >
+            <fieldset disabled={busy}>
+              <legend>Authorize a project repository</legend>
+              <label>
+                Active environment-local project
+                <select name="projectId" defaultValue="" required>
+                  <option value="" disabled>
+                    Select a project
+                  </option>
+                  {projects.map((project) => (
+                    <option key={project.id} value={project.id}>
+                      {project.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Authorized untracked relative paths, one per line
+                <textarea name="untrackedPaths" />
+              </label>
+              <p>A changed project path needs a new registration and new explicit grants.</p>
+            </fieldset>
+            <Button type="submit" disabled={busy}>
+              Register repository
+            </Button>
+          </form>
+          <ul>
+            {settings.repositories.map((repository) => (
+              <li key={repository.id}>
+                {repository.id} · project {repository.projectId} · capture{" "}
+                {repository.capture.settlingMs}/{repository.capture.maximumCoalescingMs}/
+                {repository.capture.retries}
+                <p>
+                  {repository.availability.code}: {repository.availability.message}
+                </p>
+                {!repository.retired && (
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => retire(() => client.retireRepository(repository.id))}
+                  >
+                    Retire repository {repository.id}
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+          <form
+            aria-label="Save requirement source"
+            onSubmit={(event) =>
+              submit(event, async (data) => {
+                const result = await client.saveSource({
+                  repositoryId: value(data, "repositoryId"),
+                  sourceId: value(data, "sourceId"),
+                  expectedVersion: Number(value(data, "expectedVersion")),
+                  path: value(data, "path"),
+                });
+                return `Saved document source ${result.sourceId} version ${result.version}.`;
+              })
+            }
+          >
+            <fieldset disabled={busy}>
+              <legend>Versioned normative document</legend>
+              <label>
+                Registered repository ID
+                <Input name="repositoryId" required />
+              </label>
+              <label>
+                Opaque document source ID
+                <Input name="sourceId" required />
+              </label>
+              <label>
+                Expected current source version
+                <Input name="expectedVersion" type="number" min="0" defaultValue="0" required />
+              </label>
+              <label>
+                Exact safe relative document path
+                <Input name="path" required />
+              </label>
+              <p>
+                Use the strict v1 document format in the review guide. Manual expectations keep
+                their literal submitted meaning.
+              </p>
+            </fieldset>
+            <Button type="submit" disabled={busy}>
+              Save document mapping
+            </Button>
+          </form>
+          <ul>
+            {settings.sources.map((source) => (
+              <li key={`${source.repositoryId}:${source.sourceId}:${source.version}`}>
+                {source.repositoryId} · {source.sourceId} version {source.version} · {source.path}
+                {!source.retired && (
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      retire(() => client.retireSource(source.repositoryId, source.sourceId))
+                    }
+                  >
+                    Retire source {source.sourceId}
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+          <form
+            aria-label="Grant current review session"
+            onSubmit={(event) =>
+              submit(event, async (data) => {
+                await client.grantCurrentSession(grantsFrom(data, settings.repositories));
+                return "Replaced grants for this verified current session only.";
+              })
+            }
+          >
+            <GrantFields repositories={settings.repositories} />
+            <Button type="submit" disabled={busy}>
+              Grant current session
+            </Button>
+          </form>
+          <form
+            aria-label="Issue application review token"
+            onSubmit={(event) =>
+              submit(event, async (data) => {
+                const token = await client.issueToken({
+                  label: value(data, "tokenLabel"),
+                  ttlMs: Number(value(data, "ttlMs")),
+                  grants: grantsFrom(data, settings.repositories),
+                });
+                setIssued(token);
+                return "Token returned once; store it privately outside the browser.";
+              })
+            }
+          >
+            <fieldset disabled={busy}>
+              <legend>Restricted application token · separate from provider keys</legend>
+              <label>
+                Token label
+                <Input name="tokenLabel" required />
+              </label>
+              <label>
+                Token lifetime in milliseconds
+                <Input
+                  name="ttlMs"
+                  type="number"
+                  min="1"
+                  max="2678400000"
+                  defaultValue="3600000"
+                  required
+                />
+              </label>
+              <GrantFields repositories={settings.repositories} />
+            </fieldset>
+            <Button type="submit" disabled={busy}>
+              Issue review token
+            </Button>
+          </form>
+          {issued && (
+            <div>
+              <p>
+                Session {issued.sessionId}; expires {issued.expiresAt}
+              </p>
+              <label>
+                One-time application bearer token
+                <textarea readOnly autoComplete="off" value={issued.token} />
+              </label>
+              <Button variant="outline" onClick={() => setIssued(null)}>
+                Hide returned token
+              </Button>
+            </div>
+          )}
+          <form
+            aria-label="Revoke application review token"
+            onSubmit={(event) =>
+              submit(event, async (data) => {
+                await client.revokeToken(C.AuthSessionId.make(value(data, "sessionId")));
+                setIssued(null);
+                return "Review grants and application session revoked.";
+              })
+            }
+          >
+            <label>
+              Exact application session ID
+              <Input name="sessionId" required />
+            </label>
+            <Button type="submit" disabled={busy}>
+              Revoke review token
+            </Button>
+          </form>
+        </>
+      )}
+    </section>
+  );
+}

@@ -25,6 +25,10 @@ modified tree.
 | `apps/server/src/server.ts`                                       | Compose the shared automated-review application and HTTP graph, preserving upstream diff preview and ordinary provider services. |
 | `packages/client-runtime/package.json`                            | Expose the existing selected-environment authenticated HTTP helper through a package subpath.                                    |
 | `packages/client-runtime/src/state/environmentHttpAuth.ts`        | Re-export the existing connection authorization service tag for consumers of that helper; authentication behavior is unchanged.  |
+| `apps/web/src/components/sidebar/SidebarChrome.tsx`               | Add the Reviews navigation entry.                                                                                                |
+| `apps/web/src/components/sidebar/mainAppLocation.ts`              | Keep review routes and descendants in utility-page navigation.                                                                   |
+| `apps/web/src/routes/settings.providers.tsx`                      | Mount owner review setup for the already selected authenticated environment, preserving ordinary provider settings.              |
+| `apps/web/src/routeTree.gen.ts`                                   | Mechanically register the Reviews routes with the installed TanStack generator.                                                  |
 
 M1.1 adds contracts under `packages/contracts/src/review`, the backend review
 store and testkit, and migration `057_ReviewFoundation.ts`. Native T3 records,

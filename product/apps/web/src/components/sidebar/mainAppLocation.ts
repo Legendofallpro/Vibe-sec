@@ -10,6 +10,8 @@ export function isSidebarUtilityPage(pathname: string) {
     pathname.startsWith("/settings/") ||
     pathname.startsWith("/projects/") ||
     pathname === "/usage" ||
+    pathname === "/reviews" ||
+    pathname.startsWith("/reviews/") ||
     pathname === "/pull-requests"
   );
 }

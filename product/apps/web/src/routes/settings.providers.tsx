@@ -3,6 +3,7 @@ import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 
 import { ProviderSettingsPanel } from "../components/settings/ProviderSettingsPanel";
 import { useSettingsScope } from "../components/settings/SettingsScopeContext";
+import { ReviewSettings } from "../review/ReviewSettings";
 
 /**
  * Providers are machine state, so the page shows one environment at a time:
@@ -22,11 +23,14 @@ function SettingsProvidersRoute() {
     );
   }
   return (
-    <ProviderSettingsPanel
-      environmentId={environment.environmentId}
-      {...(target.instanceId ? { instanceId: target.instanceId } : {})}
-      scoped
-    />
+    <>
+      <ProviderSettingsPanel
+        environmentId={environment.environmentId}
+        {...(target.instanceId ? { instanceId: target.instanceId } : {})}
+        scoped
+      />
+      <ReviewSettings key={environment.environmentId} environmentId={environment.environmentId} />
+    </>
   );
 }
 
