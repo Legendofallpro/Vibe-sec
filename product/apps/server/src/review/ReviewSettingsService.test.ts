@@ -41,12 +41,14 @@ const fixture = Effect.gen(function* () {
   const projects = new Map<C.ProjectId, { path: string; active: boolean }>();
   const entries = new Map<string, string>();
   let credentialAcquisitions = 0;
+  let failNewKey = false;
   const credentials = Credentials.layer.pipe(
     Layer.provide(
       Layer.succeed(Credentials.Keyring, {
         platform: "darwin",
         entry: (_service, account) => ({
           setPassword: async (value) => {
+            if (failNewKey) throw new Error(value);
             entries.set(account, value);
           },
           getPassword: async () => entries.get(account),
@@ -88,10 +90,39 @@ const fixture = Effect.gen(function* () {
     entries,
     layer,
     credentialAcquisitions: () => credentialAcquisitions,
+    failProvisioning: () => {
+      failNewKey = true;
+    },
   };
 });
 
 it.layer(NodeServices.layer)("review owner settings", (it) => {
+  it.effect(
+    "default source only configuration is explicit and status needs no optional runtime",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const id = yield* settings.saveExecution({});
+          expect((yield* store.getExecution(id))?.value).toEqual({
+            id,
+            runtime: null,
+            preparation: { registry: "https://registry.npmjs.org/", commands: [] },
+            scripts: false,
+          });
+          const status = yield* settings.status();
+          expect(status.execution[0]?.availability.code).toBe("EXECUTION_NOT_CONFIGURED");
+          expect(status.storage.code).toBe("SOURCE_NOT_ACTIVATED");
+          expect(rig.credentialAcquisitions()).toBe(0);
+          expect(JSON.stringify(status)).not.toContain("sha256:");
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
   it.effect("status and acquisition never open credentials or require source activation", () =>
     Effect.gen(function* () {
       const rig = yield* fixture;
@@ -125,11 +156,10 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
         yield* Effect.gen(function* () {
           const settings = yield* Settings.ReviewSettingsService;
           const store = yield* Configuration.ReviewConfigurationStore;
-          const first = yield* settings.saveConnection(direct);
+          const secret = "settings-key-canary";
+          const first = yield* settings.saveConnection(direct, secret);
           const second = yield* settings.saveConnection(direct);
           expect(first.id).not.toBe(second.id);
-          const secret = "settings-key-canary";
-          yield* settings.putCredential(first.id, secret);
           yield* settings.saveConnection({
             kind: "claude-native",
             label: "Native",
@@ -167,6 +197,160 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
           Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
         );
       }),
+  );
+  it.effect(
+    "key revisions preserve original profile associations and explicit removal exposes the old limit",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const original = yield* settings.saveConnection(direct, "original-key");
+          const executionId = yield* settings.saveExecution({ runtime });
+          const route = {
+            connectionId: original.id,
+            model: "owner-model",
+            options: {},
+            fallback: null,
+          };
+          const saved = yield* settings.saveProfile(
+            Schema.decodeUnknownSync(C.ReviewProfileEdit)({
+              id: "credential-profile",
+              expectedVersion: 0,
+              executionId,
+              routes: {
+                discovery: route,
+                investigation: route,
+                challenge: route,
+                reporting: route,
+              },
+              limits: {
+                jobMs: 90000,
+                taskMs: 90000,
+                checkMs: 60000,
+                preparationMs: 90000,
+                modelRequests: 6,
+                interventionsPerCandidate: 8,
+              },
+            }),
+          );
+          const revision = yield* settings.putCredential(original.id, "revised-key");
+          expect(rig.entries.get(original.id)).toBe("original-key");
+          expect(revision.id).not.toBe(original.id);
+          expect(rig.entries.get(revision.id)).toBe("revised-key");
+          expect((yield* store.getConnection(original.id))?.value.identity).toBe(original.id);
+          expect((yield* store.getConnection(revision.id))?.value.identity).toBe(revision.id);
+          expect(
+            (yield* store.getProfile(saved.id, 1))?.value.profile.routes.discovery.connectionId,
+          ).toBe(original.id);
+          yield* settings.removeCredential(original.id);
+          const credentials = yield* (yield* Settings.CredentialAccess).get();
+          expect((yield* Effect.flip(credentials.resolve(original.id))).code).toBe(
+            "CREDENTIAL_UNAVAILABLE",
+          );
+          expect(yield* credentials.resolve(revision.id)).toBe("revised-key");
+          expect(JSON.stringify([revision, yield* settings.status()])).not.toContain("revised-key");
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect(
+    "failed revision provisioning never overwrites the original key or stores the new secret",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const original = yield* settings.saveConnection(direct, "original-key");
+          rig.failProvisioning();
+          const secret = "failed-new-key-canary";
+          const failure = yield* Effect.flip(settings.putCredential(original.id, secret));
+          expect(failure.code).toBe("CREDENTIAL_UNAVAILABLE");
+          expect(rig.entries.get(original.id)).toBe("original-key");
+          expect(yield* store.listConnections()).toHaveLength(1);
+          expect(JSON.stringify([failure, yield* settings.status()])).not.toContain(secret);
+          const sql = yield* SqlClient.SqlClient;
+          expect(
+            JSON.stringify(yield* sql`SELECT body FROM review_configuration_connections`),
+          ).not.toContain(secret);
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect(
+    "malformed key revisions and native key provisioning fail before configuration writes",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const original = yield* settings.saveConnection(direct, "original-key");
+          for (const invalid of [undefined, "", "key\nother", "x".repeat(16385)])
+            expect(
+              (yield* Effect.result(settings.putCredential(original.id, invalid as string)))._tag,
+            ).toBe("Failure");
+          expect(
+            (yield* Effect.flip(
+              settings.saveConnection(
+                {
+                  kind: "claude-native",
+                  label: "Native",
+                  executable: "/fixture/claude",
+                  home: "/fixture/HOME",
+                  runtimeVersion: "fixture-version",
+                  executableDigest: "b".repeat(64),
+                },
+                "key",
+              ),
+            )).code,
+          ).toBe("CREDENTIAL_UNAVAILABLE");
+          expect(yield* store.listConnections()).toHaveLength(1);
+          expect(rig.entries.get(original.id)).toBe("original-key");
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect("public availability masks private project metadata failures", () =>
+    Effect.gen(function* () {
+      const rig = yield* fixture;
+      const root = `${rig.directory}/project`;
+      yield* Effect.promise(() => NodeFSP.mkdir(`${root}/.git`, { recursive: true }));
+      rig.projects.set(projectId, { path: root, active: true });
+      yield* Effect.gen(function* () {
+        const settings = yield* Settings.ReviewSettingsService;
+        yield* settings.registerRepository({ projectId, untrackedPaths: [], capture });
+        const status = yield* Effect.gen(function* () {
+          return yield* (yield* Settings.ReviewSettingsService).status();
+        }).pipe(
+          Effect.provide(Layer.fresh(Settings.layer)),
+          Effect.provideService(Settings.ActiveProjects, {
+            get: () =>
+              Effect.fail(
+                new C.ReviewError({
+                  code: "METADATA_ERROR",
+                  message: "Failed /private/metadata-canary",
+                  field: null,
+                  retry: "none",
+                }),
+              ),
+          }),
+        );
+        expect(JSON.stringify(status)).not.toContain("/private/metadata-canary");
+        expect(status.repositories[0]?.availability.code).toBe("PROJECT_UNAVAILABLE");
+      }).pipe(
+        Effect.provide(rig.layer),
+        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+      );
+    }),
   );
   it.effect("saves exact model routing and freezes default preparation with the profile", () =>
     Effect.gen(function* () {

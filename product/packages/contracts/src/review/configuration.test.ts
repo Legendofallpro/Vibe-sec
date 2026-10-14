@@ -33,6 +33,7 @@ describe("saved review configuration", () => {
       { ...route, options: { image: "untrusted" } },
       { ...route, connectionId: "*" },
       { ...route, connectionId: "/private/connection" },
+      { ...route, connectionId: " direct-one " },
       { ...route, model: " padded " },
       { ...route, model: "model\nother" },
       { ...route, model: "" },
@@ -40,6 +41,7 @@ describe("saved review configuration", () => {
       expect(() =>
         decode({ ...profile, routes: { ...profile.routes, investigation: invalid } }),
       ).toThrow();
+    expect(() => decode({ ...profile, id: " main-profile " })).toThrow();
   });
   it("bounds every limit by the reviewed detailed profile", () => {
     for (const [name, invalid] of [

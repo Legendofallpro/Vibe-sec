@@ -42,7 +42,7 @@ export const TrustedReviewConnection = Schema.Union([
 ]);
 export type TrustedReviewConnection = typeof TrustedReviewConnection.Type;
 export const TrustedReviewExecution = Schema.Struct({
-  runtime: Configuration.ExecutionConfiguration.fields.runtime,
+  runtime: Schema.optional(Configuration.ExecutionConfiguration.fields.runtime),
   preparation: Schema.optional(Configuration.ExecutionConfiguration.fields.preparation),
   scripts: Schema.optional(Schema.Literal(false)),
 });
@@ -58,6 +58,7 @@ export class ReviewSettingsService extends Context.Service<
     >;
     readonly saveConnection: (
       input: TrustedReviewConnection,
+      secret?: string,
     ) => Effect.Effect<
       C.PublicReviewConnection,
       C.ReviewError,
@@ -66,7 +67,11 @@ export class ReviewSettingsService extends Context.Service<
     readonly putCredential: (
       id: C.ConnectionId,
       secret: string,
-    ) => Effect.Effect<void, C.ReviewError, C.EnvironmentAuthenticatedPrincipal>;
+    ) => Effect.Effect<
+      C.PublicReviewConnection,
+      C.ReviewError,
+      C.EnvironmentAuthenticatedPrincipal
+    >;
     readonly removeCredential: (
       id: C.ConnectionId,
     ) => Effect.Effect<void, C.ReviewError, C.EnvironmentAuthenticatedPrincipal>;
@@ -126,6 +131,10 @@ export class ReviewSettingsService extends Context.Service<
 >()("t3/review/ReviewSettingsService") {}
 const error = (code: string, message: string) =>
   new C.ReviewError({ code, message, field: null, retry: "none" });
+const secretSchema = Schema.String.check(
+  Schema.isMaxLength(16384),
+  Schema.makeFilter((value) => value.trim().length > 0 && !/[\r\n\0]/.test(value)),
+);
 const strict = <S extends Schema.Top & { readonly DecodingServices: never }>(
   schema: S,
   value: unknown,
@@ -154,7 +163,7 @@ const publicConnection = (
         )
       : availability(
           "CREDENTIAL_NOT_CHECKED",
-          "Set this connection's credential. Availability is checked at dispatch.",
+          "Save a new credential revision and select it. Availability is checked at dispatch.",
         ),
 });
 const validateUrl = (value: string, responsesEndpoint: boolean) =>
@@ -198,7 +207,11 @@ const make = Effect.gen(function* () {
     return saved;
   });
   const projectFor = Effect.fnUntraced(function* (value: Configuration.RepositoryConfiguration) {
-    const project = yield* projects.get(value.projectId);
+    const project = yield* projects
+      .get(value.projectId)
+      .pipe(
+        Effect.mapError(() => error("PROJECT_UNAVAILABLE", "Project metadata is unavailable.")),
+      );
     if (!project?.active)
       return yield* error(
         "PROJECT_UNAVAILABLE",
@@ -278,20 +291,59 @@ const make = Effect.gen(function* () {
     yield* store.initializeStorage({ configuredPath, root });
     return yield* sources();
   });
+  const newConnectionId = () =>
+    Schema.decodeUnknownSync(C.ConnectionId)(`connection-${NodeCrypto.randomUUID()}`);
+  const provision = (connection: Configuration.ConnectionConfiguration, secret?: string) =>
+    Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (secret !== undefined) yield* strict(secretSchema, secret);
+        if (secret !== undefined && connection.kind !== "openai-responses")
+          return yield* error(
+            "CREDENTIAL_UNAVAILABLE",
+            "Native connections use their integration's account mechanism.",
+          );
+        const credentials =
+          secret === undefined
+            ? null
+            : yield* credentialAccess
+                .get()
+                .pipe(
+                  Effect.mapError(() =>
+                    error("CREDENTIAL_UNAVAILABLE", "The macOS credential store is unavailable."),
+                  ),
+                );
+        if (credentials && secret !== undefined) {
+          const written = yield* Effect.result(credentials.put(connection.id, secret));
+          if (written._tag === "Failure") {
+            yield* Effect.result(credentials.remove(connection.id));
+            return yield* error(
+              "CREDENTIAL_UNAVAILABLE",
+              "The new connection credential could not be stored.",
+            );
+          }
+        }
+        const saved = yield* Effect.result(store.putConnection(connection));
+        if (saved._tag === "Failure") {
+          if (credentials) yield* Effect.result(credentials.remove(connection.id));
+          return yield* saved.failure;
+        }
+        return publicConnection({ value: connection, retired: false });
+      }),
+    );
   const saveConnection = Effect.fn("ReviewSettingsService.saveConnection")(function* (
     input: TrustedReviewConnection,
+    secret?: string,
   ) {
     yield* authority.owner();
     const value = yield* strict(TrustedReviewConnection, input);
     if (value.kind === "openai-responses") yield* validateUrl(value.endpoint, true);
-    const id = Schema.decodeUnknownSync(C.ConnectionId)(`connection-${NodeCrypto.randomUUID()}`);
+    const id = newConnectionId();
     const connection = yield* strict(Configuration.ConnectionConfiguration, {
       ...value,
       id,
       identity: id,
     });
-    yield* store.putConnection(connection);
-    return publicConnection({ value: connection, retired: false });
+    return yield* provision(connection, secret);
   });
   const credentialConnection = Effect.fnUntraced(function* (id: C.ConnectionId) {
     const record = yield* store.getConnection(id);
@@ -304,13 +356,16 @@ const make = Effect.gen(function* () {
     secret: string,
   ) {
     yield* authority.owner();
+    yield* strict(secretSchema, secret);
     const record = yield* credentialConnection(id);
-    if (record.retired)
-      return yield* error(
-        "CONFIGURATION_UNAVAILABLE",
-        "Create a new connection to change a retired credential.",
-      );
-    yield* (yield* credentialAccess.get()).put(record.value.id, secret);
+    // Every key revision gets a fresh reference; accepted profiles keep the original key association.
+    const newId = newConnectionId();
+    const revision = yield* strict(Configuration.ConnectionConfiguration, {
+      ...record.value,
+      id: newId,
+      identity: newId,
+    });
+    return yield* provision(revision, secret);
   });
   const removeCredential = Effect.fn("ReviewSettingsService.removeCredential")(function* (
     id: C.ConnectionId,
@@ -340,7 +395,7 @@ const make = Effect.gen(function* () {
         );
     const value = yield* strict(Configuration.ExecutionConfiguration, {
       id: `execution-${NodeCrypto.randomUUID()}`,
-      runtime: decoded.runtime,
+      runtime: decoded.runtime ?? null,
       preparation,
       scripts: false,
     });
@@ -366,7 +421,11 @@ const make = Effect.gen(function* () {
   ) {
     yield* authority.owner();
     const decoded = yield* strict(C.ReviewRepositoryRegistration, input);
-    const project = yield* projects.get(decoded.projectId);
+    const project = yield* projects
+      .get(decoded.projectId)
+      .pipe(
+        Effect.mapError(() => error("PROJECT_UNAVAILABLE", "Project metadata is unavailable.")),
+      );
     if (!project?.active || !path.isAbsolute(project.path))
       return yield* error("PROJECT_UNAVAILABLE", "Select an active environment-local project.");
     const root = yield* Effect.gen(function* () {
@@ -448,10 +507,16 @@ const make = Effect.gen(function* () {
         .map((record) => ({
           id: record.value.id,
           retired: false,
-          availability: availability(
-            "EXECUTION_NOT_CHECKED",
-            "Container availability is checked at execution. Preparation uses bridge networking with source validation.",
-          ),
+          availability:
+            record.value.runtime === null
+              ? availability(
+                  "EXECUTION_NOT_CONFIGURED",
+                  "Source review is available. Configure a managed runtime for executable checks.",
+                )
+              : availability(
+                  "EXECUTION_NOT_CHECKED",
+                  "Container availability is checked at execution. Preparation uses bridge networking with source validation.",
+                ),
         })),
     });
   });

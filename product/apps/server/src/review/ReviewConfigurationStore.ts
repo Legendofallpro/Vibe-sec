@@ -36,15 +36,17 @@ export const ConnectionConfiguration = Schema.Union([
 export type ConnectionConfiguration = typeof ConnectionConfiguration.Type;
 export const ExecutionConfiguration = Schema.Struct({
   id: C.ReviewConfigurationId,
-  runtime: Schema.Struct({
-    imageId: Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/)),
-    dockerPath: hostPath,
-    dockerHost: Schema.String.check(
-      Schema.isMaxLength(4096),
-      Schema.isPattern(/^unix:\/\/\//),
-      Schema.makeFilter((value) => !/[\r\n\0]/.test(value)),
-    ),
-  }),
+  runtime: Schema.NullOr(
+    Schema.Struct({
+      imageId: Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/)),
+      dockerPath: hostPath,
+      dockerHost: Schema.String.check(
+        Schema.isMaxLength(4096),
+        Schema.isPattern(/^unix:\/\/\//),
+        Schema.makeFilter((value) => !/[\r\n\0]/.test(value)),
+      ),
+    }),
+  ),
   preparation: Schema.Struct({
     registry: Schema.String.check(Schema.isMaxLength(2048)),
     commands: Schema.Array(

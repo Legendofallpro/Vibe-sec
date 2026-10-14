@@ -25,7 +25,7 @@ const exactModel = Schema.String.check(
   Schema.makeFilter((value) => value.trim() === value && !/[\r\n\0]/.test(value)),
 );
 const route = Schema.Struct({
-  connectionId: Review.ConnectionId.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$/)),
+  connectionId: ReviewConfigurationId.pipe(Schema.brand("ConnectionId")),
   model: exactModel,
   options: Review.JsonObject.check(Schema.makeFilter((value) => Object.keys(value).length === 0)),
 });
@@ -40,7 +40,7 @@ export const SavedReviewLimits = Schema.Struct({
   interventionsPerCandidate: bounded(8),
 });
 export const SavedReviewProfile = Schema.Struct({
-  id: Review.ProfileId.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$/)),
+  id: ReviewConfigurationId.pipe(Schema.brand("ProfileId")),
   version: PositiveInt,
   routes: Schema.Struct({
     discovery: SavedReviewRoute,
@@ -103,7 +103,7 @@ export const ReviewAvailability = Schema.Struct({
 });
 export type ReviewAvailability = typeof ReviewAvailability.Type;
 export const PublicReviewConnection = Schema.Struct({
-  id: Review.ConnectionId,
+  id: SavedReviewRoute.fields.connectionId,
   kind: Schema.Literals(["claude-native", "openai-responses"]),
   label: ReviewTokenInput.fields.label,
   retired: Schema.Boolean,

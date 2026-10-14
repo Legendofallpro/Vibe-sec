@@ -1,0 +1,224 @@
+import * as NodeUtil from "node:util";
+import * as C from "@t3tools/contracts";
+import { Context, Effect, Layer, Semaphore } from "effect";
+import * as Engine from "./AutomatedReviewService.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as Reviews from "./ReviewStore.ts";
+import * as Settings from "./ReviewSettingsService.ts";
+import * as Credentials from "./CredentialStore.ts";
+import * as Runner from "./runners/ReviewRunner.ts";
+import * as Responses from "./runners/OpenAIResponsesRunner.ts";
+import * as Native from "./runners/ClaudeReviewRunner.ts";
+import type * as Worker from "./worker/ManagedWorker.ts";
+import * as Containers from "./worker/ContainerController.ts";
+
+/** The application factory freezes these values and uses this one shared capacity for every graph. */
+export class ExecutionFactory extends Context.Service<
+  ExecutionFactory,
+  {
+    readonly build: (
+      configuration: Configuration.ExecutionConfiguration & {
+        readonly runtime: Containers.ContainerRuntime["Service"];
+      },
+      capacity: Containers.ExecutionCapacity["Service"],
+    ) => Effect.Effect<Worker.ManagedWorker["Service"], C.ReviewError>;
+  }
+>()("t3/review/ExecutionFactory") {}
+export class ReviewRunnerResolver extends Context.Service<
+  ReviewRunnerResolver,
+  {
+    readonly resolveProfile: (
+      id: C.ProfileId,
+      version: number,
+    ) => Effect.Effect<C.ReviewProfile, C.ReviewError>;
+    readonly resolveConnection: (
+      id: C.ConnectionId,
+    ) => Effect.Effect<Runner.NativeConnection | Runner.ResponsesConnection, C.ReviewError>;
+    readonly run: (
+      task: C.RoleTask,
+      tools: Runner.ReviewToolPorts,
+      signal: AbortSignal,
+    ) => Effect.Effect<C.RunnerResult, C.ReviewError, Runner.RequestBudget>;
+    readonly select: (
+      job: C.ReviewJob,
+      recordedIdentity: string | null,
+    ) => Effect.Effect<Engine.FrozenExecution, C.ReviewError>;
+  }
+>()("t3/review/ReviewRunnerResolver") {}
+const profileUnavailable = () =>
+  Runner.error("PROFILE_UNAVAILABLE", "The exact saved review profile or route is unavailable.");
+const executionUnavailable = () =>
+  Runner.error(
+    "EXECUTION_CONFIGURATION_UNAVAILABLE",
+    "The original producing execution configuration is unavailable. A current default cannot replace it.",
+  );
+const freeze = <A>(value: A): A => {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) freeze(child);
+  }
+  return value;
+};
+const make = Effect.gen(function* () {
+  const configuration = yield* Configuration.ReviewConfigurationStore;
+  const reviews = yield* Reviews.ReviewStore;
+  const credentialAccess = yield* Settings.CredentialAccess;
+  const responsesHttp = yield* Responses.ResponsesHttp;
+  const nativePolicy = yield* Native.NativePolicy;
+  const nativeProcess = yield* Native.NativeProcess;
+  const factory = yield* ExecutionFactory;
+  const capacity = yield* Containers.ExecutionCapacity;
+  const selection = yield* Semaphore.make(1);
+  const selected = new Map<string, Engine.FrozenExecution>();
+  const resolveProfile = Effect.fn("ReviewRunnerResolver.resolveProfile")(function* (
+    id: C.ProfileId,
+    version: number,
+  ) {
+    const record = yield* configuration.getProfile(id, version);
+    if (!record) return yield* profileUnavailable();
+    return record.value.profile;
+  });
+  const producingProfile = Effect.fnUntraced(function* (job: C.ReviewJob) {
+    const record = yield* configuration.getProfile(job.input.profileId, job.input.profileVersion);
+    if (!record || !NodeUtil.isDeepStrictEqual(record.value.profile, job.profile))
+      return yield* profileUnavailable();
+    return record.value;
+  });
+  const resolveConnection = Effect.fn("ReviewRunnerResolver.resolveConnection")(function* (
+    id: C.ConnectionId,
+  ) {
+    const record = yield* configuration.getConnection(id);
+    if (!record)
+      return yield* Runner.error(
+        "CONNECTION_UNAVAILABLE",
+        "The original saved connection is unavailable.",
+      );
+    const value = record.value;
+    // Historical resolution deliberately ignores retirement; identities and producing values never change.
+    if (value.kind === "openai-responses")
+      return { kind: value.kind, id: value.id, identity: value.identity, endpoint: value.endpoint };
+    return {
+      kind: value.kind,
+      id: value.id,
+      identity: value.identity,
+      executable: value.executable,
+      home: value.home,
+      runtimeVersion: value.runtimeVersion,
+      executableDigest: value.executableDigest,
+    };
+  });
+  const connections = Runner.Connections.of({ resolve: resolveConnection });
+  const run = Effect.fn("ReviewRunnerResolver.run")(function* (
+    input: C.RoleTask,
+    tools: Runner.ReviewToolPorts,
+    signal: AbortSignal,
+  ) {
+    const task = yield* Runner.decode(C.RoleTask, input);
+    const job = yield* Runner.authorize(reviews, task);
+    const saved = yield* producingProfile(job);
+    const route = saved.profile.routes[task.role];
+    const fallback = route.fallback ? { ...route.fallback, fallback: null } : null;
+    if (
+      !NodeUtil.isDeepStrictEqual(task.route, route) &&
+      !NodeUtil.isDeepStrictEqual(task.route, fallback)
+    )
+      return yield* profileUnavailable();
+    const connection = yield* resolveConnection(task.route.connectionId);
+    const budget = yield* Runner.RequestBudget;
+    const common = Layer.mergeAll(
+      Layer.succeed(Runner.Connections, connections),
+      Layer.succeed(Runner.RequestBudget, budget),
+      Layer.succeed(Reviews.ReviewStore, reviews),
+    );
+    // Both adapters implement ReviewRunner. Choose one layer; merging them would discard one implementation.
+    const runnerLayer =
+      connection.kind === "openai-responses"
+        ? Layer.fresh(Responses.layer).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                common,
+                Layer.succeed(Credentials.CredentialStore, yield* credentialAccess.get()),
+                Layer.succeed(Responses.ResponsesHttp, responsesHttp),
+              ),
+            ),
+          )
+        : Layer.fresh(Native.layer).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                common,
+                Layer.succeed(Native.NativePolicy, nativePolicy),
+                Layer.succeed(Native.NativeProcess, nativeProcess),
+              ),
+            ),
+          );
+    return yield* Effect.gen(function* () {
+      return yield* (yield* Runner.ReviewRunner).run(task, tools, signal);
+    }).pipe(Effect.provide(runnerLayer));
+  });
+  const select = (job: C.ReviewJob, recordedIdentity: string | null) =>
+    selection.withPermit(
+      Effect.gen(function* () {
+        if (recordedIdentity === null && job.state !== "queued")
+          return yield* executionUnavailable();
+        const saved = yield* producingProfile(job).pipe(Effect.mapError(executionUnavailable));
+        if (recordedIdentity !== null) {
+          yield* Runner.decode(C.ReviewConfigurationId, recordedIdentity).pipe(
+            Effect.mapError(executionUnavailable),
+          );
+          if (recordedIdentity !== saved.executionId) return yield* executionUnavailable();
+        }
+        const record = yield* configuration.getExecution(saved.executionId);
+        if (!record || record.value.id !== saved.executionId) return yield* executionUnavailable();
+        const old = selected.get(saved.executionId);
+        if (old) return old;
+        const producing = freeze(record.value);
+        const worker =
+          producing.runtime === null
+            ? {
+                run: () =>
+                  Effect.fail(
+                    Runner.error(
+                      "EXECUTION_LIMIT",
+                      "Managed checks are not configured for this saved execution profile.",
+                    ),
+                  ),
+              }
+            : yield* factory
+                .build(freeze({ ...producing, runtime: producing.runtime }), capacity)
+                .pipe(Effect.mapError(executionUnavailable));
+        const frozen = Object.freeze({ identity: producing.id, worker: Object.freeze(worker) });
+        selected.set(producing.id, frozen);
+        return frozen;
+      }),
+    );
+  return ReviewRunnerResolver.of({ resolveProfile, resolveConnection, run, select });
+});
+export const layer = Layer.effect(ReviewRunnerResolver, make);
+export const profilesLayer = Layer.effect(
+  Engine.Profiles,
+  Effect.gen(function* () {
+    const resolver = yield* ReviewRunnerResolver;
+    return Engine.Profiles.of({ resolve: resolver.resolveProfile });
+  }),
+);
+export const connectionsLayer = Layer.effect(
+  Runner.Connections,
+  Effect.gen(function* () {
+    const resolver = yield* ReviewRunnerResolver;
+    return Runner.Connections.of({ resolve: resolver.resolveConnection });
+  }),
+);
+export const runnerDispatchLayer = Layer.effect(
+  Engine.RunnerDispatch,
+  Effect.gen(function* () {
+    const resolver = yield* ReviewRunnerResolver;
+    return Engine.RunnerDispatch.of({ run: resolver.run });
+  }),
+);
+export const executionSelectionLayer = Layer.effect(
+  Engine.ExecutionSelection,
+  Effect.gen(function* () {
+    const resolver = yield* ReviewRunnerResolver;
+    return Engine.ExecutionSelection.of({ select: resolver.select });
+  }),
+);
