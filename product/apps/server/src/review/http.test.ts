@@ -4,8 +4,8 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
 import * as C from "@t3tools/contracts";
-import { expect, it } from "@effect/vitest";
-import { Duration, Effect, Layer, Schema, Stream } from "effect";
+import { expect, it, vi } from "@effect/vitest";
+import { Deferred, Duration, Effect, Fiber, Layer, Queue, Schema, Stream } from "effect";
 import { HttpRouter } from "effect/unstable/http";
 import * as HttpPlatform from "effect/unstable/http/HttpPlatform";
 import * as Etag from "effect/unstable/http/Etag";
@@ -33,6 +33,8 @@ import * as Responses from "./runners/OpenAIResponsesRunner.ts";
 import * as Native from "./runners/ClaudeReviewRunner.ts";
 import * as Application from "./ReviewApplication.ts";
 import * as Containers from "./worker/ContainerController.ts";
+import * as Resolver from "./ReviewRunnerResolver.ts";
+import * as Result from "./worker/VitestResult.ts";
 
 class TestApi extends HttpApi.make("environment")
   .add(C.EnvironmentHttpApi.groups.auth)
@@ -90,7 +92,7 @@ const input = Schema.decodeUnknownSync(C.CreateReviewInput)({
 const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 const documentText =
   '{\n  "version": 1, "id": "empty-result", "scopePaths": ["app.ts"], "expectation": "Return an array for empty input."\n}\n';
-const setup = () =>
+const setup = (options: { mismatchedCaptureDigest?: boolean } = {}) =>
   Effect.gen(function* () {
     let head = "a".repeat(40);
     let sourcePath = "requirements.json";
@@ -149,7 +151,19 @@ const setup = () =>
               };
               yield* store.putSnapshot(base);
               yield* store.putSnapshot(snapshot);
-              return { baseSnapshot: base, snapshot };
+              return {
+                baseSnapshot: base,
+                snapshot: options.mismatchedCaptureDigest
+                  ? {
+                      ...snapshot,
+                      files: snapshot.files.map((file) =>
+                        file.path === "requirements.json"
+                          ? { ...file, digest: "0".repeat(64) }
+                          : file,
+                      ),
+                    }
+                  : snapshot,
+              };
             }),
         };
       }),
@@ -807,7 +821,13 @@ it.live("source_read_denies_before_capture_and_foreign_artifacts_deny_even_when_
 );
 
 const applicationFixture = (
-  options: { crash?: "acceptance" | "start"; requestedCheck?: boolean } = {},
+  options: {
+    crash?: "acceptance" | "start";
+    requestedCheck?: boolean;
+    rawDocument?: Uint8Array;
+    workerFiles?: boolean;
+    dockerCommands?: Containers.DockerCommands["Service"];
+  } = {},
 ) =>
   Effect.gen(function* () {
     const directory = NodeFS.realpathSync(NodeFS.mkdtempSync("/private/tmp/task6b-application-"));
@@ -824,7 +844,24 @@ const applicationFixture = (
     git("config", "user.name", "Disposable fixture");
     git("config", "user.email", "fixture@example.invalid");
     NodeFS.writeFileSync(NodePath.join(root, "app.ts"), "export const empty = () => null;\n");
-    git("add", "app.ts");
+    if (options.rawDocument)
+      NodeFS.writeFileSync(NodePath.join(root, "spec.json"), options.rawDocument);
+    if (options.workerFiles) {
+      NodeFS.writeFileSync(
+        NodePath.join(root, "package.json"),
+        JSON.stringify({
+          name: "synthetic",
+          packageManager: "npm@11.8.0",
+          engines: { node: "^24.0.0" },
+          devDependencies: { vitest: "4.0.18" },
+        }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(root, "package-lock.json"),
+        JSON.stringify({ name: "synthetic", lockfileVersion: 3, packages: {} }),
+      );
+    }
+    git("add", ".");
     git("commit", "-qm", "synthetic source");
     const commit = git("rev-parse", "HEAD");
     const baseContext = yield* Layer.build(domainLayer);
@@ -933,8 +970,10 @@ const applicationFixture = (
         },
       }),
       Layer.succeed(Containers.DockerCommands, {
-        run: () => {
+        run: (args, input, timeoutMs, signal) => {
           dockerCalls++;
+          if (options.dockerCommands)
+            return options.dockerCommands.run(args, input, timeoutMs, signal);
           return Effect.fail(Runner.error("EXECUTION_LIMIT", "No Docker boundary allowed."));
         },
       }),
@@ -1096,6 +1135,603 @@ const applicationFixture = (
       },
     };
   });
+
+it.live("registered_preparation_refuses_bytes_that_disagree_with_captured_manifest", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup({ mismatchedCaptureDigest: true });
+    try {
+      yield* grant(fixture);
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/reviews/requirements/prepare",
+            { repositoryId: "repo-one", input: input.input, sourceIds: ["normative"] },
+            fixture.owner.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(403);
+      expect(yield* Effect.promise(() => response.text())).toContain("SOURCE_DENIED");
+      expect(fixture.captures).toBe(1);
+      expect(fixture.providerCalls).toBe(0);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("registered_preparation_transports_complete_bom_bytes_and_raw_manifest_sha256", () =>
+  Effect.gen(function* () {
+    const rawDocument = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(documentText)]);
+    const fixture = yield* applicationFixture({ rawDocument });
+    const captured: C.SourceSnapshot[] = [];
+    const putSnapshot = fixture.reviews.putSnapshot.bind(fixture.reviews);
+    const observeSnapshot = vi
+      .spyOn(fixture.reviews, "putSnapshot")
+      .mockImplementation((snapshot) => {
+        captured.push(snapshot);
+        return putSnapshot(snapshot);
+      });
+    try {
+      const repository = yield* fixture.asOwner(
+        fixture.settings.registerRepository({
+          projectId: C.ProjectId.make("project"),
+          untrackedPaths: [],
+          capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+        }),
+      );
+      yield* fixture.asOwner(fixture.settings.activateSources());
+      yield* fixture.asOwner(
+        fixture.settings.saveSource({
+          repositoryId: repository.id,
+          sourceId: "normative",
+          expectedVersion: 0,
+          path: "spec.json",
+        }),
+      );
+      yield* fixture.run(
+        fixture.configuration.replaceGrants(fixture.principal.sessionId, [
+          { repositoryId: repository.id, operations: ["read", "evidence"] },
+        ]),
+      );
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/reviews/requirements/prepare",
+            {
+              repositoryId: repository.id,
+              input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+              sourceIds: ["normative"],
+            },
+            fixture.issued.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(200);
+      const prepared = Schema.decodeUnknownSync(C.PreparedReviewRequirements)(
+        yield* Effect.promise(() => response.json()),
+      );
+      const requirement = prepared.requirements[0]!;
+      const rawDigest = NodeCrypto.createHash("sha256").update(rawDocument).digest("hex");
+      expect(prepared.input).toEqual({
+        kind: "committed",
+        baseRef: fixture.commit,
+        headRef: fixture.commit,
+      });
+      expect(requirement).toEqual({
+        id: "empty-result",
+        source: "normative",
+        revision: fixture.commit,
+        text: `\ufeff${documentText}`,
+        digest: rawDigest,
+      });
+      expect(Buffer.from(requirement.text, "utf8")).toEqual(rawDocument);
+      expect(captured).toHaveLength(1);
+      expect(captured[0]!.files.find((file) => file.path === "spec.json")).toMatchObject({
+        kind: "file",
+        digest: rawDigest,
+      });
+      expect(Policy.decodeRegisteredDocument(Buffer.from(requirement.text, "utf8"))).toEqual(
+        Policy.decodeRegisteredDocument(rawDocument),
+      );
+      expect(fixture.counts().requests).toBe(0);
+      expect(fixture.counts().nativeCalls).toBe(0);
+      expect(fixture.counts().dockerCalls).toBe(0);
+    } finally {
+      observeSnapshot.mockRestore();
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+// Only Docker's external command protocol is synthetic. The graph constructs its real workers.
+const configuredDockerBoundary = Effect.fn(function* () {
+  type HeldPhase = {
+    id: string;
+    name: string;
+    image: string;
+    phase: string;
+    outputVolume: string;
+    release: Deferred.Deferred<void>;
+  };
+  const started = yield* Queue.unbounded<HeldPhase>();
+  const records: HeldPhase[] = [];
+  const live = new Set<string>();
+  const running = new Set<string>();
+  const volumes = new Set<string>();
+  const decodeControl = Schema.decodeUnknownSync(
+    Schema.Struct({
+      manifest: Schema.Array(C.JsonObject),
+      overlays: Schema.Array(C.JsonObject),
+      plan: Result.DependencyPlan,
+    }),
+  );
+  const controls = new Map<string, ReturnType<typeof decodeControl>>();
+  let maximum = 0;
+  const guard = {
+    method: "landlock-pre-node-v1",
+    landlockAbi: 6,
+    asyncWritesDenied: true,
+    descendantsRestricted: true,
+    inheritedFilesClosed: true,
+    parentSignalsDenied: true,
+    coordinatorPathWritesDenied: true,
+    protectedResultHandle: true,
+  };
+  const cli = (text = ""): Containers.DockerCommandResult => ({
+    exitCode: 0,
+    termination: "exited",
+    stdout: { data: Buffer.from(text), bytes: Buffer.byteLength(text), truncated: false },
+    stderr: { data: new Uint8Array(), bytes: 0, truncated: false },
+  });
+  const copiedFile = (text: string): Containers.DockerCommandResult => {
+    const header = Buffer.alloc(512);
+    header.write("result.json");
+    header.write(`${Buffer.byteLength(text).toString(8).padStart(11, "0")}\0`, 124);
+    header.write("0", 156);
+    const bytes = Buffer.concat([header, Buffer.from(text), Buffer.alloc(1024)]);
+    return { ...cli(), stdout: { data: bytes, bytes: bytes.length, truncated: false } };
+  };
+  const commands = Containers.DockerCommands.of({
+    run: (args, input) =>
+      Effect.gen(function* () {
+        if (args[0] === "ps")
+          return cli(
+            records
+              .filter((record) => live.has(record.id))
+              .map((record) => JSON.stringify({ ID: record.id, Names: record.name }))
+              .join("\n"),
+          );
+        if (args[0] === "image")
+          return cli(
+            JSON.stringify([
+              {
+                Id: args[2],
+                Os: "linux",
+                Architecture: "arm64",
+                Config: {
+                  Labels: {
+                    "t3.review.base": Result.BASE_IMAGE,
+                    "t3.review.vitest": "4.0.18",
+                    "t3.review.guard": guard.method,
+                  },
+                },
+              },
+            ]),
+          );
+        if (args[0] === "version") return cli("29.4.3");
+        if (args[0] === "volume") {
+          if (args[1] === "create") volumes.add(args.at(-1)!);
+          if (args[1] === "rm") for (const volume of args.slice(2)) volumes.delete(volume);
+          return cli();
+        }
+        if (args[0] === "create") {
+          const name = args[args.indexOf("--name") + 1]!;
+          const record = {
+            id: hash(name),
+            name,
+            image: args[args.indexOf("node") - 1]!,
+            phase: args.at(-1)!,
+            outputVolume: args.find((argument) => argument.endsWith("target=/output"))!,
+            release: yield* Deferred.make<void>(),
+          };
+          records.push(record);
+          live.add(record.id);
+          maximum = Math.max(maximum, live.size);
+          return cli(record.id);
+        }
+        if (args[0] === "inspect")
+          return cli(args[2] === "{{.State.Running}}" ? String(running.has(args[3]!)) : "0");
+        if (args[0] === "kill") running.delete(args[1]!);
+        if (args[0] === "rm") live.delete(args.at(-1)!);
+        if (args[0] === "start") {
+          const record = records.find((item) => item.id === args[2])!;
+          running.add(record.id);
+          yield* Queue.offer(started, record);
+          yield* Deferred.await(record.release).pipe(
+            Effect.ensuring(Effect.sync(() => running.delete(record.id))),
+          );
+          return cli();
+        }
+        if (args[0] === "cp" && input) {
+          const archive = Buffer.from(input);
+          for (let offset = 0; offset + 512 <= archive.length;) {
+            const name = archive
+              .subarray(offset, offset + 100)
+              .toString()
+              .split("\0")[0];
+            const size = Number.parseInt(
+              archive
+                .subarray(offset + 124, offset + 136)
+                .toString()
+                .replace(/\0/g, ""),
+              8,
+            );
+            if (!name || !Number.isSafeInteger(size)) break;
+            if (name === ".review-input.json") {
+              const record = records.find((item) => item.id === args.at(-1)!.split(":")[0])!;
+              controls.set(
+                record.outputVolume,
+                decodeControl(
+                  JSON.parse(archive.subarray(offset + 512, offset + 512 + size).toString()),
+                ),
+              );
+            }
+            offset += 512 + Math.ceil(size / 512) * 512;
+          }
+        }
+        if (args[0] === "cp" && !input) {
+          const record = records.find((item) => item.id === args[1]!.split(":")[0])!;
+          const tools = {
+            nodeVersion: "v24.13.1",
+            npmVersion: "11.8.0",
+            pnpmVersion: "11.10.0",
+            vitestVersion: record.phase === "check" ? "4.0.18" : null,
+            metadataGuard: guard,
+          };
+          const rawResult =
+            record.phase === "preparation"
+              ? JSON.stringify({ verified: true, limit: null, setupError: null })
+              : JSON.stringify({
+                  numTotalTests: 1,
+                  numPassedTests: 1,
+                  numFailedTests: 0,
+                  numPendingTests: 0,
+                  numTodoTests: 0,
+                  testResults: [
+                    {
+                      name: "/job/check.test.ts",
+                      status: "passed",
+                      message: "",
+                      assertionResults: [
+                        {
+                          title: "works",
+                          fullName: "works",
+                          ancestorTitles: [],
+                          status: "passed",
+                          failureMessages: [],
+                          duration: 2,
+                        },
+                      ],
+                    },
+                  ],
+                  managedSetupErrors: [],
+                  managedReporterComplete: { version: 1, vitestVersion: "4.0.18", completed: true },
+                });
+          if (args[1]!.endsWith("environment.json")) return copiedFile(JSON.stringify(tools));
+          if (args[1]!.endsWith("completion.json")) {
+            const control = controls.get(record.outputVolume)!;
+            return copiedFile(
+              JSON.stringify({
+                version: 1,
+                phase: record.phase,
+                guard,
+                snapshotDigest: hash(Result.canonicalJson(control.manifest)),
+                overlayDigest: hash(Result.canonicalJson(control.overlays)),
+                toolsDigest: hash(Result.canonicalJson(tools)),
+                resultDigest: hash(rawResult),
+                childExitCode: 0,
+                childSignal: null,
+                sourceVerified: true,
+                reporterComplete: record.phase === "check",
+                completed: true,
+                limit: null,
+                setupError: null,
+              }),
+            );
+          }
+          return copiedFile(rawResult);
+        }
+        return cli();
+      }),
+  });
+  return { commands, started, records, controls, live, volumes, maximum: () => maximum };
+});
+
+it.live(
+  "actual_configured_factory_preserves_two_identities_and_shares_capacity_across_jobs_and_phases",
+  () =>
+    Effect.gen(function* () {
+      const docker = yield* configuredDockerBoundary();
+      const fixture = yield* applicationFixture({
+        workerFiles: true,
+        dockerCommands: docker.commands,
+      });
+      const capacity = yield* fixture.run(Containers.ExecutionCapacity);
+      const resolver = yield* fixture.run(Resolver.ReviewRunnerResolver);
+      const thirdAttempt = yield* Deferred.make<void>();
+      const acquire = capacity.acquireContainer.bind(capacity);
+      let attempts = 0;
+      const observeCapacity = vi.spyOn(capacity, "acquireContainer").mockImplementation(() =>
+        Effect.gen(function* () {
+          if (++attempts === 3) yield* Deferred.succeed(thirdAttempt, undefined);
+          return yield* acquire();
+        }),
+      );
+      const fibers: Fiber.Fiber<C.CheckObservation, C.ReviewError>[] = [];
+      try {
+        const connection = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "openai-responses",
+            label: "configured synthetic",
+            endpoint: "https://api.example.invalid/v1/responses",
+          }),
+        );
+        const first = {
+          runtime: {
+            imageId: `sha256:${"a".repeat(64)}`,
+            dockerPath: "/synthetic/docker-a",
+            dockerHost: "unix:///synthetic-a.sock",
+          },
+          preparation: {
+            registry: "https://registry-a.example.invalid/",
+            commands: [["node", "--version"]],
+          },
+          scripts: false as const,
+        };
+        const second = {
+          runtime: {
+            imageId: `sha256:${"b".repeat(64)}`,
+            dockerPath: "/synthetic/docker-b",
+            dockerHost: "unix:///synthetic-b.sock",
+          },
+          preparation: {
+            registry: "https://registry-b.example.invalid/",
+            commands: [["npm", "--version"]],
+          },
+          scripts: false as const,
+        };
+        const configurations = [first, second];
+        const executionIds = yield* Effect.forEach(configurations, (configuration) =>
+          fixture.asOwner(fixture.settings.saveExecution(configuration)),
+        );
+        const assigned = {
+          connectionId: connection.id,
+          model: "owner-selected",
+          options: {},
+          fallback: null,
+        };
+        const profiles = yield* Effect.forEach(executionIds, (executionId, index) =>
+          fixture.asOwner(
+            fixture.settings.saveProfile({
+              id: C.ProfileId.make(`configured-${index}`),
+              expectedVersion: 0,
+              executionId,
+              routes: {
+                discovery: assigned,
+                investigation: assigned,
+                challenge: assigned,
+                reporting: assigned,
+              },
+              limits,
+            }),
+          ),
+        );
+        const jobs: C.ReviewJob[] = [];
+        const requests: C.CheckRequest[] = [];
+        for (const [index, profileIndex] of [0, 1, 0].entries()) {
+          const producing = profiles[profileIndex]!;
+          const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+            id: `configured-snapshot-${index}`,
+            repositoryId: input.repositoryId,
+            baseCommit: fixture.commit,
+            headCommit: fixture.commit,
+            root: fixture.root,
+            files: ["app.ts", "package.json", "package-lock.json"].map((path) => ({
+              path,
+              kind: "file",
+              mode: 0o100644,
+              digest: NodeCrypto.createHash("sha256")
+                .update(NodeFS.readFileSync(NodePath.join(fixture.root, path)))
+                .digest("hex"),
+            })),
+            requirementsDigest: hash("[]"),
+            configDigest: "synthetic-configured-graph",
+          });
+          yield* fixture.run(fixture.reviews.putSnapshot(snapshot));
+          const job = Schema.decodeUnknownSync(C.ReviewJob)({
+            id: `configured-job-${index}`,
+            state: "queued",
+            input: {
+              ...input,
+              profileId: producing.id,
+              input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+            },
+            profile: producing,
+            snapshotId: snapshot.id,
+            baseSnapshotId: snapshot.id,
+            cancellationReason: null,
+          });
+          yield* fixture.run(
+            fixture.reviews.accept(
+              job,
+              fixture.principal.sessionId,
+              `configured-key-${index}`,
+              `configured-digest-${index}`,
+            ),
+          );
+          const task = Schema.decodeUnknownSync(C.RoleTask)({
+            id: `configured-task-${index}`,
+            reviewId: job.id,
+            role: "investigation",
+            snapshotId: snapshot.id,
+            route: job.profile.routes.investigation,
+            remaining: limits,
+            contextArtifactIds: [],
+          });
+          yield* fixture.run(fixture.reviews.putTask(task));
+          const request = Schema.decodeUnknownSync(C.CheckRequest)({
+            taskId: task.id,
+            snapshotId: snapshot.id,
+            checkId: NodeCrypto.randomUUID(),
+            sourceArtifactId: `configured-source-${index}`,
+            variantArtifactId: null,
+            assertionRequirementIds: [],
+            profile: "vitest",
+            targetId: null,
+          });
+          const content = {
+            path: "check.test.ts",
+            text: "import {test,expect} from 'vitest'; test('works',()=>expect(1).toBe(1));",
+          };
+          yield* fixture.run(
+            fixture.reviews.putArtifact({
+              id: request.sourceArtifactId,
+              reviewId: job.id,
+              snapshotId: snapshot.id,
+              kind: "check-source",
+              content,
+              digest: hash(JSON.stringify(content)),
+            }),
+          );
+          yield* fixture.run(
+            fixture.reviews.putArtifact({
+              id: C.ArtifactId.make(`check-request-${request.checkId}`),
+              reviewId: job.id,
+              snapshotId: snapshot.id,
+              kind: "check-request",
+              content: request,
+              digest: hash(JSON.stringify(request)),
+            }),
+          );
+          jobs.push(job);
+          requests.push(request);
+        }
+        const selected = yield* Effect.forEach(jobs, (job) =>
+          fixture.run(resolver.select(job, null)),
+        );
+        expect(selected.map((selection) => selection.identity)).toEqual([
+          executionIds[0],
+          executionIds[1],
+          executionIds[0],
+        ]);
+        expect(selected[0]!.worker).toBe(selected[2]!.worker);
+        expect(selected[0]!.worker).not.toBe(selected[1]!.worker);
+        expect(Object.isFrozen(selected[0]!.worker)).toBe(true);
+        yield* fixture.asOwner(
+          fixture.settings.saveProfile({
+            id: profiles[0]!.id,
+            expectedVersion: 1,
+            executionId: executionIds[1]!,
+            routes: profiles[0]!.routes,
+            limits,
+          }),
+        );
+        expect(yield* fixture.run(resolver.select(jobs[0]!, null))).toBe(selected[0]);
+        for (const [index, configuration] of configurations.entries())
+          expect(
+            (yield* fixture.run(fixture.configuration.getExecution(executionIds[index]!)))!.value,
+          ).toEqual({ id: executionIds[index], ...configuration });
+
+        const launch = (index: number) =>
+          fixture
+            .run(
+              selected[index]!.worker.run(requests[index]!, limits, new AbortController().signal),
+            )
+            .pipe(Effect.forkChild);
+        fibers.push(yield* launch(0));
+        const preparationA = yield* Queue.take(docker.started);
+        fibers.push(yield* launch(1));
+        const preparationB = yield* Queue.take(docker.started);
+        expect([preparationA.phase, preparationB.phase]).toEqual(["preparation", "preparation"]);
+        expect([preparationA.image, preparationB.image]).toEqual([
+          first.runtime.imageId,
+          second.runtime.imageId,
+        ]);
+        for (const record of [preparationA, preparationB])
+          expect(yield* capacity.ownsContainer(record.id)).toBe(true);
+        fibers.push(yield* launch(2));
+        // A concurrent identical check waits in the actual same-job permit, then uses the retained result.
+        fibers.push(yield* launch(0));
+        yield* Deferred.await(thirdAttempt);
+        expect(docker.records).toHaveLength(2);
+        expect(docker.live.size).toBe(2);
+        yield* Deferred.succeed(preparationA.release, undefined);
+        let held = [preparationB, yield* Queue.take(docker.started)];
+        let phaseCount = 3;
+        let overlappingPreparationAndCheck = false;
+        // A released permit may go to either an awaiting job or this job's next phase.
+        // Release held preparation first; observe each real start without assuming FIFO scheduling.
+        while (phaseCount <= 6) {
+          expect(docker.live.size).toBe(2);
+          for (const record of held) {
+            expect(docker.live.has(record.id)).toBe(true);
+            expect(yield* capacity.ownsContainer(record.id)).toBe(true);
+          }
+          if (
+            held.some((record) => record.phase === "preparation") &&
+            held.some((record) => record.phase === "check")
+          )
+            overlappingPreparationAndCheck = true;
+          if (phaseCount === 6) break;
+          const released = held.find((record) => record.phase === "preparation") ?? held[0]!;
+          yield* Deferred.succeed(released.release, undefined);
+          held = [
+            ...held.filter((record) => record !== released),
+            yield* Queue.take(docker.started),
+          ];
+          phaseCount++;
+        }
+        expect(overlappingPreparationAndCheck).toBe(true);
+        for (const record of held) yield* Deferred.succeed(record.release, undefined);
+        const observations = yield* Fiber.joinAll(fibers);
+        expect(observations.every((observation) => observation.outcome === "completed")).toBe(true);
+        expect(observations[0]).toEqual(observations[3]);
+        expect(attempts).toBe(6);
+        expect(docker.records).toHaveLength(6);
+        expect(docker.records.filter((record) => record.phase === "preparation")).toHaveLength(3);
+        expect(docker.records.filter((record) => record.phase === "check")).toHaveLength(3);
+        expect(
+          docker.records.filter((record) => record.image === first.runtime.imageId),
+        ).toHaveLength(4);
+        expect(
+          docker.records.filter((record) => record.image === second.runtime.imageId),
+        ).toHaveLength(2);
+        expect(docker.maximum()).toBe(2);
+        expect(docker.live.size).toBe(0);
+        expect(docker.volumes.size).toBe(0);
+        for (const record of docker.records)
+          expect(yield* capacity.ownsContainer(record.id)).toBe(false);
+        for (const record of docker.records.filter((item) => item.phase === "preparation")) {
+          const expected = record.image === first.runtime.imageId ? first : second;
+          expect(docker.controls.get(record.outputVolume)!.plan).toEqual({
+            manager: "npm",
+            ...expected.preparation,
+          });
+        }
+        expect(fixture.counts().nativeCalls).toBe(0);
+        expect(fixture.counts().requests).toBe(0);
+        expect(fixture.counts().credentialAcquisitions).toBe(0);
+      } finally {
+        for (const record of docker.records) yield* Deferred.succeed(record.release, undefined);
+        yield* Fiber.interruptAll(fibers);
+        observeCapacity.mockRestore();
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
 
 it.live.each(["acceptance", "start"] as const)(
   "startup_interrupts_%s_crash_without_replaying_or_reinterpreting_original_facts",

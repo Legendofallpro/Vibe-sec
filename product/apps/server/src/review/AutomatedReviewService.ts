@@ -889,7 +889,10 @@ const make = Effect.gen(function* () {
       );
     const requirements = yield* Effect.forEach(mappings, (mapping) =>
       Effect.gen(function* () {
-        if (!current.files.some((file) => file.path === mapping.path && file.kind === "file"))
+        const file = current.files.find(
+          (file) => file.path === mapping.path && file.kind === "file",
+        );
+        if (!file)
           return yield* error(
             "SOURCE_DENIED",
             "The registered document is not an ordinary submitted file.",
@@ -901,6 +904,12 @@ const make = Effect.gen(function* () {
             "The registered document must be complete UTF-8 text.",
           );
         const bytes = Buffer.from(artifact.content.text, "utf8");
+        const digest = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+        if (digest !== file.digest)
+          return yield* error(
+            "SOURCE_DENIED",
+            "The complete registered document does not match its captured manifest.",
+          );
         const document = yield* Effect.try({
           try: () => Policy.decodeRegisteredDocument(bytes),
           catch: () =>
@@ -913,7 +922,7 @@ const make = Effect.gen(function* () {
           id: document.id,
           source: mapping.sourceId,
           revision: current.headCommit!,
-          digest: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+          digest,
           text: artifact.content.text,
         };
       }),

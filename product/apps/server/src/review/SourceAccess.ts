@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 import * as C from "@t3tools/contracts";
 import { Context, Effect, Layer, Schema } from "effect";
 import * as ReviewStore from "./ReviewStore.ts";
@@ -26,7 +26,8 @@ const denied = () =>
     retry: "none",
   });
 const mapError = (cause: unknown) => (cause instanceof C.ReviewError ? cause : denied());
-const digest = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+const digest = (bytes: Uint8Array | string) =>
+  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 const safePath = (value: string) =>
   value.length > 0 &&
   !value.includes("\0") &&
@@ -107,7 +108,7 @@ const make = Effect.gen(function* () {
     const value = yield* snapshot(id);
     const bytes = yield* content(value, name);
     const text = yield* Effect.try({
-      try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      try: () => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
       catch: () => null,
     }).pipe(Effect.orElseSucceed(() => null));
     return yield* register(
