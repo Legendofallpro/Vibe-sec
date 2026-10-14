@@ -1,7 +1,7 @@
 import * as C from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { Schema } from "effect";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeSanitize from "rehype-sanitize";
 import { Button } from "../components/ui/button";
@@ -42,59 +42,97 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   const [busy, setBusy] = useState(false);
   const [retained, setRetained] = useState(false);
   const [reconnect, setReconnect] = useState(0);
-  const pending = useRef<{ input: C.CreateReviewInput; key: string } | null>(null);
+  const pending = useRef<{ client: ReviewClient; input: C.CreateReviewInput; key: string } | null>(
+    null,
+  );
   const lastSequence = useRef(0);
   const generation = useRef(0);
-  const reportError = useCallback(
-    (cause: unknown) =>
-      setError(cause instanceof Error ? cause.message : "Review request unavailable."),
-    [],
-  );
-  const refreshHistory = useCallback(async () => setHistory(await client.list()), [client]);
+  const viewGeneration = useRef(0);
+  const connectionGeneration = useRef(0);
+  useLayoutEffect(() => {
+    connectionGeneration.current++;
+    pending.current = null;
+    setHistory({ jobs: [], nextCursor: null });
+    setBusy(false);
+    setRetained(false);
+    return () => {
+      connectionGeneration.current++;
+    };
+  }, [client]);
+  const reportError = useCallback((cause: unknown, view: number, connection: number) => {
+    if (view === viewGeneration.current && connection === connectionGeneration.current)
+      setError(cause instanceof Error ? cause.message : "Review request unavailable.");
+  }, []);
+  const refreshHistory = useCallback(async () => {
+    const connection = connectionGeneration.current;
+    const view = viewGeneration.current;
+    try {
+      const page = await client.list();
+      if (connection === connectionGeneration.current) setHistory(page);
+    } catch (cause) {
+      reportError(cause, view, connection);
+    }
+  }, [client, reportError]);
   useEffect(() => {
-    void refreshHistory().catch(reportError);
-  }, [refreshHistory, reportError]);
+    void refreshHistory();
+  }, [refreshHistory]);
   const refresh = useCallback(
     async (id: C.ReviewId) => {
       const current = ++generation.current;
-      const [inspected, decisions, exported] = await Promise.all([
-        client.inspect(id),
-        client.findings(id),
-        client.export(id, "json"),
-      ]);
-      if (current !== generation.current) return;
-      setJob(inspected);
-      setFindings(decisions);
-      setReport(exported);
+      const view = viewGeneration.current;
+      const connection = connectionGeneration.current;
+      try {
+        const [inspected, decisions, exported] = await Promise.all([
+          client.inspect(id),
+          client.findings(id),
+          client.export(id, "json"),
+        ]);
+        if (
+          current !== generation.current ||
+          view !== viewGeneration.current ||
+          connection !== connectionGeneration.current
+        )
+          return;
+        setJob(inspected);
+        setFindings(decisions);
+        setReport(exported);
+      } catch (cause) {
+        reportError(cause, view, connection);
+      }
     },
-    [client],
+    [client, reportError],
   );
-  useEffect(() => {
-    if (!selected) return;
+  useLayoutEffect(() => {
+    viewGeneration.current++;
     lastSequence.current = 0;
     setEvents([]);
     setArtifact(null);
     setJob(null);
     setReport(null);
     setFindings([]);
+    setError("");
     return () => {
       generation.current++;
+      viewGeneration.current++;
     };
   }, [selected, client]);
   useEffect(() => {
     if (!selected) return;
-    void refresh(selected).catch(reportError);
+    const view = viewGeneration.current;
+    const connection = connectionGeneration.current;
+    void refresh(selected);
     const stop = client.subscribe(
       selected,
       lastSequence.current,
       (recorded) => {
+        if (view !== viewGeneration.current || connection !== connectionGeneration.current) return;
         const fresh = recorded.filter((event) => event.sequence > lastSequence.current);
         if (!fresh.length) return;
         lastSequence.current = fresh[fresh.length - 1]!.sequence;
         setEvents((old) => [...old, ...fresh]);
-        void refresh(selected).catch(reportError);
+        void refresh(selected);
       },
-      reportError,
+      (cause) => reportError(cause, view, connection),
     );
     return stop;
   }, [client, selected, reconnect, refresh, reportError]);
@@ -104,6 +142,8 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     return () => window.removeEventListener("online", resume);
   }, []);
   const submit = async (form: HTMLFormElement) => {
+    const view = viewGeneration.current;
+    const connection = connectionGeneration.current;
     setBusy(true);
     setError("");
     try {
@@ -154,34 +194,48 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           limits: null,
           targetProfileId: null,
         });
-        pending.current = { input: structuredClone(input), key: crypto.randomUUID() };
+        if (connection !== connectionGeneration.current) return;
+        pending.current = { client, input: structuredClone(input), key: crypto.randomUUID() };
         setRetained(true);
       }
-      const accepted = await client.create(pending.current.input, pending.current.key);
-      pending.current = null;
-      setRetained(false);
-      setSelected(accepted.id);
-      setJob(accepted);
-      await refreshHistory();
+      const request = pending.current;
+      const accepted = await client.create(request.input, request.key);
+      // A matching receipt settles the page-wide Create form, even if the selected view moved.
+      if (pending.current === request && request.client === client) {
+        pending.current = null;
+        if (connection === connectionGeneration.current) setRetained(false);
+      }
+      if (view === viewGeneration.current && connection === connectionGeneration.current) {
+        setSelected(accepted.id);
+        setJob(accepted);
+      }
+      if (connection === connectionGeneration.current) void refreshHistory();
     } catch (cause) {
-      reportError(cause);
+      reportError(cause, view, connection);
     } finally {
-      setBusy(false);
+      if (connection === connectionGeneration.current) setBusy(false);
     }
   };
   const showEvidence = async (id: string) => {
     if (!selected) return;
+    const view = viewGeneration.current;
+    const connection = connectionGeneration.current;
     try {
-      setArtifact(await client.evidence(selected, C.ArtifactId.make(id)));
+      const evidence = await client.evidence(selected, C.ArtifactId.make(id));
+      if (view !== viewGeneration.current || connection !== connectionGeneration.current) return;
+      setArtifact(evidence);
       setError("");
     } catch (cause) {
-      reportError(cause);
+      reportError(cause, view, connection);
     }
   };
   const download = async (format: "json" | "markdown") => {
     if (!selected) return;
+    const view = viewGeneration.current;
+    const connection = connectionGeneration.current;
     try {
       const exported = await client.export(selected, format);
+      if (view !== viewGeneration.current || connection !== connectionGeneration.current) return;
       setReport(exported);
       const url = URL.createObjectURL(new Blob([exported.content], { type: exported.mediaType }));
       const link = document.createElement("a");
@@ -190,7 +244,29 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
       link.click();
       URL.revokeObjectURL(url);
     } catch (cause) {
-      reportError(cause);
+      reportError(cause, view, connection);
+    }
+  };
+  const cancel = async (id: C.ReviewId, reason: string) => {
+    const view = viewGeneration.current;
+    const connection = connectionGeneration.current;
+    try {
+      const cancelled = await client.cancel(id, reason);
+      if (view === viewGeneration.current && connection === connectionGeneration.current)
+        setJob(cancelled);
+    } catch (cause) {
+      reportError(cause, view, connection);
+    }
+  };
+  const moreHistory = async () => {
+    const connection = connectionGeneration.current;
+    const view = viewGeneration.current;
+    try {
+      const page = await client.list(history.nextCursor);
+      if (connection === connectionGeneration.current)
+        setHistory((old) => ({ ...page, jobs: [...old.jobs, ...page.jobs] }));
+    } catch (cause) {
+      reportError(cause, view, connection);
     }
   };
   const setupHref = `/settings/providers?environmentId=${encodeURIComponent(client.environmentId)}`;
@@ -292,7 +368,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
       </form>
       <section>
         <h2 className="font-semibold">Review history</h2>
-        <Button variant="outline" onClick={() => void refreshHistory().catch(reportError)}>
+        <Button variant="outline" onClick={() => void refreshHistory()}>
           Refresh history
         </Button>
         <ul>
@@ -310,17 +386,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           ))}
         </ul>
         {history.nextCursor && (
-          <Button
-            variant="outline"
-            onClick={() =>
-              void client
-                .list(history.nextCursor)
-                .then((next) =>
-                  setHistory((old) => ({ ...next, jobs: [...old.jobs, ...next.jobs] })),
-                )
-                .catch(reportError)
-            }
-          >
+          <Button variant="outline" onClick={() => void moreHistory()}>
             More reviews
           </Button>
         )}
@@ -356,7 +422,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
               onSubmit={(event) => {
                 event.preventDefault();
                 const reason = text(new FormData(event.currentTarget), "reason");
-                void client.cancel(job.id, reason).then(setJob).catch(reportError);
+                void cancel(job.id, reason);
               }}
             >
               <label>

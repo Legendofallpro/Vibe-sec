@@ -6,12 +6,12 @@ import {
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
 import { remoteHttpClientLayer } from "@t3tools/client-runtime/rpc";
-import { Context, Effect, Layer, Queue, Schema } from "effect";
-import type { HttpClient } from "effect/unstable/http";
+import { Effect, Layer, Schema } from "effect";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { expect } from "vite-plus/test";
-import { ReviewClient, type ReviewEffectRunner } from "./ReviewClient";
+import { expect, vi } from "vite-plus/test";
+import { ReviewClient } from "./ReviewClient";
+import { makeReviewTestRunner as promiseRunner } from "./ReviewTestRunner";
 import { ReviewSettings } from "./ReviewSettings";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -38,26 +38,6 @@ const availability = {
   message: "Source-only; executable checks unavailable.",
 };
 
-// DOM callbacks enqueue work into this test's scoped Effect fiber; they create no manual runtime.
-const promiseRunner = Effect.fn(function* (context: Context.Context<HttpClient.HttpClient>) {
-  const requests = yield* Queue.unbounded<Effect.Effect<void>>();
-  yield* Queue.take(requests).pipe(
-    Effect.flatMap((operation) => operation),
-    Effect.forever,
-    Effect.forkChild,
-  );
-  const run: ReviewEffectRunner = (operation) =>
-    new Promise((resolve, reject) => {
-      Queue.offerUnsafe(
-        requests,
-        operation.pipe(
-          Effect.provide(context),
-          Effect.matchCause({ onSuccess: resolve, onFailure: reject }),
-        ),
-      );
-    });
-  return run;
-});
 const fixture = Effect.fn(function* () {
   let settings = decodeSettings({
     connections: [],
@@ -173,7 +153,21 @@ const fixture = Effect.fn(function* () {
   );
   const run = yield* promiseRunner(context);
   const client = new ReviewClient(environmentId, { prepared: () => prepared, run });
-  return { client, calls, profiles };
+  let observeReload: ((response: Promise<C.PublicReviewSettings>) => void) | undefined;
+  const settingsRequest = client.settings.bind(client);
+  const reloadSpy = vi.spyOn(client, "settings").mockImplementation(() => {
+    const response = settingsRequest();
+    const notify = observeReload;
+    observeReload = undefined;
+    notify?.(response);
+    return response;
+  });
+  yield* Effect.addFinalizer(() => Effect.sync(() => reloadSpy.mockRestore()));
+  const nextReload = () =>
+    new Promise<C.PublicReviewSettings>((resolve) => {
+      observeReload = resolve;
+    });
+  return { client, calls, profiles, nextReload };
 });
 const waitForText = (container: HTMLElement, expected: string) =>
   new Promise<void>((resolve) => {
@@ -194,9 +188,14 @@ const form = (container: HTMLElement, label: string) =>
 const fill = (element: HTMLFormElement, name: string, value: string) => {
   (element.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement).value = value;
 };
-const submit = async (element: HTMLFormElement) => {
+const submit = async (
+  element: HTMLFormElement,
+  nextReload: () => Promise<C.PublicReviewSettings>,
+) => {
+  const reloaded = nextReload();
   await act(async () => {
     element.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+    await reloaded;
   });
 };
 const button = (container: HTMLElement, label: string) =>
@@ -226,11 +225,11 @@ it.live(
           fill(connection, "label", "Initial provider");
           fill(connection, "endpoint", "https://responses.example.invalid/v1/responses");
           fill(connection, "secret", "disposable-provider-secret");
-          await submit(connection);
+          await submit(connection, transport.nextReload);
           await waitForText(container, "Saved new connection connection-original");
           expect((connection.elements.namedItem("secret") as HTMLInputElement).value).toBe("");
           const execution = form(container, "Save execution configuration");
-          await submit(execution);
+          await submit(execution, transport.nextReload);
           await waitForText(container, "Saved execution source-only-execution");
           const profile = form(container, "Save review profile");
           fill(profile, "profileId", "owner-profile");
@@ -239,12 +238,12 @@ it.live(
             fill(profile, `${role}:connection`, "connection-original");
             fill(profile, `${role}:model`, `owner-${role}-model`);
           }
-          await submit(profile);
+          await submit(profile, transport.nextReload);
           await waitForText(container, "Saved profile owner-profile version 1");
           const credential = form(container, "Revise provider credential");
           fill(credential, "connectionId", "connection-original");
           fill(credential, "secret", "disposable-revised-secret");
-          await submit(credential);
+          await submit(credential, transport.nextReload);
           await waitForText(container, "Saved credential as new connection connection-revised");
           expect(transport.profiles).toHaveLength(1);
           expect(transport.profiles[0]?.routes.discovery.connectionId).toBe("connection-original");
@@ -252,23 +251,23 @@ it.live(
           const edited = form(container, "Save review profile");
           for (const role of ["discovery", "investigation", "challenge", "reporting"])
             fill(edited, `${role}:connection`, "connection-revised");
-          await submit(edited);
+          await submit(edited, transport.nextReload);
           await waitForText(container, "Saved profile owner-profile version 2");
           expect(transport.profiles[0]?.routes.discovery.connectionId).toBe("connection-original");
           expect(transport.profiles[1]?.routes.discovery.connectionId).toBe("connection-revised");
           fill(repositoryForm, "projectId", "active-project");
-          await submit(repositoryForm);
+          await submit(repositoryForm, transport.nextReload);
           await waitForText(container, "Registered repository registered-repository");
           const source = form(container, "Save requirement source");
           fill(source, "repositoryId", "registered-repository");
           fill(source, "sourceId", "normative-source");
           fill(source, "path", "spec.json");
-          await submit(source);
+          await submit(source, transport.nextReload);
           await waitForText(container, "Saved document source normative-source version 1");
           const grants = form(container, "Grant current review session");
           for (const input of grants.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
             input.checked = input.value === "create" || input.value === "read";
-          await submit(grants);
+          await submit(grants, transport.nextReload);
           await waitForText(container, "Replaced grants for this verified current session only.");
           expect(
             transport.calls.find((call) => call.url.pathname === "/api/reviews/grants")?.body,
@@ -277,7 +276,7 @@ it.live(
           fill(token, "tokenLabel", "Disposable API client");
           for (const input of token.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
             input.checked = input.value === "read";
-          await submit(token);
+          await submit(token, transport.nextReload);
           await waitForText(container, "Token returned once");
           expect(container.querySelector<HTMLTextAreaElement>("textarea[readonly]")?.value).toBe(
             "one-time-disposable-app-token",
@@ -286,9 +285,13 @@ it.live(
           expect(container.textContent).not.toContain("one-time-disposable-app-token");
           const revoke = form(container, "Revoke application review token");
           fill(revoke, "sessionId", "issued-session");
-          await submit(revoke);
+          await submit(revoke, transport.nextReload);
           await waitForText(container, "Review grants and application session revoked.");
-          await act(async () => button(container, "Activate retained source storage").click());
+          const activated = transport.nextReload();
+          await act(async () => {
+            button(container, "Activate retained source storage").click();
+            await activated;
+          });
           await waitForText(container, "Retained storage active.");
           expect(
             transport.calls.every(

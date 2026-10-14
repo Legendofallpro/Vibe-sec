@@ -13,9 +13,9 @@ import {
 import { ManagedRelay } from "@t3tools/client-runtime/relay";
 import { remoteHttpClientLayer } from "@t3tools/client-runtime/rpc";
 import { RemoteEnvironmentAuthorization } from "@t3tools/client-runtime/state/environmentHttpAuth";
-import { type Context, Effect, Layer, Queue, Schema } from "effect";
-import type { HttpClient } from "effect/unstable/http";
-import { ReviewClient, type ReviewEffectRunner } from "./ReviewClient";
+import { Effect, Layer, Schema } from "effect";
+import { ReviewClient } from "./ReviewClient";
+import { makeReviewTestRunner as promiseRunner } from "./ReviewTestRunner";
 import { ReviewPage, ReviewMarkdown } from "./ReviewPage";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -83,31 +83,24 @@ const event = (sequence: number, type: string) => ({
   payload: {},
   at: "2026-10-14T00:00:00Z",
 });
-// React callbacks are serviced by this test's scoped fiber, with no second Effect runtime.
-const promiseRunner = Effect.fn(function* (context: Context.Context<HttpClient.HttpClient>) {
-  const requests = yield* Queue.unbounded<Effect.Effect<void>>();
-  yield* Queue.take(requests).pipe(
-    Effect.flatMap((operation) => operation),
-    Effect.forever,
-    Effect.forkChild,
-  );
-  const run: ReviewEffectRunner = (operation) =>
-    new Promise((resolve, reject) => {
-      Queue.offerUnsafe(
-        requests,
-        operation.pipe(
-          Effect.provide(context),
-          Effect.matchCause({ onSuccess: resolve, onFailure: reject }),
-        ),
-      );
-    });
-  return run;
-});
 const fixture = Effect.fn(function* (
-  options: { rejectCreateOnce?: boolean; holdNextFindings?: boolean } = {},
+  options: {
+    rejectCreateOnce?: boolean;
+    holdNextFindings?: boolean;
+    holdAction?: "evidence" | "export" | "cancel" | "create";
+    initialJob?: boolean;
+  } = {},
 ) {
   const calls: { url: URL; method: string; authorization: string | null; body: unknown }[] = [];
-  let job: C.ReviewJob | null = null;
+  let job: C.ReviewJob | null = options.initialJob ? sampleJob : null;
+  let releaseAction: (response: Response) => void;
+  const actionResponse = new Promise<Response>((resolve) => {
+    releaseAction = resolve;
+  });
+  let markActionStarted: () => void;
+  const actionStarted = new Promise<void>((resolve) => {
+    markActionStarted = resolve;
+  });
   let replayCount = 0;
   let creates = 0;
   let releaseNextFindings: () => void;
@@ -125,6 +118,17 @@ const fixture = Effect.fn(function* (
         authorization: request.headers.get("authorization"),
         body,
       });
+      if (
+        (options.holdAction === "evidence" && url.pathname.includes("/evidence/")) ||
+        (options.holdAction === "export" && url.searchParams.get("format") === "markdown") ||
+        (options.holdAction === "cancel" && url.pathname.endsWith("/cancel")) ||
+        (options.holdAction === "create" &&
+          url.pathname === "/api/reviews" &&
+          request.method === "POST")
+      ) {
+        markActionStarted();
+        return actionResponse;
+      }
       let response: unknown;
       if (url.pathname === "/api/reviews/requirements/prepare")
         response = {
@@ -160,7 +164,7 @@ const fixture = Effect.fn(function* (
                 event(2, "task.completed"),
               ];
         if (replayCount > 1 && job) job = { ...job, state: "completed" };
-        if (options.holdNextFindings) response = [];
+        if (options.holdNextFindings || options.holdAction) response = [];
       } else if (url.pathname.endsWith("/findings")) {
         if (options.holdNextFindings && url.pathname.includes("/review-next/")) await nextFindings;
         response = options.holdNextFindings
@@ -203,16 +207,35 @@ const fixture = Effect.fn(function* (
           content:
             format === "json"
               ? JSON.stringify({
-                  reviewId: "review-wire",
-                  state: job?.state,
+                  reviewId: url.pathname.split("/")[3],
+                  state: url.pathname.includes("/review-next/") ? "completed" : job?.state,
+                  selectionMarker: url.pathname.includes("/review-next/")
+                    ? "REPLACEMENT_RECORDED_REPORT"
+                    : "ORIGINAL_RECORDED_REPORT",
                   actualRoutes: [{ actualModel: "actual-recorded-model" }],
                   missingWork: ["Checks unavailable"],
                   zeroFindingsNotice: "No findings do not certify safety",
                 })
               : "# Recorded report\nNo findings do not certify safety.\n<script>window.exposed = true</script>\n[unsafe](javascript:alert(1))\n<img src=x onerror=alert(1)>",
         };
-      } else
-        response = job ? { ...job, id: C.ReviewId.make(url.pathname.split("/").at(-1)!) } : null;
+      } else {
+        const id = C.ReviewId.make(url.pathname.split("/").at(-1)!);
+        response = job
+          ? options.holdAction && id === "review-next"
+            ? {
+                ...job,
+                id,
+                state: "completed",
+                input: {
+                  ...job.input,
+                  repositoryId: "replacement-repository",
+                  profileId: C.ProfileId.make("replacement-profile"),
+                },
+                profile: { ...job.profile, id: C.ProfileId.make("replacement-profile") },
+              }
+            : { ...job, id }
+          : null;
+      }
       return Response.json(response);
     }),
   );
@@ -224,7 +247,9 @@ const fixture = Effect.fn(function* (
     getJob: () => job,
     run,
     releaseNext: () => releaseNextFindings(),
-    synchronize: () => run(Effect.void),
+    synchronize: () => run.settle(),
+    actionStarted,
+    releaseAction: (response: Response) => releaseAction(response),
   };
 });
 const waitForText = (container: HTMLElement, expected: string) =>
@@ -492,6 +517,241 @@ it.live(
         } finally {
           transport.releaseNext();
           await act(async () => root.unmount());
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live.each([
+  { operation: "evidence", outcome: "success", destination: "review" },
+  { operation: "evidence", outcome: "error", destination: "review" },
+  { operation: "export", outcome: "success", destination: "review" },
+  { operation: "export", outcome: "error", destination: "review" },
+  { operation: "cancel", outcome: "success", destination: "review" },
+  { operation: "cancel", outcome: "error", destination: "review" },
+  { operation: "create", outcome: "success", destination: "review" },
+  { operation: "create", outcome: "error", destination: "review" },
+  { operation: "evidence", outcome: "success", destination: "environment" },
+  { operation: "evidence", outcome: "error", destination: "environment" },
+] as const)(
+  "stale $operation $outcome after $destination change cannot replace a terminal selection",
+  ({ operation, outcome, destination }) =>
+    Effect.gen(function* () {
+      const transport = yield* fixture({ holdAction: operation, initialJob: true });
+      yield* Effect.promise(async () => {
+        const replacementReads: Promise<unknown>[] = [];
+        const replacementClient =
+          destination === "environment"
+            ? new ReviewClient(C.EnvironmentId.make("environment-c"), {
+                prepared: () => prepared("environment-c"),
+                run: transport.run,
+              })
+            : transport.client;
+        const originalInspect = replacementClient.inspect.bind(replacementClient);
+        const originalFindings = replacementClient.findings.bind(replacementClient);
+        const originalExport = replacementClient.export.bind(replacementClient);
+        let markSettled: () => void;
+        const settled = new Promise<void>((resolve) => {
+          markSettled = resolve;
+        });
+        const restores = [
+          vi.spyOn(replacementClient, "inspect").mockImplementation((id) => {
+            const result = originalInspect(id);
+            if (id === "review-next") replacementReads.push(result);
+            return result;
+          }),
+          vi.spyOn(replacementClient, "findings").mockImplementation((id) => {
+            const result = originalFindings(id);
+            if (id === "review-next") replacementReads.push(result);
+            return result;
+          }),
+          vi.spyOn(replacementClient, "export").mockImplementation((id, format) => {
+            const result = originalExport(id, format);
+            if (id === "review-next") replacementReads.push(result);
+            return operation === "export" && format === "markdown"
+              ? result.finally(() => markSettled())
+              : result;
+          }),
+        ].map((spy) => () => spy.mockRestore());
+        if (operation === "evidence") {
+          const original = transport.client.evidence.bind(transport.client);
+          const spy = vi
+            .spyOn(transport.client, "evidence")
+            .mockImplementation((id, artifact) =>
+              original(id, artifact).finally(() => markSettled()),
+            );
+          restores.push(() => spy.mockRestore());
+        }
+        if (operation === "cancel") {
+          const original = transport.client.cancel.bind(transport.client);
+          const spy = vi
+            .spyOn(transport.client, "cancel")
+            .mockImplementation((id, reason) => original(id, reason).finally(() => markSettled()));
+          restores.push(() => spy.mockRestore());
+        }
+        if (operation === "create") {
+          const original = transport.client.create.bind(transport.client);
+          const spy = vi
+            .spyOn(transport.client, "create")
+            .mockImplementation((input, key) => original(input, key).finally(() => markSettled()));
+          restores.push(() => spy.mockRestore());
+        }
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        const download = vi
+          .spyOn(HTMLAnchorElement.prototype, "click")
+          .mockImplementation(() => undefined);
+        const originalCreateUrl = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+        const originalRevokeUrl = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+        Object.defineProperty(URL, "createObjectURL", {
+          configurable: true,
+          value: () => "blob:stale-export",
+        });
+        Object.defineProperty(URL, "revokeObjectURL", {
+          configurable: true,
+          value: () => undefined,
+        });
+        try {
+          await act(async () =>
+            root.render(<ReviewPage client={transport.client} reviewId={sampleJob.id} />),
+          );
+          await act(async () => transport.synchronize());
+          await waitForText(container, "saved-profile version 1");
+          if (operation === "export")
+            await act(async () => {
+              button(container, "Export Markdown").click();
+              await transport.actionStarted;
+            });
+          else if (operation === "create") {
+            const form = container.querySelector<HTMLFormElement>(
+              'form[aria-label="Create review"]',
+            )!;
+            fill(form, "repositoryId", "registered-repo");
+            fill(form, "profileId", "saved-profile");
+            fill(form, "baseRef", "main");
+            fill(form, "headRef", "feature");
+            fill(form, "sourceId", "normative");
+            await act(async () => {
+              form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+              await transport.actionStarted;
+            });
+          } else {
+            const form = container.querySelector<HTMLFormElement>(
+              operation === "evidence"
+                ? 'form[aria-label="Read evidence"]'
+                : 'form[aria-label="Cancel review"]',
+            )!;
+            fill(
+              form,
+              operation === "evidence" ? "artifactId" : "reason",
+              operation === "evidence" ? "recorded-source" : "Cancel original selection.",
+            );
+            await act(async () => {
+              form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+              await transport.actionStarted;
+            });
+          }
+          await act(async () =>
+            root.render(
+              <ReviewPage client={replacementClient} reviewId={C.ReviewId.make("review-next")} />,
+            ),
+          );
+          expect(replacementReads).toHaveLength(3);
+          await act(async () => {
+            await Promise.all(replacementReads);
+          });
+          await waitForText(container, "replacement-profile version 1");
+          expect(container.textContent).toContain("State: completed");
+          const response =
+            outcome === "error"
+              ? Response.json(
+                  {
+                    _tag: "ReviewHttpError",
+                    code: "OLD_FAILURE",
+                    message: "Old request failed.",
+                    retry: "none",
+                  },
+                  { status: 400 },
+                )
+              : Response.json(
+                  operation === "evidence"
+                    ? {
+                        id: "old-artifact",
+                        reviewId: sampleJob.id,
+                        snapshotId: sampleJob.snapshotId,
+                        kind: "source",
+                        content: { text: "OLD_SELECTION_EVIDENCE" },
+                        digest: "old-digest",
+                      }
+                    : operation === "export"
+                      ? {
+                          format: "markdown",
+                          mediaType: "text/markdown",
+                          filename: "old.md",
+                          content: "OLD_SELECTION_REPORT",
+                        }
+                      : operation === "cancel"
+                        ? {
+                            ...sampleJob,
+                            state: "cancelled",
+                            cancellationReason: "Original cancellation.",
+                          }
+                        : sampleJob,
+                );
+          await act(async () => {
+            transport.releaseAction(response);
+            await settled;
+          });
+          expect(container.textContent).toContain("Review review-next");
+          expect(container.textContent).toContain("replacement-profile version 1");
+          expect(container.textContent).toContain("State: completed");
+          expect(container.querySelector('[aria-label="Recorded report"]')?.textContent).toContain(
+            "REPLACEMENT_RECORDED_REPORT",
+          );
+          expect(container.querySelector('[aria-label="Authorized evidence"]')).toBeNull();
+          expect(container.textContent).not.toContain("OLD_SELECTION_");
+          expect(container.querySelector('[role="alert"]')).toBeNull();
+          expect(download).not.toHaveBeenCalled();
+          if (destination === "environment")
+            expect(
+              transport.calls.some(
+                (call) =>
+                  call.url.origin === "https://environment-c.example.invalid" &&
+                  call.authorization === "Bearer environment-c-synthetic-token",
+              ),
+            ).toBe(true);
+          if (operation === "create") {
+            const creates = transport.calls.filter(
+              (call) => call.method === "POST" && call.url.pathname === "/api/reviews",
+            );
+            expect(creates).toHaveLength(1);
+            expect(creates[0]!.body).toMatchObject({
+              input: {
+                input: { baseRef: "b".repeat(40), headRef: "a".repeat(40) },
+                requirements: [{ source: "normative" }],
+              },
+            });
+            expect(
+              container.querySelector<HTMLFieldSetElement>(
+                'form[aria-label="Create review"] fieldset',
+              )!.disabled,
+            ).toBe(outcome === "error");
+            expect(
+              button(container, outcome === "error" ? "Retry original Create" : "Create review")
+                .disabled,
+            ).toBe(false);
+          }
+        } finally {
+          transport.releaseAction(Response.json({}));
+          await act(async () => root.unmount());
+          container.remove();
+          for (const restore of restores) restore();
+          download.mockRestore();
+          if (originalCreateUrl) Object.defineProperty(URL, "createObjectURL", originalCreateUrl);
+          else Reflect.deleteProperty(URL, "createObjectURL");
+          if (originalRevokeUrl) Object.defineProperty(URL, "revokeObjectURL", originalRevokeUrl);
+          else Reflect.deleteProperty(URL, "revokeObjectURL");
         }
       });
     }).pipe(Effect.scoped),
