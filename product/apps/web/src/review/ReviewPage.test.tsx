@@ -77,7 +77,7 @@ const decodeCreate = Schema.decodeUnknownSync(
 );
 const decodeCancel = Schema.decodeUnknownSync(Schema.Struct({ reason: Schema.String }));
 const event = (sequence: number, type: string) => ({
-  reviewId: "review-wire",
+  reviewId: C.ReviewId.make("review-wire"),
   sequence,
   type,
   payload: {},
@@ -123,14 +123,14 @@ const fixture = Effect.fn(function* (
         (options.holdAction === "export" && url.searchParams.get("format") === "markdown") ||
         (options.holdAction === "cancel" && url.pathname.endsWith("/cancel")) ||
         (options.holdAction === "create" &&
-          url.pathname === "/api/reviews" &&
+          url.pathname === "/api/v1/reviews" &&
           request.method === "POST")
       ) {
         markActionStarted();
         return actionResponse;
       }
       let response: unknown;
-      if (url.pathname === "/api/reviews/requirements/prepare")
+      if (url.pathname === "/api/v1/reviews/requirements/prepare")
         response = {
           input: { kind: "committed", baseRef: "b".repeat(40), headRef: "a".repeat(40) },
           requirements: [
@@ -143,14 +143,14 @@ const fixture = Effect.fn(function* (
             },
           ],
         };
-      else if (url.pathname === "/api/reviews" && request.method === "POST") {
+      else if (url.pathname === "/api/v1/reviews" && request.method === "POST") {
         creates++;
         if (options.rejectCreateOnce && creates === 1)
           throw new Error("Synthetic disconnected transport");
         const create = decodeCreate(body);
         job = { ...sampleJob, input: create.input };
         response = job;
-      } else if (url.pathname === "/api/reviews")
+      } else if (url.pathname === "/api/v1/reviews")
         response = { jobs: job ? [job] : [], nextCursor: null };
       else if (url.pathname.endsWith("/events")) {
         replayCount++;
@@ -158,13 +158,32 @@ const fixture = Effect.fn(function* (
           replayCount === 1
             ? [event(1, "review.accepted")]
             : [
-                event(3, "review.completed"),
                 event(1, "review.accepted"),
                 event(2, "task.completed"),
                 event(2, "task.completed"),
+                event(3, "review.completed"),
               ];
         if (replayCount > 1 && job) job = { ...job, state: "completed" };
         if (options.holdNextFindings || options.holdAction) response = [];
+        const records = response as C.ReviewEvent[];
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              if (records.length)
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    records
+                      .map(
+                        (record) =>
+                          `id: ${record.sequence}\nevent: review\ndata: ${JSON.stringify(record)}\n\n`,
+                      )
+                      .join(""),
+                  ),
+                );
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
       } else if (url.pathname.endsWith("/findings")) {
         if (options.holdNextFindings && url.pathname.includes("/review-next/")) await nextFindings;
         response = options.holdNextFindings
@@ -207,7 +226,7 @@ const fixture = Effect.fn(function* (
           content:
             format === "json"
               ? JSON.stringify({
-                  reviewId: url.pathname.split("/")[3],
+                  reviewId: url.pathname.split("/")[4],
                   state: url.pathname.includes("/review-next/") ? "completed" : job?.state,
                   selectionMarker: url.pathname.includes("/review-next/")
                     ? "REPLACEMENT_RECORDED_REPORT"
@@ -443,7 +462,7 @@ it.live(
           });
           await waitForText(container, "Review review-wire");
           const creates = transport.calls.filter(
-            (call) => call.method === "POST" && call.url.pathname === "/api/reviews",
+            (call) => call.method === "POST" && call.url.pathname === "/api/v1/reviews",
           );
           expect(creates).toHaveLength(2);
           expect(creates[0]!.body).toEqual(creates[1]!.body);
@@ -512,7 +531,7 @@ it.live(
           });
           await waitForText(container, "next-finding");
           expect(
-            transport.calls.some((call) => call.url.pathname === "/api/reviews/review-next"),
+            transport.calls.some((call) => call.url.pathname === "/api/v1/reviews/review-next"),
           ).toBe(true);
         } finally {
           transport.releaseNext();
@@ -723,7 +742,7 @@ it.live.each([
             ).toBe(true);
           if (operation === "create") {
             const creates = transport.calls.filter(
-              (call) => call.method === "POST" && call.url.pathname === "/api/reviews",
+              (call) => call.method === "POST" && call.url.pathname === "/api/v1/reviews",
             );
             expect(creates).toHaveLength(1);
             expect(creates[0]!.body).toMatchObject({
@@ -825,7 +844,7 @@ it.live(
                 },
                 { status: 401 },
               );
-            if (url.pathname.endsWith("/events")) return Response.json([]);
+            if (url.pathname.endsWith("/events/replay")) return Response.json([]);
             if (url.pathname.endsWith("/settings/status"))
               return Response.json({
                 connections: [],
@@ -885,7 +904,7 @@ it.live(
       expect(calls[3]?.url.searchParams.get("afterSequence")).toBe("7");
       expect(proofs[1]).toEqual({
         method: "POST",
-        url: "https://renewed-environment-b.example.invalid/api/reviews",
+        url: "https://renewed-environment-b.example.invalid/api/v1/reviews",
         accessToken: "renewed-token",
       });
       expect(calls.map((call) => call.proof)).toEqual([
@@ -980,3 +999,309 @@ it("untrusted_markdown_is_sanitized", async () => {
     await act(async () => root.unmount());
   }
 });
+
+it.live(
+  "known_public_review_errors_preserve_actionable_fields_and_unknown_failures_stay_generic",
+  () =>
+    Effect.gen(function* () {
+      let requests = 0;
+      const context = yield* Layer.build(
+        remoteHttpClientLayer(async () => {
+          if (++requests > 1) throw new Error("Bearer unsafe-transport-secret /private/root");
+          return Response.json(
+            {
+              _tag: "ReviewHttpError",
+              code: "LIMITS_EXCEEDED",
+              message: "Requested limits exceed the saved profile. Lower limits and retry.",
+              retry: "safe",
+              locator: { kind: "field", field: "limits" },
+            },
+            { status: 400 },
+          );
+        }),
+      );
+      const run = yield* promiseRunner(context);
+      const client = new ReviewClient(environmentId, {
+        prepared: () => prepared(environmentId),
+        run,
+      });
+      yield* Effect.promise(async () => {
+        await expect(client.create(sampleInput, "known-error")).rejects.toMatchObject({
+          code: "LIMITS_EXCEEDED",
+          retry: "safe",
+          locator: { kind: "field", field: "limits" },
+          message: expect.stringContaining("Lower limits and retry"),
+        });
+        const error = await client
+          .create(sampleInput, "unknown-error")
+          .catch((cause: Error) => cause);
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).not.toContain("unsafe-transport-secret");
+        expect((error as Error).message).not.toContain("/private/root");
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live("sse_subscription_delivers_continued_frames_once_and_aborts_the_open_body", () =>
+  Effect.gen(function* () {
+    const calls: URL[] = [];
+    const milestone = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((complete) => {
+        resolve = complete;
+      });
+      return { promise, resolve: () => resolve() };
+    };
+    const first = milestone();
+    const second = milestone();
+    const cancelled = milestone();
+    let body: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const encode = (record: C.ReviewEvent) =>
+      new TextEncoder().encode(
+        `id: ${record.sequence}\nevent: review\ndata: ${JSON.stringify(record)}\n\n`,
+      );
+    const context = yield* Layer.build(
+      remoteHttpClientLayer(async (input, init) => {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        calls.push(url);
+        if (url.pathname.endsWith("/replay")) return Response.json([event(1, "review.accepted")]);
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              body = controller;
+              controller.enqueue(encode(event(1, "review.accepted")));
+            },
+            cancel() {
+              cancelled.resolve();
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }),
+    );
+    const run = yield* promiseRunner(context);
+    const client = new ReviewClient(environmentId, {
+      prepared: () => prepared(environmentId),
+      run,
+    });
+    yield* Effect.promise(async () => {
+      const seen: number[] = [];
+      const errors: Error[] = [];
+      const stop = client.subscribe(
+        sampleJob.id,
+        0,
+        (records) => {
+          seen.push(...records.map((record) => record.sequence));
+          if (seen.includes(1)) first.resolve();
+          if (seen.includes(2)) second.resolve();
+        },
+        (error) => errors.push(error),
+      );
+      try {
+        await first.promise;
+        expect(calls[0]!.pathname).toBe(`/api/v1/reviews/${sampleJob.id}/events`);
+        body!.enqueue(encode(event(1, "review.accepted")));
+        body!.enqueue(encode(event(2, "task.completed")));
+        await second.promise;
+        expect(seen).toEqual([1, 2]);
+        expect(errors).toEqual([]);
+        expect(calls).toHaveLength(1);
+        stop();
+        await cancelled.promise;
+        await run.settle();
+      } finally {
+        stop();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("stopping_before_prepared_connection_resolves_prevents_sse_dispatch", () =>
+  Effect.gen(function* () {
+    let preparedReady!: () => void;
+    const started = new Promise<void>((resolve) => {
+      preparedReady = resolve;
+    });
+    let release!: (value: PreparedConnection) => void;
+    const selection = new Promise<PreparedConnection>((resolve) => {
+      release = resolve;
+    });
+    const calls: URL[] = [];
+    const context = yield* Layer.build(
+      remoteHttpClientLayer(async (input, init) => {
+        calls.push(new URL(new Request(input, init).url));
+        return Response.json({ jobs: [], nextCursor: null });
+      }),
+    );
+    const run = yield* promiseRunner(context);
+    const client = new ReviewClient(environmentId, {
+      prepared: () => {
+        preparedReady();
+        return selection;
+      },
+      run,
+    });
+    yield* Effect.promise(async () => {
+      const errors: Error[] = [];
+      const stop = client.subscribe(
+        sampleJob.id,
+        0,
+        () => {
+          throw new Error("Cancelled subscription delivered data");
+        },
+        (error) => errors.push(error),
+      );
+      try {
+        await started;
+        stop();
+        release(prepared(environmentId));
+        // This later finite request crosses the same resolved selection and runner milestone.
+        expect(await client.list()).toEqual({ jobs: [], nextCursor: null });
+        expect(calls.map((url) => url.pathname)).toEqual(["/api/v1/reviews"]);
+        expect(errors).toEqual([]);
+      } finally {
+        stop();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("sse_uses_selected_relay_proofs_and_renews_once_before_consuming_the_stream", () =>
+  Effect.gen(function* () {
+    const proofs: ManagedRelay.ManagedRelayDpopProofInput[] = [];
+    const authorizations: Parameters<
+      RemoteEnvironmentAuthorization["Service"]["authorizeDpopHttp"]
+    >[0][] = [];
+    const calls: Request[] = [];
+    let arrived!: () => void;
+    const delivered = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    let cancelled!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      cancelled = resolve;
+    });
+    let renewed = false;
+    const authorization = RemoteEnvironmentAuthorization.of({
+      authorizeBearer: () => Effect.die("No bearer fallback"),
+      authorizeDpop: () => Effect.die("No socket replacement"),
+      authorizeDpopHttp: (input) =>
+        Effect.sync(() => {
+          authorizations.push(input);
+          if (input.rejectedAccessToken) renewed = true;
+          return {
+            environmentId,
+            label: "Selected relay",
+            httpBaseUrl: renewed
+              ? "https://renewed-environment-b.example.invalid"
+              : "https://environment-b.example.invalid",
+            httpAuthorization: {
+              _tag: "Dpop" as const,
+              accessToken: renewed ? "renewed-token" : "current-token",
+              expiresAtEpochMs: 3600000,
+            },
+          };
+        }),
+    });
+    const context = yield* Layer.build(
+      Layer.mergeAll(
+        Layer.succeed(RemoteEnvironmentAuthorization, authorization),
+        Layer.succeed(ManagedRelay.ManagedRelayDpopSigner, {
+          thumbprint: Effect.succeed("fixture"),
+          createProof: (input) =>
+            Effect.sync(() => {
+              proofs.push(input);
+              return `proof-${proofs.length}`;
+            }),
+        }),
+        remoteHttpClientLayer(async (input, init) => {
+          const request = new Request(input, init);
+          calls.push(request);
+          if (calls.length === 1)
+            return Response.json(
+              {
+                _tag: "EnvironmentAuthInvalidError",
+                code: "auth_invalid",
+                reason: "invalid_credential",
+                traceId: "sse-rejection",
+              },
+              { status: 401 },
+            );
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    `id: 8\nevent: review\ndata: ${JSON.stringify(event(8, "task.completed"))}\n\n`,
+                  ),
+                );
+              },
+              cancel() {
+                cancelled();
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }),
+      ),
+    );
+    const run = yield* promiseRunner(context);
+    const relay: PreparedConnection = {
+      ...prepared(environmentId),
+      httpAuthorization: { _tag: "Dpop", accessToken: "captured-stale", expiresAtEpochMs: 1 },
+      target: new RelayConnectionTarget({ environmentId, label: "Selected relay" }),
+    };
+    const client = new ReviewClient(environmentId, { prepared: () => relay, run });
+    yield* Effect.promise(async () => {
+      const errors: Error[] = [];
+      const records: number[] = [];
+      const stop = client.subscribe(
+        sampleJob.id,
+        7,
+        (events) => {
+          records.push(...events.map((event) => event.sequence));
+          arrived();
+        },
+        (error) => errors.push(error),
+      );
+      try {
+        await delivered;
+        expect(records).toEqual([8]);
+        expect(errors).toEqual([]);
+        expect(authorizations).toEqual([
+          { expectedEnvironmentId: environmentId },
+          { expectedEnvironmentId: environmentId, rejectedAccessToken: "current-token" },
+        ]);
+        expect(calls.map((request) => request.headers.get("authorization"))).toEqual([
+          "DPoP current-token",
+          "DPoP renewed-token",
+        ]);
+        expect(calls.map((request) => request.headers.get("dpop"))).toEqual(["proof-1", "proof-2"]);
+        expect(
+          calls.every(
+            (request) =>
+              new URL(request.url).searchParams.get("afterSequence") === "7" &&
+              request.headers.get("last-event-id") === "7",
+          ),
+        ).toBe(true);
+        expect(proofs).toEqual([
+          {
+            method: "GET",
+            url: "https://environment-b.example.invalid/api/v1/reviews/review-wire/events",
+            accessToken: "current-token",
+          },
+          {
+            method: "GET",
+            url: "https://renewed-environment-b.example.invalid/api/v1/reviews/review-wire/events",
+            accessToken: "renewed-token",
+          },
+        ]);
+        stop();
+        await closed;
+      } finally {
+        stop();
+      }
+    });
+  }).pipe(Effect.scoped),
+);

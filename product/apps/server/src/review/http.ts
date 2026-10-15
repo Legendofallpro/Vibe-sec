@@ -1,21 +1,49 @@
 import * as C from "@t3tools/contracts";
-import { Effect, Option, Schema, Stream } from "effect";
+import { Cause, Clock, Effect, Option, Schema, Stream } from "effect";
 import { HttpEffect, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { HttpApiBuilder } from "effect/unstable/httpapi";
 import * as Config from "../config.ts";
+import * as Auth from "../auth/EnvironmentAuth.ts";
 import * as Engine from "./AutomatedReviewService.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Settings from "./ReviewSettingsService.ts";
 
+const publicField = Schema.is(C.ReviewHttpField);
+const publicFailure = Schema.is(Schema.Union([C.ReviewHttpError, C.ReviewHttpForbiddenError]));
+const fieldByCode: Readonly<Record<string, C.ReviewHttpField>> = {
+  LIMITS_EXCEEDED: "limits",
+  PROFILE_INVALID: "profileId",
+  PROFILE_UNAVAILABLE: "profileId",
+  CAPTURE_SETTINGS_UNSUPPORTED: "capture",
+  CREDENTIAL_UNAVAILABLE: "connection",
+  SOURCE_NOT_ACTIVATED: "storage",
+  STORAGE_ROOT_MISMATCH: "storage",
+};
+const messageByCode: Readonly<Record<string, string>> = {
+  LIMITS_EXCEEDED: "Requested limits exceed the saved profile. Lower limits and retry.",
+  PROFILE_INVALID: "The selected profile or version is unavailable. Select a saved profile.",
+  PROFILE_UNAVAILABLE: "The selected profile or route is unavailable. Check the saved profile.",
+  CAPTURE_SETTINGS_UNSUPPORTED: "Use the supported source capture settings.",
+  SOURCE_NOT_ACTIVATED: "An owner must activate review source storage in Settings.",
+  CREDENTIAL_UNAVAILABLE: "An owner must check the selected connection credential in Settings.",
+};
 const failure = (cause: C.ReviewError) => {
   const code = /^[A-Za-z0-9._-]{1,128}$/.test(cause.code) ? cause.code : "REVIEW_UNAVAILABLE";
   const forbidden = ["FORBIDDEN", "NOT_FOUND", "SOURCE_DENIED", "ORIGIN_DENIED"].includes(code);
+  const field = publicField(cause.field)
+    ? cause.field
+    : Object.hasOwn(fieldByCode, code)
+      ? fieldByCode[code]
+      : undefined;
   const fields = {
     code,
+    locator: forbidden || field === undefined ? null : { kind: "field" as const, field },
     retry: cause.retry,
     message: forbidden
       ? "This session or request is not authorized for this review operation."
-      : `Review operation failed (${code}). Check setup and recorded limits.`,
+      : Object.hasOwn(messageByCode, code)
+        ? messageByCode[code]!
+        : `Review operation failed (${code}). Check setup and recorded limits.`,
   };
   return forbidden ? new C.ReviewHttpForbiddenError(fields) : new C.ReviewHttpError(fields);
 };
@@ -75,6 +103,87 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
     const reviews = yield* Engine.AutomatedReviewService;
     const authority = yield* Authority.ReviewAuthority;
     const settings = yield* Settings.ReviewSettingsService;
+    const auth = yield* Auth.EnvironmentAuth;
+    const streamError = (code: string) =>
+      new C.ReviewError({
+        code,
+        message: "Review progress is unavailable.",
+        field: null,
+        retry: "none",
+      });
+    const progress = Effect.fnUntraced(function* (
+      reviewId: C.ReviewId,
+      queryCursor: number | undefined,
+      headerCursor: string | undefined,
+    ) {
+      const session = yield* C.EnvironmentAuthenticatedPrincipal;
+      // Recheck both the exact application session and repository/read grant on every stored batch.
+      const batch = (afterSequence: number) =>
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const active = (yield* auth
+            .listSessions()
+            .pipe(Effect.mapError(() => streamError("FORBIDDEN")))).find(
+            (candidate) => candidate.sessionId === session.sessionId,
+          );
+          if (
+            !active ||
+            active.expiresAt.epochMilliseconds <= now ||
+            (session.expiresAt && session.expiresAt.epochMilliseconds <= now)
+          )
+            return yield* streamError("FORBIDDEN");
+          const principal = yield* authority.forJob(reviewId, "read");
+          const job = yield* reviews.inspect(reviewId, principal);
+          const events = yield* Stream.runCollect(
+            reviews.events(reviewId, principal, afterSequence),
+          );
+          return { events, terminal: !["queued", "running", "cancelling"].includes(job.state) };
+        }).pipe(Effect.provideService(C.EnvironmentAuthenticatedPrincipal, session));
+      const initial = yield* batch(0);
+      const fromHeader =
+        headerCursor === undefined
+          ? undefined
+          : /^\d+$/.test(headerCursor)
+            ? Number(headerCursor)
+            : NaN;
+      const cursor = queryCursor ?? fromHeader ?? 0;
+      if (
+        !Number.isSafeInteger(cursor) ||
+        cursor < 0 ||
+        cursor > (initial.events.at(-1)?.sequence ?? 0) ||
+        (fromHeader !== undefined &&
+          (!Number.isSafeInteger(fromHeader) ||
+            (queryCursor !== undefined && queryCursor !== fromHeader)))
+      )
+        return yield* streamError("INVALID_INPUT");
+      // Each response follows for at most 55 seconds; reconnects resume from the last accepted recorded ID.
+      const deadline = (yield* Clock.monotonicTimeNanos) + 55_000_000_000n;
+      return Stream.paginate({ sequence: cursor, initial: true }, ({ sequence, initial: first }) =>
+        Effect.gen(function* () {
+          if ((yield* Clock.monotonicTimeNanos) >= deadline) return [[], Option.none()] as const;
+          if (!first) yield* Effect.sleep("500 millis");
+          const current = yield* batch(sequence);
+          const nextSequence = current.events.at(-1)?.sequence ?? sequence;
+          const done = current.terminal || (yield* Clock.monotonicTimeNanos) >= deadline;
+          return [
+            current.events.map((event) => ({
+              id: String(event.sequence),
+              event: "review" as const,
+              data: event,
+            })),
+            done ? Option.none() : Option.some({ sequence: nextSequence, initial: false }),
+          ] as const;
+        }),
+      ).pipe(
+        Stream.mapError(failure),
+        Stream.catchCause((cause) => {
+          const known = Cause.squash(cause);
+          return Stream.fail(
+            publicFailure(known) ? known : failure(streamError("STREAM_UNAVAILABLE")),
+          );
+        }),
+      );
+    });
     const mutation = <A, R>(operation: Effect.Effect<A, C.ReviewError, R>) =>
       privateResponse.pipe(
         Effect.andThen(cookieOriginGuard),
@@ -130,7 +239,10 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
             .pipe(Effect.flatMap((principal) => reviews.findings(params.reviewId, principal))),
         ),
       )
-      .handle("events", ({ params, query }) =>
+      .handle("events", ({ params, query, headers }) =>
+        read(progress(params.reviewId, query.afterSequence, headers["last-event-id"])),
+      )
+      .handle("replay", ({ params, query }) =>
         read(
           authority
             .forJob(params.reviewId, "read")

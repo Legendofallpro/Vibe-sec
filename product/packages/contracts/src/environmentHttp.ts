@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import * as HttpApi from "effect/unstable/httpapi/HttpApi";
 import * as HttpApiEndpoint from "effect/unstable/httpapi/HttpApiEndpoint";
 import * as HttpApiGroup from "effect/unstable/httpapi/HttpApiGroup";
+import * as HttpApiSchema from "effect/unstable/httpapi/HttpApiSchema";
 import * as HttpApiMiddleware from "effect/unstable/httpapi/HttpApiMiddleware";
 import * as HttpServerRespondable from "effect/unstable/http/HttpServerRespondable";
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
@@ -716,10 +717,41 @@ export const ReviewExport = Schema.Struct({
   content: Schema.String,
 });
 export type ReviewExport = typeof ReviewExport.Type;
+export const ReviewHttpField = Schema.Literals([
+  "input",
+  "repositoryId",
+  "profileId",
+  "profileVersion",
+  "limits",
+  "requirements",
+  "sourceIds",
+  "reason",
+  "cursor",
+  "limit",
+  "afterSequence",
+  "format",
+  "idempotencyKey",
+  "connection",
+  "executionId",
+  "projectId",
+  "path",
+  "secret",
+  "grants",
+  "ttlMs",
+  "capture",
+  "storage",
+]);
+export type ReviewHttpField = typeof ReviewHttpField.Type;
+export const ReviewHttpLocator = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("field"), field: ReviewHttpField }),
+  Schema.Struct({ kind: Schema.Literal("task"), taskId: Review.TaskId }),
+]);
+export type ReviewHttpLocator = typeof ReviewHttpLocator.Type;
 const reviewErrorFields = {
   code: Schema.String,
   message: Schema.String,
   retry: Review.ReviewError.fields.retry,
+  locator: Schema.NullOr(ReviewHttpLocator),
 };
 export class ReviewHttpError extends Schema.TaggedError<ReviewHttpError>()(
   "ReviewHttpError",
@@ -738,7 +770,7 @@ const reviewEndpointOptions = { headers: OptionalBearerHeaders, error: reviewErr
 const successVoid = Schema.Struct({ ok: Schema.Literal(true) });
 class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
   .add(
-    HttpApiEndpoint.post("create", "/api/reviews", {
+    HttpApiEndpoint.post("create", "/api/v1/reviews", {
       ...reviewEndpointOptions,
       payload: Schema.Struct({
         input: Review.CreateReviewInput,
@@ -748,7 +780,7 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
     }),
   )
   .add(
-    HttpApiEndpoint.get("list", "/api/reviews", {
+    HttpApiEndpoint.get("list", "/api/v1/reviews", {
       ...reviewEndpointOptions,
       query: Schema.Struct({
         cursor: Schema.optionalKey(Schema.String),
@@ -758,28 +790,47 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
     }),
   )
   .add(
-    HttpApiEndpoint.post("prepare", "/api/reviews/requirements/prepare", {
+    HttpApiEndpoint.post("prepare", "/api/v1/reviews/requirements/prepare", {
       ...reviewEndpointOptions,
       payload: ReviewPreparationInput,
       success: PreparedReviewRequirements,
     }),
   )
   .add(
-    HttpApiEndpoint.get("inspect", "/api/reviews/:reviewId", {
+    HttpApiEndpoint.get("inspect", "/api/v1/reviews/:reviewId", {
       ...reviewEndpointOptions,
       params: reviewParams,
       success: Review.ReviewJob,
     }),
   )
   .add(
-    HttpApiEndpoint.get("findings", "/api/reviews/:reviewId/findings", {
+    HttpApiEndpoint.get("findings", "/api/v1/reviews/:reviewId/findings", {
       ...reviewEndpointOptions,
       params: reviewParams,
       success: Schema.Array(Review.FindingDecision),
     }),
   )
   .add(
-    HttpApiEndpoint.get("events", "/api/reviews/:reviewId/events", {
+    HttpApiEndpoint.get("events", "/api/v1/reviews/:reviewId/events", {
+      ...reviewEndpointOptions,
+      headers: Schema.Struct({
+        ...OptionalBearerHeaders.fields,
+        "last-event-id": Schema.optionalKey(Schema.String),
+      }),
+      params: reviewParams,
+      query: Schema.Struct({ afterSequence: Schema.optionalKey(Schema.NumberFromString) }),
+      success: HttpApiSchema.StreamSse({
+        events: Schema.Struct({
+          id: Schema.String,
+          event: Schema.Literal("review"),
+          data: Schema.fromJsonString(Review.ReviewEvent),
+        }),
+        error: Schema.Union(reviewErrors),
+      }),
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("replay", "/api/v1/reviews/:reviewId/events/replay", {
       ...reviewEndpointOptions,
       params: reviewParams,
       query: Schema.Struct({ afterSequence: Schema.optionalKey(Schema.NumberFromString) }),
@@ -787,14 +838,14 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
     }),
   )
   .add(
-    HttpApiEndpoint.get("evidence", "/api/reviews/:reviewId/evidence/:artifactId", {
+    HttpApiEndpoint.get("evidence", "/api/v1/reviews/:reviewId/evidence/:artifactId", {
       ...reviewEndpointOptions,
       params: Schema.Struct({ ...reviewParams.fields, artifactId: Review.ArtifactId }),
       success: PublicReviewArtifact,
     }),
   )
   .add(
-    HttpApiEndpoint.post("cancel", "/api/reviews/:reviewId/cancel", {
+    HttpApiEndpoint.post("cancel", "/api/v1/reviews/:reviewId/cancel", {
       ...reviewEndpointOptions,
       params: reviewParams,
       payload: Schema.Struct({ reason: Schema.String }),
@@ -802,7 +853,7 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
     }),
   )
   .add(
-    HttpApiEndpoint.get("export", "/api/reviews/:reviewId/export", {
+    HttpApiEndpoint.get("export", "/api/v1/reviews/:reviewId/export", {
       ...reviewEndpointOptions,
       params: reviewParams,
       query: Schema.Struct({ format: Schema.Literals(["json", "markdown"]) }),

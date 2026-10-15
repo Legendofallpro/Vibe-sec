@@ -5,7 +5,18 @@ import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
 import * as C from "@t3tools/contracts";
 import { expect, it, vi } from "@effect/vitest";
-import { Deferred, Duration, Effect, Fiber, Layer, Queue, Schema, Stream } from "effect";
+import {
+  Clock,
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Fiber,
+  Layer,
+  Queue,
+  Schema,
+  Stream,
+} from "effect";
 import { HttpRouter } from "effect/unstable/http";
 import * as HttpPlatform from "effect/unstable/http/HttpPlatform";
 import * as Etag from "effect/unstable/http/Etag";
@@ -92,7 +103,9 @@ const input = Schema.decodeUnknownSync(C.CreateReviewInput)({
 const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 const documentText =
   '{\n  "version": 1, "id": "empty-result", "scopePaths": ["app.ts"], "expectation": "Return an array for empty input."\n}\n';
-const setup = (options: { mismatchedCaptureDigest?: boolean } = {}) =>
+const setup = (
+  options: { mismatchedCaptureDigest?: boolean; discoveryGate?: Effect.Effect<void> } = {},
+) =>
   Effect.gen(function* () {
     let head = "a".repeat(40);
     let sourcePath = "requirements.json";
@@ -214,6 +227,7 @@ const setup = (options: { mismatchedCaptureDigest?: boolean } = {}) =>
             providerCalls++;
             const budget = yield* Runner.RequestBudget;
             yield* budget.reserve(task, "responses-request");
+            if (task.role === "discovery" && options.discoveryGate) yield* options.discoveryGate;
             const artifact: C.RoleArtifact =
               task.role === "discovery"
                 ? {
@@ -347,7 +361,7 @@ it.live("evidence_requires_scope", () =>
     try {
       const response = yield* Effect.promise(() =>
         fixture.routes.handler(
-          new Request("http://review.test/api/reviews/known/evidence/foreign", {
+          new Request("http://review.test/api/v1/reviews/known/evidence/foreign", {
             headers: { authorization: `Bearer ${fixture.other.token}` },
           }),
           fixture.context,
@@ -387,7 +401,7 @@ const create = (
   Effect.gen(function* () {
     const response = yield* Effect.promise(() =>
       fixture.routes.handler(
-        post("/api/reviews", { input: body, idempotencyKey: key }, fixture.owner.token),
+        post("/api/v1/reviews", { input: body, idempotencyKey: key }, fixture.owner.token),
         fixture.context,
       ),
     );
@@ -401,7 +415,7 @@ it.live("authorized_review_records_and_one_time_tokens_are_not_http_cached", () 
     try {
       yield* grant(fixture);
       const list = yield* Effect.promise(() =>
-        fixture.routes.handler(get("/api/reviews", fixture.owner.token), fixture.context),
+        fixture.routes.handler(get("/api/v1/reviews", fixture.owner.token), fixture.context),
       );
       expect(list.status).toBe(200);
       expect(list.headers.get("cache-control")).toBe("no-store");
@@ -443,7 +457,7 @@ it.live("mixed_grants_and_same_subject_sessions_never_expand_repository_operatio
         (yield* Effect.promise(() =>
           fixture.routes.handler(
             post(
-              "/api/reviews",
+              "/api/v1/reviews",
               { input: { ...input, repositoryId: "repo-two" }, idempotencyKey: "wrong-repo" },
               fixture.owner.token,
             ),
@@ -454,7 +468,11 @@ it.live("mixed_grants_and_same_subject_sessions_never_expand_repository_operatio
       expect(
         (yield* Effect.promise(() =>
           fixture.routes.handler(
-            post("/api/reviews", { input, idempotencyKey: "wrong-session" }, fixture.other.token),
+            post(
+              "/api/v1/reviews",
+              { input, idempotencyKey: "wrong-session" },
+              fixture.other.token,
+            ),
             fixture.context,
           ),
         )).status,
@@ -463,18 +481,18 @@ it.live("mixed_grants_and_same_subject_sessions_never_expand_repository_operatio
       expect(
         (yield* Effect.promise(() =>
           fixture.routes.handler(
-            get(`/api/reviews/${own.id}/evidence/known`, fixture.owner.token),
+            get(`/api/v1/reviews/${own.id}/evidence/known`, fixture.owner.token),
             fixture.context,
           ),
         )).status,
       ).toBe(403);
       expect(
         (yield* Effect.promise(() =>
-          fixture.routes.handler(get("/api/reviews", fixture.owner.token), fixture.context),
+          fixture.routes.handler(get("/api/v1/reviews", fixture.owner.token), fixture.context),
         )).status,
       ).toBe(200);
       const history = yield* Effect.promise(() =>
-        fixture.routes.handler(get("/api/reviews", fixture.owner.token), fixture.context),
+        fixture.routes.handler(get("/api/v1/reviews", fixture.owner.token), fixture.context),
       );
       expect(yield* Effect.promise(() => history.json())).toEqual({ jobs: [], nextCursor: null });
     } finally {
@@ -509,7 +527,7 @@ it.live("restricted_tokens_are_http_authenticated_but_cannot_delegate_terminal_o
       );
       expect(
         (yield* Effect.promise(() =>
-          fixture.routes.handler(get(`/api/reviews/${job.id}`, token.token), fixture.context),
+          fixture.routes.handler(get(`/api/v1/reviews/${job.id}`, token.token), fixture.context),
         )).status,
       ).toBe(200);
       const verified = yield* fixture.run(
@@ -528,7 +546,7 @@ it.live("restricted_tokens_are_http_authenticated_but_cannot_delegate_terminal_o
         (yield* Effect.promise(() =>
           fixture.routes.handler(
             post(
-              `/api/reviews/${job.id}/cancel`,
+              `/api/v1/reviews/${job.id}/cancel`,
               { reason: "Unauthorized cancellation" },
               token.token,
             ),
@@ -546,7 +564,7 @@ it.live("restricted_tokens_are_http_authenticated_but_cannot_delegate_terminal_o
       expect(yield* fixture.run(fixture.configuration.grants(token.sessionId))).toEqual([]);
       expect(
         (yield* Effect.promise(() =>
-          fixture.routes.handler(get(`/api/reviews/${job.id}`, token.token), fixture.context),
+          fixture.routes.handler(get(`/api/v1/reviews/${job.id}`, token.token), fixture.context),
         )).status,
       ).toBe(401);
       const expired = yield* fixture.run(
@@ -554,7 +572,7 @@ it.live("restricted_tokens_are_http_authenticated_but_cannot_delegate_terminal_o
       );
       expect(
         (yield* Effect.promise(() =>
-          fixture.routes.handler(get("/api/reviews", expired.token), fixture.context),
+          fixture.routes.handler(get("/api/v1/reviews", expired.token), fixture.context),
         )).status,
       ).toBe(401);
     } finally {
@@ -631,7 +649,7 @@ it.live(
         const preparedResponse = yield* Effect.promise(() =>
           fixture.routes.handler(
             post(
-              "/api/reviews/requirements/prepare",
+              "/api/v1/reviews/requirements/prepare",
               { repositoryId: "repo-one", input: input.input, sourceIds: ["normative"] },
               fixture.owner.token,
             ),
@@ -666,7 +684,7 @@ it.live(
           (yield* Effect.promise(() =>
             fixture.routes.handler(
               post(
-                "/api/reviews",
+                "/api/v1/reviews",
                 {
                   input: { ...body, input: { ...prepared.input, headRef: "c".repeat(40) } },
                   idempotencyKey: "create-key",
@@ -687,6 +705,399 @@ it.live(
     }).pipe(Effect.scoped),
 );
 
+it.live("public_errors_identify_safe_fields_without_echoing_invalid_request_secrets", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const secret = "sk-invalid-request-private-canary";
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/v1/reviews",
+            {
+              input: {
+                ...input,
+                limits: { ...limits, modelRequests: 25 },
+                requirements: [
+                  {
+                    id: "manual",
+                    source: "manual",
+                    revision: "submitted",
+                    digest: "fixture",
+                    text: `/private/invalid/root Bearer request-secret ${secret}`,
+                  },
+                ],
+              },
+              idempotencyKey: "invalid-request",
+            },
+            fixture.owner.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(400);
+      const text = yield* Effect.promise(() => response.text());
+      expect(text).not.toContain(secret);
+      expect(text).not.toContain("/private/invalid/root");
+      expect(text).not.toContain("request-secret");
+      expect(JSON.parse(text)).toMatchObject({
+        code: "LIMITS_EXCEEDED",
+        locator: { kind: "field", field: "limits" },
+      });
+      const hidden = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get("/api/v1/reviews/hidden-review", fixture.other.token),
+          fixture.context,
+        ),
+      );
+      expect(hidden.status).toBe(403);
+      expect(yield* Effect.promise(() => hidden.json())).toMatchObject({ locator: null });
+      const job = yield* create(fixture);
+      const domainFailure = vi
+        .spyOn(fixture.reviews, "cancel")
+        .mockImplementation(() =>
+          Effect.fail(
+            new C.ReviewError({
+              code: "INVALID_INPUT",
+              field: "/private/field sk-invalid-field-canary",
+              message: "Bearer invalid-message-canary",
+              retry: "safe",
+            }),
+          ),
+        );
+      try {
+        const invalid = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(`/api/v1/reviews/${job.id}/cancel`, { reason: "fixture" }, fixture.owner.token),
+            fixture.context,
+          ),
+        );
+        const body = yield* Effect.promise(() => invalid.text());
+        expect(JSON.parse(body)).toMatchObject({ locator: null, retry: "safe" });
+        expect(body).not.toContain("/private/field");
+        expect(body).not.toContain("invalid-field-canary");
+        expect(body).not.toContain("invalid-message-canary");
+      } finally {
+        domainFailure.mockRestore();
+      }
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("canonical_v1_review_family_uses_the_authenticated_engine", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post("/api/v1/reviews", { input, idempotencyKey: "versioned" }, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(200);
+      const job = Schema.decodeUnknownSync(C.ReviewJob)(
+        yield* Effect.promise(() => response.json()),
+      );
+      for (const suffix of [
+        "",
+        `/${job.id}`,
+        `/${job.id}/findings`,
+        `/${job.id}/export?format=json`,
+      ]) {
+        const read = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews${suffix}`, fixture.owner.token),
+            fixture.context,
+          ),
+        );
+        expect(read.status).toBe(200);
+      }
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+// Parse wire frames independently of the typed client used by GUI tests.
+const sseFrames = (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+  const decoder = new TextDecoder();
+  let pending = "";
+  return async () => {
+    for (;;) {
+      const boundary = pending.indexOf("\n\n");
+      if (boundary >= 0) {
+        const frame = pending.slice(0, boundary);
+        pending = pending.slice(boundary + 2);
+        return frame;
+      }
+      const next = await reader.read();
+      if (next.done) {
+        expect(pending).toBe("");
+        return null;
+      }
+      pending += decoder.decode(next.value, { stream: true }).replaceAll("\r\n", "\n");
+    }
+  };
+};
+const eventFrame = (frame: string) => {
+  const id = frame
+    .split("\n")
+    .find((line) => line.startsWith("id:"))
+    ?.slice(3)
+    .trim();
+  const data = frame
+    .split("\n")
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trimStart())
+    .join("\n");
+  const event = Schema.decodeUnknownSync(C.ReviewEvent)(JSON.parse(data));
+  expect(id).toBe(String(event.sequence));
+  expect(frame).toContain("event: review");
+  return event;
+};
+
+it.live("sse_delivers_recorded_events_after_initial_response_and_finishes_with_the_job", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const fixture = yield* setup({
+      discoveryGate: Deferred.succeed(entered, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      ),
+    });
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      yield* grant(fixture);
+      const job = yield* create(fixture);
+      yield* Deferred.await(entered);
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${job.id}/events?afterSequence=0`, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain("text/event-stream");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      reader = response.body!.getReader();
+      const next = sseFrames(reader);
+      const first = eventFrame((yield* Effect.promise(next))!);
+      expect(first).toMatchObject({ reviewId: job.id, sequence: 1, type: "review.accepted" });
+      const store = yield* fixture.run(Store.ReviewStore);
+      const privateSnapshot = (yield* fixture.run(store.getSnapshot(job.snapshotId)))!;
+      const appended = yield* fixture.run(
+        store.appendNext(job.id, {
+          type: "review.fixture-progress",
+          handler: "information",
+          at: "2026-10-15T00:00:00Z",
+          payload: { message: `${privateSnapshot.root}/app.ts Bearer synthetic-progress-secret` },
+        }),
+      );
+      let sequence = first.sequence;
+      let continued: C.ReviewEvent;
+      do {
+        const frame = (yield* Effect.promise(next))!;
+        expect(frame).not.toContain(privateSnapshot.root);
+        expect(frame).not.toContain("synthetic-progress-secret");
+        continued = eventFrame(frame);
+        expect(continued.sequence).toBe(++sequence);
+      } while (continued.sequence < appended.sequence);
+      expect(continued.type).toBe("review.fixture-progress");
+      yield* Deferred.succeed(release, undefined);
+      yield* fixture.run(fixture.reviews.drain());
+      let frame: string | null;
+      while ((frame = yield* Effect.promise(next)) !== null) {
+        expect(eventFrame(frame).sequence).toBe(++sequence);
+      }
+      expect(sequence).toBe((yield* fixture.run(store.events(job.id))).at(-1)!.sequence);
+    } finally {
+      yield* Deferred.succeed(release, undefined);
+      if (reader) yield* Effect.promise(() => reader!.cancel());
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("sse_resume_honors_last_event_id_and_rejects_conflicting_or_out_of_bounds_cursors", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const job = yield* create(fixture);
+      yield* fixture.run(fixture.reviews.drain());
+      const store = yield* fixture.run(Store.ReviewStore);
+      const events = yield* fixture.run(store.events(job.id));
+      const middle = events[2]!.sequence;
+      for (const query of ["", `?afterSequence=${middle}`]) {
+        const response = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            new Request(`http://review.test/api/v1/reviews/${job.id}/events${query}`, {
+              headers: {
+                authorization: `Bearer ${fixture.owner.token}`,
+                "last-event-id": String(middle),
+              },
+            }),
+            fixture.context,
+          ),
+        );
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toContain("text/event-stream");
+        const text = yield* Effect.promise(() => response.text());
+        expect(
+          text
+            .trim()
+            .split("\n\n")
+            .map(eventFrame)
+            .map((event) => event.sequence),
+        ).toEqual(events.filter((event) => event.sequence > middle).map((event) => event.sequence));
+      }
+      for (const [cursor, header] of [
+        ["-1", undefined],
+        ["1.5", undefined],
+        [String(Number.MAX_SAFE_INTEGER + 1), undefined],
+        [String(events.at(-1)!.sequence + 1), undefined],
+        [String(middle), String(middle + 1)],
+        [undefined, "invalid-id"],
+      ]) {
+        const response = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            new Request(
+              `http://review.test/api/v1/reviews/${job.id}/events${cursor === undefined ? "" : `?afterSequence=${cursor}`}`,
+              {
+                headers: {
+                  authorization: `Bearer ${fixture.owner.token}`,
+                  ...(header === undefined ? {} : { "last-event-id": header }),
+                },
+              },
+            ),
+            fixture.context,
+          ),
+        );
+        expect(response.status).toBe(400);
+      }
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live.each(["grants", "session", "expiry"] as const)(
+  "open_sse_stops_when_%s_authority_expires",
+  (change) =>
+    Effect.gen(function* () {
+      const release = yield* Deferred.make<void>();
+      const fixture = yield* setup({ discoveryGate: Deferred.await(release) });
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      try {
+        yield* grant(fixture);
+        const job = yield* create(fixture);
+        const issued = yield* fixture.run(
+          fixture.auth.issueSession({
+            subject: "sse-reader",
+            scopes: [],
+            ttl: Duration.minutes(1),
+          }),
+        );
+        yield* fixture.run(
+          fixture.configuration.replaceGrants(issued.sessionId, [
+            { repositoryId: "repo-one", operations: ["read"] },
+          ]),
+        );
+        const liveClock = yield* Clock.Clock;
+        let now = yield* Clock.currentTimeMillis;
+        const clock: Clock.Clock = {
+          sleep: (duration) => liveClock.sleep(duration),
+          monotonicTimeNanos: liveClock.monotonicTimeNanos,
+          monotonicTimeNanosUnsafe: () => liveClock.monotonicTimeNanosUnsafe(),
+          currentTimeMillis: Effect.sync(() => now),
+          currentTimeMillisUnsafe: () => now,
+          currentTimeNanos: Effect.sync(() => BigInt(now) * 1_000_000n),
+          currentTimeNanosUnsafe: () => BigInt(now) * 1_000_000n,
+        };
+        const response = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${job.id}/events`, issued.token),
+            Context.add(fixture.context, Clock.Clock, clock),
+          ),
+        );
+        expect(response.status).toBe(200);
+        reader = response.body!.getReader();
+        const next = sseFrames(reader);
+        expect(eventFrame((yield* Effect.promise(next))!).sequence).toBe(1);
+        if (change === "grants")
+          yield* fixture.run(fixture.configuration.replaceGrants(issued.sessionId, []));
+        else if (change === "session")
+          yield* fixture.run(fixture.auth.revokeSession(issued.sessionId));
+        else now = issued.expiresAt.epochMilliseconds;
+        let last: string | null;
+        do {
+          last = yield* Effect.promise(next);
+        } while (last !== null && !last.includes("effect/httpapi/stream/failure"));
+        expect(last).toContain("FORBIDDEN");
+        expect(last).not.toContain(issued.token);
+        expect(last).not.toContain("/private/");
+        expect(yield* Effect.promise(next)).toBeNull();
+      } finally {
+        if (reader) yield* Effect.promise(() => reader!.cancel());
+        yield* Deferred.succeed(release, undefined);
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live("client_disconnect_interrupts_the_active_server_sse_follow_scope", () =>
+  Effect.gen(function* () {
+    const release = yield* Deferred.make<void>();
+    const held = yield* Deferred.make<void>();
+    const cleaned = yield* Deferred.make<void>();
+    const neverRelease = yield* Deferred.make<void>();
+    const fixture = yield* setup({ discoveryGate: Deferred.await(release) });
+    const original = fixture.reviews.events.bind(fixture.reviews);
+    let reads = 0;
+    const observe = vi.spyOn(fixture.reviews, "events").mockImplementation((...args) => {
+      const stream = original(...args);
+      if (++reads !== 3) return stream;
+      // Hold only the following read boundary, delegating all real recorded-event work unchanged.
+      return stream.pipe(
+        Stream.concat(
+          Stream.fromEffect(
+            Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(neverRelease))),
+          ).pipe(Stream.drain),
+        ),
+        Stream.ensuring(Deferred.succeed(cleaned, undefined)),
+      );
+    });
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      yield* grant(fixture);
+      const job = yield* create(fixture);
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${job.id}/events`, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      reader = response.body!.getReader();
+      const next = sseFrames(reader);
+      expect(eventFrame((yield* Effect.promise(next))!).sequence).toBe(1);
+      yield* Deferred.await(held);
+      yield* Effect.promise(() => reader!.cancel());
+      yield* Deferred.await(cleaned);
+      expect(reads).toBe(3);
+    } finally {
+      yield* Deferred.succeed(neverRelease, undefined);
+      yield* Deferred.succeed(release, undefined);
+      observe.mockRestore();
+      if (reader) yield* Effect.promise(() => reader!.cancel());
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
 it.live("ordered_replay_public_reads_and_exports_preserve_literal_manual_expectations", () =>
   Effect.gen(function* () {
     const fixture = yield* setup();
@@ -702,13 +1113,16 @@ it.live("ordered_replay_public_reads_and_exports_preserve_literal_manual_expecta
       const job = yield* create(fixture, { ...input, requirements: [manual] });
       yield* fixture.run(fixture.reviews.drain());
       const inspected = yield* Effect.promise(() =>
-        fixture.routes.handler(get(`/api/reviews/${job.id}`, fixture.owner.token), fixture.context),
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${job.id}`, fixture.owner.token),
+          fixture.context,
+        ),
       );
       const publicJob = yield* Effect.promise(() => inspected.json());
       expect(publicJob).toMatchObject({ id: job.id, input: { requirements: [manual] } });
       const replay = yield* Effect.promise(() =>
         fixture.routes.handler(
-          get(`/api/reviews/${job.id}/events?afterSequence=0`, fixture.owner.token),
+          get(`/api/v1/reviews/${job.id}/events/replay?afterSequence=0`, fixture.owner.token),
           fixture.context,
         ),
       );
@@ -721,7 +1135,10 @@ it.live("ordered_replay_public_reads_and_exports_preserve_literal_manual_expecta
       const middle = events[2]!.sequence;
       const resumed = yield* Effect.promise(() =>
         fixture.routes.handler(
-          get(`/api/reviews/${job.id}/events?afterSequence=${middle}`, fixture.owner.token),
+          get(
+            `/api/v1/reviews/${job.id}/events/replay?afterSequence=${middle}`,
+            fixture.owner.token,
+          ),
           fixture.context,
         ),
       );
@@ -729,7 +1146,7 @@ it.live("ordered_replay_public_reads_and_exports_preserve_literal_manual_expecta
       expect(
         (yield* Effect.promise(() =>
           fixture.routes.handler(
-            get(`/api/reviews/${job.id}/events?afterSequence=-1`, fixture.owner.token),
+            get(`/api/v1/reviews/${job.id}/events/replay?afterSequence=-1`, fixture.owner.token),
             fixture.context,
           ),
         )).status,
@@ -737,7 +1154,7 @@ it.live("ordered_replay_public_reads_and_exports_preserve_literal_manual_expecta
       yield* grant(fixture, ["read"]);
       const reportResponse = yield* Effect.promise(() =>
         fixture.routes.handler(
-          get(`/api/reviews/${job.id}/export?format=json`, fixture.owner.token),
+          get(`/api/v1/reviews/${job.id}/export?format=json`, fixture.owner.token),
           fixture.context,
         ),
       );
@@ -759,7 +1176,7 @@ it.live("ordered_replay_public_reads_and_exports_preserve_literal_manual_expecta
       expect(
         (yield* Effect.promise(() =>
           fixture.routes.handler(
-            get(`/api/reviews/${job.id}/evidence/anything`, fixture.owner.token),
+            get(`/api/v1/reviews/${job.id}/evidence/anything`, fixture.owner.token),
             fixture.context,
           ),
         )).status,
@@ -778,7 +1195,7 @@ it.live("source_read_denies_before_capture_and_foreign_artifacts_deny_even_when_
       const denied = yield* Effect.promise(() =>
         fixture.routes.handler(
           post(
-            "/api/reviews/requirements/prepare",
+            "/api/v1/reviews/requirements/prepare",
             { repositoryId: "repo-one", input: input.input, sourceIds: ["normative"] },
             fixture.owner.token,
           ),
@@ -808,7 +1225,7 @@ it.live("source_read_denies_before_capture_and_foreign_artifacts_deny_even_when_
       );
       const response = yield* Effect.promise(() =>
         fixture.routes.handler(
-          get(`/api/reviews/${job.id}/evidence/foreign-known`, fixture.owner.token),
+          get(`/api/v1/reviews/${job.id}/evidence/foreign-known`, fixture.owner.token),
           fixture.context,
         ),
       );
@@ -1144,7 +1561,7 @@ it.live("registered_preparation_refuses_bytes_that_disagree_with_captured_manife
       const response = yield* Effect.promise(() =>
         fixture.routes.handler(
           post(
-            "/api/reviews/requirements/prepare",
+            "/api/v1/reviews/requirements/prepare",
             { repositoryId: "repo-one", input: input.input, sourceIds: ["normative"] },
             fixture.owner.token,
           ),
@@ -1198,7 +1615,7 @@ it.live("bom_prepare_create_freezes_raw_publication_and_renders_parsed_expectati
       const response = yield* Effect.promise(() =>
         fixture.routes.handler(
           post(
-            "/api/reviews/requirements/prepare",
+            "/api/v1/reviews/requirements/prepare",
             {
               repositoryId: repository.id,
               input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
@@ -1270,7 +1687,7 @@ it.live("bom_prepare_create_freezes_raw_publication_and_renders_parsed_expectati
       const created = yield* Effect.promise(() =>
         fixture.routes.handler(
           post(
-            "/api/reviews",
+            "/api/v1/reviews",
             {
               input: {
                 ...input,
@@ -1316,7 +1733,7 @@ it.live("bom_prepare_create_freezes_raw_publication_and_renders_parsed_expectati
       }
       const exported = yield* Effect.promise(() =>
         fixture.routes.handler(
-          get(`/api/reviews/${job.id}/export?format=json`, fixture.issued.token),
+          get(`/api/v1/reviews/${job.id}/export?format=json`, fixture.issued.token),
           fixture.context,
         ),
       );
@@ -1922,7 +2339,7 @@ it.live(
         const missing = yield* Effect.promise(() =>
           fixture.routes.handler(
             post(
-              "/api/reviews",
+              "/api/v1/reviews",
               {
                 input: {
                   ...input,
@@ -2009,7 +2426,7 @@ it.live.each([false, true])(
         const created = yield* Effect.promise(() =>
           fixture.routes.handler(
             post(
-              "/api/reviews",
+              "/api/v1/reviews",
               {
                 input: {
                   ...input,
@@ -2037,7 +2454,7 @@ it.live.each([false, true])(
         expect(yield* fixture.run(fixture.reviews.listObservations(job.id))).toEqual([]);
         const reportResponse = yield* Effect.promise(() =>
           fixture.routes.handler(
-            get(`/api/reviews/${job.id}/export?format=json`, fixture.issued.token),
+            get(`/api/v1/reviews/${job.id}/export?format=json`, fixture.issued.token),
             fixture.context,
           ),
         );

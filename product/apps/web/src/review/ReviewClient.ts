@@ -1,4 +1,4 @@
-import type * as C from "@t3tools/contracts";
+import * as C from "@t3tools/contracts";
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import { environmentEndpointUrl } from "@t3tools/client-runtime/environment";
 import { ManagedRelay } from "@t3tools/client-runtime/relay";
@@ -8,7 +8,7 @@ import {
   RemoteEnvironmentAuthorization,
   type EnvironmentHttpAuthHeaders,
 } from "@t3tools/client-runtime/state/environmentHttpAuth";
-import { Effect } from "effect";
+import { Effect, Schema, Stream } from "effect";
 import type { HttpClient, HttpMethod } from "effect/unstable/http";
 import { AtomRegistry } from "effect/unstable/reactivity";
 
@@ -19,16 +19,38 @@ const authorizationServices = Effect.all({
 });
 export type ReviewEffectRunner = <A, E>(
   effect: Effect.Effect<A, E, HttpClient.HttpClient>,
+  options?: { readonly signal?: AbortSignal },
 ) => Promise<A>;
-const runConnected: ReviewEffectRunner = async (effect) => {
+const isPublicError = Schema.is(Schema.Union([C.ReviewHttpError, C.ReviewHttpForbiddenError]));
+const requestError = (cause: unknown) => {
+  let current = cause;
+  // The shared authorization boundary wraps declared endpoint errors in its transport cause.
+  for (let depth = 0; depth < 4; depth++) {
+    if (isPublicError(current))
+      return Object.assign(new Error(current.message), {
+        code: current.code,
+        retry: current.retry,
+        locator: current.locator,
+      });
+    if (typeof current !== "object" || current === null || !("cause" in current)) break;
+    current = current.cause;
+  }
+  return new Error(
+    "The selected environment could not complete the review request. Check session access, setup and recorded limits; retry keeps the original Create request.",
+  );
+};
+const runConnected: ReviewEffectRunner = async (effect, options) => {
+  options?.signal?.throwIfAborted();
   const [{ connectionAtomRuntime }, { appAtomRegistry }] = await Promise.all([
     import("../connection/runtime"),
     import("../rpc/atomRegistry"),
   ]);
   const context = await Effect.runPromise(
     AtomRegistry.getResult(appAtomRegistry, connectionAtomRuntime),
+    options,
   );
-  return Effect.runPromise(effect.pipe(Effect.provide(context)));
+  options?.signal?.throwIfAborted();
+  return Effect.runPromise(effect.pipe(Effect.provide(context)), options);
 };
 
 /** Uses the selected existing connection. It stores neither application tokens nor provider keys. */
@@ -42,7 +64,9 @@ export class ReviewClient {
   ) {}
   private async send<A, E>(
     operation: (prepared: PreparedConnection) => Effect.Effect<A, E, HttpClient.HttpClient>,
+    signal?: AbortSignal,
   ) {
+    signal?.throwIfAborted();
     const prepared = await Promise.resolve()
       .then(() =>
         this.options.prepared
@@ -52,14 +76,16 @@ export class ReviewClient {
             ),
       )
       .catch(() => null);
+    signal?.throwIfAborted();
     if (!prepared || prepared.environmentId !== this.environmentId)
       throw new Error("Reconnect the selected environment to use Reviews.");
     try {
-      return await (this.options.run ?? runConnected)(operation(prepared));
-    } catch {
-      throw new Error(
-        "The selected environment could not complete the review request. Check session access, setup and recorded limits; retry keeps the original Create request.",
+      return await (this.options.run ?? runConnected)(
+        operation(prepared),
+        signal ? { signal } : {},
       );
+    } catch (cause) {
+      throw requestError(cause);
     }
   }
   private request<A, E>(
@@ -83,58 +109,60 @@ export class ReviewClient {
     );
   }
   create(input: C.CreateReviewInput, idempotencyKey: string) {
-    return this.request("POST", "/api/reviews", (client, headers) =>
+    return this.request("POST", "/api/v1/reviews", (client, headers) =>
       client.create({ headers, payload: { input, idempotencyKey } }),
     );
   }
   inspect(reviewId: C.ReviewId) {
-    return this.request("GET", `/api/reviews/${encodeURIComponent(reviewId)}`, (client, headers) =>
-      client.inspect({ headers, params: { reviewId } }),
+    return this.request(
+      "GET",
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}`,
+      (client, headers) => client.inspect({ headers, params: { reviewId } }),
     );
   }
   list(cursor: string | null = null, limit = 50) {
-    return this.request("GET", "/api/reviews", (client, headers) =>
+    return this.request("GET", "/api/v1/reviews", (client, headers) =>
       client.list({ headers, query: { ...(cursor === null ? {} : { cursor }), limit } }),
     );
   }
   findings(reviewId: C.ReviewId) {
     return this.request(
       "GET",
-      `/api/reviews/${encodeURIComponent(reviewId)}/findings`,
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/findings`,
       (client, headers) => client.findings({ headers, params: { reviewId } }),
     );
   }
   replay(reviewId: C.ReviewId, afterSequence: number) {
     return this.request(
       "GET",
-      `/api/reviews/${encodeURIComponent(reviewId)}/events`,
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/events/replay`,
       (client, headers) =>
-        client.events({ headers, params: { reviewId }, query: { afterSequence } }),
+        client.replay({ headers, params: { reviewId }, query: { afterSequence } }),
     );
   }
   evidence(reviewId: C.ReviewId, artifactId: C.ArtifactId) {
     return this.request(
       "GET",
-      `/api/reviews/${encodeURIComponent(reviewId)}/evidence/${encodeURIComponent(artifactId)}`,
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/evidence/${encodeURIComponent(artifactId)}`,
       (client, headers) => client.evidence({ headers, params: { reviewId, artifactId } }),
     );
   }
   cancel(reviewId: C.ReviewId, reason: string) {
     return this.request(
       "POST",
-      `/api/reviews/${encodeURIComponent(reviewId)}/cancel`,
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/cancel`,
       (client, headers) => client.cancel({ headers, params: { reviewId }, payload: { reason } }),
     );
   }
   export(reviewId: C.ReviewId, format: "json" | "markdown") {
     return this.request(
       "GET",
-      `/api/reviews/${encodeURIComponent(reviewId)}/export`,
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/export`,
       (client, headers) => client.export({ headers, params: { reviewId }, query: { format } }),
     );
   }
   prepareRequirements(payload: C.ReviewPreparationInput) {
-    return this.request("POST", "/api/reviews/requirements/prepare", (client, headers) =>
+    return this.request("POST", "/api/v1/reviews/requirements/prepare", (client, headers) =>
       client.prepare({ headers, payload }),
     );
   }
@@ -260,7 +288,7 @@ export class ReviewClient {
     );
   }
 
-  /** Finite backend replay plus bounded refresh. A reconnect resumes after the last delivered event. */
+  /** The selected connection consumes typed SSE and resumes after the last accepted recorded ID. */
   subscribe(
     reviewId: C.ReviewId,
     afterSequence: number,
@@ -268,36 +296,72 @@ export class ReviewClient {
     onError: (error: Error) => void,
   ) {
     let sequence = afterSequence;
-    let stopped = false;
+    const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const replay = async () => {
+    const connect = async () => {
       try {
-        const recorded = await this.replay(reviewId, sequence);
-        if (stopped) return;
-        const ordered = recorded
-          .filter((event) => event.reviewId === reviewId && event.sequence > sequence)
-          .sort((a, b) => a.sequence - b.sequence);
-        const unique = ordered.filter(
-          (event, index) => index === 0 || ordered[index - 1]!.sequence !== event.sequence,
+        await this.send(
+          (prepared) =>
+            Effect.gen(function* () {
+              const services = yield* authorizationServices;
+              const recorded = yield* executeAuthenticatedEnvironmentHttpRequest({
+                prepared,
+                ...services,
+                method: "GET",
+                group: "reviews",
+                timeoutMs: 60000,
+                url: (base) =>
+                  environmentEndpointUrl(
+                    base,
+                    `/api/v1/reviews/${encodeURIComponent(reviewId)}/events`,
+                  ),
+                request: ({ client, headers }) =>
+                  client.events({
+                    headers: { ...headers, "last-event-id": String(sequence) },
+                    params: { reviewId },
+                    query: { afterSequence: sequence },
+                  }),
+              });
+              yield* Stream.runForEachArray(recorded, (messages) =>
+                Effect.sync(() => {
+                  if (controller.signal.aborted) return;
+                  let nextSequence = sequence;
+                  const fresh: C.ReviewEvent[] = [];
+                  for (const message of messages) {
+                    const event = message.data;
+                    if (event.reviewId !== reviewId || message.id !== String(event.sequence))
+                      throw new Error(
+                        "The recorded event identity is invalid. Reconnect to recover it.",
+                      );
+                    if (event.sequence <= nextSequence) continue;
+                    if (event.sequence !== nextSequence + 1)
+                      throw new Error(
+                        "The recorded event sequence has a gap. Reconnect to recover it.",
+                      );
+                    fresh.push(event);
+                    nextSequence = event.sequence;
+                  }
+                  if (fresh.length) {
+                    onEvents(fresh);
+                    sequence = nextSequence;
+                  }
+                }),
+              );
+            }),
+          controller.signal,
         );
-        if (unique.some((event, index) => event.sequence !== sequence + index + 1))
-          throw new Error("The recorded event sequence has a gap. Reconnect to recover it.");
-        if (unique.length) {
-          onEvents(unique);
-          sequence = unique[unique.length - 1]!.sequence;
-        }
-      } catch (error) {
-        if (!stopped)
-          onError(error instanceof Error ? error : new Error("Review progress is unavailable."));
+      } catch (cause) {
+        if (!controller.signal.aborted)
+          onError(cause instanceof Error ? cause : requestError(cause));
       }
-      if (!stopped)
+      if (!controller.signal.aborted)
         timer = setTimeout(() => {
-          void replay();
-        }, 2000);
+          void connect();
+        }, 1000);
     };
-    void replay();
+    void connect();
     return () => {
-      stopped = true;
+      controller.abort();
       if (timer !== undefined) clearTimeout(timer);
     };
   }
