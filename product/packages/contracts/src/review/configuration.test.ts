@@ -23,8 +23,25 @@ const profile = {
 };
 const decode = (value: unknown) =>
   Schema.decodeUnknownSync(Configuration.SavedReviewProfile, { onExcessProperty: "error" })(value);
+const decodeConnection = Schema.decodeUnknownSync(Configuration.PublicReviewConnection, {
+  onExcessProperty: "error",
+});
 
 describe("saved review configuration", () => {
+  it("retains configured unverified Messages connections without exposing endpoint or key", () => {
+    const connection = {
+      id: "messages-one",
+      kind: "anthropic-messages",
+      label: "Messages",
+      retired: false,
+      availability: { status: "limited", code: "CREDENTIAL_NOT_CHECKED", message: "Unverified" },
+    };
+    expect(() => decodeConnection(connection)).not.toThrow();
+    expect(() =>
+      decodeConnection({ ...connection, endpoint: "https://private.invalid/messages" }),
+    ).toThrow();
+    expect(() => decodeConnection({ ...connection, key: "synthetic-secret" })).toThrow();
+  });
   it("registration records only the supported M1 capture values", () => {
     const capture = { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 };
     const registration = { projectId: "project", untrackedPaths: [], capture };

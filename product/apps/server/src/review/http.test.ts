@@ -41,6 +41,7 @@ import * as Reader from "./ContainedSourceReader.ts";
 import * as Snapshots from "./SnapshotService.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
 import * as Responses from "./runners/OpenAIResponsesRunner.ts";
+import * as Messages from "./runners/AnthropicMessagesRunner.ts";
 import * as Native from "./runners/ClaudeReviewRunner.ts";
 import * as Application from "./ReviewApplication.ts";
 import * as Containers from "./worker/ContainerController.ts";
@@ -754,18 +755,16 @@ it.live("public_errors_identify_safe_fields_without_echoing_invalid_request_secr
       expect(hidden.status).toBe(403);
       expect(yield* Effect.promise(() => hidden.json())).toMatchObject({ locator: null });
       const job = yield* create(fixture);
-      const domainFailure = vi
-        .spyOn(fixture.reviews, "cancel")
-        .mockImplementation(() =>
-          Effect.fail(
-            new C.ReviewError({
-              code: "INVALID_INPUT",
-              field: "/private/field sk-invalid-field-canary",
-              message: "Bearer invalid-message-canary",
-              retry: "safe",
-            }),
-          ),
-        );
+      const domainFailure = vi.spyOn(fixture.reviews, "cancel").mockImplementation(() =>
+        Effect.fail(
+          new C.ReviewError({
+            code: "INVALID_INPUT",
+            field: "/private/field sk-invalid-field-canary",
+            message: "Bearer invalid-message-canary",
+            retry: "safe",
+          }),
+        ),
+      );
       try {
         const invalid = yield* Effect.promise(() =>
           fixture.routes.handler(
@@ -1393,6 +1392,9 @@ const applicationFixture = (
             return options.dockerCommands.run(args, input, timeoutMs, signal);
           return Effect.fail(Runner.error("EXECUTION_LIMIT", "No Docker boundary allowed."));
         },
+      }),
+      Layer.succeed(Messages.MessagesHttp, {
+        post: () => Effect.die("This fixture must not select Messages"),
       }),
       Layer.succeed(Responses.ResponsesHttp, {
         post: (request) =>

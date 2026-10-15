@@ -32,6 +32,7 @@ const decodeSettings = Schema.decodeUnknownSync(C.PublicReviewSettings);
 const decodeProfileEdit = Schema.decodeUnknownSync(C.ReviewProfileEdit);
 const decodeRepository = Schema.decodeUnknownSync(C.ReviewRepositoryRegistration);
 const decodeSource = Schema.decodeUnknownSync(C.ReviewSourceEdit);
+const decodeConnection = Schema.decodeUnknownSync(C.ReviewConnectionCommand);
 const availability = {
   status: "limited" as const,
   code: "EXECUTION_UNAVAILABLE",
@@ -84,7 +85,9 @@ const fixture = Effect.fn(function* () {
         const revision = url.pathname.endsWith("/credential");
         response = {
           id: revision ? "connection-revised" : "connection-original",
-          kind: "openai-responses",
+          kind: revision
+            ? settings.connections[0]!.kind
+            : decodeConnection((body as { connection: unknown }).connection).kind,
           label: revision ? "Revised provider" : "Initial provider",
           retired: false,
           availability: {
@@ -202,6 +205,69 @@ const button = (container: HTMLElement, label: string) =>
   Array.from(container.querySelectorAll("button")).find(
     (element) => element.textContent === label,
   )!;
+
+it.live(
+  "Messages setup saves in the selected environment, clears secrets and serves every role selector",
+  () =>
+    Effect.gen(function* () {
+      const transport = yield* fixture();
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await waitForText(container, "Activate retained storage.");
+          const connection = form(container, "Save review connection");
+          const select = connection.querySelector("select")!;
+          expect(
+            Array.from(select.options).some((option) => option.value === "anthropic-messages"),
+          ).toBe(true);
+          await act(async () => {
+            select.value = "anthropic-messages";
+            select.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          expect(connection.textContent).toContain("Messages HTTPS endpoint");
+          fill(connection, "label", "Messages provider");
+          fill(connection, "endpoint", "https://api.example.invalid/v1/messages");
+          fill(connection, "secret", "messages-dom-canary");
+          await submit(connection, transport.nextReload);
+          expect(
+            transport.calls.find((call) => call.url.pathname.endsWith("/connections"))?.body,
+          ).toEqual({
+            connection: {
+              kind: "anthropic-messages",
+              label: "Messages provider",
+              endpoint: "https://api.example.invalid/v1/messages",
+            },
+            secret: "messages-dom-canary",
+          });
+          expect((connection.elements.namedItem("secret") as HTMLInputElement).value).toBe("");
+          expect(container.textContent).not.toContain("messages-dom-canary");
+          const profile = form(container, "Save review profile");
+          for (const role of ["discovery", "investigation", "challenge", "reporting"]) {
+            const choices = profile.elements.namedItem(`${role}:connection`) as HTMLSelectElement;
+            expect(
+              Array.from(choices.options).some((option) => option.value === "connection-original"),
+            ).toBe(true);
+          }
+          expect(button(container, "Remove credential connection-original")).toBeDefined();
+          expect(
+            transport.calls.every(
+              (call) =>
+                call.url.origin === prepared.httpBaseUrl &&
+                call.authorization === "Bearer disposable-selected-session",
+            ),
+          ).toBe(true);
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
 
 it.live(
   "owner_setup_saves_selected_routes_and_explicit_profile_revision_without_replacing_old_profile",

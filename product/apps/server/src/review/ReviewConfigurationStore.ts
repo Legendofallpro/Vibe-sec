@@ -18,20 +18,28 @@ const connectionFields = {
   label: C.ReviewTokenInput.fields.label,
 };
 /** Trusted backend configuration. Host paths never belong to public connection DTOs. */
+export const ResponsesConnectionConfiguration = Schema.Struct({
+  ...connectionFields,
+  kind: Schema.Literal("openai-responses"),
+  endpoint: Schema.String.check(Schema.isMaxLength(2048)),
+});
+export const NativeConnectionConfiguration = Schema.Struct({
+  ...connectionFields,
+  kind: Schema.Literal("claude-native"),
+  executable: hostPath,
+  home: hostPath,
+  runtimeVersion: text,
+  executableDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+});
+export const MessagesConnectionConfiguration = Schema.Struct({
+  ...connectionFields,
+  kind: Schema.Literal("anthropic-messages"),
+  endpoint: Schema.String.check(Schema.isMaxLength(2048)),
+});
 export const ConnectionConfiguration = Schema.Union([
-  Schema.Struct({
-    ...connectionFields,
-    kind: Schema.Literal("openai-responses"),
-    endpoint: Schema.String.check(Schema.isMaxLength(2048)),
-  }),
-  Schema.Struct({
-    ...connectionFields,
-    kind: Schema.Literal("claude-native"),
-    executable: hostPath,
-    home: hostPath,
-    runtimeVersion: text,
-    executableDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
-  }),
+  ResponsesConnectionConfiguration,
+  NativeConnectionConfiguration,
+  MessagesConnectionConfiguration,
 ]);
 export type ConnectionConfiguration = typeof ConnectionConfiguration.Type;
 export const ExecutionConfiguration = Schema.Struct({

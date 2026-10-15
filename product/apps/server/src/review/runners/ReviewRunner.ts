@@ -38,12 +38,18 @@ export interface ResponsesConnection {
   readonly identity: string;
   readonly endpoint: string;
 }
+export interface MessagesConnection {
+  readonly kind: "anthropic-messages";
+  readonly id: C.ConnectionId;
+  readonly identity: string;
+  readonly endpoint: string;
+}
 export class Connections extends Context.Service<
   Connections,
   {
     readonly resolve: (
       id: C.ConnectionId,
-    ) => Effect.Effect<NativeConnection | ResponsesConnection, C.ReviewError>;
+    ) => Effect.Effect<NativeConnection | ResponsesConnection | MessagesConnection, C.ReviewError>;
   }
 >()("t3/review/Connections") {}
 /** Required production dependency: the orchestrator supplies durable aggregate reservation. */
@@ -52,7 +58,7 @@ export class RequestBudget extends Context.Service<
   {
     readonly reserve: (
       task: C.RoleTask,
-      kind: "responses-request" | "native-dispatch",
+      kind: "responses-request" | "messages-request" | "native-dispatch",
     ) => Effect.Effect<void, C.ReviewError>;
   }
 >()("t3/review/RequestBudget") {}
@@ -271,3 +277,24 @@ export const settleFailure = (
   // The orchestrator can distinguish preflight failures from failures after a paid dispatch.
   return Effect.fail(error(`DISPATCHED_${failure.code}`, failure.message));
 };
+
+/** Each direct adapter owns its wire loop; this wrapper owns only attempt lifetime and settlement. */
+export const attempt = <R>(
+  task: C.RoleTask,
+  signal: AbortSignal,
+  work: (
+    progress: AttemptProgress,
+    ownedSignal: AbortSignal,
+  ) => Effect.Effect<C.RunnerResult, C.ReviewError, R>,
+) =>
+  Effect.suspend(() => {
+    const progress: AttemptProgress = {
+      dispatched: false,
+      actualConnectionId: task.route.connectionId,
+      actualModel: "unknown",
+      usage: { controllableRequests: 0 },
+    };
+    return bounded(task, signal, (ownedSignal) => work(progress, ownedSignal)).pipe(
+      Effect.catch((failure) => settleFailure(progress, failure)),
+    );
+  });

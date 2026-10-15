@@ -97,6 +97,57 @@ const fixture = Effect.gen(function* () {
 });
 
 it.layer(NodeServices.layer)("review owner settings", (it) => {
+  it.effect("Messages credentials retain immutable revisions, retirement and public masking", () =>
+    Effect.gen(function* () {
+      const rig = yield* fixture;
+      yield* Effect.gen(function* () {
+        const settings = yield* Settings.ReviewSettingsService;
+        const store = yield* Configuration.ReviewConfigurationStore;
+        const input = {
+          kind: "anthropic-messages",
+          label: "Messages",
+          endpoint: "https://api.anthropic.com/v1/messages",
+        };
+        const saved = yield* Effect.result(
+          settings.saveConnection(input as Settings.TrustedReviewConnection, "messages-canary"),
+        );
+        expect(saved._tag).toBe("Success");
+        if (saved._tag !== "Success") return;
+        const original = saved.success;
+        expect(original.kind).toBe("anthropic-messages");
+        expect(original.availability.code).toBe("CREDENTIAL_NOT_CHECKED");
+        expect(JSON.stringify(original)).not.toMatch(/messages-canary|endpoint|api.anthropic/);
+        const revised = yield* settings.putCredential(original.id, "revised-canary");
+        expect(revised.id).not.toBe(original.id);
+        expect(rig.entries.get(original.id)).toBe("messages-canary");
+        expect(rig.entries.get(revised.id)).toBe("revised-canary");
+        yield* settings.retireConnection(original.id);
+        expect((yield* store.getConnection(original.id))?.retired).toBe(true);
+        expect((yield* store.getConnection(original.id))?.value.kind).toBe("anthropic-messages");
+        yield* settings.removeCredential(revised.id);
+        expect(rig.entries.has(revised.id)).toBe(false);
+        expect(rig.entries.get(original.id)).toBe("messages-canary");
+        const unkeyed = yield* settings.saveConnection(input as Settings.TrustedReviewConnection);
+        expect(unkeyed.availability.code).toBe("CREDENTIAL_NOT_CHECKED");
+        for (const endpoint of [
+          "http://api.invalid/messages",
+          "https://user:pass@api.invalid/messages",
+          "https://api.invalid/responses",
+          "https://api.invalid/messages?q=secret",
+          "https://api.invalid/messages#part",
+        ]) {
+          expect(
+            (yield* Effect.result(
+              settings.saveConnection({ ...input, endpoint } as Settings.TrustedReviewConnection),
+            ))._tag,
+          ).toBe("Failure");
+        }
+      }).pipe(
+        Effect.provide(rig.layer),
+        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+      );
+    }),
+  );
   it.effect("legacy status retains capture facts while future source publication fails", () =>
     Effect.gen(function* () {
       const rig = yield* fixture;

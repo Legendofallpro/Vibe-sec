@@ -8,6 +8,7 @@ import * as Settings from "./ReviewSettingsService.ts";
 import * as Credentials from "./CredentialStore.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
 import * as Responses from "./runners/OpenAIResponsesRunner.ts";
+import * as Messages from "./runners/AnthropicMessagesRunner.ts";
 import * as Native from "./runners/ClaudeReviewRunner.ts";
 import type * as Worker from "./worker/ManagedWorker.ts";
 import * as Containers from "./worker/ContainerController.ts";
@@ -33,7 +34,10 @@ export class ReviewRunnerResolver extends Context.Service<
     ) => Effect.Effect<C.ReviewProfile, C.ReviewError>;
     readonly resolveConnection: (
       id: C.ConnectionId,
-    ) => Effect.Effect<Runner.NativeConnection | Runner.ResponsesConnection, C.ReviewError>;
+    ) => Effect.Effect<
+      Runner.NativeConnection | Runner.ResponsesConnection | Runner.MessagesConnection,
+      C.ReviewError
+    >;
     readonly run: (
       task: C.RoleTask,
       tools: Runner.ReviewToolPorts,
@@ -64,6 +68,7 @@ const make = Effect.gen(function* () {
   const reviews = yield* Reviews.ReviewStore;
   const credentialAccess = yield* Settings.CredentialAccess;
   const responsesHttp = yield* Responses.ResponsesHttp;
+  const messagesHttp = yield* Messages.MessagesHttp;
   const nativePolicy = yield* Native.NativePolicy;
   const nativeProcess = yield* Native.NativeProcess;
   const factory = yield* ExecutionFactory;
@@ -95,7 +100,7 @@ const make = Effect.gen(function* () {
       );
     const value = record.value;
     // Historical resolution deliberately ignores retirement; identities and producing values never change.
-    if (value.kind === "openai-responses")
+    if (value.kind !== "claude-native")
       return { kind: value.kind, id: value.id, identity: value.identity, endpoint: value.endpoint };
     return {
       kind: value.kind,
@@ -130,7 +135,7 @@ const make = Effect.gen(function* () {
       Layer.succeed(Runner.RequestBudget, budget),
       Layer.succeed(Reviews.ReviewStore, reviews),
     );
-    // Both adapters implement ReviewRunner. Choose one layer; merging them would discard one implementation.
+    // Choose one exact protocol implementation; merging runners discards an implementation.
     const runnerLayer =
       connection.kind === "openai-responses"
         ? Layer.fresh(Responses.layer).pipe(
@@ -142,15 +147,25 @@ const make = Effect.gen(function* () {
               ),
             ),
           )
-        : Layer.fresh(Native.layer).pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                common,
-                Layer.succeed(Native.NativePolicy, nativePolicy),
-                Layer.succeed(Native.NativeProcess, nativeProcess),
+        : connection.kind === "anthropic-messages"
+          ? Layer.fresh(Messages.layer).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  common,
+                  Layer.succeed(Credentials.CredentialStore, yield* credentialAccess.get()),
+                  Layer.succeed(Messages.MessagesHttp, messagesHttp),
+                ),
               ),
-            ),
-          );
+            )
+          : Layer.fresh(Native.layer).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  common,
+                  Layer.succeed(Native.NativePolicy, nativePolicy),
+                  Layer.succeed(Native.NativeProcess, nativeProcess),
+                ),
+              ),
+            );
     return yield* Effect.gen(function* () {
       return yield* (yield* Runner.ReviewRunner).run(task, tools, signal);
     }).pipe(Effect.provide(runnerLayer));

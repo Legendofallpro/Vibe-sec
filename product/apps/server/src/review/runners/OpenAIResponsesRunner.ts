@@ -134,13 +134,7 @@ const make = Effect.gen(function* () {
     tools: Runner.ReviewToolPorts,
     signal: AbortSignal,
   ) {
-    const progress: Runner.AttemptProgress = {
-      dispatched: false,
-      actualConnectionId: task.route.connectionId,
-      actualModel: "unknown",
-      usage: { controllableRequests: 0 },
-    };
-    return yield* Runner.bounded(task, signal, (ownedSignal) =>
+    return yield* Runner.attempt(task, signal, (progress, ownedSignal) =>
       Effect.gen(function* () {
         const job = yield* Runner.authorize(store, task);
         const configured = yield* connections.resolve(task.route.connectionId);
@@ -406,7 +400,7 @@ const make = Effect.gen(function* () {
           });
         }
       }),
-    ).pipe(Effect.catch((failure) => Runner.settleFailure(progress, failure)));
+    );
   });
   return Runner.ReviewRunner.of({ run });
 });

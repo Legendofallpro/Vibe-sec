@@ -9,6 +9,7 @@ import * as Settings from "./ReviewSettingsService.ts";
 import * as Resolver from "./ReviewRunnerResolver.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
 import * as Responses from "./runners/OpenAIResponsesRunner.ts";
+import * as Messages from "./runners/AnthropicMessagesRunner.ts";
 import * as Native from "./runners/ClaudeReviewRunner.ts";
 import * as Tools from "./runners/ReviewTools.ts";
 import * as Containers from "./worker/ContainerController.ts";
@@ -93,6 +94,9 @@ const fixture = () => {
   let credentialAcquisitions = 0;
   let nativeProcesses = 0;
   const external = Layer.mergeAll(
+    Layer.succeed(Messages.MessagesHttp, {
+      post: () => Effect.die("This fixture must not select Messages"),
+    }),
     Containers.capacityLayer,
     Layer.succeed(Settings.CredentialAccess, {
       get: () =>

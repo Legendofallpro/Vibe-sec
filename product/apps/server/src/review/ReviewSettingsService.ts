@@ -24,8 +24,15 @@ export class CredentialAccess extends Context.Service<
     readonly get: () => Effect.Effect<Credentials.CredentialStore["Service"], C.ReviewError>;
   }
 >()("t3/review/CredentialAccess") {}
-const [responses, native] = Configuration.ConnectionConfiguration.members;
+const responses = Configuration.ResponsesConnectionConfiguration;
+const native = Configuration.NativeConnectionConfiguration;
+const messages = Configuration.MessagesConnectionConfiguration;
 export const TrustedReviewConnection = Schema.Union([
+  Schema.Struct({
+    kind: messages.fields.kind,
+    label: messages.fields.label,
+    endpoint: messages.fields.endpoint,
+  }),
   Schema.Struct({
     kind: responses.fields.kind,
     label: responses.fields.label,
@@ -170,7 +177,7 @@ const publicConnection = (
           "Save a new credential revision and select it. Availability is checked at dispatch.",
         ),
 });
-const validateUrl = (value: string, responsesEndpoint: boolean) =>
+const validateUrl = (value: string, endpointSuffix: "/responses" | "/messages" | null) =>
   Effect.try({
     try: () => {
       const url = new URL(value);
@@ -180,7 +187,7 @@ const validateUrl = (value: string, responsesEndpoint: boolean) =>
         url.password ||
         url.search ||
         url.hash ||
-        (responsesEndpoint && !url.pathname.endsWith("/responses"))
+        (endpointSuffix !== null && !url.pathname.endsWith(endpointSuffix))
       )
         throw new Error("Unsupported URL");
     },
@@ -304,7 +311,7 @@ const make = Effect.gen(function* () {
     Effect.uninterruptible(
       Effect.gen(function* () {
         if (secret !== undefined) yield* strict(secretSchema, secret);
-        if (secret !== undefined && connection.kind !== "openai-responses")
+        if (secret !== undefined && connection.kind === "claude-native")
           return yield* error(
             "CREDENTIAL_UNAVAILABLE",
             "Native connections use their integration's account mechanism.",
@@ -343,7 +350,11 @@ const make = Effect.gen(function* () {
   ) {
     yield* authority.owner();
     const value = yield* strict(TrustedReviewConnection, input);
-    if (value.kind === "openai-responses") yield* validateUrl(value.endpoint, true);
+    if (value.kind !== "claude-native")
+      yield* validateUrl(
+        value.endpoint,
+        value.kind === "openai-responses" ? "/responses" : "/messages",
+      );
     const id = newConnectionId();
     const connection = yield* strict(Configuration.ConnectionConfiguration, {
       ...value,
@@ -354,7 +365,7 @@ const make = Effect.gen(function* () {
   });
   const credentialConnection = Effect.fnUntraced(function* (id: C.ConnectionId) {
     const record = yield* store.getConnection(id);
-    if (!record || record.value.kind !== "openai-responses")
+    if (!record || record.value.kind === "claude-native")
       return yield* error("CREDENTIAL_UNAVAILABLE", "Select an existing direct connection.");
     return record;
   });
@@ -390,7 +401,7 @@ const make = Effect.gen(function* () {
       registry: "https://registry.npmjs.org/",
       commands: [],
     };
-    yield* validateUrl(preparation.registry, false);
+    yield* validateUrl(preparation.registry, null);
     for (const command of preparation.commands)
       if (
         !["node", "npm", "pnpm"].includes(command[0]!) ||

@@ -67,7 +67,7 @@ export function ReviewSettings({
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [kind, setKind] = useState<"openai-responses" | "claude-native">("openai-responses");
+  const [kind, setKind] = useState<C.ReviewConnectionCommand["kind"]>("openai-responses");
   const [editing, setEditing] = useState<C.PublicReviewSettings["profiles"][number] | null>(null);
   const [issued, setIssued] = useState<C.IssuedReviewToken | null>(null);
   const root = useRef<HTMLElement>(null);
@@ -143,9 +143,10 @@ export function ReviewSettings({
           choices.
         </p>
         <p className="text-sm text-muted-foreground">
-          M1 supports direct Responses and the Claude native route. Native startup policy remains
-          unverified and refuses work. Source-only execution is useful; optional checks remain
-          unavailable until a supported managed runtime is configured.
+          Direct Responses and Anthropic Messages routes are configured but live support is
+          unverified. Native startup policy remains unverified and refuses work. Source-only
+          execution is useful; optional checks remain unavailable until a supported managed runtime
+          is configured.
         </p>
       </div>
       {error && <p role="alert">{error}</p>}
@@ -175,7 +176,7 @@ export function ReviewSettings({
             onSubmit={(event) =>
               submit(event, async (data) => {
                 const connection: C.ReviewConnectionCommand =
-                  kind === "openai-responses"
+                  kind !== "claude-native"
                     ? { kind, label: value(data, "label"), endpoint: value(data, "endpoint") }
                     : {
                         kind,
@@ -188,7 +189,7 @@ export function ReviewSettings({
                 const secret = value(data, "secret");
                 const result = await client.saveConnection(
                   connection,
-                  kind === "openai-responses" && secret ? secret : undefined,
+                  kind !== "claude-native" && secret ? secret : undefined,
                 );
                 setKind("openai-responses");
                 return `Saved new connection ${result.id}. Select this ID in a new profile version.`;
@@ -204,11 +205,16 @@ export function ReviewSettings({
                   value={kind}
                   onChange={(event) =>
                     setKind(
-                      event.target.value === "claude-native" ? "claude-native" : "openai-responses",
+                      event.target.value === "claude-native"
+                        ? "claude-native"
+                        : event.target.value === "anthropic-messages"
+                          ? "anthropic-messages"
+                          : "openai-responses",
                     )
                   }
                 >
                   <option value="openai-responses">Direct Responses</option>
+                  <option value="anthropic-messages">Anthropic Messages · unverified</option>
                   <option value="claude-native">Claude native · unverified</option>
                 </select>
               </label>
@@ -216,10 +222,12 @@ export function ReviewSettings({
                 Connection label
                 <Input name="label" required />
               </label>
-              {kind === "openai-responses" ? (
+              {kind !== "claude-native" ? (
                 <>
                   <label>
-                    Responses HTTPS endpoint
+                    {kind === "anthropic-messages"
+                      ? "Messages HTTPS endpoint"
+                      : "Responses HTTPS endpoint"}
                     <Input name="endpoint" type="url" required />
                   </label>
                   <label>
@@ -272,7 +280,7 @@ export function ReviewSettings({
                     Retire connection {connection.id}
                   </Button>
                 )}
-                {connection.kind === "openai-responses" && (
+                {connection.kind !== "claude-native" && (
                   <Button
                     variant="outline"
                     disabled={busy}
