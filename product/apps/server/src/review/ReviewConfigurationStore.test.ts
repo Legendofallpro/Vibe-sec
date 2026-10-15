@@ -302,3 +302,41 @@ it.effect("retains one storage root and rejects secret fields at persistence", (
     }),
   ),
 );
+
+const messages = Schema.decodeUnknownSync(Configuration.MessagesConnectionConfiguration)({
+  id: "messages-original",
+  identity: "messages-original",
+  label: "Messages",
+  kind: "anthropic-messages",
+  endpoint: "https://api.example.invalid/v1/messages",
+});
+it.effect("retired Messages records reopen with exact immutable producing values", () =>
+  Effect.gen(function* () {
+    const directory = yield* Effect.acquireRelease(
+      Effect.promise(() => NodeFSP.mkdtemp("/private/tmp/messages-config-")),
+      (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
+    );
+    const filename = `${directory}/configuration.sqlite`;
+    yield* database(
+      Effect.gen(function* () {
+        const store = yield* Configuration.ReviewConfigurationStore;
+        yield* store.putConnection(messages);
+        yield* store.retireConnection(messages.id);
+        expect(
+          (yield* Effect.result(
+            store.putConnection({ ...messages, endpoint: "https://changed.invalid/messages" }),
+          ))._tag,
+        ).toBe("Failure");
+      }),
+      filename,
+    );
+    yield* database(
+      Effect.gen(function* () {
+        const store = yield* Configuration.ReviewConfigurationStore;
+        expect(yield* store.getConnection(messages.id)).toEqual({ value: messages, retired: true });
+        expect((yield* store.listConnections())[0]?.value).toEqual(messages);
+      }),
+      filename,
+    );
+  }),
+);

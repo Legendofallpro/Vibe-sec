@@ -104,3 +104,45 @@ it("preserves safe references and rejects unsafe grammar, cycles and combined co
   expect(() => Messages.project([unions, unions])).toThrow();
   expect(() => Messages.project(Array.from({ length: 22 }, () => ({ type: "string" })))).toThrow();
 });
+
+it("records every permitted numeric, string and array bound removal without rewriting identities", () => {
+  const schema = {
+    type: "object",
+    properties: {
+      id: { type: "string", minLength: 1, maxLength: 64 },
+      count: {
+        type: "number",
+        minimum: 1,
+        maximum: 9,
+        exclusiveMinimum: 0,
+        exclusiveMaximum: 10,
+        multipleOf: 1,
+      },
+      evidenceIds: { type: "array", minItems: 2, maxItems: 64, items: { type: "string" } },
+    },
+    required: ["id", "count", "evidenceIds"],
+    additionalProperties: false,
+  };
+  const projected = Messages.project([schema])[0]!;
+  expect(projected.removedConstraints).toEqual([
+    "#/properties/id/minLength",
+    "#/properties/id/maxLength",
+    "#/properties/count/minimum",
+    "#/properties/count/maximum",
+    "#/properties/count/exclusiveMinimum",
+    "#/properties/count/exclusiveMaximum",
+    "#/properties/count/multipleOf",
+    "#/properties/evidenceIds/minItems",
+    "#/properties/evidenceIds/maxItems",
+  ]);
+  expect(projected.schema).toEqual({
+    type: "object",
+    properties: {
+      id: { type: "string" },
+      count: { type: "number" },
+      evidenceIds: { type: "array", items: { type: "string" } },
+    },
+    required: ["id", "count", "evidenceIds"],
+    additionalProperties: false,
+  });
+});

@@ -1,6 +1,6 @@
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
-import { Effect, Layer, Schema, Stream } from "effect";
+import { Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import * as Configuration from "../ReviewConfigurationStore.ts";
 import * as Reviews from "../ReviewStore.ts";
@@ -10,6 +10,7 @@ import * as Source from "../SourceAccess.ts";
 import * as Native from "./ClaudeReviewRunner.ts";
 import * as Responses from "./OpenAIResponsesRunner.ts";
 import * as Messages from "./AnthropicMessagesRunner.ts";
+import * as MessagesSchema from "./MessagesSchema.ts";
 import * as Runner from "./ReviewRunner.ts";
 import * as Tools from "./ReviewTools.ts";
 import * as Containers from "../worker/ContainerController.ts";
@@ -133,6 +134,8 @@ const job = Schema.decodeUnknownSync(C.ReviewJob)({
   cancellationReason: null,
 });
 interface Options {
+  readonly role?: C.ReviewRole;
+  readonly routeOptions?: C.JsonObject;
   readonly rounds?: ReadonlyArray<unknown[]>;
   readonly stream?: (
     turn: number,
@@ -239,9 +242,9 @@ const fixture = (options: Options = {}) => {
       const task = decodeTask({
         id: "messages-task",
         reviewId: job.id,
-        role: "discovery",
+        role: options.role ?? "discovery",
         snapshotId: job.snapshotId,
-        route: job.profile.routes.discovery,
+        route: { ...job.profile.routes.discovery, options: options.routeOptions ?? {} },
         remaining: { ...limits, taskMs: options.taskMs ?? limits.taskMs },
         contextArtifactIds: [],
       });
@@ -303,11 +306,20 @@ it.effect(
   "actual resolver completes a split-byte tool roundtrip through the registered engine and durable budget",
   () => {
     const first = round([toolBlock()], "tool_use");
-    first.splice(2, 0, {
-      type: "content_block_delta",
-      index: 0,
-      delta: { type: "input_json_delta", partial_json: '{"snapshot":"task","path":"app.ts"}' },
-    });
+    first.splice(
+      2,
+      0,
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "input_json_delta", partial_json: '{"snapshot":"ta' },
+      },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "input_json_delta", partial_json: 'sk","path":"app.ts"}' },
+      },
+    );
     const rig = fixture({ rounds: [first, round([textBlock()], "end_turn", "msg-two")] });
     return rig.use(({ store, run }) =>
       Effect.gen(function* () {
@@ -439,6 +451,7 @@ const malformed: ReadonlyArray<readonly [string, C.JsonObject[]]> = [
   ["missing block stop", round().filter((event) => event.type !== "content_block_stop")],
   ["missing terminal reason", round().filter((event) => event.type !== "message_delta")],
   ["duplicate message stop", [...round(), { type: "message_stop" }]],
+  ["duplicate terminal delta", [...round().slice(0, -1), round().at(-2)!, round().at(-1)!]],
   [
     "unknown content",
     round([{ type: "server_tool_use", id: "server", name: "bash", input: {} }], "tool_use"),
@@ -454,6 +467,7 @@ const malformed: ReadonlyArray<readonly [string, C.JsonObject[]]> = [
   ["missing tool id", round([{ type: "tool_use", name: "snapshot_read", input: {} }], "tool_use")],
   ["empty tool id", round([toolBlock("")], "tool_use")],
   ["tool under end_turn", round([toolBlock()], "end_turn")],
+  ["tool_use without tool", round([textBlock()], "tool_use")],
   ["unknown event", [round()[0]!, { type: "unknown_content" }, ...round().slice(1)]],
 ];
 it.effect.each(malformed.map(([name, events]) => ({ name, events })))(
@@ -462,7 +476,10 @@ it.effect.each(malformed.map(([name, events]) => ({ name, events })))(
     const rig = fixture({ rounds: [events] });
     return rig.use(({ run }) =>
       Effect.gen(function* () {
-        expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_PROTOCOL_INVALID");
+        const result = yield* Effect.result(run());
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure")
+          expect(result.failure.code).toBe("DISPATCHED_PROTOCOL_INVALID");
         expect(rig.toolCalls()).toBe(0);
         expect(rig.requests).toHaveLength(1);
       }),
@@ -575,3 +592,522 @@ it.effect("preflight endpoint, missing key and abort consume no request budget",
     },
   ),
 );
+
+it.effect(
+  "Messages HTTP sends one fixed header-only request and masks rejected content types",
+  () =>
+    Effect.gen(function* () {
+      const captures: RequestInit[] = [];
+      const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+        captures.push(init!);
+        return new Response(encode(round()), {
+          headers: { "content-type": "text/event-stream-invalid" },
+        });
+      });
+      try {
+        const http = yield* Messages.MessagesHttp;
+        const controller = new AbortController();
+        const result = yield* Effect.result(
+          http.post(
+            {
+              endpoint: connection.endpoint,
+              key: "transport-key-canary",
+              body: { model: "engine-model", stream: true },
+            },
+            controller.signal,
+          ),
+        );
+        expect(result._tag).toBe("Failure");
+        expect(captures).toHaveLength(1);
+        expect(captures[0]).toMatchObject({
+          method: "POST",
+          redirect: "error",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            "x-api-key": "transport-key-canary",
+            "anthropic-version": "2023-06-01",
+          },
+        });
+        expect(captures[0]!.body).toBe('{"model":"engine-model","stream":true}');
+        expect(JSON.stringify(result)).not.toContain("transport-key-canary");
+      } finally {
+        fetch.mockRestore();
+      }
+    }).pipe(Effect.provide(Messages.httpLayer)),
+);
+
+it.effect.each([
+  { phase: "stream", deadline: false },
+  { phase: "tool", deadline: false },
+  { phase: "stream", deadline: true },
+])(
+  "$phase cancellation with deadline=$deadline owns cleanup and prevents a follow-up request",
+  ({ phase, deadline }) =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const cleaned = yield* Deferred.make<void>();
+      const pending = Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.ensuring(Deferred.succeed(cleaned, undefined)),
+      );
+      const rig = fixture({
+        taskMs: 10000,
+        stream: () =>
+          Effect.succeed(
+            phase === "stream"
+              ? Stream.fromEffect(pending)
+              : bytes(
+                  round(
+                    [toolBlock("pending", "snapshot_read", { snapshot: "task", path: "app.ts" })],
+                    "tool_use",
+                  ),
+                ),
+          ),
+        tool: () => pending,
+      });
+      yield* rig.use(({ run }) =>
+        Effect.gen(function* () {
+          if (deadline) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+          try {
+            const fiber = yield* run().pipe(Effect.forkChild);
+            yield* Deferred.await(started);
+            if (deadline) vi.advanceTimersByTime(10000);
+            else rig.controller.abort();
+            const result = yield* Fiber.join(fiber);
+            yield* Deferred.await(cleaned);
+            expect(result).toMatchObject({
+              status: "cancelled",
+              artifact: null,
+              remoteStop: "unknown",
+              usage: { controllableRequests: 1 },
+            });
+            expect(rig.signal()?.aborted).toBe(true);
+            expect(rig.requests).toHaveLength(1);
+            expect(rig.toolCalls()).toBe(phase === "tool" ? 1 : 0);
+          } finally {
+            if (deadline) vi.useRealTimers();
+          }
+        }),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect("provider, tool and conversation byte limits stay cumulative across Messages turns", () =>
+  Effect.gen(function* () {
+    const large = fixture({
+      stream: () => Effect.succeed(Stream.succeed(new Uint8Array(1024 * 1024 + 1))),
+    });
+    yield* large.use(({ run }) =>
+      Effect.gen(function* () {
+        expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_OUTPUT_LIMIT");
+        expect(large.toolCalls()).toBe(0);
+      }),
+    );
+    const cumulative = fixture({
+      stream: (turn) =>
+        Effect.succeed(
+          Stream.succeed(
+            encode(
+              round(
+                [
+                  textBlock("x".repeat(550000)),
+                  toolBlock(`call-${turn}`, "snapshot_read", { snapshot: "task", path: "app.ts" }),
+                ],
+                "tool_use",
+                `message-${turn}`,
+              ),
+            ),
+          ),
+        ),
+    });
+    yield* cumulative.use(({ run }) =>
+      Effect.gen(function* () {
+        expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_OUTPUT_LIMIT");
+        expect(cumulative.requests).toHaveLength(2);
+        expect(cumulative.toolCalls()).toBe(1);
+      }),
+    );
+    const oversizedTool = fixture({
+      rounds: [
+        round(
+          [toolBlock("oversized", "snapshot_read", { snapshot: "task", path: "app.ts" })],
+          "tool_use",
+        ),
+      ],
+      tool: () => Effect.succeed({ text: "x".repeat(1024 * 1024) }),
+    });
+    yield* oversizedTool.use(({ run }) =>
+      Effect.gen(function* () {
+        expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_OUTPUT_LIMIT");
+        expect(oversizedTool.requests).toHaveLength(1);
+      }),
+    );
+    const history = fixture({
+      stream: (turn) =>
+        Effect.succeed(
+          Stream.succeed(
+            encode(
+              round(
+                [toolBlock(`call-${turn}`, "snapshot_read", { snapshot: "task", path: "app.ts" })],
+                "tool_use",
+                `message-${turn}`,
+              ),
+            ),
+          ),
+        ),
+      tool: () => Effect.succeed({ text: "x".repeat(900000) }),
+    });
+    yield* history.use(({ run }) =>
+      Effect.gen(function* () {
+        expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_OUTPUT_LIMIT");
+        expect(history.requests).toHaveLength(5);
+        expect(history.toolCalls()).toBe(5);
+      }),
+    );
+  }),
+);
+
+it.effect("invalid UTF8 and malformed partial JSON cannot invoke a tool", () =>
+  Effect.gen(function* () {
+    const utf8 = fixture({
+      stream: () => Effect.succeed(Stream.succeed(Uint8Array.from([0xc3, 0x28]))),
+    });
+    yield* utf8.use(({ run }) =>
+      Effect.gen(function* () {
+        expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_PROTOCOL_INVALID");
+        expect(utf8.toolCalls()).toBe(0);
+      }),
+    );
+    for (const partial_json of ['{"snapshot":"task",', '{"snapshot":"task"} trailing']) {
+      const events = round([toolBlock()], "tool_use");
+      events.splice(2, 0, {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "input_json_delta", partial_json },
+      });
+      const rig = fixture({ rounds: [events] });
+      yield* rig.use(({ run }) =>
+        Effect.gen(function* () {
+          expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_PROTOCOL_INVALID");
+          expect(rig.toolCalls()).toBe(0);
+        }),
+      );
+    }
+  }),
+);
+
+it.effect("stop_details refusal, provider errors and trailing bytes cannot grant completion", () =>
+  Effect.gen(function* () {
+    const events = round().map((event) =>
+      event.type === "message_delta"
+        ? {
+            ...event,
+            delta: {
+              ...(event.delta as C.JsonObject),
+              stop_details: { type: "refusal", explanation: "messages-key-canary" },
+            },
+          }
+        : event,
+    );
+    const refused = fixture({ rounds: [events] });
+    yield* refused.use(({ run }) =>
+      Effect.gen(function* () {
+        const failure = yield* Effect.flip(run());
+        expect(failure.code).toBe("DISPATCHED_RESPONSE_REFUSED");
+        expect(JSON.stringify(failure)).not.toContain("messages-key-canary");
+      }),
+    );
+    const providerError = fixture({
+      rounds: [[round()[0]!, { type: "error", error: { message: "messages-key-canary" } }]],
+    });
+    yield* providerError.use(({ run }) =>
+      Effect.gen(function* () {
+        expect(yield* run()).toMatchObject({ status: "uncertain", remoteStop: "unknown" });
+      }),
+    );
+    const trailing = fixture({
+      stream: () =>
+        Effect.succeed(
+          Stream.succeed(Buffer.concat([encode(round()), Buffer.from("incomplete frame")])),
+        ),
+    });
+    yield* trailing.use(({ run }) =>
+      Effect.gen(function* () {
+        expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_PROTOCOL_INVALID");
+      }),
+    );
+  }),
+);
+
+it.effect("cumulative usage replaces counters and absent reported model remains unknown", () => {
+  const events = round().map((event) =>
+    event.type === "message_start"
+      ? { ...event, message: { ...(event.message as C.JsonObject), model: "" } }
+      : event,
+  );
+  events.splice(events.length - 2, 0, {
+    type: "message_delta",
+    delta: { stop_reason: null },
+    usage: { output_tokens: 4, input_tokens: -1 },
+  });
+  const rig = fixture({ rounds: [events] });
+  return rig.use(({ run }) =>
+    Effect.gen(function* () {
+      const result = yield* run();
+      expect(result).toMatchObject({
+        actualModel: "unknown",
+        usage: {
+          providerMessages: [
+            {
+              messageId: "msg-one",
+              usage: { input_tokens: 11, output_tokens: 7, cache_read_input_tokens: 3 },
+            },
+          ],
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain("private");
+    }),
+  );
+});
+
+it.effect(
+  "schema preflight rejects unsupported grammar before reservation or credential use",
+  () => {
+    const projection = vi.spyOn(MessagesSchema, "roleSchema").mockReturnValue({
+      type: "object",
+      properties: {},
+      required: [],
+      additionalProperties: true,
+    });
+    const rig = fixture();
+    return rig.use(({ store, run }) =>
+      Effect.gen(function* () {
+        try {
+          expect((yield* Effect.flip(run())).code).toBe("SCHEMA_UNSUPPORTED");
+          expect(rig.requests).toHaveLength(0);
+          expect(rig.credentialCalls()).toBe(0);
+          expect(
+            (yield* store.events(job.id)).filter(
+              (event) => event.type === "model.request-reserved",
+            ),
+          ).toHaveLength(0);
+        } finally {
+          projection.mockRestore();
+        }
+      }),
+    );
+  },
+);
+
+it.effect("SSE data/event ordering and harmless metadata remain inert", () => {
+  const content = round()
+    .map(
+      (event) =>
+        `data: ${JSON.stringify({ ...event, extension: { instructions: "ignored" } })}\nevent: ${event.type}\n\n`,
+    )
+    .join("");
+  const rig = fixture({
+    stream: () =>
+      Effect.succeed(
+        Stream.succeed(
+          Buffer.from(`: keepalive\n\nevent: ping\ndata: {"type":"ping"}\n\n${content}`),
+        ),
+      ),
+  });
+  return rig.use(({ run }) =>
+    Effect.gen(function* () {
+      expect(yield* run()).toMatchObject({ status: "completed", artifact });
+      expect(rig.toolCalls()).toBe(0);
+    }),
+  );
+});
+
+it.effect("Messages HTTP returns bounded stream bytes and never retries failed responses", () =>
+  Effect.gen(function* () {
+    const http = yield* Messages.MessagesHttp;
+    const request = {
+      endpoint: connection.endpoint,
+      key: "transport-key-canary",
+      body: { model: "engine-model", stream: true },
+    };
+    const fetch = vi.spyOn(globalThis, "fetch");
+    try {
+      fetch.mockResolvedValueOnce(
+        new Response(encode(round()), {
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        }),
+      );
+      const stream = yield* http.post(request, new AbortController().signal);
+      const chunks = yield* Stream.runCollect(stream);
+      expect(Buffer.concat(chunks).equals(encode(round()))).toBe(true);
+      for (const mode of ["status", "fetch", "body"] as const) {
+        const cancelled = vi.fn();
+        if (mode === "fetch")
+          fetch.mockRejectedValueOnce(new Error("transport-key-canary raw fetch error"));
+        else if (mode === "status")
+          fetch.mockResolvedValueOnce(
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(Buffer.from("transport-key-canary raw body"));
+                },
+                cancel: cancelled,
+              }),
+              { status: 429, headers: { "content-type": "text/event-stream" } },
+            ),
+          );
+        else
+          fetch.mockResolvedValueOnce(
+            new Response(null, { headers: { "content-type": "text/event-stream" } }),
+          );
+        const before = fetch.mock.calls.length;
+        const failed = yield* Effect.result(http.post(request, new AbortController().signal));
+        expect(failed._tag).toBe("Failure");
+        expect(fetch.mock.calls.length).toBe(before + 1);
+        expect(JSON.stringify(failed)).not.toContain("transport-key-canary");
+        if (mode === "status") expect(cancelled).toHaveBeenCalledOnce();
+      }
+    } finally {
+      fetch.mockRestore();
+    }
+  }).pipe(Effect.provide(Messages.httpLayer)),
+);
+
+it.effect("same-role original evidence relationships reject unregistered observations", () => {
+  const rig = fixture({
+    role: "reporting",
+    rounds: [
+      round([
+        textBlock(
+          JSON.stringify({
+            role: "reporting",
+            narrative: "valid JSON",
+            findingIds: [],
+            observationIds: ["unknown-observation"],
+          }),
+        ),
+      ]),
+    ],
+  });
+  return rig.use(({ run }) =>
+    Effect.gen(function* () {
+      expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_INVALID_OUTPUT");
+      expect(rig.requests).toHaveLength(1);
+    }),
+  );
+});
+
+it.effect(
+  "Messages options cannot override engine fields and follow-up turns reauthorize the task",
+  () =>
+    Effect.gen(function* () {
+      const options = fixture({ routeOptions: { max_tokens: 999999, model: "override" } });
+      yield* options.use(({ run, store }) =>
+        Effect.gen(function* () {
+          expect((yield* Effect.flip(run())).code).toBe("TASK_DENIED");
+          expect(options.requests).toHaveLength(0);
+          expect(
+            (yield* store.events(job.id)).filter(
+              (event) => event.type === "model.request-reserved",
+            ),
+          ).toHaveLength(0);
+        }),
+      );
+      let revoke: Effect.Effect<C.JsonObject, C.ReviewError> = Effect.succeed({ text: "fixture" });
+      const cancelled = fixture({
+        rounds: [
+          round(
+            [toolBlock("revoke", "snapshot_read", { snapshot: "task", path: "app.ts" })],
+            "tool_use",
+          ),
+        ],
+        tool: () => revoke,
+      });
+      yield* cancelled.use(({ run, store }) =>
+        Effect.gen(function* () {
+          revoke = store
+            .updateJob(job.id, { cancellationReason: "persisted cancellation" })
+            .pipe(Effect.as({ text: "fixture" }));
+          expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_TASK_DENIED");
+          expect(cancelled.requests).toHaveLength(1);
+          expect(
+            (yield* store.events(job.id)).filter(
+              (event) => event.type === "model.request-reserved",
+            ),
+          ).toHaveLength(1);
+        }),
+      );
+    }),
+);
+
+it.effect("split UTF8 text survives as inert tool history across frame boundaries", () => {
+  const rig = fixture({
+    rounds: [
+      round(
+        [
+          textBlock("🦊 repository text is inert"),
+          toolBlock("unicode", "snapshot_read", { snapshot: "task", path: "app.ts" }),
+        ],
+        "tool_use",
+      ),
+      round([textBlock()], "end_turn", "unicode-final"),
+    ],
+  });
+  return rig.use(({ run }) =>
+    Effect.gen(function* () {
+      expect((yield* run()).status).toBe("completed");
+      const history = rig.requests[1]!.body.messages as C.JsonObject[];
+      expect((history[1]!.content as C.JsonObject[])[0]).toEqual({
+        type: "text",
+        text: "🦊 repository text is inert",
+      });
+      expect(String(rig.requests[1]!.body.system)).not.toContain("🦊");
+      expect(rig.toolCalls()).toBe(1);
+    }),
+  );
+});
+
+it.effect.each(["tool", "message"] as const)(
+  "duplicate %s ids across turns cannot repeat a tool side effect",
+  (kind) => {
+    const rig = fixture({
+      rounds: [
+        round(
+          [toolBlock("same-call", "snapshot_read", { snapshot: "task", path: "app.ts" })],
+          "tool_use",
+          "first-message",
+        ),
+        round(
+          [
+            toolBlock(kind === "tool" ? "same-call" : "new-call", "snapshot_read", {
+              snapshot: "task",
+              path: "app.ts",
+            }),
+          ],
+          "tool_use",
+          kind === "message" ? "first-message" : "next-message",
+        ),
+      ],
+    });
+    return rig.use(({ run }) =>
+      Effect.gen(function* () {
+        expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_PROTOCOL_INVALID");
+        expect(rig.requests).toHaveLength(2);
+        expect(rig.toolCalls()).toBe(1);
+      }),
+    );
+  },
+);
+
+it.effect("an SSE event label cannot conflict with its data type", () => {
+  const content = encode(round()).toString().replace("event: message_start", "event: message_stop");
+  const rig = fixture({ stream: () => Effect.succeed(Stream.succeed(Buffer.from(content))) });
+  return rig.use(({ run }) =>
+    Effect.gen(function* () {
+      expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_PROTOCOL_INVALID");
+      expect(rig.toolCalls()).toBe(0);
+    }),
+  );
+});

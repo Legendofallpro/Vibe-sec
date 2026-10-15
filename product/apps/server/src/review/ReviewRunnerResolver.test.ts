@@ -84,9 +84,10 @@ const artifact = { role: "discovery", candidates: [], reviewedPaths: [], unrevie
 const tools: Runner.ReviewToolPorts = {
   invoke: () => Effect.fail(Runner.error("TOOL_DENIED", "This fixture invokes no tools.")),
 };
-const fixture = () => {
+const fixture = (messagesArtifacts: ReadonlyArray<C.JsonObject> = []) => {
   const keys = new Map<string, string>([[connection.id, "fixture-key"]]);
   const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
+  const messagesRequests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
   const builds: Array<{
     configuration: Configuration.ExecutionConfiguration;
     capacity: Containers.ExecutionCapacity["Service"];
@@ -95,7 +96,40 @@ const fixture = () => {
   let nativeProcesses = 0;
   const external = Layer.mergeAll(
     Layer.succeed(Messages.MessagesHttp, {
-      post: () => Effect.die("This fixture must not select Messages"),
+      post: (request) =>
+        Effect.sync(() => {
+          const artifact = messagesArtifacts[messagesRequests.length];
+          if (!artifact) throw new Error("Unexpected Messages dispatch");
+          messagesRequests.push(structuredClone(request));
+          const events = [
+            {
+              type: "message_start",
+              message: {
+                id: `messages-${messagesRequests.length}`,
+                type: "message",
+                role: "assistant",
+                content: [],
+                model: "reported-messages-model",
+              },
+            },
+            { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+            {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: JSON.stringify(artifact) },
+            },
+            { type: "content_block_stop", index: 0 },
+            {
+              type: "message_delta",
+              delta: { stop_reason: "end_turn", stop_sequence: null },
+              usage: { input_tokens: 5, output_tokens: 2 },
+            },
+            { type: "message_stop" },
+          ];
+          return Stream.fromIterable(
+            events.map((event) => Buffer.from(`data: ${JSON.stringify(event)}\n\n`)),
+          );
+        }),
     }),
     Containers.capacityLayer,
     Layer.succeed(Settings.CredentialAccess, {
@@ -195,6 +229,7 @@ const fixture = () => {
     layer,
     keys,
     requests,
+    messagesRequests,
     builds,
     credentialAcquisitions: () => credentialAcquisitions,
     nativeProcesses: () => nativeProcesses,
@@ -591,3 +626,176 @@ it.effect("persisted task overrides still cannot select a route outside the save
     expect(rig.credentialAcquisitions()).toBe(0);
   }).pipe(Effect.provide(rig.layer));
 });
+
+const messagesConnection = Schema.decodeUnknownSync(Configuration.ConnectionConfiguration)({
+  id: "messages-old",
+  identity: "messages-old",
+  label: "Messages old",
+  kind: "anthropic-messages",
+  endpoint: "https://api.example.invalid/v1/messages",
+});
+const decodeTask = Schema.decodeUnknownSync(C.RoleTask);
+const finding = Schema.decodeUnknownSync(C.Candidate)({
+  id: "registered-finding",
+  type: "production_defect",
+  claim: "registered",
+  conditions: "fixture",
+  expected: "fixture",
+  path: "app.ts",
+  line: 1,
+  requirementIds: [],
+  sourceArtifactIds: [],
+});
+
+it.effect(
+  "one retained Messages connection serves all four roles with its original identity and credential",
+  () => {
+    const outputs: C.JsonObject[] = [
+      artifact,
+      {
+        role: "investigation",
+        findingId: finding.id,
+        requirementIds: [],
+        sourceArtifactIds: [],
+        checkRequests: [],
+        assumptions: [],
+        conflicts: [],
+      },
+      { role: "challenge", findingId: finding.id, objections: [] },
+      { role: "reporting", narrative: "registered", findingIds: [finding.id], observationIds: [] },
+    ];
+    const rig = fixture(outputs);
+    return Effect.gen(function* () {
+      const { configuration, reviews } = yield* seed;
+      const resolver = yield* Resolver.ReviewRunnerResolver;
+      yield* configuration.putConnection(messagesConnection);
+      rig.keys.set(messagesConnection.id, "original-messages-key");
+      const assignment = {
+        ...route,
+        connectionId: messagesConnection.id,
+        model: "exact-owner-messages",
+      };
+      const saved = {
+        ...profile,
+        version: 2,
+        routes: {
+          discovery: assignment,
+          investigation: assignment,
+          challenge: assignment,
+          reporting: assignment,
+        },
+      };
+      yield* configuration.appendProfile({ profile: saved, executionId: execution.id }, 1);
+      const producing = {
+        ...job,
+        id: C.ReviewId.make("all-messages-job"),
+        input: { ...job.input, profileVersion: 2 },
+        profile: saved,
+      };
+      yield* reviews.accept(producing, "owner", "all-messages", "digest");
+      yield* reviews.putCandidate(producing.id, finding);
+      yield* configuration.retireConnection(messagesConnection.id);
+      expect(yield* resolver.resolveConnection(messagesConnection.id)).toEqual({
+        kind: "anthropic-messages",
+        id: messagesConnection.id,
+        identity: "messages-old",
+        endpoint: "https://api.example.invalid/v1/messages",
+      });
+      expect((yield* resolver.resolveProfile(profile.id, 2)).routes).toEqual(saved.routes);
+      const future = yield* Effect.result(
+        Effect.gen(function* () {
+          return yield* (yield* Engine.Profiles).resolve(saved.id, 2);
+        }).pipe(Effect.provide(Resolver.profilesLayer)),
+      );
+      expect(future._tag).toBe("Failure");
+      for (const [index, role] of (
+        ["discovery", "investigation", "challenge", "reporting"] as const
+      ).entries()) {
+        const task = decodeTask({
+          ...taskFor(producing),
+          id: `messages-${role}`,
+          role,
+          route: saved.routes[role],
+        });
+        yield* reviews.putTask(task);
+        yield* Tools.bindTaskFocus(
+          reviews,
+          task,
+          ["investigation", "challenge"].includes(role) ? [finding.id] : [],
+        );
+        const result = yield* resolver
+          .run(task, tools, new AbortController().signal)
+          .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
+        expect(result).toMatchObject({
+          status: "completed",
+          artifact: outputs[index],
+          actualConnectionId: messagesConnection.id,
+          actualModel: "reported-messages-model",
+        });
+      }
+      expect(rig.messagesRequests.map((request) => [request.key, request.body.model])).toEqual(
+        Array.from({ length: 4 }, () => ["original-messages-key", "exact-owner-messages"]),
+      );
+      expect(rig.requests).toHaveLength(0);
+      expect(rig.nativeProcesses()).toBe(0);
+    }).pipe(Effect.provide(rig.layer));
+  },
+);
+
+it.effect(
+  "mixed saved routes and configured fallback retain exact protocol and aggregate exhaustion",
+  () => {
+    const rig = fixture([artifact]);
+    return Effect.gen(function* () {
+      const { configuration, reviews } = yield* seed;
+      const resolver = yield* Resolver.ReviewRunnerResolver;
+      yield* configuration.putConnection(messagesConnection);
+      rig.keys.set(messagesConnection.id, "messages-key");
+      const selected = {
+        ...route,
+        connectionId: messagesConnection.id,
+        model: "messages-owner",
+        fallback: { connectionId: connection.id, model: "responses-fallback-owner", options: {} },
+      };
+      const saved = { ...profile, version: 2, routes: { ...profile.routes, discovery: selected } };
+      yield* configuration.appendProfile({ profile: saved, executionId: execution.id }, 1);
+      const producing = {
+        ...job,
+        id: C.ReviewId.make("mixed-protocol-job"),
+        input: { ...job.input, profileVersion: 2 },
+        profile: saved,
+      };
+      yield* reviews.accept(producing, "owner", "mixed-protocol", "digest");
+      const task = decodeTask({ ...taskFor(producing), route: selected });
+      yield* registerTask(reviews, task);
+      const run = (task: C.RoleTask) =>
+        resolver
+          .run(task, tools, new AbortController().signal)
+          .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
+      expect((yield* run(task)).actualConnectionId).toBe(messagesConnection.id);
+      const fallback = decodeTask({
+        ...task,
+        id: "configured-fallback",
+        route: { ...selected.fallback, fallback: null },
+      });
+      yield* registerTask(reviews, fallback);
+      expect((yield* run(fallback)).actualConnectionId).toBe(connection.id);
+      expect(rig.requests[0]!.body.model).toBe("responses-fallback-owner");
+      expect(rig.messagesRequests[0]!.body.model).toBe("messages-owner");
+      for (let i = 0; i < 4; i++) yield* reviews.reserveRequest(task, "responses-request");
+      const exhausted = decodeTask({ ...fallback, id: "exhausted-fallback" });
+      yield* registerTask(reviews, exhausted);
+      expect((yield* Effect.flip(run(exhausted))).code).toBe("REQUEST_LIMIT");
+      expect(rig.requests).toHaveLength(1);
+      expect(rig.messagesRequests).toHaveLength(1);
+      const substituted = decodeTask({
+        ...task,
+        id: "substituted",
+        route: { ...task.route, model: "different" },
+      });
+      yield* registerTask(reviews, substituted);
+      expect((yield* Effect.flip(run(substituted))).code).toBe("PROFILE_UNAVAILABLE");
+      expect(rig.nativeProcesses()).toBe(0);
+    }).pipe(Effect.provide(rig.layer));
+  },
+);

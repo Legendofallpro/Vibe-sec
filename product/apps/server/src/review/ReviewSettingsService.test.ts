@@ -108,6 +108,18 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
           label: "Messages",
           endpoint: "https://api.anthropic.com/v1/messages",
         };
+        const ordinary = {
+          ...principal,
+          scopes: new Set<C.AuthEnvironmentScope>(["review:write"]),
+        };
+        expect(
+          (yield* Effect.flip(
+            settings
+              .saveConnection(input as Settings.TrustedReviewConnection, "messages-canary")
+              .pipe(Effect.provideService(C.EnvironmentAuthenticatedPrincipal, ordinary)),
+          )).code,
+        ).toBe("FORBIDDEN");
+        expect(rig.entries.size).toBe(0);
         const saved = yield* Effect.result(
           settings.saveConnection(input as Settings.TrustedReviewConnection, "messages-canary"),
         );
@@ -142,6 +154,17 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
             ))._tag,
           ).toBe("Failure");
         }
+        const retained = (yield* store.listConnections()).length;
+        rig.failProvisioning();
+        const failed = yield* Effect.flip(
+          settings.putCredential(original.id, "failed-messages-secret"),
+        );
+        expect(failed.code).toBe("CREDENTIAL_UNAVAILABLE");
+        expect((yield* store.listConnections()).length).toBe(retained);
+        expect(rig.entries.get(original.id)).toBe("messages-canary");
+        expect(JSON.stringify([failed, yield* settings.status()])).not.toContain(
+          "failed-messages-secret",
+        );
       }).pipe(
         Effect.provide(rig.layer),
         Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),

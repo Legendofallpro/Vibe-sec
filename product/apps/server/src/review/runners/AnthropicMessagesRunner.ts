@@ -42,7 +42,8 @@ export const httpLayer = Layer.succeed(MessagesHttp, {
         });
         if (
           !response.ok ||
-          !response.headers.get("content-type")?.startsWith("text/event-stream") ||
+          response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !==
+            "text/event-stream" ||
           !response.body
         ) {
           await response.body?.cancel();
@@ -349,15 +350,12 @@ const make = Effect.gen(function* () {
                 Schema.Struct({ delta: C.JsonObject, usage: Schema.optional(C.JsonObject) }),
                 event,
               );
-              if (blocks.some((block) => !block.closed)) return yield* invalid();
+              if (stopReason !== undefined || blocks.some((block) => !block.closed))
+                return yield* invalid();
               closing = true;
               const reason = value.delta.stop_reason;
               if (reason !== null && reason !== undefined) {
-                if (
-                  typeof reason !== "string" ||
-                  (stopReason !== undefined && stopReason !== reason)
-                )
-                  return yield* invalid();
+                if (typeof reason !== "string") return yield* invalid();
                 stopReason = reason;
               }
               if (value.delta.stop_sequence !== undefined && value.delta.stop_sequence !== null)
