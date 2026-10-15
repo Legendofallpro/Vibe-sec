@@ -113,8 +113,14 @@ const reportedUsage = (value: C.JsonObject, prior: C.JsonObject): C.JsonObject =
   }
   return usage;
 };
-const safeLabel = (value: string, key: string) =>
-  value.length > 0 && value.length <= 256 && !/[\r\n\0]/.test(value) && !value.includes(key);
+/** Retained metadata is 1–256 ASCII letters/digits/underscores/hyphens, alphanumeric first.
+ * Opaque provider content still needs its normal trust boundary; syntax alone cannot prove privacy.
+ */
+const canRetainIdentifier = (value: string, key: string) =>
+  value.length <= 256 &&
+  /^[A-Za-z0-9]/.test(value) &&
+  !/[^A-Za-z0-9_-]/.test(value) &&
+  !value.includes(key);
 const conversationLimit = (history: ReadonlyArray<C.JsonObject>) =>
   Buffer.byteLength(JSON.stringify(history)) > 4 * 1024 * 1024
     ? Effect.fail(Runner.error("OUTPUT_LIMIT", "Task conversation exceeded its limit."))
@@ -267,7 +273,7 @@ const make = Effect.gen(function* () {
               if (
                 message.content.length ||
                 messageIds.has(message.id) ||
-                !safeLabel(message.id, key)
+                !canRetainIdentifier(message.id, key)
               )
                 return yield* invalid();
               const raw = yield* protocolDecode(C.JsonObject, event.message);
@@ -279,8 +285,10 @@ const make = Effect.gen(function* () {
               yield* Effect.try({ try: () => stopDetails(raw.stop_details), catch: invalid });
               started = true;
               messageIds.add(message.id);
-              if (message.model && safeLabel(message.model, key))
-                progress.actualModel = message.model;
+              if (message.model !== undefined)
+                progress.actualModel = canRetainIdentifier(message.model, key)
+                  ? message.model
+                  : "unknown";
               usage = reportedUsage(message.usage ?? {}, usage);
               metadata = { messageId: message.id, usage };
               providerMessages.push(metadata);

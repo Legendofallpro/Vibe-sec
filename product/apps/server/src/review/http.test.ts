@@ -2481,195 +2481,253 @@ it.live.each([false, true])(
 
 const decodePublicConnection = Schema.decodeUnknownSync(C.PublicReviewConnection);
 const decodeCreatedJob = Schema.decodeUnknownSync(C.ReviewJob);
-it.live("owner HTTP saves Messages and the composed engine uses its exact saved profile", () =>
-  Effect.gen(function* () {
-    const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
-    const fixture = yield* applicationFixture({
-      messagesHttp: {
-        post: (request) =>
-          Effect.sync(() => {
-            requests.push(structuredClone(request));
-            const history = request.body.messages as C.JsonObject[];
-            const assigned = JSON.parse(String(history[0]!.content)) as {
-              role: C.ReviewRole;
-              paths: string[];
-            };
-            const output =
-              assigned.role === "discovery"
-                ? {
-                    role: "discovery",
-                    candidates: [],
-                    reviewedPaths: assigned.paths,
-                    unreviewedPaths: [],
-                  }
-                : {
-                    role: "reporting",
-                    narrative: "Synthetic protocol result only.",
-                    findingIds: [],
-                    observationIds: [],
-                  };
-            const events = [
-              {
-                type: "message_start",
-                message: {
-                  id: `http-message-${requests.length}`,
-                  type: "message",
-                  role: "assistant",
-                  model: "reported-http-messages",
-                  content: [],
-                  usage: { input_tokens: 3 },
+const messagesMetadataCases = [
+  {
+    name: "ordinary identifiers",
+    model: "reported-http-messages",
+    id: "msg_01Synthetic",
+    privateCanary: null,
+    rejectedId: false,
+  },
+  {
+    name: "endpoint in reported model",
+    model: "https://api.example.invalid/v1/messages",
+    id: "msg_01Synthetic",
+    privateCanary: "https://api.example.invalid/v1/messages",
+    rejectedId: false,
+  },
+  {
+    name: "host path in reported model",
+    model: "/private/messages-metadata-path-canary",
+    id: "msg_01Synthetic",
+    privateCanary: "/private/messages-metadata-path-canary",
+    rejectedId: false,
+  },
+  {
+    name: "endpoint in reported id",
+    model: "reported-http-messages",
+    id: "https://api.example.invalid/v1/messages",
+    privateCanary: "https://api.example.invalid/v1/messages",
+    rejectedId: true,
+  },
+  {
+    name: "host path in reported id",
+    model: "reported-http-messages",
+    id: "/private/messages-metadata-path-canary",
+    privateCanary: "/private/messages-metadata-path-canary",
+    rejectedId: true,
+  },
+];
+it.live.each(messagesMetadataCases)(
+  "owner HTTP saves Messages with $name and keeps stored/public metadata private",
+  ({ model, id, privateCanary, rejectedId }) =>
+    Effect.gen(function* () {
+      const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
+      const fixture = yield* applicationFixture({
+        messagesHttp: {
+          post: (request) =>
+            Effect.sync(() => {
+              requests.push(structuredClone(request));
+              const history = request.body.messages as C.JsonObject[];
+              const assigned = JSON.parse(String(history[0]!.content)) as {
+                role: C.ReviewRole;
+                paths: string[];
+              };
+              const output =
+                assigned.role === "discovery"
+                  ? {
+                      role: "discovery",
+                      candidates: [],
+                      reviewedPaths: assigned.paths,
+                      unreviewedPaths: [],
+                    }
+                  : {
+                      role: "reporting",
+                      narrative: "Synthetic protocol result only.",
+                      findingIds: [],
+                      observationIds: [],
+                    };
+              const events = [
+                {
+                  type: "message_start",
+                  message: {
+                    id,
+                    type: "message",
+                    role: "assistant",
+                    model,
+                    content: [],
+                    usage: { input_tokens: 3 },
+                  },
                 },
-              },
-              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-              {
-                type: "content_block_delta",
-                index: 0,
-                delta: { type: "text_delta", text: JSON.stringify(output) },
-              },
-              { type: "content_block_stop", index: 0 },
-              {
-                type: "message_delta",
-                delta: { stop_reason: "end_turn", stop_sequence: null },
-                usage: { output_tokens: 2 },
-              },
-              { type: "message_stop" },
-            ];
-            return Stream.fromIterable(
-              events.map((event) =>
-                Buffer.from(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
-              ),
-            );
-          }),
-      },
-    });
-    try {
-      const send = (path: string, body: unknown) =>
-        Effect.promise(() =>
-          fixture.routes.handler(post(path, body, fixture.issued.token), fixture.context),
+                {
+                  type: "content_block_start",
+                  index: 0,
+                  content_block: { type: "text", text: "" },
+                },
+                {
+                  type: "content_block_delta",
+                  index: 0,
+                  delta: { type: "text_delta", text: JSON.stringify(output) },
+                },
+                { type: "content_block_stop", index: 0 },
+                {
+                  type: "message_delta",
+                  delta: { stop_reason: "end_turn", stop_sequence: null },
+                  usage: { output_tokens: 2 },
+                },
+                { type: "message_stop" },
+              ];
+              return Stream.fromIterable(
+                events.map((event) =>
+                  Buffer.from(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
+                ),
+              );
+            }),
+        },
+      });
+      try {
+        const send = (path: string, body: unknown) =>
+          Effect.promise(() =>
+            fixture.routes.handler(post(path, body, fixture.issued.token), fixture.context),
+          );
+        const auth = yield* fixture.run(Auth.EnvironmentAuth);
+        const restricted = yield* fixture.run(
+          auth.issueSession({ subject: "review-only", scopes: ["review:write"] }),
         );
-      const auth = yield* fixture.run(Auth.EnvironmentAuth);
-      const restricted = yield* fixture.run(
-        auth.issueSession({ subject: "review-only", scopes: ["review:write"] }),
-      );
-      const denied = yield* Effect.promise(() =>
-        fixture.routes.handler(
-          post(
-            "/api/reviews/settings/connections",
-            {
-              connection: {
-                kind: "anthropic-messages",
-                label: "Denied",
-                endpoint: "https://api.example.invalid/v1/messages",
+        const denied = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/reviews/settings/connections",
+              {
+                connection: {
+                  kind: "anthropic-messages",
+                  label: "Denied",
+                  endpoint: "https://api.example.invalid/v1/messages",
+                },
+                secret: "denied-secret-canary",
               },
-              secret: "denied-secret-canary",
-            },
-            restricted.token,
+              restricted.token,
+            ),
+            fixture.context,
           ),
-          fixture.context,
-        ),
-      );
-      expect(denied.status).toBe(403);
-      expect(yield* fixture.run(fixture.configuration.listConnections())).toHaveLength(0);
-      expect(requests).toHaveLength(0);
-      const saved = yield* send("/api/reviews/settings/connections", {
-        connection: {
-          kind: "anthropic-messages",
-          label: "Messages owner",
-          endpoint: "https://api.example.invalid/v1/messages",
-        },
-        secret: "synthetic-provider-secret",
-      });
-      expect(saved.status).toBe(200);
-      const connection = decodePublicConnection(yield* Effect.promise(() => saved.json()));
-      expect(connection.kind).toBe("anthropic-messages");
-      expect(connection.availability.code).toBe("CREDENTIAL_NOT_CHECKED");
-      expect(JSON.stringify(connection)).not.toMatch(
-        /synthetic-provider-secret|endpoint|api.example/,
-      );
-      const repository = yield* fixture.asOwner(
-        fixture.settings.registerRepository({
-          projectId: C.ProjectId.make("project"),
-          untrackedPaths: [],
-          capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
-        }),
-      );
-      yield* fixture.asOwner(fixture.settings.activateSources());
-      yield* fixture.run(
-        fixture.configuration.replaceGrants(fixture.principal.sessionId, [
-          { repositoryId: repository.id, operations: ["create", "read", "evidence"] },
-        ]),
-      );
-      const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
-      const assigned = {
-        connectionId: connection.id,
-        model: "exact-http-owner-model",
-        options: {},
-        fallback: null,
-      };
-      const profile = yield* send("/api/reviews/settings/profiles", {
-        id: "profile",
-        expectedVersion: 0,
-        executionId,
-        routes: {
-          discovery: assigned,
-          investigation: assigned,
-          challenge: assigned,
-          reporting: assigned,
-        },
-        limits,
-      });
-      expect(profile.status).toBe(200);
-      const created = yield* send("/api/v1/reviews", {
-        input: {
-          ...input,
-          repositoryId: repository.id,
-          input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
-        },
-        idempotencyKey: "messages-http",
-      });
-      expect(created.status).toBe(200);
-      const job = decodeCreatedJob(yield* Effect.promise(() => created.json()));
-      yield* fixture.run(fixture.engine.drain());
-      const completed = yield* fixture.run(fixture.reviews.get(job.id));
-      expect(completed?.state).toBe("completed");
-      expect(requests).toHaveLength(2);
-      expect(
-        requests.every(
-          (request) =>
-            request.endpoint === "https://api.example.invalid/v1/messages" &&
-            request.key === "synthetic-provider-secret" &&
-            request.body.model === "exact-http-owner-model",
-        ),
-      ).toBe(true);
-      expect(JSON.stringify(requests.map((request) => request.body))).not.toContain(
-        "synthetic-provider-secret",
-      );
-      expect(fixture.counts().nativeCalls).toBe(0);
-      const events = yield* fixture.run(fixture.reviews.events(job.id));
-      expect(
-        events
-          .filter((event) => event.type === "model.request-reserved")
-          .map((event) => event.payload.kind),
-      ).toEqual(["messages-request", "messages-request"]);
-      expect(JSON.stringify(events)).not.toMatch(/synthetic-provider-secret|api.example/);
-      const attempts = yield* fixture.run(fixture.reviews.listAttempts(job.id));
-      expect(attempts).toHaveLength(2);
-      expect(
-        attempts.every(
-          (attempt) => attempt.state === "completed" && attempt.remoteStop === "confirmed",
-        ),
-      ).toBe(true);
-      const produced = events.filter((event) => event.type === "task.completed");
-      expect(produced).toHaveLength(2);
-      expect(
-        produced.every(
-          (event) =>
-            event.payload.actualConnectionId === connection.id &&
-            event.payload.actualModel === "reported-http-messages",
-        ),
-      ).toBe(true);
-    } finally {
-      yield* Effect.promise(() => fixture.dispose());
-    }
-  }).pipe(Effect.scoped),
+        );
+        expect(denied.status).toBe(403);
+        expect(yield* fixture.run(fixture.configuration.listConnections())).toHaveLength(0);
+        expect(requests).toHaveLength(0);
+        const saved = yield* send("/api/reviews/settings/connections", {
+          connection: {
+            kind: "anthropic-messages",
+            label: "Messages owner",
+            endpoint: "https://api.example.invalid/v1/messages",
+          },
+          secret: "synthetic-provider-secret",
+        });
+        expect(saved.status).toBe(200);
+        const connection = decodePublicConnection(yield* Effect.promise(() => saved.json()));
+        expect(connection.kind).toBe("anthropic-messages");
+        expect(connection.availability.code).toBe("CREDENTIAL_NOT_CHECKED");
+        expect(JSON.stringify(connection)).not.toMatch(
+          /synthetic-provider-secret|endpoint|api.example/,
+        );
+        const repository = yield* fixture.asOwner(
+          fixture.settings.registerRepository({
+            projectId: C.ProjectId.make("project"),
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        );
+        yield* fixture.asOwner(fixture.settings.activateSources());
+        yield* fixture.run(
+          fixture.configuration.replaceGrants(fixture.principal.sessionId, [
+            { repositoryId: repository.id, operations: ["create", "read", "evidence"] },
+          ]),
+        );
+        const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+        const assigned = {
+          connectionId: connection.id,
+          model: "exact-http-owner-model",
+          options: {},
+          fallback: null,
+        };
+        const profile = yield* send("/api/reviews/settings/profiles", {
+          id: "profile",
+          expectedVersion: 0,
+          executionId,
+          routes: {
+            discovery: assigned,
+            investigation: assigned,
+            challenge: assigned,
+            reporting: assigned,
+          },
+          limits,
+        });
+        expect(profile.status).toBe(200);
+        const created = yield* send("/api/v1/reviews", {
+          input: {
+            ...input,
+            repositoryId: repository.id,
+            input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+          },
+          idempotencyKey: "messages-http",
+        });
+        expect(created.status).toBe(200);
+        const job = decodeCreatedJob(yield* Effect.promise(() => created.json()));
+        yield* fixture.run(fixture.engine.drain());
+        const completed = yield* fixture.run(fixture.reviews.get(job.id));
+        const events = yield* fixture.run(fixture.reviews.events(job.id));
+        const replay = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${job.id}/events/replay?afterSequence=0`, fixture.issued.token),
+            fixture.context,
+          ),
+        );
+        expect(replay.status).toBe(200);
+        const publicEvents = yield* Effect.promise(() => replay.text());
+        if (privateCanary !== null)
+          expect({
+            stored: JSON.stringify(events).includes(privateCanary),
+            public: publicEvents.includes(privateCanary),
+          }).toEqual({ stored: false, public: false });
+        expect(completed?.state).toBe(rejectedId ? "partial" : "completed");
+        expect(requests).toHaveLength(rejectedId ? 1 : 2);
+        expect(
+          requests.every(
+            (request) =>
+              request.endpoint === "https://api.example.invalid/v1/messages" &&
+              request.key === "synthetic-provider-secret" &&
+              request.body.model === "exact-http-owner-model",
+          ),
+        ).toBe(true);
+        expect(JSON.stringify(requests.map((request) => request.body))).not.toContain(
+          "synthetic-provider-secret",
+        );
+        expect(fixture.counts().nativeCalls).toBe(0);
+        expect(
+          events
+            .filter((event) => event.type === "model.request-reserved")
+            .map((event) => event.payload.kind),
+        ).toEqual(Array.from({ length: rejectedId ? 1 : 2 }, () => "messages-request"));
+        expect(JSON.stringify(events)).not.toMatch(/synthetic-provider-secret|api.example/);
+        const attempts = yield* fixture.run(fixture.reviews.listAttempts(job.id));
+        expect(attempts).toHaveLength(rejectedId ? 1 : 2);
+        expect(
+          attempts.every((attempt) =>
+            rejectedId
+              ? attempt.state === "failed" && attempt.remoteStop === "unknown"
+              : attempt.state === "completed" && attempt.remoteStop === "confirmed",
+          ),
+        ).toBe(true);
+        const produced = events.filter((event) => event.type === "task.completed");
+        expect(produced).toHaveLength(rejectedId ? 0 : 2);
+        expect(
+          produced.every(
+            (event) =>
+              event.payload.actualConnectionId === connection.id &&
+              event.payload.actualModel === (privateCanary === null ? model : "unknown"),
+          ),
+        ).toBe(true);
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
 );

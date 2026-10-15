@@ -1111,3 +1111,120 @@ it.effect("an SSE event label cannot conflict with its data type", () => {
     }),
   );
 });
+
+const unsafeReportedIdentifiers = [
+  "https://api.example.invalid/v1/messages",
+  "/private/reported-metadata-canary",
+  "private/reported-metadata-canary",
+  "./reported-metadata-canary",
+  "../reported-metadata-canary",
+  "C:\\private\\reported-metadata-canary",
+  "\\\\host\\share\\reported-metadata-canary",
+  "leading space",
+  " leading",
+  "trailing ",
+  "control\u0001value",
+  "control\u001fvalue",
+  "control\u007fvalue",
+  "control\u0085value",
+  "control\u009fvalue",
+  "tab\tvalue",
+  "line\nvalue",
+  "line\rvalue",
+  "unicode\u2028value",
+  "space\u00a0value",
+  "x".repeat(257),
+  "messages-key-canary",
+];
+it.effect.each(unsafeReportedIdentifiers)(
+  "unsafe Messages reported model %j is unknown and never retained",
+  (model) => {
+    const events = round().map((event) =>
+      event.type === "message_start"
+        ? { ...event, message: { ...(event.message as C.JsonObject), model } }
+        : event,
+    );
+    const rig = fixture({ rounds: [events] });
+    return rig.use(({ run }) =>
+      Effect.gen(function* () {
+        const result = yield* run();
+        expect(result.actualModel).toBe("unknown");
+        expect(JSON.stringify(result)).not.toContain(JSON.stringify(model).slice(1, -1));
+      }),
+    );
+  },
+);
+it.effect.each(unsafeReportedIdentifiers)(
+  "unsafe Messages reported id %j fails before tool effects and retention",
+  (id) => {
+    const rig = fixture({
+      rounds: [
+        round(
+          [toolBlock("metadata-tool", "snapshot_read", { snapshot: "task", path: "app.ts" })],
+          "tool_use",
+          id,
+        ),
+      ],
+    });
+    return rig.use(({ run }) =>
+      Effect.gen(function* () {
+        const result = yield* Effect.result(run());
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure")
+          expect(result.failure.code).toBe("DISPATCHED_PROTOCOL_INVALID");
+        expect(JSON.stringify(result)).not.toContain(JSON.stringify(id).slice(1, -1));
+        expect(rig.toolCalls()).toBe(0);
+        expect(rig.requests).toHaveLength(1);
+      }),
+    );
+  },
+);
+
+it.effect.each([
+  { model: "claude-sonnet-4-5-20250929", id: "msg_01SyntheticAbc123" },
+  { model: "claude-opus-4-1-20250805", id: "msg_01SyntheticXyz456" },
+  { model: "a", id: "m" },
+  { model: "a".repeat(256), id: "m".repeat(256) },
+])("ordinary Messages metadata $model / $id retains reported identity", ({ model, id }) => {
+  const events = round([textBlock()], "end_turn", id).map((event) =>
+    event.type === "message_start"
+      ? { ...event, message: { ...(event.message as C.JsonObject), model } }
+      : event,
+  );
+  const rig = fixture({ rounds: [events] });
+  return rig.use(({ run }) =>
+    Effect.gen(function* () {
+      expect(yield* run()).toMatchObject({
+        status: "completed",
+        actualModel: model,
+        usage: { providerMessages: [{ messageId: id }] },
+      });
+    }),
+  );
+});
+
+it.effect("unsafe Messages reported model after a safe turn resets to unknown", () => {
+  const unsafe = "/private/reported-model-after-tool-canary";
+  const last = round([textBlock()], "end_turn", "msg_after_tool").map((event) =>
+    event.type === "message_start"
+      ? { ...event, message: { ...(event.message as C.JsonObject), model: unsafe } }
+      : event,
+  );
+  const rig = fixture({
+    rounds: [
+      round(
+        [toolBlock("safe-tool", "snapshot_read", { snapshot: "task", path: "app.ts" })],
+        "tool_use",
+      ),
+      last,
+    ],
+  });
+  return rig.use(({ run }) =>
+    Effect.gen(function* () {
+      const result = yield* run();
+      expect(result.actualModel).toBe("unknown");
+      expect(JSON.stringify(result)).not.toContain(unsafe);
+      expect(rig.toolCalls()).toBe(1);
+    }),
+  );
+});
