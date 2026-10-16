@@ -186,3 +186,74 @@ it.effect.each(ports)("$name stream interruption awaits reader cleanup", ({ serv
     }
   }).pipe(Effect.provide(layer)),
 );
+
+it.effect.each(ports)(
+  "$name interrupted acquisition aborts fetch and awaits late body disposal",
+  ({ service }) =>
+    Effect.gen(function* () {
+      const http = yield* service;
+      const finished = yield* Deferred.make<void>();
+      let enter: (() => void) | undefined;
+      let cancel: (() => void) | undefined;
+      let release: (() => void) | undefined;
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      const cancelling = new Promise<void>((resolve) => {
+        cancel = resolve;
+      });
+      const disposal = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let signal: AbortSignal | undefined;
+      const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(
+        (_endpoint, init) =>
+          new Promise<Response>((resolve) => {
+            signal = init?.signal ?? undefined;
+            signal?.addEventListener(
+              "abort",
+              () =>
+                resolve(
+                  new Response(
+                    new ReadableStream(
+                      {
+                        cancel: async () => {
+                          cancel?.();
+                          await disposal;
+                        },
+                      },
+                      { highWaterMark: 0 },
+                    ),
+                    { headers: { "content-type": "text/event-stream" } },
+                  ),
+                ),
+              { once: true },
+            );
+            enter?.();
+          }),
+      );
+      try {
+        const request = yield* http
+          .post(
+            { endpoint: "https://private.invalid/protocol", key: "synthetic-private", body: {} },
+            new AbortController().signal,
+          )
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => entered);
+        const interrupt = yield* Fiber.interrupt(request).pipe(
+          Effect.andThen(Deferred.succeed(finished, undefined)),
+          Effect.forkChild,
+        );
+        yield* Effect.promise(() => cancelling);
+        expect(signal?.aborted).toBe(true);
+        expect(yield* Deferred.isDone(finished)).toBe(false);
+        release?.();
+        yield* Fiber.join(interrupt);
+        expect(yield* Deferred.isDone(finished)).toBe(true);
+        expect(fetch.mock.calls).toHaveLength(1);
+      } finally {
+        release?.();
+        fetch.mockRestore();
+      }
+    }).pipe(Effect.provide(layer)),
+);

@@ -18,6 +18,7 @@ import {
   Stream,
 } from "effect";
 import { HttpRouter } from "effect/unstable/http";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as HttpPlatform from "effect/unstable/http/HttpPlatform";
 import * as Etag from "effect/unstable/http/Etag";
 import { HttpApi, HttpApiBuilder } from "effect/unstable/httpapi";
@@ -1246,6 +1247,7 @@ const applicationFixture = (
     dockerCommands?: Containers.DockerCommands["Service"];
     messagesHttp?: Messages.MessagesHttp["Service"];
     chatHttp?: Chat.ChatHttp["Service"];
+    credentialResolve?: (id: C.ConnectionId) => Effect.Effect<string, C.ReviewError>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -1369,7 +1371,8 @@ const applicationFixture = (
           return Effect.succeed({
             put: () => Effect.void,
             remove: () => Effect.void,
-            resolve: () => Effect.succeed("synthetic-provider-secret"),
+            resolve:
+              options.credentialResolve ?? (() => Effect.succeed("synthetic-provider-secret")),
           });
         },
       }),
@@ -2732,6 +2735,477 @@ it.live.each(messagesMetadataCases)(
               event.payload.actualModel === (privateCanary === null ? model : "unknown"),
           ),
         ).toBe(true);
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+const chatMetadataCases: ReadonlyArray<{
+  name: string;
+  model: string;
+  id: string;
+  privateCanary: string | null;
+  rejectedId: boolean;
+  reflection?: "search" | "artifact";
+}> = [
+  {
+    name: "ordinary identifiers and a registered tool",
+    model: "reported-http-chat",
+    id: "chat_safe",
+    privateCanary: null,
+    rejectedId: false,
+  },
+  {
+    name: "endpoint in reported model",
+    model: "https://api.example.invalid/v1/chat/completions",
+    id: "chat_safe",
+    privateCanary: "https://api.example.invalid/v1/chat/completions",
+    rejectedId: false,
+  },
+  {
+    name: "host path in reported model",
+    model: "/private/chat-metadata-canary",
+    id: "chat_safe",
+    privateCanary: "/private/chat-metadata-canary",
+    rejectedId: false,
+  },
+  {
+    name: "relative host path in reported model",
+    model: "private/chat-metadata-canary",
+    id: "chat_safe",
+    privateCanary: "private/chat-metadata-canary",
+    rejectedId: false,
+  },
+  {
+    name: "selected key in reported model",
+    model: "synthetic-provider-secret",
+    id: "chat_safe",
+    privateCanary: "synthetic-provider-secret",
+    rejectedId: false,
+  },
+  {
+    name: "control character in reported model",
+    model: "private\u0001model",
+    id: "chat_safe",
+    privateCanary: "private\u0001model",
+    rejectedId: false,
+  },
+  {
+    name: "overlong reported model",
+    model: "x".repeat(257),
+    id: "chat_safe",
+    privateCanary: "x".repeat(257),
+    rejectedId: false,
+  },
+  {
+    name: "endpoint in completion id",
+    model: "reported-http-chat",
+    id: "https://api.example.invalid/v1/chat/completions",
+    privateCanary: "https://api.example.invalid/v1/chat/completions",
+    rejectedId: true,
+  },
+  {
+    name: "host path in completion id",
+    model: "reported-http-chat",
+    id: "/private/chat-metadata-canary",
+    privateCanary: "/private/chat-metadata-canary",
+    rejectedId: true,
+  },
+  {
+    name: "reflected selected key in search query",
+    model: "reported-http-chat",
+    id: "chat_safe",
+    privateCanary: "synthetic-provider-secret",
+    rejectedId: false,
+    reflection: "search",
+  },
+  {
+    name: "reflected selected key in final artifact",
+    model: "reported-http-chat",
+    id: "chat_safe",
+    privateCanary: "synthetic-provider-secret",
+    rejectedId: false,
+    reflection: "artifact",
+  },
+];
+it.live.each(chatMetadataCases)(
+  "owner HTTP saves Chat with $name and keeps stored/public metadata private",
+  ({ model, id, privateCanary, rejectedId, reflection }) =>
+    Effect.gen(function* () {
+      const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
+      const fixture = yield* applicationFixture({
+        chatHttp: {
+          post: (request) =>
+            Effect.sync(() => {
+              requests.push(structuredClone(request));
+              const history = request.body.messages as C.JsonObject[];
+              const assigned = JSON.parse(String(history[1]!.content)) as {
+                role: C.ReviewRole;
+                paths: string[];
+              };
+              const output =
+                assigned.role === "discovery"
+                  ? {
+                      role: "discovery",
+                      candidates: [],
+                      reviewedPaths: assigned.paths,
+                      unreviewedPaths: [],
+                    }
+                  : {
+                      role: "reporting",
+                      narrative: "Synthetic protocol result only.",
+                      findingIds: [],
+                      observationIds: [],
+                    };
+              const toolTurn =
+                assigned.role === "discovery" &&
+                !history.some((message) => message.role === "tool");
+              const reflected = reflection === "search" ? "synthetic-provider-secret" : "ordinary";
+              const delta = toolTurn
+                ? {
+                    role: "assistant",
+                    ...(privateCanary === null ? { content: "Source 🦊 is inert" } : {}),
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: `call_${requests.length}`,
+                        type: "function",
+                        function: {
+                          name: reflection === "search" ? "snapshot_search" : "snapshot_read",
+                          arguments: JSON.stringify(
+                            reflection === "search"
+                              ? { snapshot: "task", query: reflected }
+                              : { snapshot: "task", path: "app.ts" },
+                          ).replaceAll("s", "\\u0073"),
+                        },
+                      },
+                    ],
+                  }
+                : {
+                    role: "assistant",
+                    content: JSON.stringify(
+                      assigned.role === "reporting" && reflection === "artifact"
+                        ? { ...output, narrative: "synthetic-provider-secret" }
+                        : output,
+                    ).replaceAll("s", "\\u0073"),
+                  };
+              const event = {
+                id: `${id}_${requests.length}`,
+                object: "chat.completion.chunk",
+                model,
+                choices: [{ index: 0, delta, finish_reason: toolTurn ? "tool_calls" : "stop" }],
+                usage: { prompt_tokens: 3, completion_tokens: 2, private: "ignored" },
+              };
+              return Stream.fromIterable([
+                Buffer.from(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`),
+              ]);
+            }),
+        },
+      });
+      try {
+        const send = (path: string, body: unknown) =>
+          Effect.promise(() =>
+            fixture.routes.handler(post(path, body, fixture.issued.token), fixture.context),
+          );
+        const auth = yield* fixture.run(Auth.EnvironmentAuth);
+        const restricted = yield* fixture.run(
+          auth.issueSession({ subject: "review-only", scopes: ["review:write"] }),
+        );
+        const denied = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/reviews/settings/connections",
+              {
+                connection: {
+                  kind: "chat-completions",
+                  dialect: "openai-strict",
+                  label: "Denied",
+                  endpoint: "https://api.example.invalid/v1/chat/completions",
+                },
+                secret: "denied-secret-canary",
+              },
+              restricted.token,
+            ),
+            fixture.context,
+          ),
+        );
+        expect(denied.status).toBe(403);
+        expect(yield* fixture.run(fixture.configuration.listConnections())).toHaveLength(0);
+        expect(requests).toHaveLength(0);
+        const saved = yield* send("/api/reviews/settings/connections", {
+          connection: {
+            kind: "chat-completions",
+            dialect: "openai-strict",
+            label: "Chat owner",
+            endpoint: "https://api.example.invalid/v1/chat/completions",
+          },
+          secret: "synthetic-provider-secret",
+        });
+        expect(saved.status).toBe(200);
+        const connection = decodePublicConnection(yield* Effect.promise(() => saved.json()));
+        expect(connection.kind).toBe("chat-completions");
+        expect(connection.dialect).toBe("openai-strict");
+        expect(
+          (yield* fixture.run(fixture.configuration.getConnection(connection.id)))?.value,
+        ).toMatchObject({
+          kind: "chat-completions",
+          dialect: "openai-strict",
+          endpoint: "https://api.example.invalid/v1/chat/completions",
+        });
+        expect(connection.availability.code).toBe("CREDENTIAL_NOT_CHECKED");
+        expect(JSON.stringify(connection)).not.toMatch(
+          /synthetic-provider-secret|endpoint|api.example/,
+        );
+        const repository = yield* fixture.asOwner(
+          fixture.settings.registerRepository({
+            projectId: C.ProjectId.make("project"),
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        );
+        yield* fixture.asOwner(fixture.settings.activateSources());
+        yield* fixture.run(
+          fixture.configuration.replaceGrants(fixture.principal.sessionId, [
+            { repositoryId: repository.id, operations: ["create", "read", "evidence"] },
+          ]),
+        );
+        const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+        const assigned = {
+          connectionId: connection.id,
+          model: "exact-http-owner-model",
+          options: {},
+          fallback: null,
+        };
+        const profile = yield* send("/api/reviews/settings/profiles", {
+          id: "profile",
+          expectedVersion: 0,
+          executionId,
+          routes: {
+            discovery: assigned,
+            investigation: assigned,
+            challenge: assigned,
+            reporting: assigned,
+          },
+          limits,
+        });
+        expect(profile.status).toBe(200);
+        const created = yield* send("/api/v1/reviews", {
+          input: {
+            ...input,
+            repositoryId: repository.id,
+            input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+          },
+          idempotencyKey: "chat-http",
+        });
+        expect(created.status).toBe(200);
+        const job = decodeCreatedJob(yield* Effect.promise(() => created.json()));
+        yield* fixture.run(fixture.engine.drain());
+        const completed = yield* fixture.run(fixture.reviews.get(job.id));
+        const events = yield* fixture.run(fixture.reviews.events(job.id));
+        const replay = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${job.id}/events/replay?afterSequence=0`, fixture.issued.token),
+            fixture.context,
+          ),
+        );
+        expect(replay.status).toBe(200);
+        const publicEvents = yield* Effect.promise(() => replay.text());
+        if (privateCanary !== null)
+          expect({
+            stored: JSON.stringify(events).includes(privateCanary),
+            public: publicEvents.includes(privateCanary),
+          }).toEqual({ stored: false, public: false });
+        expect(completed?.state).toBe(
+          rejectedId || reflection !== undefined ? "partial" : "completed",
+        );
+        expect(requests).toHaveLength(rejectedId || reflection === "search" ? 1 : 3);
+        if (privateCanary === null)
+          expect((requests[1]!.body.messages as C.JsonObject[])[2]).toMatchObject({
+            role: "assistant",
+            content: "Source 🦊 is inert",
+          });
+        expect(
+          requests.every(
+            (request) =>
+              request.endpoint === "https://api.example.invalid/v1/chat/completions" &&
+              request.key === "synthetic-provider-secret" &&
+              request.body.model === "exact-http-owner-model",
+          ),
+        ).toBe(true);
+        expect(JSON.stringify(requests.map((request) => request.body))).not.toContain(
+          "synthetic-provider-secret",
+        );
+        expect(fixture.counts().nativeCalls).toBe(0);
+        expect(
+          events
+            .filter((event) => event.type === "model.request-reserved")
+            .map((event) => event.payload.kind),
+        ).toEqual(
+          Array.from(
+            { length: rejectedId || reflection === "search" ? 1 : 3 },
+            () => "chat-completions-request",
+          ),
+        );
+        expect(JSON.stringify(events)).not.toMatch(/synthetic-provider-secret|api.example/);
+        const attempts = yield* fixture.run(fixture.reviews.listAttempts(job.id));
+        expect(attempts).toHaveLength(rejectedId || reflection === "search" ? 1 : 2);
+        expect(
+          attempts.every(
+            (attempt) =>
+              attempt.remoteStop === (attempt.state === "completed" ? "confirmed" : "unknown"),
+          ),
+        ).toBe(true);
+        expect(JSON.stringify([events, publicEvents, attempts])).not.toContain(
+          "synthetic-provider-secret",
+        );
+        if (reflection !== undefined) {
+          const artifacts = yield* fixture.run(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              return yield* sql<{ body: string }>`SELECT body FROM review_artifacts`;
+            }),
+          );
+          expect(JSON.stringify(artifacts)).not.toContain("synthetic-provider-secret");
+          expect(events.filter((event) => event.type === "task.source-granted")).toHaveLength(
+            reflection === "search" ? 0 : 1,
+          );
+        }
+        const produced = events.filter((event) => event.type === "task.completed");
+        expect(produced).toHaveLength(
+          rejectedId || reflection === "search" ? 0 : reflection === "artifact" ? 1 : 2,
+        );
+        expect(
+          produced.every(
+            (event) =>
+              event.payload.actualConnectionId === connection.id &&
+              event.payload.actualModel ===
+                (reflection !== undefined || privateCanary === null ? model : "unknown"),
+          ),
+        ).toBe(true);
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "actual engine Chat preflight fallback and Responses followups share the durable automatic budget",
+  () =>
+    Effect.gen(function* () {
+      let unavailable: C.ConnectionId | undefined;
+      let chatPosts = 0;
+      const fixture = yield* applicationFixture({
+        credentialResolve: (id) =>
+          id === unavailable
+            ? Effect.fail(
+                Runner.error("CREDENTIAL_UNAVAILABLE", "The selected credential is unavailable."),
+              )
+            : Effect.succeed("synthetic-provider-secret"),
+        chatHttp: {
+          post: () => {
+            chatPosts++;
+            return Effect.die("Unkeyed Chat must not dispatch");
+          },
+        },
+      });
+      try {
+        const repository = yield* fixture.asOwner(
+          fixture.settings.registerRepository({
+            projectId: C.ProjectId.make("project"),
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        );
+        yield* fixture.asOwner(fixture.settings.activateSources());
+        const chat = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "chat-completions",
+            dialect: "openai-strict",
+            label: "Chat unavailable",
+            endpoint: "https://api.example.invalid/v1/chat/completions",
+          }),
+        );
+        const fallback = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "openai-responses",
+            label: "Fallback",
+            endpoint: "https://api.example.invalid/v1/responses",
+          }),
+        );
+        unavailable = chat.id;
+        const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+        const direct = {
+          connectionId: fallback.id,
+          model: "exact-responses-fallback",
+          options: {},
+          fallback: null,
+        };
+        yield* fixture.asOwner(
+          fixture.settings.saveProfile({
+            id: C.ProfileId.make("profile"),
+            expectedVersion: 0,
+            executionId,
+            routes: {
+              discovery: {
+                connectionId: chat.id,
+                model: "exact-unkeyed-chat",
+                options: {},
+                fallback: { connectionId: fallback.id, model: direct.model, options: {} },
+              },
+              investigation: direct,
+              challenge: direct,
+              reporting: direct,
+            },
+            limits,
+          }),
+        );
+        yield* fixture.run(
+          fixture.configuration.replaceGrants(fixture.principal.sessionId, [
+            { repositoryId: repository.id, operations: ["create", "read", "evidence"] },
+          ]),
+        );
+        const created = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/v1/reviews",
+              {
+                input: {
+                  ...input,
+                  mode: "automatic",
+                  repositoryId: repository.id,
+                  input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+                },
+                idempotencyKey: "chat-preflight-fallback",
+              },
+              fixture.issued.token,
+            ),
+            fixture.context,
+          ),
+        );
+        expect(created.status).toBe(200);
+        const job = decodeCreatedJob(yield* Effect.promise(() => created.json()));
+        yield* fixture.run(fixture.engine.drain());
+        const events = yield* fixture.run(fixture.reviews.events(job.id));
+        expect(chatPosts).toBe(0);
+        expect(fixture.counts().requests).toBe(6);
+        expect(
+          events
+            .filter((event) => event.type === "model.request-reserved")
+            .map((event) => event.payload.kind),
+        ).toEqual(Array.from({ length: 6 }, () => "responses-request"));
+        expect(
+          events.some(
+            (event) => event.type === "task.dispatch" && event.payload.purpose === "fallback",
+          ),
+        ).toBe(true);
+        expect(
+          events
+            .filter((event) => event.type === "task.completed")
+            .every((event) => event.payload.actualConnectionId === fallback.id),
+        ).toBe(true);
+        expect((yield* fixture.run(fixture.reviews.get(job.id)))?.state).toBe("partial");
+        expect([fixture.counts().nativeCalls, fixture.counts().dockerCalls]).toEqual([0, 0]);
       } finally {
         yield* Effect.promise(() => fixture.dispose());
       }

@@ -88,16 +88,8 @@ const usageSnapshot = (value: C.JsonObject | null | undefined): C.JsonObject => 
     if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) usage[name] = count;
   }
   for (const [name, fields] of [
-    ["prompt_tokens_details", ["cached_tokens", "audio_tokens"]],
-    [
-      "completion_tokens_details",
-      [
-        "reasoning_tokens",
-        "audio_tokens",
-        "accepted_prediction_tokens",
-        "rejected_prediction_tokens",
-      ],
-    ],
+    ["prompt_tokens_details", ["cached_tokens"]],
+    ["completion_tokens_details", ["reasoning_tokens"]],
   ] as const) {
     const details = value?.[name];
     if (typeof details !== "object" || details === null || Array.isArray(details)) continue;
@@ -321,8 +313,7 @@ const make = Effect.gen(function* () {
               return yield* invalid();
             const choice = yield* protocol(choiceSchema, event.choices[0]);
             const delta = yield* protocol(deltaSchema, choice.delta);
-            if (delta.refusal !== undefined && delta.refusal !== null && delta.refusal.length > 0)
-              refused = true;
+            if (delta.refusal !== undefined && delta.refusal !== null) refused = true;
             if (delta.content !== undefined && delta.content !== null) text += delta.content;
             if (delta.tool_calls !== undefined) {
               if (delta.tool_calls.length !== 1) return yield* invalid();
@@ -386,7 +377,7 @@ const make = Effect.gen(function* () {
               "The provider did not complete supported review control flow.",
             );
           if (finish === "tool_calls") {
-            if (!call || text.trim()) return yield* invalid();
+            if (!call) return yield* invalid();
             const completeCall = call;
             const tool = Tools.toolDefinitions.find(
               (definition) => definition.name === completeCall.name,
@@ -398,7 +389,7 @@ const make = Effect.gen(function* () {
             invoked.add(call.id);
             history.push({
               role: "assistant",
-              content: null,
+              content: text === "" ? null : text,
               tool_calls: [
                 {
                   id: call.id,

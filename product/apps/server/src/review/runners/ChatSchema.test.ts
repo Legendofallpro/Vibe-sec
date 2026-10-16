@@ -220,3 +220,18 @@ it("Chat rejects grammar beyond documented nesting and schema size limits", () =
     ]),
   ).toThrow();
 });
+
+it("Chat bounds grammar recursion independently of object nesting", () => {
+  let union: C.JsonObject = { type: "string" };
+  for (let i = 0; i < 129; i++) union = { anyOf: [union, { type: "null" }] };
+  expect(() =>
+    Chat.project([
+      {
+        type: "object",
+        properties: { value: union },
+        required: ["value"],
+        additionalProperties: false,
+      },
+    ]),
+  ).toThrow();
+});

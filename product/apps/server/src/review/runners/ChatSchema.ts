@@ -91,7 +91,8 @@ export const project = (schemas: ReadonlyArray<C.JsonObject>) => {
       count: boolean,
     ): C.JsonObject => {
       const node = object(value);
-      if (visiting.has(node) || depth > 128) throw unsupported();
+      // Bound application grammar recursion independently of provider container nesting.
+      if (visiting.has(node) || visiting.size >= 128) throw unsupported();
       visiting.add(node);
       const objectDepth = depth + (node.type === "object" || node.type === "array" ? 1 : 0);
       if (objectDepth > 10) throw unsupported();

@@ -148,6 +148,8 @@ interface Options {
   readonly taskMs?: number;
   readonly requirement?: string;
   readonly afterReserve?: (controller: AbortController) => void;
+  readonly finding?: C.Candidate;
+  readonly interventions?: number;
 }
 const fixture = (options: Options = {}) => {
   const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
@@ -274,11 +276,16 @@ const fixture = (options: Options = {}) => {
         role: options.role ?? "discovery",
         snapshotId: job.snapshotId,
         route: { ...job.profile.routes.discovery, options: options.routeOptions ?? {} },
-        remaining: { ...limits, taskMs: options.taskMs ?? limits.taskMs },
+        remaining: {
+          ...limits,
+          taskMs: options.taskMs ?? limits.taskMs,
+          interventionsPerCandidate: options.interventions ?? limits.interventionsPerCandidate,
+        },
         contextArtifactIds: [],
       });
+      if (options.finding) yield* store.putCandidate(job.id, options.finding);
       yield* store.putTask(task);
-      yield* Tools.bindTaskFocus(store, task, []);
+      yield* Tools.bindTaskFocus(store, task, options.finding ? [options.finding.id] : []);
       const source = {
         id: decodeArtifactId("source-fixture"),
         reviewId: null,
@@ -1216,4 +1223,357 @@ it.effect("Chat provider, tool and serialized history limits remain task-wide", 
       }),
     );
   }),
+);
+
+const focusedFinding = Schema.decodeUnknownSync(C.Candidate)({
+  id: "focused-finding",
+  type: "production_defect",
+  claim: "registered claim",
+  conditions: "registered conditions",
+  expected: "registered expected",
+  path: "app.ts",
+  line: 1,
+  requirementIds: [],
+  sourceArtifactIds: [],
+});
+const semantic = {
+  interpretation: "unresolved",
+  claim: focusedFinding.claim,
+  conditions: focusedFinding.conditions,
+  expected: focusedFinding.expected,
+  explanation: "Source interpretation only",
+  requirementIds: [],
+  sourceArtifactIds: [],
+  checks: [],
+  controls: null,
+};
+it.effect(
+  "Chat controls omission preserves original semantics and downstream task-grant authority",
+  () =>
+    Effect.gen(function* () {
+      const good = {
+        role: "challenge",
+        findingId: focusedFinding.id,
+        semanticAssessment: semantic,
+        objections: [],
+      };
+      for (const sources of [[], ["source-fixture"]]) {
+        const rig = fixture({
+          role: "challenge",
+          finding: focusedFinding,
+          rounds: [
+            round(
+              JSON.stringify({
+                ...good,
+                semanticAssessment: { ...semantic, sourceArtifactIds: sources },
+              }),
+            ),
+          ],
+        });
+        yield* rig.use(({ run, store, task }) =>
+          Effect.gen(function* () {
+            const result = yield* run();
+            expect(result.status).toBe("completed");
+            if (result.artifact?.role !== "challenge")
+              throw new Error("Expected challenge artifact");
+            expect(result.artifact.semanticAssessment).not.toHaveProperty("controls");
+            const validated = yield* Effect.result(
+              Tools.validateFocusedArtifact(store, task, result.artifact),
+            );
+            expect(validated._tag).toBe(sources.length ? "Failure" : "Success");
+            if (validated._tag === "Failure") expect(validated.failure.code).toBe("INVALID_OUTPUT");
+          }),
+        );
+      }
+    }),
+);
+it.effect(
+  "Chat valid wire cannot reference an unknown finding or observation through original artifact validation",
+  () =>
+    Effect.gen(function* () {
+      for (const value of [
+        {
+          role: "reporting",
+          narrative: "Valid schema",
+          findingIds: ["unknown-finding"],
+          observationIds: [],
+        },
+        {
+          role: "reporting",
+          narrative: "Valid schema",
+          findingIds: [],
+          observationIds: ["unknown-observation"],
+        },
+        { role: "discovery", candidates: [], reviewedPaths: ["unknown.ts"], unreviewedPaths: [] },
+      ]) {
+        const rig = fixture({
+          role: value.role as C.ReviewRole,
+          rounds: [round(JSON.stringify(value))],
+        });
+        yield* rig.use(({ run }) =>
+          Effect.gen(function* () {
+            expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_INVALID_OUTPUT");
+            expect(rig.requests).toHaveLength(1);
+          }),
+        );
+      }
+    }),
+);
+it.effect(
+  "Chat followups share the focused intervention budget with Messages and Responses",
+  () => {
+    const rig = fixture({
+      role: "challenge",
+      finding: focusedFinding,
+      interventions: 2,
+      rounds: [toolRound(), identified(toolRound("call_two"), "chat_two")],
+    });
+    return rig.use(({ run, store, task }) =>
+      Effect.gen(function* () {
+        yield* store.reserveRequest(task, "messages-request");
+        expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_INTERVENTION_LIMIT");
+        expect(rig.requests).toHaveLength(1);
+        expect(rig.toolCalls()).toBe(1);
+        expect(
+          (yield* store.events(job.id))
+            .filter((event) => event.type === "model.request-reserved")
+            .map((event) => event.payload.kind),
+        ).toEqual(["messages-request", "chat-completions-request"]);
+      }),
+    );
+  },
+);
+
+it.effect(
+  "Chat final turn with unsafe or absent model resets the prior safe model to unknown",
+  () =>
+    Effect.gen(function* () {
+      for (const model of [undefined, "relative/private/model"]) {
+        const second = round(JSON.stringify(artifact), "stop", "chat_two").map((event) => {
+          if (typeof event !== "object" || event === null) return event;
+          const { model: _prior, ...rest } = event as C.JsonObject;
+          return { ...rest, ...(model === undefined ? {} : { model }) };
+        });
+        const rig = fixture({ rounds: [toolRound(), second] });
+        yield* rig.use(({ run }) =>
+          Effect.gen(function* () {
+            expect((yield* run()).actualModel).toBe("unknown");
+            expect(rig.requests).toHaveLength(2);
+          }),
+        );
+      }
+    }),
+);
+
+it.effect.each(privateValues)(
+  "Chat rejects selected private literal split across inert text before a tool: %s",
+  (value) => {
+    const events = toolRound();
+    const first = events[0] as C.JsonObject;
+    const second = events[1] as C.JsonObject;
+    const firstChoice = (first.choices as C.JsonObject[])[0]!;
+    const secondChoice = (second.choices as C.JsonObject[])[0]!;
+    events[0] = {
+      ...first,
+      choices: [
+        {
+          ...firstChoice,
+          delta: { ...(firstChoice.delta as C.JsonObject), content: value.slice(0, 5) },
+        },
+      ],
+    };
+    events[1] = {
+      ...second,
+      choices: [
+        {
+          ...secondChoice,
+          delta: { ...(secondChoice.delta as C.JsonObject), content: value.slice(5) },
+        },
+      ],
+    };
+    const rig = fixture({ rounds: [events] });
+    return rig.use(({ run, store }) =>
+      Effect.gen(function* () {
+        const result = yield* Effect.result(run());
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure")
+          expect(result.failure.code).toBe("DISPATCHED_PRIVATE_VALUE_REFLECTION");
+        expect(rig.toolCalls()).toBe(0);
+        expect(rig.requests).toHaveLength(1);
+        expect(JSON.stringify([result, yield* store.events(job.id)])).not.toContain(value);
+      }),
+    );
+  },
+);
+it.effect("Chat does not normalize a required nullable tool field", () => {
+  const args = {
+    snapshot: "task",
+    source: { path: "check.test.ts", text: "test('x', () => expect(1).toBe(1))" },
+    variant: null,
+    assertionRequirementIds: [],
+    profile: "vitest",
+  };
+  const events = [
+    chunk(
+      {
+        tool_calls: [
+          {
+            index: 0,
+            id: "check_one",
+            type: "function",
+            function: { name: "check_request", arguments: JSON.stringify(args) },
+          },
+        ],
+      },
+      "tool_calls",
+    ),
+    "[DONE]",
+  ];
+  const rig = fixture({
+    rounds: [events, round(JSON.stringify(artifact), "stop", "chat_two")],
+    tool: (name, decoded) =>
+      Effect.sync(() => {
+        expect(name).toBe("check.request");
+        expect(decoded).toEqual(args);
+        return { checkId: "synthetic-only" };
+      }),
+  });
+  return rig.use(({ run }) =>
+    Effect.gen(function* () {
+      expect((yield* run()).status).toBe("completed");
+      expect(rig.toolCalls()).toBe(1);
+    }),
+  );
+});
+
+it.effect("Chat empty refusal marker cannot grant a completed artifact", () => {
+  const rig = fixture({
+    rounds: [[chunk({ content: JSON.stringify(artifact), refusal: "" }, "stop"), "[DONE]"]],
+  });
+  return rig.use(({ run }) =>
+    Effect.gen(function* () {
+      const result = yield* Effect.result(run());
+      expect(result._tag).toBe("Failure");
+      if (result._tag === "Failure")
+        expect(result.failure.code).toBe("DISPATCHED_RESPONSE_REFUSED");
+      expect(rig.toolCalls()).toBe(0);
+    }),
+  );
+});
+it.effect("Chat retains only approved cache and reasoning usage details", () => {
+  const events = round();
+  events[2] = {
+    ...finalUsage(),
+    usage: {
+      prompt_tokens: 9,
+      completion_tokens: 4,
+      total_tokens: 13,
+      prompt_tokens_details: { cached_tokens: 2, audio_tokens: 1 },
+      completion_tokens_details: {
+        reasoning_tokens: 3,
+        audio_tokens: 1,
+        accepted_prediction_tokens: 4,
+        rejected_prediction_tokens: 5,
+      },
+    },
+  };
+  const rig = fixture({ rounds: [events] });
+  return rig.use(({ run }) =>
+    Effect.gen(function* () {
+      expect((yield* run()).usage).toEqual({
+        controllableRequests: 1,
+        connectionIdentity: "chat-revision-one",
+        providerMessages: [
+          {
+            completionId: "chat_one",
+            usage: {
+              prompt_tokens: 9,
+              completion_tokens: 4,
+              total_tokens: 13,
+              prompt_tokens_details: { cached_tokens: 2 },
+              completion_tokens_details: { reasoning_tokens: 3 },
+            },
+          },
+        ],
+      });
+    }),
+  );
+});
+
+it.effect(
+  "Chat invalid token counters stay unknown instead of becoming zeros or invented totals",
+  () => {
+    const events = round();
+    events[2] = {
+      ...finalUsage(),
+      usage: {
+        prompt_tokens: -1,
+        completion_tokens: Number.MAX_SAFE_INTEGER + 1,
+        total_tokens: 1.5,
+        prompt_tokens_details: { cached_tokens: -2 },
+        completion_tokens_details: { reasoning_tokens: "3" },
+      },
+    };
+    const rig = fixture({ rounds: [events] });
+    return rig.use(({ run }) =>
+      Effect.gen(function* () {
+        expect((yield* run()).usage).toMatchObject({
+          providerMessages: [{ completionId: "chat_one", usage: {} }],
+        });
+      }),
+    );
+  },
+);
+
+it.effect(
+  "Chat retains split UTF8 ordinary commentary with one complete tool in exact followup history",
+  () => {
+    const events = toolRound();
+    const first = events[0] as C.JsonObject;
+    const second = events[1] as C.JsonObject;
+    const firstChoice = (first.choices as C.JsonObject[])[0]!;
+    const secondChoice = (second.choices as C.JsonObject[])[0]!;
+    events[0] = {
+      ...first,
+      choices: [
+        {
+          ...firstChoice,
+          delta: { ...(firstChoice.delta as C.JsonObject), content: "Source 🦊 " },
+        },
+      ],
+    };
+    events[1] = {
+      ...second,
+      choices: [
+        {
+          ...secondChoice,
+          delta: { ...(secondChoice.delta as C.JsonObject), content: "is inert" },
+        },
+      ],
+    };
+    const rig = fixture({ rounds: [events, round(JSON.stringify(artifact), "stop", "chat_two")] });
+    return rig.use(({ run }) =>
+      Effect.gen(function* () {
+        const result = yield* Effect.result(run());
+        expect(result._tag).toBe("Success");
+        if (result._tag !== "Success") return;
+        expect(result.success.status).toBe("completed");
+        const messages = rig.requests[1]!.body.messages as C.JsonObject[];
+        expect(messages[2]).toEqual({
+          role: "assistant",
+          content: "Source 🦊 is inert",
+          tool_calls: [
+            {
+              id: "call_one",
+              type: "function",
+              function: { name: "snapshot_read", arguments: '{"snapshot":"task","path":"app.ts"}' },
+            },
+          ],
+        });
+        expect(messages[3]).toMatchObject({ role: "tool", tool_call_id: "call_one" });
+        expect(rig.toolCalls()).toBe(1);
+        expect(rig.requests).toHaveLength(2);
+      }),
+    );
+  },
 );

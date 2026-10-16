@@ -340,3 +340,42 @@ it.effect("retired Messages records reopen with exact immutable producing values
     );
   }),
 );
+
+const chat = Schema.decodeUnknownSync(Configuration.ChatConnectionConfiguration)({
+  id: "chat-original",
+  identity: "chat-original",
+  label: "Chat",
+  kind: "chat-completions",
+  dialect: "openai-strict",
+  endpoint: "https://api.example.invalid/v1/chat/completions",
+});
+it.effect("retired strict Chat records reopen with exact immutable producing values", () =>
+  Effect.gen(function* () {
+    const directory = yield* Effect.acquireRelease(
+      Effect.promise(() => NodeFSP.mkdtemp("/private/tmp/chat-config-")),
+      (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
+    );
+    const filename = `${directory}/configuration.sqlite`;
+    yield* database(
+      Effect.gen(function* () {
+        const store = yield* Configuration.ReviewConfigurationStore;
+        yield* store.putConnection(chat);
+        yield* store.retireConnection(chat.id);
+        expect(
+          (yield* Effect.result(
+            store.putConnection({ ...chat, endpoint: "https://changed.invalid/chat/completions" }),
+          ))._tag,
+        ).toBe("Failure");
+      }),
+      filename,
+    );
+    yield* database(
+      Effect.gen(function* () {
+        const store = yield* Configuration.ReviewConfigurationStore;
+        expect(yield* store.getConnection(chat.id)).toEqual({ value: chat, retired: true });
+        expect((yield* store.listConnections())[0]?.value).toEqual(chat);
+      }),
+      filename,
+    );
+  }),
+);
