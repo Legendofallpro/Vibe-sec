@@ -334,6 +334,7 @@ it.live(
           const wire = transport.getJob()!;
           expect(wire.input).toEqual(sampleInput);
           expect(container.textContent).toContain(wire.id);
+          // @effect-diagnostics-next-line preferSchemaOverJson:off - asserts the rendered JSON text verbatim
           expect(JSON.parse(container.querySelector("details pre")?.textContent ?? "null")).toEqual(
             { profile: wire.profile, input: wire.input },
           );

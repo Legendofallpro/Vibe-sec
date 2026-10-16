@@ -6,6 +6,7 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeSanitize from "rehype-sanitize";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
+import { randomUUID } from "../lib/utils";
 import { useEnvironments } from "../state/environments";
 import { ReviewClient } from "./ReviewClient";
 
@@ -195,7 +196,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           targetProfileId: null,
         });
         if (connection !== connectionGeneration.current) return;
-        pending.current = { client, input: structuredClone(input), key: crypto.randomUUID() };
+        pending.current = { client, input: structuredClone(input), key: randomUUID() };
         setRetained(true);
       }
       const request = pending.current;
