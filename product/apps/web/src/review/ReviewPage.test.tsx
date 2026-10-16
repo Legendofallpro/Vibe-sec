@@ -1,0 +1,1308 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { it } from "@effect/vitest";
+import * as NodeCrypto from "node:crypto";
+import { expect, vi } from "vite-plus/test";
+import * as C from "@t3tools/contracts";
+import {
+  BearerConnectionTarget,
+  RelayConnectionTarget,
+  type PreparedConnection,
+} from "@t3tools/client-runtime/connection";
+import { ManagedRelay } from "@t3tools/client-runtime/relay";
+import { remoteHttpClientLayer } from "@t3tools/client-runtime/rpc";
+import { RemoteEnvironmentAuthorization } from "@t3tools/client-runtime/state/environmentHttpAuth";
+import { Effect, Layer, Schema } from "effect";
+import { ReviewClient } from "./ReviewClient";
+import { makeReviewTestRunner as promiseRunner } from "./ReviewTestRunner";
+import { ReviewPage, ReviewMarkdown } from "./ReviewPage";
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+vi.mock("../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
+const environmentId = C.EnvironmentId.make("environment-b");
+const prepared = (id: string): PreparedConnection => ({
+  environmentId: C.EnvironmentId.make(id),
+  label: id,
+  httpBaseUrl: `https://${id}.example.invalid`,
+  socketUrl: `wss://${id}.example.invalid/ws`,
+  httpAuthorization: { _tag: "Bearer", token: `${id}-synthetic-token` },
+  target: new BearerConnectionTarget({
+    environmentId: C.EnvironmentId.make(id),
+    label: id,
+    connectionId: `${id}-connection`,
+  }),
+});
+const limits = {
+  jobMs: 900000,
+  taskMs: 300000,
+  checkMs: 60000,
+  preparationMs: 300000,
+  modelRequests: 24,
+  interventionsPerCandidate: 8,
+};
+const route = {
+  connectionId: "saved-connection",
+  model: "owner-model",
+  options: {},
+  fallback: null,
+};
+const sampleInput = Schema.decodeUnknownSync(C.CreateReviewInput)({
+  repositoryId: "registered-repo",
+  mode: "detailed",
+  input: { kind: "committed", baseRef: "main", headRef: "feature" },
+  profileId: "saved-profile",
+  profileVersion: 1,
+  requirements: [],
+  exclusions: [],
+  limits: null,
+  targetProfileId: null,
+});
+const sampleJob = Schema.decodeUnknownSync(C.ReviewJob)({
+  id: "review-wire",
+  state: "running",
+  input: sampleInput,
+  snapshotId: "submitted-snapshot",
+  baseSnapshotId: "base-snapshot",
+  profile: {
+    id: "saved-profile",
+    version: 1,
+    routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+    limits,
+  },
+  cancellationReason: null,
+});
+const decodeCreate = Schema.decodeUnknownSync(
+  Schema.Struct({ input: C.CreateReviewInput, idempotencyKey: Schema.String }),
+);
+const decodeCancel = Schema.decodeUnknownSync(Schema.Struct({ reason: Schema.String }));
+const event = (sequence: number, type: string) => ({
+  reviewId: C.ReviewId.make("review-wire"),
+  sequence,
+  type,
+  payload: {},
+  at: "2026-10-14T00:00:00Z",
+});
+const fixture = Effect.fn(function* (
+  options: {
+    rejectCreateOnce?: boolean;
+    holdNextFindings?: boolean;
+    holdAction?: "evidence" | "export" | "cancel" | "create";
+    initialJob?: boolean;
+  } = {},
+) {
+  const calls: { url: URL; method: string; authorization: string | null; body: unknown }[] = [];
+  let job: C.ReviewJob | null = options.initialJob ? sampleJob : null;
+  let releaseAction: (response: Response) => void;
+  const actionResponse = new Promise<Response>((resolve) => {
+    releaseAction = resolve;
+  });
+  let markActionStarted: () => void;
+  const actionStarted = new Promise<void>((resolve) => {
+    markActionStarted = resolve;
+  });
+  let replayCount = 0;
+  let creates = 0;
+  let releaseNextFindings: () => void;
+  const nextFindings = new Promise<void>((resolve) => {
+    releaseNextFindings = resolve;
+  });
+  const context = yield* Layer.build(
+    remoteHttpClientLayer(async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      const body: unknown = request.method === "POST" ? await request.json() : null;
+      calls.push({
+        url,
+        method: request.method,
+        authorization: request.headers.get("authorization"),
+        body,
+      });
+      if (
+        (options.holdAction === "evidence" && url.pathname.includes("/evidence/")) ||
+        (options.holdAction === "export" && url.searchParams.get("format") === "markdown") ||
+        (options.holdAction === "cancel" && url.pathname.endsWith("/cancel")) ||
+        (options.holdAction === "create" &&
+          url.pathname === "/api/v1/reviews" &&
+          request.method === "POST")
+      ) {
+        markActionStarted();
+        return actionResponse;
+      }
+      let response: unknown;
+      if (url.pathname === "/api/v1/reviews/requirements/prepare")
+        response = {
+          input: { kind: "committed", baseRef: "b".repeat(40), headRef: "a".repeat(40) },
+          requirements: [
+            {
+              id: "obligation",
+              source: "normative",
+              revision: "a".repeat(40),
+              digest: "1".repeat(64),
+              text: '{"version":1,"id":"obligation","scopePaths":["app.ts"],"expectation":"Return an array."}\n',
+            },
+          ],
+        };
+      else if (url.pathname === "/api/v1/reviews" && request.method === "POST") {
+        creates++;
+        if (options.rejectCreateOnce && creates === 1)
+          throw new Error("Synthetic disconnected transport");
+        const create = decodeCreate(body);
+        job = { ...sampleJob, input: create.input };
+        response = job;
+      } else if (url.pathname === "/api/v1/reviews")
+        response = { jobs: job ? [job] : [], nextCursor: null };
+      else if (url.pathname.endsWith("/events")) {
+        replayCount++;
+        response =
+          replayCount === 1
+            ? [event(1, "review.accepted")]
+            : [
+                event(1, "review.accepted"),
+                event(2, "task.completed"),
+                event(2, "task.completed"),
+                event(3, "review.completed"),
+              ];
+        if (replayCount > 1 && job) job = { ...job, state: "completed" };
+        if (options.holdNextFindings || options.holdAction) response = [];
+        const records = response as C.ReviewEvent[];
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              if (records.length)
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    records
+                      .map(
+                        (record) =>
+                          `id: ${record.sequence}\nevent: review\ndata: ${JSON.stringify(record)}\n\n`,
+                      )
+                      .join(""),
+                  ),
+                );
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      } else if (url.pathname.endsWith("/findings")) {
+        if (options.holdNextFindings && url.pathname.includes("/review-next/")) await nextFindings;
+        response = options.holdNextFindings
+          ? [
+              {
+                findingId: url.pathname.includes("/review-next/")
+                  ? "next-finding"
+                  : "first-finding",
+                type: "production_defect",
+                severity: "unknown",
+                evidenceState: "Inconclusive",
+                requirementIds: [],
+                observationIds: [],
+                limitations: ["Checks unavailable"],
+              },
+            ]
+          : [];
+      } else if (url.pathname.includes("/evidence/"))
+        response = {
+          id: "recorded-source",
+          reviewId: "review-wire",
+          snapshotId: "submitted-snapshot",
+          kind: "source",
+          content: { text: "AUTHORIZED_RECORDED_EVIDENCE" },
+          digest: "evidence-digest",
+        };
+      else if (url.pathname.endsWith("/cancel")) {
+        job = {
+          ...(job ?? sampleJob),
+          state: "cancelled",
+          cancellationReason: decodeCancel(body).reason,
+        };
+        response = job;
+      } else if (url.pathname.endsWith("/export")) {
+        const format = url.searchParams.get("format") ?? "json";
+        response = {
+          format,
+          mediaType: format === "json" ? "application/json" : "text/markdown",
+          filename: `review-wire.${format === "json" ? "json" : "md"}`,
+          content:
+            format === "json"
+              ? JSON.stringify({
+                  reviewId: url.pathname.split("/")[4],
+                  state: url.pathname.includes("/review-next/") ? "completed" : job?.state,
+                  selectionMarker: url.pathname.includes("/review-next/")
+                    ? "REPLACEMENT_RECORDED_REPORT"
+                    : "ORIGINAL_RECORDED_REPORT",
+                  actualRoutes: [{ actualModel: "actual-recorded-model" }],
+                  missingWork: ["Checks unavailable"],
+                  zeroFindingsNotice: "No findings do not certify safety",
+                })
+              : "# Recorded report\nNo findings do not certify safety.\n<script>window.exposed = true</script>\n[unsafe](javascript:alert(1))\n<img src=x onerror=alert(1)>",
+        };
+      } else {
+        const id = C.ReviewId.make(url.pathname.split("/").at(-1)!);
+        response = job
+          ? options.holdAction && id === "review-next"
+            ? {
+                ...job,
+                id,
+                state: "completed",
+                input: {
+                  ...job.input,
+                  repositoryId: "replacement-repository",
+                  profileId: C.ProfileId.make("replacement-profile"),
+                },
+                profile: { ...job.profile, id: C.ProfileId.make("replacement-profile") },
+              }
+            : { ...job, id }
+          : null;
+      }
+      return Response.json(response);
+    }),
+  );
+  const run = yield* promiseRunner(context);
+  const client = new ReviewClient(environmentId, { prepared: () => prepared(environmentId), run });
+  return {
+    client,
+    calls,
+    getJob: () => job,
+    run,
+    releaseNext: () => releaseNextFindings(),
+    synchronize: () => run.settle(),
+    actionStarted,
+    releaseAction: (response: Response) => releaseAction(response),
+  };
+});
+const waitForText = (container: HTMLElement, expected: string) =>
+  new Promise<void>((resolve) => {
+    if (container.textContent?.includes(expected)) {
+      resolve();
+      return;
+    }
+    const observer = new MutationObserver(() => {
+      if (container.textContent?.includes(expected)) {
+        observer.disconnect();
+        resolve();
+      }
+    });
+    observer.observe(container, { subtree: true, childList: true, characterData: true });
+  });
+const fill = (form: HTMLFormElement, name: string, value: string) => {
+  (form.elements.namedItem(name) as HTMLInputElement).value = value;
+};
+const button = (container: HTMLElement, label: string) =>
+  Array.from(container.querySelectorAll("button")).find(
+    (element) => element.textContent === label,
+  )!;
+
+it.live(
+  "gui_and_api_use_same_job_and_selected_endpoint_through_create_progress_evidence_export",
+  () =>
+    Effect.gen(function* () {
+      const transport = yield* fixture();
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        const download = vi
+          .spyOn(HTMLAnchorElement.prototype, "click")
+          .mockImplementation(() => undefined);
+        const originalCreateUrl = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+        const originalRevokeUrl = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+        Object.defineProperty(URL, "createObjectURL", {
+          configurable: true,
+          value: () => "blob:synthetic-export",
+        });
+        Object.defineProperty(URL, "revokeObjectURL", {
+          configurable: true,
+          value: () => undefined,
+        });
+        try {
+          await act(async () => {
+            root.render(<ReviewPage client={transport.client} />);
+          });
+          const form = container.querySelector<HTMLFormElement>(
+            'form[aria-label="Create review"]',
+          )!;
+          fill(form, "repositoryId", "registered-repo");
+          fill(form, "profileId", "saved-profile");
+          fill(form, "baseRef", "main");
+          fill(form, "headRef", "feature");
+          await act(async () => {
+            form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+          });
+          await waitForText(container, "Review review-wire");
+          await waitForText(container, "saved-profile version 1");
+          const wire = transport.getJob()!;
+          expect(wire.input).toEqual(sampleInput);
+          expect(container.textContent).toContain(wire.id);
+          // @effect-diagnostics-next-line preferSchemaOverJson:off - asserts the rendered JSON text verbatim
+          expect(JSON.parse(container.querySelector("details pre")?.textContent ?? "null")).toEqual(
+            { profile: wire.profile, input: wire.input },
+          );
+          expect(await transport.client.inspect(wire.id)).toEqual(wire);
+          await waitForText(container, "1. review.accepted");
+          const cancellation = container.querySelector<HTMLFormElement>(
+            'form[aria-label="Cancel review"]',
+          )!;
+          fill(cancellation, "reason", "Stop this disposable review.");
+          await act(async () => {
+            cancellation.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+          });
+          await waitForText(container, "State: cancelled");
+          expect(
+            transport.calls.find((call) => call.url.pathname.endsWith("/cancel"))?.body,
+          ).toEqual({ reason: "Stop this disposable review." });
+          const evidence = container.querySelector<HTMLFormElement>(
+            'form[aria-label="Read evidence"]',
+          )!;
+          fill(evidence, "artifactId", "recorded-source");
+          await act(async () => {
+            evidence.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+          });
+          await waitForText(container, "AUTHORIZED_RECORDED_EVIDENCE");
+          await act(async () => {
+            button(container, "Export Markdown").click();
+          });
+          await waitForText(container, "Recorded report");
+          expect(container.querySelector("script")).toBeNull();
+          expect(container.querySelector("img")).toBeNull();
+          expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+          expect(container.textContent).toContain("No findings do not certify safety");
+          expect(
+            transport.calls.every(
+              (call) =>
+                call.url.origin === "https://environment-b.example.invalid" &&
+                call.authorization === "Bearer environment-b-synthetic-token",
+            ),
+          ).toBe(true);
+          expect(download).toHaveBeenCalledOnce();
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+          container.remove();
+          download.mockRestore();
+          if (originalCreateUrl) Object.defineProperty(URL, "createObjectURL", originalCreateUrl);
+          else Reflect.deleteProperty(URL, "createObjectURL");
+          if (originalRevokeUrl) Object.defineProperty(URL, "revokeObjectURL", originalRevokeUrl);
+          else Reflect.deleteProperty(URL, "revokeObjectURL");
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live("reconnect_recovers_missing_events_in_order_without_duplicates", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture();
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await transport.client.create(sampleInput, "key");
+        await act(async () => {
+          root.render(
+            <ReviewPage client={transport.client} reviewId={C.ReviewId.make("review-wire")} />,
+          );
+        });
+        await waitForText(container, "1. review.accepted");
+        await act(async () => {
+          button(container, "Reconnect progress").click();
+        });
+        await waitForText(container, "3. review.completed");
+        const progress = container.querySelector('ol[aria-label="Recorded review progress"]')!;
+        expect(Array.from(progress.children, (item) => item.textContent?.split("{}")[0])).toEqual([
+          "1. review.accepted",
+          "2. task.completed",
+          "3. review.completed",
+        ]);
+        expect(
+          transport.calls
+            .filter((call) => call.url.pathname.endsWith("/events"))
+            .map((call) => call.url.searchParams.get("afterSequence")),
+        ).toEqual(["0", "1"]);
+        expect(
+          transport.calls.every((call) => call.url.hostname === "environment-b.example.invalid"),
+        ).toBe(true);
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live(
+  "committed_prepare_and_create_retry_retain_exact_body_key_despite_new_refs_or_mapping",
+  () =>
+    Effect.gen(function* () {
+      const transport = yield* fixture({ rejectCreateOnce: true });
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () => {
+            root.render(<ReviewPage client={transport.client} />);
+          });
+          const form = container.querySelector<HTMLFormElement>(
+            'form[aria-label="Create review"]',
+          )!;
+          fill(form, "repositoryId", "registered-repo");
+          fill(form, "profileId", "saved-profile");
+          fill(form, "baseRef", "main");
+          fill(form, "headRef", "feature");
+          fill(form, "sourceId", "normative");
+          await act(async () => {
+            form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+          });
+          await waitForText(container, "could not complete the review request");
+          fill(form, "headRef", "moved-branch");
+          fill(form, "sourceId", "moved-source");
+          await act(async () => {
+            form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+          });
+          await waitForText(container, "Review review-wire");
+          const creates = transport.calls.filter(
+            (call) => call.method === "POST" && call.url.pathname === "/api/v1/reviews",
+          );
+          expect(creates).toHaveLength(2);
+          expect(creates[0]!.body).toEqual(creates[1]!.body);
+          expect(
+            transport.calls.filter((call) => call.url.pathname.endsWith("/prepare")),
+          ).toHaveLength(1);
+          expect(transport.getJob()!.input.input).toEqual({
+            kind: "committed",
+            baseRef: "b".repeat(40),
+            headRef: "a".repeat(40),
+          });
+          expect(transport.getJob()!.input.requirements[0]?.text).toContain("Return an array.");
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live("a_disconnected_or_different_selected_environment_cannot_fall_back_to_primary", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture();
+    yield* Effect.promise(async () => {
+      for (const selected of [null, prepared("environment-a")]) {
+        const client = new ReviewClient(environmentId, {
+          prepared: () => selected,
+          run: transport.run,
+        });
+        await expect(client.list()).rejects.toThrow("Reconnect the selected environment");
+      }
+      expect(transport.calls).toHaveLength(0);
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live(
+  "changing_the_review_route_replaces_selection_and_clears_old_findings_before_new_reads_complete",
+  () =>
+    Effect.gen(function* () {
+      const transport = yield* fixture({ holdNextFindings: true });
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        const root = createRoot(container);
+        try {
+          await transport.client.create(sampleInput, "route-selection");
+          await act(async () =>
+            root.render(
+              <ReviewPage client={transport.client} reviewId={C.ReviewId.make("review-wire")} />,
+            ),
+          );
+          await act(async () => {
+            await transport.synchronize();
+          });
+          await waitForText(container, "first-finding");
+          await act(async () =>
+            root.render(
+              <ReviewPage client={transport.client} reviewId={C.ReviewId.make("review-next")} />,
+            ),
+          );
+          expect(container.textContent).toContain("Review review-next");
+          expect(container.textContent).not.toContain("first-finding");
+          await act(async () => {
+            transport.releaseNext();
+            await transport.synchronize();
+          });
+          await waitForText(container, "next-finding");
+          expect(
+            transport.calls.some((call) => call.url.pathname === "/api/v1/reviews/review-next"),
+          ).toBe(true);
+        } finally {
+          transport.releaseNext();
+          await act(async () => root.unmount());
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live.each([
+  { operation: "evidence", outcome: "success", destination: "review" },
+  { operation: "evidence", outcome: "error", destination: "review" },
+  { operation: "export", outcome: "success", destination: "review" },
+  { operation: "export", outcome: "error", destination: "review" },
+  { operation: "cancel", outcome: "success", destination: "review" },
+  { operation: "cancel", outcome: "error", destination: "review" },
+  { operation: "create", outcome: "success", destination: "review" },
+  { operation: "create", outcome: "error", destination: "review" },
+  { operation: "evidence", outcome: "success", destination: "environment" },
+  { operation: "evidence", outcome: "error", destination: "environment" },
+] as const)(
+  "stale $operation $outcome after $destination change cannot replace a terminal selection",
+  ({ operation, outcome, destination }) =>
+    Effect.gen(function* () {
+      const transport = yield* fixture({ holdAction: operation, initialJob: true });
+      yield* Effect.promise(async () => {
+        const replacementReads: Promise<unknown>[] = [];
+        const replacementClient =
+          destination === "environment"
+            ? new ReviewClient(C.EnvironmentId.make("environment-c"), {
+                prepared: () => prepared("environment-c"),
+                run: transport.run,
+              })
+            : transport.client;
+        const originalInspect = replacementClient.inspect.bind(replacementClient);
+        const originalFindings = replacementClient.findings.bind(replacementClient);
+        const originalExport = replacementClient.export.bind(replacementClient);
+        let markSettled: () => void;
+        const settled = new Promise<void>((resolve) => {
+          markSettled = resolve;
+        });
+        const restores = [
+          vi.spyOn(replacementClient, "inspect").mockImplementation((id) => {
+            const result = originalInspect(id);
+            if (id === "review-next") replacementReads.push(result);
+            return result;
+          }),
+          vi.spyOn(replacementClient, "findings").mockImplementation((id) => {
+            const result = originalFindings(id);
+            if (id === "review-next") replacementReads.push(result);
+            return result;
+          }),
+          vi.spyOn(replacementClient, "export").mockImplementation((id, format) => {
+            const result = originalExport(id, format);
+            if (id === "review-next") replacementReads.push(result);
+            return operation === "export" && format === "markdown"
+              ? result.finally(() => markSettled())
+              : result;
+          }),
+        ].map((spy) => () => spy.mockRestore());
+        if (operation === "evidence") {
+          const original = transport.client.evidence.bind(transport.client);
+          const spy = vi
+            .spyOn(transport.client, "evidence")
+            .mockImplementation((id, artifact) =>
+              original(id, artifact).finally(() => markSettled()),
+            );
+          restores.push(() => spy.mockRestore());
+        }
+        if (operation === "cancel") {
+          const original = transport.client.cancel.bind(transport.client);
+          const spy = vi
+            .spyOn(transport.client, "cancel")
+            .mockImplementation((id, reason) => original(id, reason).finally(() => markSettled()));
+          restores.push(() => spy.mockRestore());
+        }
+        if (operation === "create") {
+          const original = transport.client.create.bind(transport.client);
+          const spy = vi
+            .spyOn(transport.client, "create")
+            .mockImplementation((input, key) => original(input, key).finally(() => markSettled()));
+          restores.push(() => spy.mockRestore());
+        }
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        const download = vi
+          .spyOn(HTMLAnchorElement.prototype, "click")
+          .mockImplementation(() => undefined);
+        const originalCreateUrl = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+        const originalRevokeUrl = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+        Object.defineProperty(URL, "createObjectURL", {
+          configurable: true,
+          value: () => "blob:stale-export",
+        });
+        Object.defineProperty(URL, "revokeObjectURL", {
+          configurable: true,
+          value: () => undefined,
+        });
+        try {
+          await act(async () =>
+            root.render(<ReviewPage client={transport.client} reviewId={sampleJob.id} />),
+          );
+          await act(async () => transport.synchronize());
+          await waitForText(container, "saved-profile version 1");
+          if (operation === "export")
+            await act(async () => {
+              button(container, "Export Markdown").click();
+              await transport.actionStarted;
+            });
+          else if (operation === "create") {
+            const form = container.querySelector<HTMLFormElement>(
+              'form[aria-label="Create review"]',
+            )!;
+            fill(form, "repositoryId", "registered-repo");
+            fill(form, "profileId", "saved-profile");
+            fill(form, "baseRef", "main");
+            fill(form, "headRef", "feature");
+            fill(form, "sourceId", "normative");
+            await act(async () => {
+              form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+              await transport.actionStarted;
+            });
+          } else {
+            const form = container.querySelector<HTMLFormElement>(
+              operation === "evidence"
+                ? 'form[aria-label="Read evidence"]'
+                : 'form[aria-label="Cancel review"]',
+            )!;
+            fill(
+              form,
+              operation === "evidence" ? "artifactId" : "reason",
+              operation === "evidence" ? "recorded-source" : "Cancel original selection.",
+            );
+            await act(async () => {
+              form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+              await transport.actionStarted;
+            });
+          }
+          await act(async () =>
+            root.render(
+              <ReviewPage client={replacementClient} reviewId={C.ReviewId.make("review-next")} />,
+            ),
+          );
+          expect(replacementReads).toHaveLength(3);
+          await act(async () => {
+            await Promise.all(replacementReads);
+          });
+          await waitForText(container, "replacement-profile version 1");
+          expect(container.textContent).toContain("State: completed");
+          const response =
+            outcome === "error"
+              ? Response.json(
+                  {
+                    _tag: "ReviewHttpError",
+                    code: "OLD_FAILURE",
+                    message: "Old request failed.",
+                    retry: "none",
+                  },
+                  { status: 400 },
+                )
+              : Response.json(
+                  operation === "evidence"
+                    ? {
+                        id: "old-artifact",
+                        reviewId: sampleJob.id,
+                        snapshotId: sampleJob.snapshotId,
+                        kind: "source",
+                        content: { text: "OLD_SELECTION_EVIDENCE" },
+                        digest: "old-digest",
+                      }
+                    : operation === "export"
+                      ? {
+                          format: "markdown",
+                          mediaType: "text/markdown",
+                          filename: "old.md",
+                          content: "OLD_SELECTION_REPORT",
+                        }
+                      : operation === "cancel"
+                        ? {
+                            ...sampleJob,
+                            state: "cancelled",
+                            cancellationReason: "Original cancellation.",
+                          }
+                        : sampleJob,
+                );
+          await act(async () => {
+            transport.releaseAction(response);
+            await settled;
+          });
+          expect(container.textContent).toContain("Review review-next");
+          expect(container.textContent).toContain("replacement-profile version 1");
+          expect(container.textContent).toContain("State: completed");
+          expect(container.querySelector('[aria-label="Recorded report"]')?.textContent).toContain(
+            "REPLACEMENT_RECORDED_REPORT",
+          );
+          expect(container.querySelector('[aria-label="Authorized evidence"]')).toBeNull();
+          expect(container.textContent).not.toContain("OLD_SELECTION_");
+          expect(container.querySelector('[role="alert"]')).toBeNull();
+          expect(download).not.toHaveBeenCalled();
+          if (destination === "environment")
+            expect(
+              transport.calls.some(
+                (call) =>
+                  call.url.origin === "https://environment-c.example.invalid" &&
+                  call.authorization === "Bearer environment-c-synthetic-token",
+              ),
+            ).toBe(true);
+          if (operation === "create") {
+            const creates = transport.calls.filter(
+              (call) => call.method === "POST" && call.url.pathname === "/api/v1/reviews",
+            );
+            expect(creates).toHaveLength(1);
+            expect(creates[0]!.body).toMatchObject({
+              input: {
+                input: { baseRef: "b".repeat(40), headRef: "a".repeat(40) },
+                requirements: [{ source: "normative" }],
+              },
+            });
+            expect(
+              container.querySelector<HTMLFieldSetElement>(
+                'form[aria-label="Create review"] fieldset',
+              )!.disabled,
+            ).toBe(outcome === "error");
+            expect(
+              button(container, outcome === "error" ? "Retry original Create" : "Create review")
+                .disabled,
+            ).toBe(false);
+          }
+        } finally {
+          transport.releaseAction(Response.json({}));
+          await act(async () => root.unmount());
+          container.remove();
+          for (const restore of restores) restore();
+          download.mockRestore();
+          if (originalCreateUrl) Object.defineProperty(URL, "createObjectURL", originalCreateUrl);
+          else Reflect.deleteProperty(URL, "createObjectURL");
+          if (originalRevokeUrl) Object.defineProperty(URL, "revokeObjectURL", originalRevokeUrl);
+          else Reflect.deleteProperty(URL, "revokeObjectURL");
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "selected_relay_requests_reuse_existing_authorization_and_renew_once_without_changing_create_body",
+  () =>
+    Effect.gen(function* () {
+      const calls: {
+        url: URL;
+        authorization: string | null;
+        proof: string | null;
+        body: unknown;
+      }[] = [];
+      const authorizations: Parameters<
+        RemoteEnvironmentAuthorization["Service"]["authorizeDpopHttp"]
+      >[0][] = [];
+      const proofs: ManagedRelay.ManagedRelayDpopProofInput[] = [];
+      let renewed = false;
+      const authorization = RemoteEnvironmentAuthorization.of({
+        authorizeBearer: () => Effect.die("No bearer fallback is allowed."),
+        authorizeDpop: () => Effect.die("A review HTTP request must not create a socket."),
+        authorizeDpopHttp: (input) =>
+          Effect.sync(() => {
+            authorizations.push(input);
+            if (input.rejectedAccessToken) renewed = true;
+            return {
+              environmentId,
+              label: "Selected relay",
+              httpBaseUrl: renewed
+                ? "https://renewed-environment-b.example.invalid"
+                : "https://environment-b.example.invalid",
+              httpAuthorization: {
+                _tag: "Dpop" as const,
+                accessToken: renewed ? "renewed-token" : "current-token",
+                expiresAtEpochMs: 3600000,
+              },
+            };
+          }),
+      });
+      const signer = ManagedRelay.ManagedRelayDpopSigner.of({
+        thumbprint: Effect.succeed("synthetic-thumbprint"),
+        createProof: (input) =>
+          Effect.sync(() => {
+            proofs.push(input);
+            return `synthetic-proof-${proofs.length}`;
+          }),
+      });
+      const context = yield* Layer.build(
+        Layer.mergeAll(
+          Layer.succeed(RemoteEnvironmentAuthorization, authorization),
+          Layer.succeed(ManagedRelay.ManagedRelayDpopSigner, signer),
+          remoteHttpClientLayer(async (input, init) => {
+            const request = new Request(input, init);
+            const url = new URL(request.url);
+            const body: unknown = request.method === "POST" ? await request.json() : null;
+            calls.push({
+              url,
+              authorization: request.headers.get("authorization"),
+              proof: request.headers.get("dpop"),
+              body,
+            });
+            if (calls.length === 1)
+              return Response.json(
+                {
+                  _tag: "EnvironmentAuthInvalidError",
+                  code: "auth_invalid",
+                  reason: "invalid_credential",
+                  traceId: "synthetic-rejection",
+                },
+                { status: 401 },
+              );
+            if (url.pathname.endsWith("/events/replay")) return Response.json([]);
+            if (url.pathname.endsWith("/settings/status"))
+              return Response.json({
+                connections: [],
+                execution: [],
+                profiles: [],
+                repositories: [],
+                sources: [],
+                storage: {
+                  status: "limited",
+                  code: "SOURCE_NOT_ACTIVATED",
+                  message: "Activate storage.",
+                },
+              });
+            return Response.json(sampleJob);
+          }),
+        ),
+      );
+      const run = yield* promiseRunner(context);
+      const relay: PreparedConnection = {
+        ...prepared(environmentId),
+        httpAuthorization: {
+          _tag: "Dpop",
+          accessToken: "stale-captured-token",
+          expiresAtEpochMs: 1,
+        },
+        target: new RelayConnectionTarget({ environmentId, label: "Selected relay" }),
+      };
+      const client = new ReviewClient(environmentId, { prepared: () => relay, run });
+      yield* Effect.promise(async () => {
+        expect(await client.create(sampleInput, "original-create-key")).toEqual(sampleJob);
+        await client.inspect(sampleJob.id);
+        await client.replay(sampleJob.id, 7);
+        await client.settings();
+      });
+      expect(authorizations[0]).toEqual({ expectedEnvironmentId: environmentId });
+      expect(authorizations[1]).toEqual({
+        expectedEnvironmentId: environmentId,
+        rejectedAccessToken: "current-token",
+      });
+      expect(authorizations.every((input) => input.expectedEnvironmentId === environmentId)).toBe(
+        true,
+      );
+      expect(calls.map((call) => call.authorization)).toEqual([
+        "DPoP current-token",
+        "DPoP renewed-token",
+        "DPoP renewed-token",
+        "DPoP renewed-token",
+        "DPoP renewed-token",
+      ]);
+      expect(calls[0]?.body).toEqual(calls[1]?.body);
+      expect(calls[0]?.body).toEqual({ input: sampleInput, idempotencyKey: "original-create-key" });
+      expect(
+        calls
+          .slice(1)
+          .every((call) => call.url.origin === "https://renewed-environment-b.example.invalid"),
+      ).toBe(true);
+      expect(calls[3]?.url.searchParams.get("afterSequence")).toBe("7");
+      expect(proofs[1]).toEqual({
+        method: "POST",
+        url: "https://renewed-environment-b.example.invalid/api/v1/reviews",
+        accessToken: "renewed-token",
+      });
+      expect(calls.map((call) => call.proof)).toEqual([
+        "synthetic-proof-1",
+        "synthetic-proof-2",
+        "synthetic-proof-3",
+        "synthetic-proof-4",
+        "synthetic-proof-5",
+      ]);
+    }).pipe(Effect.scoped),
+);
+
+it.live("manual_expectations_keep_literal_text_and_digest_without_registered_preparation", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture();
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      const root = createRoot(container);
+      const manual = "Retain literal <script> text and whitespace.\n";
+      document.body.append(container);
+      const originalCrypto = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+      Object.defineProperty(globalThis, "crypto", {
+        configurable: true,
+        value: NodeCrypto.webcrypto,
+      });
+      try {
+        await act(async () => root.render(<ReviewPage client={transport.client} />));
+        const form = container.querySelector<HTMLFormElement>('form[aria-label="Create review"]')!;
+        fill(form, "repositoryId", "registered-repo");
+        fill(form, "profileId", "saved-profile");
+        fill(form, "baseRef", "main");
+        fill(form, "headRef", "feature");
+        fill(form, "manual", manual);
+        await act(async () =>
+          form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(),
+        );
+        await waitForText(container, "saved-profile version 1");
+        expect(transport.getJob()?.input.requirements).toEqual([
+          {
+            id: "submitted-expectation",
+            source: "manual",
+            revision: "submitted",
+            text: manual,
+            digest: NodeCrypto.createHash("sha256").update(manual, "utf8").digest("hex"),
+          },
+        ]);
+        expect(transport.calls.some((call) => call.url.pathname.endsWith("/prepare"))).toBe(false);
+        expect(container.querySelector("script")).toBeNull();
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+        if (originalCrypto) Object.defineProperty(globalThis, "crypto", originalCrypto);
+        else Reflect.deleteProperty(globalThis, "crypto");
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it("explicit_invalid_route_environment_is_rejected_before_primary_selection", async () => {
+  const [{ Route: listRoute }, { Route: detailRoute }] = await Promise.all([
+    import("../routes/reviews"),
+    import("../routes/reviews.$reviewId"),
+  ]);
+  for (const route of [listRoute, detailRoute]) {
+    const validate = route.options.validateSearch;
+    if (typeof validate !== "function")
+      throw new Error("Expected the actual route search validator.");
+    expect(() => validate({ environmentId: "" })).toThrow();
+    expect(() => validate({ environmentId: 123 })).toThrow();
+    expect(validate({})).toEqual({});
+    expect(validate({ environmentId })).toEqual({ environmentId });
+  }
+});
+
+it("untrusted_markdown_is_sanitized", async () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <ReviewMarkdown>
+          {
+            '<script>throw new Error("unsafe")</script>\n\n<img src=x onerror="alert(1)">\n\n[unsafe](javascript:alert(1))\n\n**Recorded interpretation**'
+          }
+        </ReviewMarkdown>,
+      ),
+    );
+    expect(container.querySelector("script,img,iframe")).toBeNull();
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(container.textContent).toContain("Recorded interpretation");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it.live(
+  "known_public_review_errors_preserve_actionable_fields_and_unknown_failures_stay_generic",
+  () =>
+    Effect.gen(function* () {
+      let requests = 0;
+      const context = yield* Layer.build(
+        remoteHttpClientLayer(async () => {
+          if (++requests > 1) throw new Error("Bearer unsafe-transport-secret /private/root");
+          return Response.json(
+            {
+              _tag: "ReviewHttpError",
+              code: "LIMITS_EXCEEDED",
+              message: "Requested limits exceed the saved profile. Lower limits and retry.",
+              retry: "safe",
+              locator: { kind: "field", field: "limits" },
+            },
+            { status: 400 },
+          );
+        }),
+      );
+      const run = yield* promiseRunner(context);
+      const client = new ReviewClient(environmentId, {
+        prepared: () => prepared(environmentId),
+        run,
+      });
+      yield* Effect.promise(async () => {
+        await expect(client.create(sampleInput, "known-error")).rejects.toMatchObject({
+          code: "LIMITS_EXCEEDED",
+          retry: "safe",
+          locator: { kind: "field", field: "limits" },
+          message: expect.stringContaining("Lower limits and retry"),
+        });
+        const error = await client
+          .create(sampleInput, "unknown-error")
+          .catch((cause: Error) => cause);
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).not.toContain("unsafe-transport-secret");
+        expect((error as Error).message).not.toContain("/private/root");
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live("sse_subscription_delivers_continued_frames_once_and_aborts_the_open_body", () =>
+  Effect.gen(function* () {
+    const calls: URL[] = [];
+    const milestone = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((complete) => {
+        resolve = complete;
+      });
+      return { promise, resolve: () => resolve() };
+    };
+    const first = milestone();
+    const second = milestone();
+    const cancelled = milestone();
+    let body: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const encode = (record: C.ReviewEvent) =>
+      new TextEncoder().encode(
+        `id: ${record.sequence}\nevent: review\ndata: ${JSON.stringify(record)}\n\n`,
+      );
+    const context = yield* Layer.build(
+      remoteHttpClientLayer(async (input, init) => {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        calls.push(url);
+        if (url.pathname.endsWith("/replay")) return Response.json([event(1, "review.accepted")]);
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              body = controller;
+              controller.enqueue(encode(event(1, "review.accepted")));
+            },
+            cancel() {
+              cancelled.resolve();
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }),
+    );
+    const run = yield* promiseRunner(context);
+    const client = new ReviewClient(environmentId, {
+      prepared: () => prepared(environmentId),
+      run,
+    });
+    yield* Effect.promise(async () => {
+      const seen: number[] = [];
+      const errors: Error[] = [];
+      const stop = client.subscribe(
+        sampleJob.id,
+        0,
+        (records) => {
+          seen.push(...records.map((record) => record.sequence));
+          if (seen.includes(1)) first.resolve();
+          if (seen.includes(2)) second.resolve();
+        },
+        (error) => errors.push(error),
+      );
+      try {
+        await first.promise;
+        expect(calls[0]!.pathname).toBe(`/api/v1/reviews/${sampleJob.id}/events`);
+        body!.enqueue(encode(event(1, "review.accepted")));
+        body!.enqueue(encode(event(2, "task.completed")));
+        await second.promise;
+        expect(seen).toEqual([1, 2]);
+        expect(errors).toEqual([]);
+        expect(calls).toHaveLength(1);
+        stop();
+        await cancelled.promise;
+        await run.settle();
+      } finally {
+        stop();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("stopping_before_prepared_connection_resolves_prevents_sse_dispatch", () =>
+  Effect.gen(function* () {
+    let preparedReady!: () => void;
+    const started = new Promise<void>((resolve) => {
+      preparedReady = resolve;
+    });
+    let release!: (value: PreparedConnection) => void;
+    const selection = new Promise<PreparedConnection>((resolve) => {
+      release = resolve;
+    });
+    const calls: URL[] = [];
+    const context = yield* Layer.build(
+      remoteHttpClientLayer(async (input, init) => {
+        calls.push(new URL(new Request(input, init).url));
+        return Response.json({ jobs: [], nextCursor: null });
+      }),
+    );
+    const run = yield* promiseRunner(context);
+    const client = new ReviewClient(environmentId, {
+      prepared: () => {
+        preparedReady();
+        return selection;
+      },
+      run,
+    });
+    yield* Effect.promise(async () => {
+      const errors: Error[] = [];
+      const stop = client.subscribe(
+        sampleJob.id,
+        0,
+        () => {
+          throw new Error("Cancelled subscription delivered data");
+        },
+        (error) => errors.push(error),
+      );
+      try {
+        await started;
+        stop();
+        release(prepared(environmentId));
+        // This later finite request crosses the same resolved selection and runner milestone.
+        expect(await client.list()).toEqual({ jobs: [], nextCursor: null });
+        expect(calls.map((url) => url.pathname)).toEqual(["/api/v1/reviews"]);
+        expect(errors).toEqual([]);
+      } finally {
+        stop();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("sse_uses_selected_relay_proofs_and_renews_once_before_consuming_the_stream", () =>
+  Effect.gen(function* () {
+    const proofs: ManagedRelay.ManagedRelayDpopProofInput[] = [];
+    const authorizations: Parameters<
+      RemoteEnvironmentAuthorization["Service"]["authorizeDpopHttp"]
+    >[0][] = [];
+    const calls: Request[] = [];
+    let arrived!: () => void;
+    const delivered = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    let cancelled!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      cancelled = resolve;
+    });
+    let renewed = false;
+    const authorization = RemoteEnvironmentAuthorization.of({
+      authorizeBearer: () => Effect.die("No bearer fallback"),
+      authorizeDpop: () => Effect.die("No socket replacement"),
+      authorizeDpopHttp: (input) =>
+        Effect.sync(() => {
+          authorizations.push(input);
+          if (input.rejectedAccessToken) renewed = true;
+          return {
+            environmentId,
+            label: "Selected relay",
+            httpBaseUrl: renewed
+              ? "https://renewed-environment-b.example.invalid"
+              : "https://environment-b.example.invalid",
+            httpAuthorization: {
+              _tag: "Dpop" as const,
+              accessToken: renewed ? "renewed-token" : "current-token",
+              expiresAtEpochMs: 3600000,
+            },
+          };
+        }),
+    });
+    const context = yield* Layer.build(
+      Layer.mergeAll(
+        Layer.succeed(RemoteEnvironmentAuthorization, authorization),
+        Layer.succeed(ManagedRelay.ManagedRelayDpopSigner, {
+          thumbprint: Effect.succeed("fixture"),
+          createProof: (input) =>
+            Effect.sync(() => {
+              proofs.push(input);
+              return `proof-${proofs.length}`;
+            }),
+        }),
+        remoteHttpClientLayer(async (input, init) => {
+          const request = new Request(input, init);
+          calls.push(request);
+          if (calls.length === 1)
+            return Response.json(
+              {
+                _tag: "EnvironmentAuthInvalidError",
+                code: "auth_invalid",
+                reason: "invalid_credential",
+                traceId: "sse-rejection",
+              },
+              { status: 401 },
+            );
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    `id: 8\nevent: review\ndata: ${JSON.stringify(event(8, "task.completed"))}\n\n`,
+                  ),
+                );
+              },
+              cancel() {
+                cancelled();
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }),
+      ),
+    );
+    const run = yield* promiseRunner(context);
+    const relay: PreparedConnection = {
+      ...prepared(environmentId),
+      httpAuthorization: { _tag: "Dpop", accessToken: "captured-stale", expiresAtEpochMs: 1 },
+      target: new RelayConnectionTarget({ environmentId, label: "Selected relay" }),
+    };
+    const client = new ReviewClient(environmentId, { prepared: () => relay, run });
+    yield* Effect.promise(async () => {
+      const errors: Error[] = [];
+      const records: number[] = [];
+      const stop = client.subscribe(
+        sampleJob.id,
+        7,
+        (events) => {
+          records.push(...events.map((event) => event.sequence));
+          arrived();
+        },
+        (error) => errors.push(error),
+      );
+      try {
+        await delivered;
+        expect(records).toEqual([8]);
+        expect(errors).toEqual([]);
+        expect(authorizations).toEqual([
+          { expectedEnvironmentId: environmentId },
+          { expectedEnvironmentId: environmentId, rejectedAccessToken: "current-token" },
+        ]);
+        expect(calls.map((request) => request.headers.get("authorization"))).toEqual([
+          "DPoP current-token",
+          "DPoP renewed-token",
+        ]);
+        expect(calls.map((request) => request.headers.get("dpop"))).toEqual(["proof-1", "proof-2"]);
+        expect(
+          calls.every(
+            (request) =>
+              new URL(request.url).searchParams.get("afterSequence") === "7" &&
+              request.headers.get("last-event-id") === "7",
+          ),
+        ).toBe(true);
+        expect(proofs).toEqual([
+          {
+            method: "GET",
+            url: "https://environment-b.example.invalid/api/v1/reviews/review-wire/events",
+            accessToken: "current-token",
+          },
+          {
+            method: "GET",
+            url: "https://renewed-environment-b.example.invalid/api/v1/reviews/review-wire/events",
+            accessToken: "renewed-token",
+          },
+        ]);
+        stop();
+        await closed;
+      } finally {
+        stop();
+      }
+    });
+  }).pipe(Effect.scoped),
+);

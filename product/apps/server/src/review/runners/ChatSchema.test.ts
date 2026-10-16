@@ -1,0 +1,237 @@
+import { expect, it } from "@effect/vitest";
+import * as C from "@t3tools/contracts";
+import { Schema } from "effect";
+import * as Chat from "./ChatSchema.ts";
+import * as Tools from "./ReviewTools.ts";
+
+const decode = Schema.decodeUnknownSync(C.RoleArtifact, { onExcessProperty: "error" });
+const decodeSemantic = Schema.decodeUnknownSync(C.SemanticAssessment);
+const investigation = {
+  role: "investigation",
+  findingId: "finding-one",
+  requirementIds: [],
+  sourceArtifactIds: [],
+  checkRequests: [],
+  assumptions: [],
+  conflicts: [],
+};
+const challenge = { role: "challenge", findingId: "finding-one", objections: [] };
+const assessment = {
+  interpretation: "unresolved",
+  claim: "Claim",
+  conditions: "Conditions",
+  expected: "Expected",
+  explanation: "Unknown",
+  requirementIds: [],
+  sourceArtifactIds: [],
+  checks: [],
+};
+const control = {
+  observationId: "observation-one",
+  resultArtifactId: "result-one",
+  file: "app.ts",
+  name: "control",
+  assertion: "assert",
+  inputs: "input",
+  setup: "setup",
+  expected: "expected",
+  expectationSourceArtifactIds: ["source-one"],
+};
+
+it("pins original optional absence, values and explicit null without generated-schema assumptions", () => {
+  expect(decode(investigation)).not.toHaveProperty("impactAssessment");
+  expect(decode({ ...investigation, impactAssessment: null })).toHaveProperty(
+    "impactAssessment",
+    null,
+  );
+  expect(
+    decode({ ...investigation, impactAssessment: { impact: "Impact", severity: "high" } }),
+  ).toHaveProperty("impactAssessment", { impact: "Impact", severity: "high" });
+  expect(decode(challenge)).not.toHaveProperty("semanticAssessment");
+  expect(decode({ ...challenge, semanticAssessment: null })).toHaveProperty(
+    "semanticAssessment",
+    null,
+  );
+  expect(decode({ ...challenge, semanticAssessment: assessment })).toHaveProperty(
+    "semanticAssessment",
+    assessment,
+  );
+  expect(decodeSemantic(assessment)).not.toHaveProperty("controls");
+  expect(
+    decodeSemantic({ ...assessment, controls: { positive: control, negative: control } }),
+  ).toHaveProperty("controls");
+  expect(() => decodeSemantic({ ...assessment, controls: null })).toThrow();
+  expect(() =>
+    decode({ ...challenge, semanticAssessment: { ...assessment, controls: null } }),
+  ).toThrow();
+});
+
+it("Chat strict projection requires existing optional fields and preserves supported bounds", () => {
+  const original = Chat.roleSchema("investigation");
+  const projected = Chat.project([original])[0]!;
+  expect(projected.schema.required).toContain("impactAssessment");
+  expect(projected.schema.additionalProperties).toBe(false);
+  expect(projected.removedConstraints).toEqual([]);
+  expect(
+    (Chat.project([Tools.inputSchema(Tools.FindingProposal)])[0]!.schema.properties as C.JsonObject)
+      .line,
+  ).toEqual({ type: "integer", minimum: 1, maximum: 1000000 });
+});
+
+it("Chat preflight rejects unknown optional semantics instead of making them required", () => {
+  expect(() =>
+    Chat.project([
+      {
+        type: "object",
+        properties: { unknown: { type: "string" } },
+        required: [],
+        additionalProperties: false,
+      },
+    ]),
+  ).toThrow();
+});
+
+it("maps only version1 challenge controls omission and leaves explicit source nulls and unknown fields intact", () => {
+  const projected = Chat.project([Chat.roleSchema("challenge")])[0]!;
+  expect(projected.mappingVersion).toBe(1);
+  expect(projected.omissionPaths).toEqual(["/semanticAssessment/controls"]);
+  const wire = {
+    ...challenge,
+    semanticAssessment: { ...assessment, controls: null, unknown: null },
+  };
+  expect(Chat.mapArtifact(wire, "challenge")).toEqual({
+    ...challenge,
+    semanticAssessment: { ...assessment, unknown: null },
+  });
+  expect(wire.semanticAssessment.controls).toBeNull();
+  expect(() => decode(Chat.mapArtifact(wire, "challenge"))).toThrow();
+  expect(
+    decode(
+      Chat.mapArtifact(
+        { ...challenge, semanticAssessment: { ...assessment, controls: null } },
+        "challenge",
+      ),
+    ),
+  ).toEqual({ ...challenge, semanticAssessment: assessment });
+  expect(Chat.mapArtifact({ ...challenge, semanticAssessment: null }, "challenge")).toEqual({
+    ...challenge,
+    semanticAssessment: null,
+  });
+  expect(
+    Chat.mapArtifact({ ...investigation, impactAssessment: null }, "investigation"),
+  ).toHaveProperty("impactAssessment", null);
+  const requiredNull = {
+    role: "discovery",
+    candidates: null,
+    reviewedPaths: [],
+    unreviewedPaths: [],
+    controls: null,
+  };
+  expect(Chat.mapArtifact(requiredNull, "discovery")).toEqual(requiredNull);
+  expect(() => decode(Chat.mapArtifact(requiredNull, "discovery"))).toThrow();
+});
+
+it("preflights every role and registered tool, preserves safe local refs and refuses unsupported grammar", () => {
+  for (const role of ["discovery", "investigation", "challenge", "reporting"] as const) {
+    const projected = Chat.project([
+      ...Tools.toolDefinitions.map((tool) => Tools.inputSchema(tool.schema)),
+      Chat.roleSchema(role),
+    ]);
+    expect(projected).toHaveLength(5);
+    expect(projected[4]!.schema.type).toBe("object");
+    expect((projected[4]!.schema.properties as C.JsonObject).role).toEqual({
+      type: "string",
+      enum: [role],
+    });
+    expect(projected.every((item) => item.removedConstraints.length === 0)).toBe(true);
+  }
+  const ref = {
+    type: "object",
+    properties: { id: { $ref: "#/$defs/Id" } },
+    required: ["id"],
+    additionalProperties: false,
+    $defs: { Id: { type: "string", minLength: 1 } },
+  };
+  expect(Chat.project([ref])[0]!.schema).toEqual(ref);
+  for (const invalid of [
+    { ...ref, additionalProperties: true },
+    { ...ref, unknown: true },
+    { ...ref, properties: { id: { $ref: "https://private.invalid/schema" } } },
+    { ...ref, properties: { id: { $ref: "#/$defs/Missing" } } },
+    { ...ref, $defs: { Id: { $ref: "#/$defs/Id" } } },
+    {
+      type: "object",
+      properties: { id: { type: "string", pattern: "(?=unsafe)" } },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    { anyOf: [ref, ref] },
+  ])
+    expect(() => Chat.project([invalid])).toThrow();
+});
+
+it("Chat rejects grammar beyond documented nesting and schema size limits", () => {
+  let nested: C.JsonObject = { type: "string" };
+  for (let i = 0; i < 10; i++) nested = { type: "array", items: nested };
+  const root = {
+    type: "object",
+    properties: { nested },
+    required: ["nested"],
+    additionalProperties: false,
+  };
+  expect(() => Chat.project([root])).toThrow();
+  const excessive = Object.fromEntries(
+    Array.from({ length: 5001 }, (_, i) => [`p${i}`, { type: "string" }]),
+  );
+  expect(() =>
+    Chat.project([
+      {
+        type: "object",
+        properties: excessive,
+        required: Object.keys(excessive),
+        additionalProperties: false,
+      },
+    ]),
+  ).toThrow();
+  for (const values of [
+    Array.from({ length: 1001 }, (_, i) => String(i)),
+    Array.from({ length: 251 }, (_, i) => `${i}${"x".repeat(60)}`),
+  ]) {
+    expect(() =>
+      Chat.project([
+        {
+          type: "object",
+          properties: { choice: { type: "string", enum: values } },
+          required: ["choice"],
+          additionalProperties: false,
+        },
+      ]),
+    ).toThrow();
+  }
+  const long = "x".repeat(120001);
+  expect(() =>
+    Chat.project([
+      {
+        type: "object",
+        properties: { [long]: { type: "string" } },
+        required: [long],
+        additionalProperties: false,
+      },
+    ]),
+  ).toThrow();
+});
+
+it("Chat bounds grammar recursion independently of object nesting", () => {
+  let union: C.JsonObject = { type: "string" };
+  for (let i = 0; i < 129; i++) union = { anyOf: [union, { type: "null" }] };
+  expect(() =>
+    Chat.project([
+      {
+        type: "object",
+        properties: { value: union },
+        required: ["value"],
+        additionalProperties: false,
+      },
+    ]),
+  ).toThrow();
+});

@@ -1,0 +1,193 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
+import * as Configuration from "./configuration.ts";
+
+const route = {
+  connectionId: "direct-one",
+  model: "owner-model@2026",
+  options: {},
+  fallback: null,
+};
+const profile = {
+  id: "main-profile",
+  version: 1,
+  routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+  limits: {
+    jobMs: 900000,
+    taskMs: 300000,
+    checkMs: 60000,
+    preparationMs: 300000,
+    modelRequests: 24,
+    interventionsPerCandidate: 8,
+  },
+};
+const decode = (value: unknown) =>
+  Schema.decodeUnknownSync(Configuration.SavedReviewProfile, { onExcessProperty: "error" })(value);
+const decodeConnection = Schema.decodeUnknownSync(Configuration.PublicReviewConnection, {
+  onExcessProperty: "error",
+});
+
+describe("saved review configuration", () => {
+  it("Chat public connection admits only declared nonsecret dialect metadata", () => {
+    const connection = {
+      id: "chat-one",
+      kind: "chat-completions",
+      dialect: "openai-strict",
+      label: "Chat",
+      retired: false,
+      availability: { status: "limited", code: "CREDENTIAL_NOT_CHECKED", message: "Unverified" },
+    };
+    expect(() => decodeConnection(connection)).not.toThrow();
+    for (const extra of [
+      { dialect: "legacy" },
+      { endpoint: "https://private.invalid/chat/completions" },
+      { key: "synthetic-private" },
+    ])
+      expect(() => decodeConnection({ ...connection, ...extra })).toThrow();
+  });
+  it("retains configured unverified Messages connections without exposing endpoint or key", () => {
+    const connection = {
+      id: "messages-one",
+      kind: "anthropic-messages",
+      label: "Messages",
+      retired: false,
+      availability: { status: "limited", code: "CREDENTIAL_NOT_CHECKED", message: "Unverified" },
+    };
+    expect(() => decodeConnection(connection)).not.toThrow();
+    expect(() =>
+      decodeConnection({ ...connection, endpoint: "https://private.invalid/messages" }),
+    ).toThrow();
+    expect(() => decodeConnection({ ...connection, key: "synthetic-secret" })).toThrow();
+  });
+  it("registration records only the supported M1 capture values", () => {
+    const capture = { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 };
+    const registration = { projectId: "project", untrackedPaths: [], capture };
+    const decodeRegistration = (value: unknown) =>
+      Schema.decodeUnknownSync(Configuration.ReviewRepositoryRegistration, {
+        onExcessProperty: "error",
+      })(value);
+    expect(decodeRegistration(registration).capture).toEqual({
+      settlingMs: 750,
+      maximumCoalescingMs: 5000,
+      retries: 3,
+    });
+    for (const unsupported of [
+      { ...capture, retries: 1 },
+      { ...capture, retries: 2 },
+      { ...capture, settlingMs: 1 },
+      { ...capture, settlingMs: 749 },
+      { ...capture, maximumCoalescingMs: 1 },
+      { ...capture, maximumCoalescingMs: 4999 },
+    ])
+      expect(() => decodeRegistration({ ...registration, capture: unsupported })).toThrow();
+  });
+  it("public retained repository facts preserve bounded legacy capture values", () => {
+    const capture = { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 };
+    const repository = {
+      id: "legacy-repository",
+      projectId: "project",
+      version: 1,
+      untrackedPaths: [],
+      capture,
+      retired: false,
+      availability: {
+        status: "limited",
+        code: "CAPTURE_SETTINGS_UNSUPPORTED",
+        message: "Register a supported repository and grant it explicitly.",
+      },
+    };
+    const decodeRepository = (value: unknown) =>
+      Schema.decodeUnknownSync(Configuration.PublicReviewRepository, {
+        onExcessProperty: "error",
+      })(value);
+    for (const retained of [
+      { ...capture, retries: 1 },
+      { ...capture, retries: 2 },
+      { ...capture, settlingMs: 1 },
+      { ...capture, maximumCoalescingMs: 1 },
+    ])
+      expect(decodeRepository({ ...repository, capture: retained }).capture).toEqual(retained);
+    for (const invalid of [
+      { ...capture, retries: 0 },
+      { ...capture, retries: 4 },
+      { ...capture, retries: 1.5 },
+      { ...capture, settlingMs: 0 },
+      { ...capture, settlingMs: 751 },
+      { ...capture, maximumCoalescingMs: 0 },
+      { ...capture, maximumCoalescingMs: 5001 },
+      { ...capture, retries: "1" },
+      { ...capture, extra: true },
+    ])
+      expect(() => decodeRepository({ ...repository, capture: invalid })).toThrow();
+  });
+  it("preserves the exact owner model and disabled fallback", () => {
+    expect(decode(profile).routes.discovery).toEqual(route);
+  });
+  it("refuses nonempty route options, unsafe ids and invalid exact models", () => {
+    for (const invalid of [
+      { ...route, options: { image: "untrusted" } },
+      { ...route, connectionId: "*" },
+      { ...route, connectionId: "/private/connection" },
+      { ...route, connectionId: " direct-one " },
+      { ...route, model: " padded " },
+      { ...route, model: "model\nother" },
+      { ...route, model: "" },
+    ])
+      expect(() =>
+        decode({ ...profile, routes: { ...profile.routes, investigation: invalid } }),
+      ).toThrow();
+    expect(() => decode({ ...profile, id: " main-profile " })).toThrow();
+  });
+  it("bounds every limit by the reviewed detailed profile", () => {
+    for (const [name, invalid] of [
+      ["jobMs", 900001],
+      ["taskMs", 300001],
+      ["checkMs", 60001],
+      ["preparationMs", 300001],
+      ["modelRequests", 25],
+      ["interventionsPerCandidate", 9],
+    ])
+      expect(() =>
+        decode({ ...profile, limits: { ...profile.limits, [name!]: invalid } }),
+      ).toThrow();
+  });
+  it("rejects traversal, wildcards and authority fields at the wire boundary", () => {
+    const strict = <S extends Schema.Top & { readonly DecodingServices: never }>(
+      schema: S,
+      value: unknown,
+    ) => Schema.decodeUnknownSync(schema, { onExcessProperty: "error" })(value);
+    for (const path of ["../private", "/private/root", ".git/config", "a//b", "a\\b", "a/../b"])
+      expect(() => strict(Configuration.ReviewDocumentPath, path)).toThrow();
+    expect(strict(Configuration.ReviewDocumentPath, "requirements/api-v1.json")).toBe(
+      "requirements/api-v1.json",
+    );
+    for (const grants of [
+      [{ repositoryId: "*", operations: ["read"] }],
+      [{ repositoryId: "repo", operations: ["*"] }],
+      [{ repositoryId: "repo", operations: ["terminal:operate"] }],
+    ])
+      expect(() => strict(Configuration.ReviewGrants, grants)).toThrow();
+    expect(() =>
+      strict(Configuration.ReviewTokenInput, {
+        label: "CI",
+        ttlMs: 60000,
+        grants: [],
+        scopes: ["access:write"],
+      }),
+    ).toThrow();
+    expect(() =>
+      strict(Configuration.PublicReviewConnection, {
+        id: "direct",
+        kind: "openai-responses",
+        label: "Direct",
+        retired: false,
+        availability: {
+          status: "limited",
+          code: "CREDENTIAL_NOT_CHECKED",
+          message: "Set a credential.",
+        },
+        key: "secret",
+      }),
+    ).toThrow();
+  });
+});

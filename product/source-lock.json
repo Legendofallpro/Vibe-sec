@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "importPath": "product",
+  "upstream": {
+    "repository": "https://github.com/pingdotgg/t3code",
+    "revision": "fed41fa88bb27cb4325cb208d571393850bc63c2",
+    "archiveSha256": "6a8678d7357255e09db88f51ea064b7c451846ad9c1716485b189f9a754dbbb5",
+    "baseManifestSha256": "28bc058228f6c0d79625dd3c3138a92204d09a2de42d1c79d1dcfa35bd5afc57"
+  }
+}

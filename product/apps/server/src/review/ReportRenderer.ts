@@ -1,0 +1,504 @@
+import * as C from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as Store from "./ReviewStore.ts";
+import * as Evidence from "./ManagedEvidence.ts";
+import * as Result from "./worker/VitestResult.ts";
+import * as Policy from "./EvidencePolicy.ts";
+
+export interface ExportArtifact {
+  readonly format: "json" | "markdown";
+  readonly mediaType: string;
+  readonly filename: string;
+  readonly content: string;
+}
+export class ReportRenderer extends Context.Service<
+  ReportRenderer,
+  {
+    readonly render: (
+      job: C.ReviewJob,
+      format: "json" | "markdown",
+    ) => Effect.Effect<ExportArtifact, C.ReviewError>;
+  }
+>()("t3/review/ReportRenderer") {}
+/** Exports carry public identities and recorded facts, never backend roots or credential fields. */
+const sanitize = (value: unknown, roots: ReadonlyArray<string>): unknown => {
+  if (typeof value === "string") {
+    const text = roots.reduce(
+      (text, root) => (root ? text.replaceAll(root, "[snapshot]") : text),
+      value,
+    );
+    return text.replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|Bearer\s+[^\s"']+)/g, "[redacted]");
+  }
+  if (Array.isArray(value)) return value.map((item) => sanitize(item, roots));
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(
+          ([key]) =>
+            !/^(?:root|home|executable|dockerPath|dockerHost|handle|authorization|password|secret|apiKey|accessToken)$/i.test(
+              key,
+            ),
+        )
+        .map(([key, item]) => [key, sanitize(item, roots)]),
+    );
+  return value;
+};
+/** Inline report values cannot open headings, links, HTML or additional records. */
+const prose = (value: unknown): string =>
+  String(value)
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/[\\`*_[\]<>#|~]/g, "\\$&")
+    .replace(/^(\s*)([-+=]|\d+[.)])/, "$1\\$2");
+const literalBlock = (text: string, language: "json" | "text") => {
+  let longest = 2;
+  for (const match of text.matchAll(/`+/g)) longest = Math.max(longest, match[0].length);
+  const fence = "`".repeat(longest + 1);
+  return [`${fence}${language}`, text, fence];
+};
+const error = (code: string, message: string) =>
+  new C.ReviewError({ code, message, field: null, retry: "none" });
+const make = Effect.gen(function* () {
+  const store = yield* Store.ReviewStore;
+  const render = Effect.fn("ReportRenderer.render")(function* (
+    requested: C.ReviewJob,
+    format: "json" | "markdown",
+  ) {
+    if (format !== "json" && format !== "markdown")
+      return yield* error("INVALID_FORMAT", "The requested report format is unsupported.");
+    const job = yield* store.get(requested.id);
+    if (
+      !job ||
+      Result.canonicalJson(job.input) !== Result.canonicalJson(requested.input) ||
+      job.snapshotId !== requested.snapshotId ||
+      job.baseSnapshotId !== requested.baseSnapshotId
+    )
+      return yield* error("EVIDENCE_DENIED", "The report job does not match the accepted review.");
+    const snapshot = yield* store.getSnapshot(job.snapshotId);
+    const base = yield* store.getSnapshot(job.baseSnapshotId);
+    if (!snapshot || !base)
+      return yield* error("EVIDENCE_DENIED", "The report snapshots are unavailable.");
+    const events = yield* store.events(job.id);
+    const tasks = yield* store.listTasks(job.id);
+    const candidates = yield* store.listCandidates(job.id);
+    const decisions = yield* store.listDecisions(job.id);
+    const limitations = [
+      "No review result certifies repository safety.",
+      "M1 execution is limited to captured Node 24 source, image-owned Vitest 4.0.18 and test-file-only overlays; production variants and broader environments remain unavailable.",
+      "Source capture retains pathname/no-follow limitations; broader saved symbolic-link capture needs a contained native adapter.",
+      "Preparation source validation is not a general egress firewall. Runtime composition and live provider/native-account eligibility are separate integration gates.",
+    ];
+    const completed: { task: C.RoleTask; artifact: C.RoleArtifact; event: C.ReviewEvent }[] = [];
+    for (const event of events) {
+      if (event.type !== "task.completed" || event.payload.handler !== "information") continue;
+      const task = tasks.find((task) => task.id === event.payload.taskId);
+      const reference =
+        typeof event.payload.artifactId === "string"
+          ? Schema.decodeUnknownSync(C.ArtifactId)(event.payload.artifactId)
+          : null;
+      const artifact = reference ? yield* store.getArtifact(reference) : null;
+      if (
+        !task ||
+        !artifact ||
+        artifact.reviewId !== job.id ||
+        artifact.snapshotId !== task.snapshotId ||
+        artifact.kind !== "role-artifact" ||
+        artifact.digest !== Result.digest(Result.canonicalJson(artifact.content))
+      ) {
+        limitations.push(
+          "A completed role output is missing or does not match its stored task binding.",
+        );
+        continue;
+      }
+      const decoded = yield* Schema.decodeUnknownEffect(C.RoleArtifact)(artifact.content).pipe(
+        Effect.result,
+      );
+      if (decoded._tag === "Failure") {
+        limitations.push("A recorded role output has an invalid schema.");
+        continue;
+      }
+      completed.push({ task, artifact: decoded.success, event });
+    }
+    const missingWork: string[] = [];
+    for (const role of ["discovery", "reporting"] as const)
+      if (!completed.some((item) => item.task.role === role))
+        missingWork.push(`${role} output is missing`);
+    const duplicateIds = events.flatMap((event) =>
+      event.type === "candidate.grouped" && Array.isArray(event.payload.duplicateFindingIds)
+        ? event.payload.duplicateFindingIds.filter((id): id is string => typeof id === "string")
+        : [],
+    );
+    const primary = candidates.filter((candidate) => !duplicateIds.includes(candidate.id));
+    const findings = primary.map((candidate) => {
+      const decision = decisions.find((decision) => decision.findingId === candidate.id);
+      const investigation = completed.find(
+        (item) =>
+          item.artifact.role === "investigation" && item.artifact.findingId === candidate.id,
+      )?.artifact;
+      const challenge = completed.find(
+        (item) => item.artifact.role === "challenge" && item.artifact.findingId === candidate.id,
+      )?.artifact;
+      if (!investigation) missingWork.push(`investigation for ${candidate.id} is missing`);
+      if (!challenge) missingWork.push(`challenge for ${candidate.id} is missing`);
+      if (!decision) missingWork.push(`evidence decision for ${candidate.id} is missing`);
+      if (
+        !completed.some(
+          (item) =>
+            item.artifact.role === "reporting" && item.artifact.findingIds.includes(candidate.id),
+        )
+      )
+        missingWork.push(`reporting for ${candidate.id} is missing`);
+      const impact =
+        investigation?.role === "investigation" ? (investigation.impactAssessment ?? null) : null;
+      const group = events.findLast(
+        (event) => event.type === "candidate.grouped" && event.payload.findingId === candidate.id,
+      );
+      return {
+        candidate,
+        decision: decision ?? null,
+        potentialImpact: impact
+          ? { ...impact, kind: "model estimate" }
+          : { severity: "unknown", impact: null, kind: "unavailable" },
+        semanticAssessment:
+          challenge?.role === "challenge" ? (challenge.semanticAssessment ?? null) : null,
+        groupedCandidateIds: group?.payload.duplicateFindingIds ?? [],
+      };
+    });
+    const checks: C.JsonObject[] = [];
+    for (const observation of yield* store.listObservations(job.id)) {
+      const verified = yield* Evidence.verifyObservation(store, job, observation).pipe(
+        Effect.result,
+      );
+      if (verified._tag === "Failure") {
+        checks.push({
+          observationId: observation.id,
+          checkId: observation.request.checkId,
+          verified: false,
+          limitation: "Stored execution evidence is unavailable or invalid.",
+        });
+        continue;
+      }
+      const result = verified.success.result;
+      checks.push(
+        Schema.decodeUnknownSync(C.JsonObject)({
+          observationId: observation.id,
+          checkId: observation.request.checkId,
+          taskId: result.taskId,
+          snapshotId: result.snapshotId,
+          resultArtifactId: observation.resultArtifactId,
+          outcome: result.outcome,
+          executionCompleteness: result.evidence,
+          tests: result.tests,
+          limits: result.limits,
+          environment: result.environment,
+          preparationPlan: result.preparationPlan,
+          phases: [result.preparation, result.check].map((phase) =>
+            phase
+              ? {
+                  phase: phase.phase,
+                  termination: phase.termination,
+                  exitCode: phase.exitCode,
+                  stopped: phase.stopped,
+                  completion: phase.integrity,
+                  stdout: phase.stdout,
+                  stderr: phase.stderr,
+                  result: phase.result,
+                }
+              : null,
+          ),
+        }),
+      );
+    }
+    for (const event of events.filter((event) => event.type === "check.requested"))
+      if (!checks.some((check) => check.checkId === event.payload.checkId))
+        checks.push({
+          checkId: event.payload.checkId ?? null,
+          verified: false,
+          limitation: "A requested check has no completed observation.",
+        });
+    const discoveries = completed.flatMap((item) =>
+      item.artifact.role === "discovery" ? [item.artifact] : [],
+    );
+    const reviewedPaths = [...new Set(discoveries.flatMap((artifact) => artifact.reviewedPaths))];
+    const unreviewedPaths = [
+      ...new Set([
+        ...discoveries.flatMap((artifact) => artifact.unreviewedPaths),
+        ...snapshot.files.map((file) => file.path).filter((path) => !reviewedPaths.includes(path)),
+      ]),
+    ];
+    const output = sanitize(
+      {
+        version: 1,
+        reviewId: job.id,
+        state: job.state,
+        mode: job.input.mode,
+        repositoryId: job.input.repositoryId,
+        snapshotId: job.snapshotId,
+        baseSnapshotId: job.baseSnapshotId,
+        baseCommit: base.headCommit,
+        submittedCommit: snapshot.headCommit,
+        profile: { id: job.profile.id, version: job.profile.version },
+        routes: Object.entries(job.profile.routes).map(([role, route]) => ({
+          role,
+          connectionId: route.connectionId,
+          model: route.model,
+          fallback: route.fallback
+            ? { connectionId: route.fallback.connectionId, model: route.fallback.model }
+            : null,
+        })),
+        actualRoutes: tasks.map((task) => {
+          const event = events.find(
+            (event) =>
+              ["task.completed", "task.limited"].includes(event.type) &&
+              event.payload.taskId === task.id,
+          );
+          return {
+            taskId: task.id,
+            role: task.role,
+            requestedConnectionId: task.route.connectionId,
+            requestedModel: task.route.model,
+            actualConnectionId: event?.payload.actualConnectionId ?? null,
+            actualModel: event?.payload.actualModel ?? "unknown",
+            usage: event?.payload.usage ?? null,
+            remoteStop: event?.payload.remoteStop ?? "unknown",
+          };
+        }),
+        executionConfiguration:
+          events.find((event) => event.type === "execution.selected")?.payload.identity ?? null,
+        requirementBindings: events
+          .filter((event) => event.type === "requirement.bound")
+          .map((event) => event.payload),
+        requirements: job.input.requirements.map((ref) => {
+          let expectation = ref.text;
+          const binding = events.find(
+            (event) =>
+              event.type === "requirement.bound" &&
+              event.payload.requirementId === ref.id &&
+              typeof event.payload.path === "string",
+          );
+          try {
+            if (binding && ref.digest === Result.digest(ref.text)) {
+              const document = Policy.decodeRegisteredDocument(Buffer.from(ref.text));
+              if (document.id === ref.id) expectation = document.expectation;
+            }
+          } catch {
+            /* Manual expectations remain literal submitted text. */
+          }
+          return {
+            id: ref.id,
+            source: ref.source,
+            revision: ref.revision,
+            digest: ref.digest,
+            expectation,
+            text: ref.text,
+          };
+        }),
+        limits: Store.effectiveLimits(job),
+        requestCount: events.filter((event) => event.type === "model.request-reserved").length,
+        repairAttempts: events.filter(
+          (event) => event.type === "task.dispatch" && event.payload.purpose === "repair",
+        ).length,
+        scope: { reviewedPaths, unreviewedPaths, exclusions: job.input.exclusions },
+        findings,
+        checks,
+        missingWork,
+        cancellationReason: job.cancellationReason,
+        narrative: completed.flatMap((item) =>
+          item.artifact.role === "reporting" ? [item.artifact.narrative] : [],
+        ),
+        limitations: [
+          ...limitations,
+          ...events
+            .filter((event) => /\.limited$/.test(event.type))
+            .map(
+              (event) =>
+                `${event.type}: ${String(event.payload.code ?? "unavailable")}${event.payload.reason ? ` — ${String(event.payload.reason)}` : ""}`,
+            ),
+        ],
+        safetyCertified: false,
+      },
+      [snapshot.root, base.root],
+    );
+    const json = Schema.decodeUnknownSync(C.JsonObject)(output);
+    let content: string;
+    if (format === "json") content = JSON.stringify(json, null, 2);
+    else {
+      // Markdown presents the same sanitized records as JSON; formatting never derives evidence labels.
+      const publicProfile = json.profile as C.JsonObject;
+      const publicScope = json.scope as C.JsonObject;
+      const lines = [
+        `# Review ${prose(json.reviewId)}`,
+        `State: ${prose(json.state)}. Profile: ${prose(publicProfile.id)} v${prose(publicProfile.version)}.`,
+        `No review result certifies repository safety. This report does not certify repository safety.`,
+        `Reviewed paths: ${(publicScope.reviewedPaths as string[]).length}; unreviewed paths: ${(publicScope.unreviewedPaths as string[]).length}.`,
+        "",
+        "## Scope",
+      ];
+      const writeRecord = (label: string, value: unknown) => {
+        lines.push(
+          `${label}:`,
+          ...literalBlock(JSON.stringify(value, null, 2) ?? "null", "json"),
+          "",
+        );
+      };
+      writeRecord("Repository and snapshot identity", {
+        repositoryId: json.repositoryId,
+        snapshotId: json.snapshotId,
+        baseSnapshotId: json.baseSnapshotId,
+        baseCommit: json.baseCommit,
+        submittedCommit: json.submittedCommit,
+        mode: json.mode,
+      });
+      writeRecord("Exact reviewed scope and exclusions", publicScope);
+      lines.push("## Requirements");
+      const publicRequirements = json.requirements as C.JsonObject[];
+      const bindings = json.requirementBindings as C.JsonObject[];
+      if (publicRequirements.length === 0) lines.push("None recorded.", "");
+      for (const requirement of publicRequirements) {
+        const binding = bindings.find((item) => item.requirementId === requirement.id);
+        const form =
+          binding && requirement.expectation !== requirement.text
+            ? "registered parsed expectation"
+            : "literal submitted expectation";
+        lines.push(
+          `### ${prose(requirement.id)}`,
+          `Expectation (${form}): ${prose(requirement.expectation)}`,
+          `Source: ${prose(requirement.source)}. Revision: ${prose(requirement.revision)}. Digest: ${prose(requirement.digest)}.`,
+        );
+        writeRecord("Complete submitted text", requirement.text);
+        if (binding) writeRecord("Recorded publication binding and history limits", binding);
+        else lines.push("No verified historical publication binding is recorded.", "");
+      }
+      lines.push("## Findings");
+      const publicFindings = json.findings as C.JsonObject[];
+      if (publicFindings.length === 0)
+        lines.push(
+          "No findings were recorded. This does not establish that the repository is safe.",
+        );
+      for (const finding of publicFindings) {
+        const candidate = finding.candidate as C.JsonObject;
+        const decision = finding.decision as C.JsonObject | null;
+        const impact = finding.potentialImpact as C.JsonObject;
+        lines.push(
+          `### ${prose(candidate.claim)}`,
+          `${prose(candidate.path)}:${prose(candidate.line)}`,
+          `Evidence: ${prose(decision?.evidenceState ?? "Inconclusive")}.`,
+          `Estimated potential impact: ${prose(impact.severity)}${impact.impact ? ` — ${prose(impact.impact)}` : " (assessment unavailable)"}.`,
+          `Conditions: ${prose(candidate.conditions)}. Expected: ${prose(candidate.expected)}.`,
+          ...(Array.isArray(decision?.limitations) ? decision.limitations.map(prose) : []),
+          "",
+        );
+        writeRecord("Recorded finding and evidence references", finding);
+        const assessment = finding.semanticAssessment as C.JsonObject | null;
+        const controls = assessment?.controls as C.JsonObject | undefined;
+        if (assessment) {
+          lines.push(
+            `Model interpretation (fallible judgment): ${prose(assessment.interpretation)}. ${prose(assessment.explanation)}`,
+          );
+          for (const check of assessment.checks as C.JsonObject[]) {
+            lines.push(
+              `Claim check: ${prose(check.file)} :: ${prose(check.name)}. Observation: ${prose(check.observationId)}. Result: ${prose(check.resultArtifactId)}.`,
+              `assertion locator: ${prose(check.assertion)}. Inputs: ${prose(check.inputs)}. Setup: ${prose(check.setup)}.`,
+            );
+          }
+        }
+        if (controls) {
+          for (const kind of ["positive", "negative"]) {
+            const control = controls[kind] as C.JsonObject;
+            lines.push(
+              `Control meaning (model judgment), ${kind}: ${prose(control.name)}. Expected: ${prose(control.expected)}. Inputs: ${prose(control.inputs)}. Setup: ${prose(control.setup)}.`,
+              `Control locator: ${prose(control.file)} :: ${prose(control.name)}. Observation: ${prose(control.observationId)}. Result: ${prose(control.resultArtifactId)}. assertion locator: ${prose(control.assertion)}.`,
+              `Expectation source artifacts: ${(control.expectationSourceArtifactIds as string[]).map(prose).join(", ")}.`,
+            );
+          }
+          lines.push("");
+        }
+      }
+      lines.push("## Checks");
+      for (const check of json.checks as C.JsonObject[]) {
+        writeRecord("Recorded check", check);
+        lines.push(
+          `### ${prose(check.checkId)}`,
+          `Outcome: ${prose(check.outcome ?? "unavailable")}; execution completeness: ${prose(check.executionCompleteness ?? "inconclusive")}.`,
+          `Observation: ${prose(check.observationId ?? "unavailable")}. Result: ${prose(check.resultArtifactId ?? "unavailable")}. Snapshot: ${prose(check.snapshotId ?? "unavailable")}.`,
+        );
+        if (check.limitation) lines.push(prose(check.limitation));
+        const details = check.tests as C.JsonObject | undefined;
+        if (details) {
+          lines.push(
+            `Reported cases: ${prose(details.executed)} executed, ${prose(details.passed)} passed, ${prose(details.failed)} failed. Empty selection: ${prose(details.emptySelection)}.`,
+          );
+          for (const test of details.tests as C.JsonObject[]) {
+            lines.push(`- ${prose(test.file)} :: ${prose(test.name)}: ${prose(test.status)}`);
+            for (const failure of test.failureMessages as string[])
+              lines.push(`  Failure: ${prose(failure)}`);
+          }
+          for (const error of details.setupErrors as string[])
+            lines.push(`Setup error: ${prose(error)}`);
+          for (const error of details.runtimeErrors as string[])
+            lines.push(`Runtime error: ${prose(error)}`);
+        }
+        for (const limit of (check.limits as string[] | undefined) ?? [])
+          lines.push(`Execution limit: ${prose(limit)}`);
+        writeRecord("Actual environment (Node/Vitest and guard)", check.environment ?? null);
+        writeRecord("Recorded preparation plan", check.preparationPlan ?? null);
+        for (const phase of (check.phases as (C.JsonObject | null)[] | undefined) ?? []) {
+          if (!phase) continue;
+          lines.push(
+            `Phase ${prose(phase.phase)}: ${prose(phase.termination)}, exit code: ${prose(phase.exitCode)}, stopped: ${prose(phase.stopped)}.`,
+          );
+          writeRecord("Completion and exclusion facts", phase.completion);
+          for (const name of ["stdout", "stderr", "result"] as const) {
+            const stream = phase[name] as C.JsonObject | null;
+            if (stream)
+              lines.push(
+                `${name}: ${prose(stream.bytes)} bytes, truncated: ${prose(stream.truncated)}.`,
+                ...literalBlock(String(stream.text), "text"),
+              );
+          }
+        }
+        lines.push("");
+      }
+      writeRecord("Reporting narrative", json.narrative);
+      writeRecord("Cancellation reason", json.cancellationReason);
+      writeRecord("Requested routes including fallback", json.routes);
+      lines.push(
+        "## Routes and configuration",
+        ...(json.routes as C.JsonObject[]).map(
+          (route) =>
+            `- ${prose(route.role)}: ${prose(route.connectionId)}, requested model ${prose(route.model)}.`,
+        ),
+        ...(json.actualRoutes as C.JsonObject[]).map(
+          (route) =>
+            `- ${prose(route.role)} task ${prose(route.taskId)}: observed model ${prose(route.actualModel)}, connection ${prose(route.actualConnectionId ?? "unknown")}, stop ${prose(route.remoteStop)}.\nUsage for task ${prose(route.taskId)}: ${prose(JSON.stringify(route.usage ?? null))}`,
+        ),
+        `Execution configuration: ${prose(json.executionConfiguration ?? "unavailable")}.`,
+        `Model requests: ${prose(json.requestCount)}; repairs: ${prose(json.repairAttempts)}.`,
+        "",
+        "## Missing work",
+        ...((json.missingWork as string[]).length
+          ? (json.missingWork as string[]).map((item) => `- ${prose(item)}`)
+          : ["None recorded."]),
+        "",
+        "## Effective limits",
+        `Job time limit: ${prose((json.limits as C.JsonObject).jobMs)} ms; task time limit: ${prose((json.limits as C.JsonObject).taskMs)} ms.`,
+        `Check time limit: ${prose((json.limits as C.JsonObject).checkMs)} ms; preparation time limit: ${prose((json.limits as C.JsonObject).preparationMs)} ms.`,
+        `Model request limit: ${prose((json.limits as C.JsonObject).modelRequests)}; candidate intervention limit: ${prose((json.limits as C.JsonObject).interventionsPerCandidate)}.`,
+        "",
+        "## Limitations",
+        ...(json.limitations as string[]).map((limit) => `- ${prose(limit)}`),
+      );
+      content = sanitize(lines.join("\n"), [snapshot.root, base.root]) as string;
+    }
+    return {
+      format,
+      mediaType: format === "json" ? "application/json" : "text/markdown",
+      filename: `review-${job.id.replace(/[^A-Za-z0-9_.-]/g, "_")}.${format === "json" ? "json" : "md"}`,
+      content,
+    };
+  });
+  return ReportRenderer.of({ render });
+});
+export const layer = Layer.effect(ReportRenderer, make);

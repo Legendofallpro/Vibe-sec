@@ -1,0 +1,3213 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeChildProcess from "node:child_process";
+import * as C from "@t3tools/contracts";
+import { expect, it, vi } from "@effect/vitest";
+import {
+  Clock,
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Fiber,
+  Layer,
+  Queue,
+  Schema,
+  Stream,
+} from "effect";
+import { HttpRouter } from "effect/unstable/http";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as HttpPlatform from "effect/unstable/http/HttpPlatform";
+import * as Etag from "effect/unstable/http/Etag";
+import { HttpApi, HttpApiBuilder } from "effect/unstable/httpapi";
+import * as Auth from "../auth/EnvironmentAuth.ts";
+import * as Secrets from "../auth/ServerSecretStore.ts";
+import * as Sessions from "../auth/SessionStore.ts";
+import { authHttpApiLayer, environmentAuthenticatedAuthLayer } from "../auth/http.ts";
+import * as Config from "../config.ts";
+import * as Environment from "../environment/ServerEnvironment.ts";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as Store from "./ReviewStore.ts";
+import * as Authority from "./ReviewAuthority.ts";
+import * as Http from "./http.ts";
+import * as Engine from "./AutomatedReviewService.ts";
+import * as Settings from "./ReviewSettingsService.ts";
+import * as Policy from "./EvidencePolicy.ts";
+import * as Reports from "./ReportRenderer.ts";
+import * as Source from "./SourceAccess.ts";
+import * as Reader from "./ContainedSourceReader.ts";
+import * as Snapshots from "./SnapshotService.ts";
+import * as Runner from "./runners/ReviewRunner.ts";
+import * as Responses from "./runners/OpenAIResponsesRunner.ts";
+import * as Messages from "./runners/AnthropicMessagesRunner.ts";
+import * as Chat from "./runners/ChatCompletionsRunner.ts";
+import * as Native from "./runners/ClaudeReviewRunner.ts";
+import * as Application from "./ReviewApplication.ts";
+import * as Containers from "./worker/ContainerController.ts";
+import * as Resolver from "./ReviewRunnerResolver.ts";
+import * as Result from "./worker/VitestResult.ts";
+
+class TestApi extends HttpApi.make("environment")
+  .add(C.EnvironmentHttpApi.groups.auth)
+  .add(C.EnvironmentHttpApi.groups.reviews) {}
+// HTTP requests and session issuance share the live clock; zero-TTL expiry needs no sleep.
+const configLayer = Config.layerTest("/fixture", { prefix: "task6b-http-" });
+const authLayer = Auth.layer.pipe(
+  Layer.provideMerge(Secrets.layer),
+  Layer.provideMerge(SqlitePersistenceMemory),
+  Layer.provideMerge(Environment.identityLayer),
+  Layer.provideMerge(configLayer),
+);
+const domainLayer = Authority.layer.pipe(
+  Layer.provideMerge(Layer.mergeAll(Configuration.layer, Store.layer)),
+  Layer.provideMerge(authLayer),
+  Layer.provideMerge(NodeServices.layer),
+);
+const post = (path: string, body: unknown, token: string, extra?: Record<string, string>) =>
+  new Request(`http://review.test${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}`, ...extra },
+    body: JSON.stringify(body),
+  });
+const limits = {
+  jobMs: 900000,
+  taskMs: 300000,
+  checkMs: 60000,
+  preparationMs: 300000,
+  modelRequests: 24,
+  interventionsPerCandidate: 8,
+};
+const route = {
+  connectionId: "connection",
+  model: "owner-selected-model",
+  options: {},
+  fallback: null,
+};
+const profile = Schema.decodeUnknownSync(C.ReviewProfile)({
+  id: "profile",
+  version: 1,
+  routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+  limits,
+});
+const input = Schema.decodeUnknownSync(C.CreateReviewInput)({
+  repositoryId: "repo-one",
+  mode: "detailed",
+  input: { kind: "committed", baseRef: "main", headRef: "feature" },
+  profileId: "profile",
+  profileVersion: 1,
+  requirements: [],
+  exclusions: [],
+  limits: null,
+  targetProfileId: null,
+});
+const hash = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+const documentText =
+  '{\n  "version": 1, "id": "empty-result", "scopePaths": ["app.ts"], "expectation": "Return an array for empty input."\n}\n';
+const setup = (
+  options: { mismatchedCaptureDigest?: boolean; discoveryGate?: Effect.Effect<void> } = {},
+) =>
+  Effect.gen(function* () {
+    let head = "a".repeat(40);
+    let sourcePath = "requirements.json";
+    let captures = 0;
+    let providerCalls = 0;
+    const files = new Map<string, string>();
+    const sources = Layer.succeed(Policy.RegisteredRequirementSources, {
+      resolve: () => Effect.succeed({ path: sourcePath, registrationVersion: 1 }),
+    });
+    const snapshots = Layer.effect(
+      Snapshots.SnapshotService,
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        return {
+          capture: (
+            repositoryId: string,
+            requested: C.ReviewInput,
+            requirements: ReadonlyArray<C.RequirementRef>,
+          ) =>
+            Effect.gen(function* () {
+              captures++;
+              const resolvedHead =
+                requested.kind === "committed" && /^[a-f0-9]{40}$/.test(requested.headRef)
+                  ? requested.headRef
+                  : head;
+              const baseCommit = "b".repeat(40);
+              const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+                id: `capture-${repositoryId}-${resolvedHead}-${hash(JSON.stringify(requirements))}`,
+                repositoryId,
+                baseCommit,
+                headCommit: resolvedHead,
+                root: `/private/fixture/${repositoryId}/${resolvedHead}`,
+                files: [
+                  {
+                    path: "app.ts",
+                    digest: hash("export const empty = () => null;\n"),
+                    mode: 0o100644,
+                    kind: "file",
+                  },
+                  {
+                    path: "requirements.json",
+                    digest: hash(documentText),
+                    mode: 0o100644,
+                    kind: "file",
+                  },
+                ],
+                requirementsDigest: hash(JSON.stringify(requirements)),
+                configDigest: "fixture-config",
+              });
+              files.set(`${snapshot.root}/app.ts`, "export const empty = () => null;\n");
+              files.set(`${snapshot.root}/requirements.json`, documentText);
+              const base = {
+                ...snapshot,
+                id: C.SnapshotId.make(`base-${snapshot.id}`),
+                headCommit: baseCommit,
+              };
+              yield* store.putSnapshot(base);
+              yield* store.putSnapshot(snapshot);
+              return {
+                baseSnapshot: base,
+                snapshot: options.mismatchedCaptureDigest
+                  ? {
+                      ...snapshot,
+                      files: snapshot.files.map((file) =>
+                        file.path === "requirements.json"
+                          ? { ...file, digest: "0".repeat(64) }
+                          : file,
+                      ),
+                    }
+                  : snapshot,
+              };
+            }),
+        };
+      }),
+    );
+    const boundaries = Layer.mergeAll(
+      sources,
+      Layer.succeed(Engine.Profiles, { resolve: () => Effect.succeed(profile) }),
+      Layer.succeed(Engine.ExecutionSelection, {
+        select: () =>
+          Effect.succeed({
+            identity: "frozen-source-only",
+            worker: {
+              run: () =>
+                Effect.fail(
+                  new C.ReviewError({
+                    code: "EXECUTION_LIMIT",
+                    message: "Checks are unconfigured.",
+                    field: null,
+                    retry: "none",
+                  }),
+                ),
+            },
+          }),
+      }),
+      Layer.succeed(Reader.ContainedSourceReader, {
+        assertRoot: () => Effect.void,
+        read: (root, path) =>
+          Effect.succeed(
+            files.has(`${root}/${path}`)
+              ? { bytes: Buffer.from(files.get(`${root}/${path}`)!), mode: 0o100644 }
+              : null,
+          ),
+      }),
+      Layer.succeed(Settings.ActiveProjects, {
+        get: () => Effect.succeed({ path: "/fixture/project", active: true }),
+      }),
+      Layer.succeed(Settings.CredentialAccess, {
+        get: () =>
+          Effect.succeed({
+            put: () => Effect.void,
+            resolve: () => Effect.succeed("synthetic-direct-secret"),
+            remove: () => Effect.void,
+          }),
+      }),
+      Layer.succeed(Engine.RunnerDispatch, {
+        run: (task) =>
+          Effect.gen(function* () {
+            providerCalls++;
+            const budget = yield* Runner.RequestBudget;
+            yield* budget.reserve(task, "responses-request");
+            if (task.role === "discovery" && options.discoveryGate) yield* options.discoveryGate;
+            const artifact: C.RoleArtifact =
+              task.role === "discovery"
+                ? {
+                    role: "discovery",
+                    candidates: [],
+                    reviewedPaths: ["app.ts", "requirements.json"],
+                    unreviewedPaths: [],
+                  }
+                : {
+                    role: "reporting",
+                    narrative: "No findings do not certify safety.",
+                    findingIds: [],
+                    observationIds: [],
+                  };
+            return {
+              status: "completed" as const,
+              artifact,
+              actualConnectionId: task.route.connectionId,
+              actualModel: "actual-fixture-model",
+              usage: { controllableRequests: 1 },
+              remoteStop: "confirmed" as const,
+            };
+          }),
+      }),
+    );
+    const engineLayer = Engine.layer.pipe(
+      Layer.provideMerge(Reports.layer),
+      Layer.provideMerge(Policy.layer),
+      Layer.provideMerge(Policy.requirementVerificationLayer),
+      Layer.provideMerge(Source.layer),
+      Layer.provideMerge(snapshots),
+      Layer.provideMerge(Settings.layer),
+      Layer.provideMerge(boundaries),
+      Layer.provideMerge(domainLayer),
+    );
+    const context = yield* Layer.build(engineLayer);
+    const run = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+      operation.pipe(Effect.provide(context));
+
+    const auth = yield* run(Auth.EnvironmentAuth);
+    const configuration = yield* run(Configuration.ReviewConfigurationStore);
+    for (const id of ["repo-one", "repo-two"])
+      yield* run(
+        configuration.putRepository(
+          Schema.decodeUnknownSync(Configuration.RepositoryRegistrationConfiguration)({
+            id,
+            projectId: "project",
+            version: 1,
+            projectPath: "/fixture/project",
+            root: "/fixture/project",
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        ),
+      );
+    const owner = yield* run(
+      auth.issueSession({ subject: "same-owner", scopes: ["access:write"] }),
+    );
+    const other = yield* run(
+      auth.issueSession({ subject: "same-owner", scopes: ["access:write"] }),
+    );
+    const routes = HttpRouter.toWebHandler(
+      HttpApiBuilder.layer(TestApi).pipe(
+        Layer.provide(authHttpApiLayer),
+        Layer.provide(Http.reviewHttpApiLayer),
+        Layer.provide(environmentAuthenticatedAuthLayer),
+        Layer.provide(Layer.succeedContext(context)),
+        Layer.provide(
+          HttpPlatform.layer.pipe(
+            Layer.provideMerge(Etag.layerWeak),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+      { disableLogger: true },
+    );
+    const reviews = yield* run(Engine.AutomatedReviewService);
+    return {
+      run,
+      context,
+      auth,
+      configuration,
+      owner,
+      other,
+      routes,
+      reviews,
+      move: () => {
+        head = "c".repeat(40);
+        sourcePath = "moved.json";
+      },
+      get captures() {
+        return captures;
+      },
+      get providerCalls() {
+        return providerCalls;
+      },
+      dispose: async () => {
+        await routes.dispose();
+      },
+    };
+  });
+
+it.live("owner_grants_bind_only_the_verified_http_session", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/reviews/grants",
+            [{ repositoryId: "repo-one", operations: ["read"] }],
+            fixture.owner.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(200);
+      expect(yield* fixture.run(fixture.configuration.grants(fixture.owner.sessionId))).toEqual([
+        { repositoryId: "repo-one", operations: ["read"] },
+      ]);
+      expect(yield* fixture.run(fixture.configuration.grants(fixture.other.sessionId))).toEqual([]);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("evidence_requires_scope", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          new Request("http://review.test/api/v1/reviews/known/evidence/foreign", {
+            headers: { authorization: `Bearer ${fixture.other.token}` },
+          }),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(403);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+const grant = (
+  fixture: Effect.Success<ReturnType<typeof setup>>,
+  operations: C.ReviewOperation[] = ["create", "read", "cancel", "evidence"],
+) =>
+  Effect.gen(function* () {
+    const response = yield* Effect.promise(() =>
+      fixture.routes.handler(
+        post(
+          "/api/reviews/grants",
+          [{ repositoryId: "repo-one", operations }],
+          fixture.owner.token,
+        ),
+        fixture.context,
+      ),
+    );
+    expect(response.status).toBe(200);
+  });
+const get = (path: string, token: string) =>
+  new Request(`http://review.test${path}`, { headers: { authorization: `Bearer ${token}` } });
+const create = (
+  fixture: Effect.Success<ReturnType<typeof setup>>,
+  body = input,
+  key = "create-key",
+) =>
+  Effect.gen(function* () {
+    const response = yield* Effect.promise(() =>
+      fixture.routes.handler(
+        post("/api/v1/reviews", { input: body, idempotencyKey: key }, fixture.owner.token),
+        fixture.context,
+      ),
+    );
+    expect(response.status).toBe(200);
+    return Schema.decodeUnknownSync(C.ReviewJob)(yield* Effect.promise(() => response.json()));
+  });
+
+it.live("authorized_review_records_and_one_time_tokens_are_not_http_cached", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const list = yield* Effect.promise(() =>
+        fixture.routes.handler(get("/api/v1/reviews", fixture.owner.token), fixture.context),
+      );
+      expect(list.status).toBe(200);
+      expect(list.headers.get("cache-control")).toBe("no-store");
+      const token = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/reviews/tokens",
+            { label: "disposable", ttlMs: 60000, grants: [] },
+            fixture.owner.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(token.status).toBe(200);
+      expect(token.headers.get("cache-control")).toBe("no-store");
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("mixed_grants_and_same_subject_sessions_never_expand_repository_operations", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      const body = [
+        { repositoryId: "repo-one", operations: ["create", "evidence"] },
+        { repositoryId: "repo-two", operations: ["read"] },
+      ];
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post("/api/reviews/grants", body, fixture.owner.token),
+            fixture.context,
+          ),
+        )).status,
+      ).toBe(200);
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/v1/reviews",
+              { input: { ...input, repositoryId: "repo-two" }, idempotencyKey: "wrong-repo" },
+              fixture.owner.token,
+            ),
+            fixture.context,
+          ),
+        )).status,
+      ).toBe(403);
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/v1/reviews",
+              { input, idempotencyKey: "wrong-session" },
+              fixture.other.token,
+            ),
+            fixture.context,
+          ),
+        )).status,
+      ).toBe(403);
+      const own = yield* create(fixture);
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${own.id}/evidence/known`, fixture.owner.token),
+            fixture.context,
+          ),
+        )).status,
+      ).toBe(403);
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(get("/api/v1/reviews", fixture.owner.token), fixture.context),
+        )).status,
+      ).toBe(200);
+      const history = yield* Effect.promise(() =>
+        fixture.routes.handler(get("/api/v1/reviews", fixture.owner.token), fixture.context),
+      );
+      expect(yield* Effect.promise(() => history.json())).toEqual({ jobs: [], nextCursor: null });
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("restricted_tokens_are_http_authenticated_but_cannot_delegate_terminal_or_use_admin", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const job = yield* create(fixture);
+      const issued = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/reviews/tokens",
+            {
+              label: "review bot",
+              ttlMs: 60000,
+              grants: [{ repositoryId: "repo-one", operations: ["read"] }],
+            },
+            fixture.owner.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(issued.status).toBe(200);
+      const token = Schema.decodeUnknownSync(C.IssuedReviewToken)(
+        yield* Effect.promise(() => issued.json()),
+      );
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(get(`/api/v1/reviews/${job.id}`, token.token), fixture.context),
+        )).status,
+      ).toBe(200);
+      const verified = yield* fixture.run(
+        Effect.flatMap(Sessions.SessionStore, (sessions) => sessions.verify(token.token)),
+      );
+      expect(verified.scopes).toEqual([]);
+      for (const request of [
+        get("/api/auth/clients", token.token),
+        post("/api/auth/pairing-token", { scopes: ["terminal:operate"] }, token.token),
+        post("/api/reviews/settings/execution", {}, token.token),
+      ])
+        expect(
+          (yield* Effect.promise(() => fixture.routes.handler(request, fixture.context))).status,
+        ).toBe(403);
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              `/api/v1/reviews/${job.id}/cancel`,
+              { reason: "Unauthorized cancellation" },
+              token.token,
+            ),
+            fixture.context,
+          ),
+        )).status,
+      ).toBe(403);
+      const revoked = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post("/api/reviews/tokens/revoke", { sessionId: token.sessionId }, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      expect(revoked.status).toBe(200);
+      expect(yield* fixture.run(fixture.configuration.grants(token.sessionId))).toEqual([]);
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(get(`/api/v1/reviews/${job.id}`, token.token), fixture.context),
+        )).status,
+      ).toBe(401);
+      const expired = yield* fixture.run(
+        fixture.auth.issueSession({ subject: "review-api", scopes: [], ttl: Duration.zero }),
+      );
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(get("/api/v1/reviews", expired.token), fixture.context),
+        )).status,
+      ).toBe(401);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("cookie_mutation_origin_cannot_be_bypassed_by_session_method_or_mixed_headers", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      const sessions = yield* fixture.run(Sessions.SessionStore);
+      const cookie = `${sessions.cookieName}=${fixture.owner.token}`;
+      for (const extra of [
+        { cookie },
+        { cookie, origin: "https://evil.test" },
+        { cookie, origin: "null" },
+        { cookie, origin: "http://review.test/" },
+      ]) {
+        const response = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/reviews/grants",
+              [{ repositoryId: "repo-one", operations: ["read"] }],
+              fixture.other.token,
+              extra,
+            ),
+            fixture.context,
+          ),
+        );
+        expect(response.status).toBe(403);
+        expect(yield* fixture.run(fixture.configuration.grants(fixture.owner.sessionId))).toEqual(
+          [],
+        );
+      }
+      const accepted = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/reviews/grants",
+            [{ repositoryId: "repo-one", operations: ["read"] }],
+            fixture.other.token,
+            { cookie, origin: "http://review.test" },
+          ),
+          fixture.context,
+        ),
+      );
+      expect(accepted.status).toBe(200);
+      expect(yield* fixture.run(fixture.configuration.grants(fixture.owner.sessionId))).toEqual([
+        { repositoryId: "repo-one", operations: ["read"] },
+      ]);
+      expect(yield* fixture.run(fixture.configuration.grants(fixture.other.sessionId))).toEqual([]);
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post("/api/reviews/grants", [], fixture.other.token),
+            fixture.context,
+          ),
+        )).status,
+      ).toBe(200);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live(
+  "moving_refs_do_not_break_idempotency_and_registered_preparation_keeps_whole_document",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      try {
+        yield* grant(fixture);
+        const preparedResponse = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/v1/reviews/requirements/prepare",
+              { repositoryId: "repo-one", input: input.input, sourceIds: ["normative"] },
+              fixture.owner.token,
+            ),
+            fixture.context,
+          ),
+        );
+        expect(preparedResponse.status).toBe(200);
+        const prepared = Schema.decodeUnknownSync(C.PreparedReviewRequirements)(
+          yield* Effect.promise(() => preparedResponse.json()),
+        );
+        expect(prepared).toEqual({
+          input: { kind: "committed", baseRef: "b".repeat(40), headRef: "a".repeat(40) },
+          requirements: [
+            {
+              id: "empty-result",
+              source: "normative",
+              revision: "a".repeat(40),
+              digest: hash(documentText),
+              text: documentText,
+            },
+          ],
+        });
+        fixture.move();
+        const body = { ...input, input: prepared.input, requirements: prepared.requirements };
+        const first = yield* create(fixture, body);
+        yield* fixture.run(fixture.reviews.drain());
+        const retried = yield* create(fixture, body);
+        expect(retried.id).toBe(first.id);
+        expect(retried.input).toEqual(body);
+        expect(fixture.captures).toBe(2);
+        expect(
+          (yield* Effect.promise(() =>
+            fixture.routes.handler(
+              post(
+                "/api/v1/reviews",
+                {
+                  input: { ...body, input: { ...prepared.input, headRef: "c".repeat(40) } },
+                  idempotencyKey: "create-key",
+                },
+                fixture.owner.token,
+              ),
+              fixture.context,
+            ),
+          )).status,
+        ).toBe(400);
+        const store = yield* fixture.run(Store.ReviewStore);
+        expect((yield* fixture.run(store.getSnapshot(first.snapshotId)))?.headCommit).toBe(
+          "a".repeat(40),
+        );
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live("public_errors_identify_safe_fields_without_echoing_invalid_request_secrets", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const secret = "sk-invalid-request-private-canary";
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/v1/reviews",
+            {
+              input: {
+                ...input,
+                limits: { ...limits, modelRequests: 25 },
+                requirements: [
+                  {
+                    id: "manual",
+                    source: "manual",
+                    revision: "submitted",
+                    digest: "fixture",
+                    text: `/private/invalid/root Bearer request-secret ${secret}`,
+                  },
+                ],
+              },
+              idempotencyKey: "invalid-request",
+            },
+            fixture.owner.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(400);
+      const text = yield* Effect.promise(() => response.text());
+      expect(text).not.toContain(secret);
+      expect(text).not.toContain("/private/invalid/root");
+      expect(text).not.toContain("request-secret");
+      expect(JSON.parse(text)).toMatchObject({
+        code: "LIMITS_EXCEEDED",
+        locator: { kind: "field", field: "limits" },
+      });
+      const hidden = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get("/api/v1/reviews/hidden-review", fixture.other.token),
+          fixture.context,
+        ),
+      );
+      expect(hidden.status).toBe(403);
+      expect(yield* Effect.promise(() => hidden.json())).toMatchObject({ locator: null });
+      const job = yield* create(fixture);
+      const domainFailure = vi.spyOn(fixture.reviews, "cancel").mockImplementation(() =>
+        Effect.fail(
+          new C.ReviewError({
+            code: "INVALID_INPUT",
+            field: "/private/field sk-invalid-field-canary",
+            message: "Bearer invalid-message-canary",
+            retry: "safe",
+          }),
+        ),
+      );
+      try {
+        const invalid = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(`/api/v1/reviews/${job.id}/cancel`, { reason: "fixture" }, fixture.owner.token),
+            fixture.context,
+          ),
+        );
+        const body = yield* Effect.promise(() => invalid.text());
+        expect(JSON.parse(body)).toMatchObject({ locator: null, retry: "safe" });
+        expect(body).not.toContain("/private/field");
+        expect(body).not.toContain("invalid-field-canary");
+        expect(body).not.toContain("invalid-message-canary");
+      } finally {
+        domainFailure.mockRestore();
+      }
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("canonical_v1_review_family_uses_the_authenticated_engine", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post("/api/v1/reviews", { input, idempotencyKey: "versioned" }, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(200);
+      const job = Schema.decodeUnknownSync(C.ReviewJob)(
+        yield* Effect.promise(() => response.json()),
+      );
+      for (const suffix of [
+        "",
+        `/${job.id}`,
+        `/${job.id}/findings`,
+        `/${job.id}/export?format=json`,
+      ]) {
+        const read = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews${suffix}`, fixture.owner.token),
+            fixture.context,
+          ),
+        );
+        expect(read.status).toBe(200);
+      }
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+// Parse wire frames independently of the typed client used by GUI tests.
+const sseFrames = (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+  const decoder = new TextDecoder();
+  let pending = "";
+  return async () => {
+    for (;;) {
+      const boundary = pending.indexOf("\n\n");
+      if (boundary >= 0) {
+        const frame = pending.slice(0, boundary);
+        pending = pending.slice(boundary + 2);
+        return frame;
+      }
+      const next = await reader.read();
+      if (next.done) {
+        expect(pending).toBe("");
+        return null;
+      }
+      pending += decoder.decode(next.value, { stream: true }).replaceAll("\r\n", "\n");
+    }
+  };
+};
+const eventFrame = (frame: string) => {
+  const id = frame
+    .split("\n")
+    .find((line) => line.startsWith("id:"))
+    ?.slice(3)
+    .trim();
+  const data = frame
+    .split("\n")
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trimStart())
+    .join("\n");
+  const event = Schema.decodeUnknownSync(C.ReviewEvent)(JSON.parse(data));
+  expect(id).toBe(String(event.sequence));
+  expect(frame).toContain("event: review");
+  return event;
+};
+
+it.live("sse_delivers_recorded_events_after_initial_response_and_finishes_with_the_job", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const fixture = yield* setup({
+      discoveryGate: Deferred.succeed(entered, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      ),
+    });
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      yield* grant(fixture);
+      const job = yield* create(fixture);
+      yield* Deferred.await(entered);
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${job.id}/events?afterSequence=0`, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain("text/event-stream");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      reader = response.body!.getReader();
+      const next = sseFrames(reader);
+      const first = eventFrame((yield* Effect.promise(next))!);
+      expect(first).toMatchObject({ reviewId: job.id, sequence: 1, type: "review.accepted" });
+      const store = yield* fixture.run(Store.ReviewStore);
+      const privateSnapshot = (yield* fixture.run(store.getSnapshot(job.snapshotId)))!;
+      const appended = yield* fixture.run(
+        store.appendNext(job.id, {
+          type: "review.fixture-progress",
+          handler: "information",
+          at: "2026-10-15T00:00:00Z",
+          payload: { message: `${privateSnapshot.root}/app.ts Bearer synthetic-progress-secret` },
+        }),
+      );
+      let sequence = first.sequence;
+      let continued: C.ReviewEvent;
+      do {
+        const frame = (yield* Effect.promise(next))!;
+        expect(frame).not.toContain(privateSnapshot.root);
+        expect(frame).not.toContain("synthetic-progress-secret");
+        continued = eventFrame(frame);
+        expect(continued.sequence).toBe(++sequence);
+      } while (continued.sequence < appended.sequence);
+      expect(continued.type).toBe("review.fixture-progress");
+      yield* Deferred.succeed(release, undefined);
+      yield* fixture.run(fixture.reviews.drain());
+      let frame: string | null;
+      while ((frame = yield* Effect.promise(next)) !== null) {
+        expect(eventFrame(frame).sequence).toBe(++sequence);
+      }
+      expect(sequence).toBe((yield* fixture.run(store.events(job.id))).at(-1)!.sequence);
+    } finally {
+      yield* Deferred.succeed(release, undefined);
+      if (reader) yield* Effect.promise(() => reader!.cancel());
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("sse_resume_honors_last_event_id_and_rejects_conflicting_or_out_of_bounds_cursors", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const job = yield* create(fixture);
+      yield* fixture.run(fixture.reviews.drain());
+      const store = yield* fixture.run(Store.ReviewStore);
+      const events = yield* fixture.run(store.events(job.id));
+      const middle = events[2]!.sequence;
+      for (const query of ["", `?afterSequence=${middle}`]) {
+        const response = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            new Request(`http://review.test/api/v1/reviews/${job.id}/events${query}`, {
+              headers: {
+                authorization: `Bearer ${fixture.owner.token}`,
+                "last-event-id": String(middle),
+              },
+            }),
+            fixture.context,
+          ),
+        );
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toContain("text/event-stream");
+        const text = yield* Effect.promise(() => response.text());
+        expect(
+          text
+            .trim()
+            .split("\n\n")
+            .map(eventFrame)
+            .map((event) => event.sequence),
+        ).toEqual(events.filter((event) => event.sequence > middle).map((event) => event.sequence));
+      }
+      for (const [cursor, header] of [
+        ["-1", undefined],
+        ["1.5", undefined],
+        [String(Number.MAX_SAFE_INTEGER + 1), undefined],
+        [String(events.at(-1)!.sequence + 1), undefined],
+        [String(middle), String(middle + 1)],
+        [undefined, "invalid-id"],
+      ]) {
+        const response = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            new Request(
+              `http://review.test/api/v1/reviews/${job.id}/events${cursor === undefined ? "" : `?afterSequence=${cursor}`}`,
+              {
+                headers: {
+                  authorization: `Bearer ${fixture.owner.token}`,
+                  ...(header === undefined ? {} : { "last-event-id": header }),
+                },
+              },
+            ),
+            fixture.context,
+          ),
+        );
+        expect(response.status).toBe(400);
+      }
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live.each(["grants", "session", "expiry"] as const)(
+  "open_sse_stops_when_%s_authority_expires",
+  (change) =>
+    Effect.gen(function* () {
+      const release = yield* Deferred.make<void>();
+      const fixture = yield* setup({ discoveryGate: Deferred.await(release) });
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      try {
+        yield* grant(fixture);
+        const job = yield* create(fixture);
+        const issued = yield* fixture.run(
+          fixture.auth.issueSession({
+            subject: "sse-reader",
+            scopes: [],
+            ttl: Duration.minutes(1),
+          }),
+        );
+        yield* fixture.run(
+          fixture.configuration.replaceGrants(issued.sessionId, [
+            { repositoryId: "repo-one", operations: ["read"] },
+          ]),
+        );
+        const liveClock = yield* Clock.Clock;
+        let now = yield* Clock.currentTimeMillis;
+        const clock: Clock.Clock = {
+          sleep: (duration) => liveClock.sleep(duration),
+          monotonicTimeNanos: liveClock.monotonicTimeNanos,
+          monotonicTimeNanosUnsafe: () => liveClock.monotonicTimeNanosUnsafe(),
+          currentTimeMillis: Effect.sync(() => now),
+          currentTimeMillisUnsafe: () => now,
+          currentTimeNanos: Effect.sync(() => BigInt(now) * 1_000_000n),
+          currentTimeNanosUnsafe: () => BigInt(now) * 1_000_000n,
+        };
+        const response = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${job.id}/events`, issued.token),
+            Context.add(fixture.context, Clock.Clock, clock),
+          ),
+        );
+        expect(response.status).toBe(200);
+        reader = response.body!.getReader();
+        const next = sseFrames(reader);
+        expect(eventFrame((yield* Effect.promise(next))!).sequence).toBe(1);
+        if (change === "grants")
+          yield* fixture.run(fixture.configuration.replaceGrants(issued.sessionId, []));
+        else if (change === "session")
+          yield* fixture.run(fixture.auth.revokeSession(issued.sessionId));
+        else now = issued.expiresAt.epochMilliseconds;
+        let last: string | null;
+        do {
+          last = yield* Effect.promise(next);
+        } while (last !== null && !last.includes("effect/httpapi/stream/failure"));
+        expect(last).toContain("FORBIDDEN");
+        expect(last).not.toContain(issued.token);
+        expect(last).not.toContain("/private/");
+        expect(yield* Effect.promise(next)).toBeNull();
+      } finally {
+        if (reader) yield* Effect.promise(() => reader!.cancel());
+        yield* Deferred.succeed(release, undefined);
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live("client_disconnect_interrupts_the_active_server_sse_follow_scope", () =>
+  Effect.gen(function* () {
+    const release = yield* Deferred.make<void>();
+    const held = yield* Deferred.make<void>();
+    const cleaned = yield* Deferred.make<void>();
+    const neverRelease = yield* Deferred.make<void>();
+    const fixture = yield* setup({ discoveryGate: Deferred.await(release) });
+    const original = fixture.reviews.events.bind(fixture.reviews);
+    let reads = 0;
+    const observe = vi.spyOn(fixture.reviews, "events").mockImplementation((...args) => {
+      const stream = original(...args);
+      if (++reads !== 3) return stream;
+      // Hold only the following read boundary, delegating all real recorded-event work unchanged.
+      return stream.pipe(
+        Stream.concat(
+          Stream.fromEffect(
+            Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(neverRelease))),
+          ).pipe(Stream.drain),
+        ),
+        Stream.ensuring(Deferred.succeed(cleaned, undefined)),
+      );
+    });
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      yield* grant(fixture);
+      const job = yield* create(fixture);
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${job.id}/events`, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      reader = response.body!.getReader();
+      const next = sseFrames(reader);
+      expect(eventFrame((yield* Effect.promise(next))!).sequence).toBe(1);
+      yield* Deferred.await(held);
+      yield* Effect.promise(() => reader!.cancel());
+      yield* Deferred.await(cleaned);
+      expect(reads).toBe(3);
+    } finally {
+      yield* Deferred.succeed(neverRelease, undefined);
+      yield* Deferred.succeed(release, undefined);
+      observe.mockRestore();
+      if (reader) yield* Effect.promise(() => reader!.cancel());
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("ordered_replay_public_reads_and_exports_preserve_literal_manual_expectations", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const manual = {
+        id: "manual",
+        source: "manual",
+        revision: "submitted",
+        digest: hash(documentText),
+        text: documentText,
+      };
+      const job = yield* create(fixture, { ...input, requirements: [manual] });
+      yield* fixture.run(fixture.reviews.drain());
+      const inspected = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${job.id}`, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      const publicJob = yield* Effect.promise(() => inspected.json());
+      expect(publicJob).toMatchObject({ id: job.id, input: { requirements: [manual] } });
+      const replay = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${job.id}/events/replay?afterSequence=0`, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      const events = Schema.decodeUnknownSync(Schema.Array(C.ReviewEvent))(
+        yield* Effect.promise(() => replay.json()),
+      );
+      expect(events.map((event) => event.sequence)).toEqual(
+        Array.from({ length: events.length }, (_, index) => index + 1),
+      );
+      const middle = events[2]!.sequence;
+      const resumed = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(
+            `/api/v1/reviews/${job.id}/events/replay?afterSequence=${middle}`,
+            fixture.owner.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(yield* Effect.promise(() => resumed.json())).toEqual(events.slice(3));
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${job.id}/events/replay?afterSequence=-1`, fixture.owner.token),
+            fixture.context,
+          ),
+        )).status,
+      ).toBe(400);
+      yield* grant(fixture, ["read"]);
+      const reportResponse = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${job.id}/export?format=json`, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      expect(reportResponse.status).toBe(200);
+      const report = Schema.decodeUnknownSync(C.ReviewExport)(
+        yield* Effect.promise(() => reportResponse.json()),
+      );
+      const exported = JSON.parse(report.content);
+      const sharedJob = Schema.decodeUnknownSync(C.ReviewJob)(publicJob);
+      expect(exported).toMatchObject({
+        reviewId: sharedJob.id,
+        state: sharedJob.state,
+        repositoryId: sharedJob.input.repositoryId,
+        snapshotId: sharedJob.snapshotId,
+        profile: { id: sharedJob.profile.id, version: sharedJob.profile.version },
+      });
+      expect(report.content).toContain("submitted");
+      expect(report.content).not.toContain("/private/fixture/");
+      expect(
+        (yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${job.id}/evidence/anything`, fixture.owner.token),
+            fixture.context,
+          ),
+        )).status,
+      ).toBe(403);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("source_read_denies_before_capture_and_foreign_artifacts_deny_even_when_known", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture, ["create", "read"]);
+      const denied = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/v1/reviews/requirements/prepare",
+            { repositoryId: "repo-one", input: input.input, sourceIds: ["normative"] },
+            fixture.owner.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(denied.status).toBe(403);
+      expect(fixture.captures).toBe(0);
+      yield* grant(fixture);
+      const job = yield* create(fixture);
+      const store = yield* fixture.run(Store.ReviewStore);
+      const foreignSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+        ...(yield* fixture.run(store.getSnapshot(job.snapshotId))),
+        id: "foreign-snapshot",
+        repositoryId: "repo-two",
+      });
+      yield* fixture.run(store.putSnapshot(foreignSnapshot));
+      yield* fixture.run(
+        store.putArtifact({
+          id: C.ArtifactId.make("foreign-known"),
+          reviewId: null,
+          snapshotId: foreignSnapshot.id,
+          kind: "source",
+          content: { path: "app.ts", text: "FOREIGN" },
+          digest: hash("FOREIGN"),
+        }),
+      );
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${job.id}/evidence/foreign-known`, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(403);
+      expect(yield* Effect.promise(() => response.text())).not.toContain("FOREIGN");
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+const applicationFixture = (
+  options: {
+    crash?: "acceptance" | "start";
+    requestedCheck?: boolean;
+    rawDocument?: Uint8Array;
+    workerFiles?: boolean;
+    dockerCommands?: Containers.DockerCommands["Service"];
+    messagesHttp?: Messages.MessagesHttp["Service"];
+    chatHttp?: Chat.ChatHttp["Service"];
+    credentialResolve?: (id: C.ConnectionId) => Effect.Effect<string, C.ReviewError>;
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const directory = NodeFS.realpathSync(NodeFS.mkdtempSync("/private/tmp/task6b-application-"));
+    const root = NodePath.join(directory, "repository");
+    NodeFS.mkdirSync(root);
+    const git = (...args: string[]) =>
+      NodeChildProcess.execFileSync("/usr/bin/git", args, {
+        cwd: root,
+        env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      })
+        .toString()
+        .trim();
+    git("init", "-q");
+    git("config", "user.name", "Disposable fixture");
+    git("config", "user.email", "fixture@example.invalid");
+    NodeFS.writeFileSync(NodePath.join(root, "app.ts"), "export const empty = () => null;\n");
+    if (options.rawDocument)
+      NodeFS.writeFileSync(NodePath.join(root, "spec.json"), options.rawDocument);
+    if (options.workerFiles) {
+      NodeFS.writeFileSync(
+        NodePath.join(root, "package.json"),
+        JSON.stringify({
+          name: "synthetic",
+          packageManager: "npm@11.8.0",
+          engines: { node: "^24.0.0" },
+          devDependencies: { vitest: "4.0.18" },
+        }),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(root, "package-lock.json"),
+        JSON.stringify({ name: "synthetic", lockfileVersion: 3, packages: {} }),
+      );
+    }
+    git("add", ".");
+    git("commit", "-qm", "synthetic source");
+    const commit = git("rev-parse", "HEAD");
+    const baseContext = yield* Layer.build(domainLayer);
+    const runBase = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+      operation.pipe(Effect.provide(baseContext));
+
+    const reviews = yield* runBase(Store.ReviewStore);
+    const configuration = yield* runBase(Configuration.ReviewConfigurationStore);
+    let original: C.ReviewJob | null = null;
+    if (options.crash) {
+      const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+        id: "crash-snapshot",
+        repositoryId: "repo-one",
+        baseCommit: commit,
+        headCommit: commit,
+        files: [],
+        root,
+        requirementsDigest: "original-requirements",
+        configDigest: "original-config",
+      });
+      yield* runBase(reviews.putSnapshot(snapshot));
+      original = Schema.decodeUnknownSync(C.ReviewJob)({
+        id: "crash-job",
+        state: "queued",
+        input,
+        profile,
+        snapshotId: snapshot.id,
+        baseSnapshotId: snapshot.id,
+        cancellationReason: null,
+      });
+      yield* runBase(reviews.accept(original, "crash-session", "crash-key", "original-digest"));
+      if (options.crash === "start") {
+        yield* runBase(
+          reviews.appendNext(original.id, {
+            type: "execution.selected",
+            at: new Date().toISOString(),
+            handler: "information",
+            payload: { identity: "original-execution" },
+          }),
+        );
+        const start = yield* runBase(
+          reviews.appendNext(original.id, {
+            type: "review.start",
+            at: new Date().toISOString(),
+            handler: "dispatch",
+            intentId: "review-pipeline",
+            payload: { operation: "review.pipeline", executionIdentity: "original-execution" },
+          }),
+        );
+        yield* runBase(reviews.claimDispatch(original.id, start.sequence));
+        yield* runBase(reviews.updateJob(original.id, { state: "running" }));
+      }
+    }
+    let sourceReads = 0;
+    let credentialAcquisitions = 0;
+    let nativeCalls = 0;
+    let dockerCalls = 0;
+    let requests = 0;
+    const frames = (output: C.JsonObject[]) =>
+      Stream.fromIterable([
+        Buffer.from(
+          `data: ${JSON.stringify({ type: "response.completed", response: { id: `response-${requests}`, status: "completed", model: "observed-direct-model", usage: { input_tokens: 3 }, output } })}\n\n`,
+        ),
+      ]);
+    const boundaryLayer = Layer.mergeAll(
+      Layer.succeed(Settings.ActiveProjects, {
+        get: () => Effect.succeed({ path: root, active: true }),
+      }),
+      Layer.succeed(Reader.ContainedSourceReader, {
+        assertRoot: () => Effect.void,
+        read: (sourceRoot, relative) =>
+          Effect.try({
+            try: () => {
+              sourceReads++;
+              return {
+                bytes: NodeFS.readFileSync(NodePath.join(sourceRoot, relative)),
+                mode: 0o100644,
+              };
+            },
+            catch: () => Runner.error("SOURCE_DENIED", "Synthetic file unavailable."),
+          }),
+      }),
+      Layer.succeed(Settings.CredentialAccess, {
+        get: () => {
+          credentialAcquisitions++;
+          return Effect.succeed({
+            put: () => Effect.void,
+            remove: () => Effect.void,
+            resolve:
+              options.credentialResolve ?? (() => Effect.succeed("synthetic-provider-secret")),
+          });
+        },
+      }),
+      Layer.succeed(Native.NativePolicy, {
+        inspect: () => {
+          nativeCalls++;
+          return Effect.succeed({
+            status: "unknown" as const,
+            reason: "Synthetic unverified native policy.",
+          });
+        },
+      }),
+      Layer.succeed(Native.NativeProcess, {
+        run: () => {
+          nativeCalls++;
+          return Effect.fail(Runner.error("NATIVE_UNAVAILABLE", "No native process allowed."));
+        },
+      }),
+      Layer.succeed(Containers.DockerCommands, {
+        run: (args, input, timeoutMs, signal) => {
+          dockerCalls++;
+          if (options.dockerCommands)
+            return options.dockerCommands.run(args, input, timeoutMs, signal);
+          return Effect.fail(Runner.error("EXECUTION_LIMIT", "No Docker boundary allowed."));
+        },
+      }),
+      Layer.succeed(
+        Chat.ChatHttp,
+        options.chatHttp ?? { post: () => Effect.die("No Chat branch") },
+      ),
+      Layer.succeed(
+        Messages.MessagesHttp,
+        options.messagesHttp ?? {
+          post: () => Effect.die("This fixture must not select Messages"),
+        },
+      ),
+      Layer.succeed(Responses.ResponsesHttp, {
+        post: (request) =>
+          Effect.sync(() => {
+            requests++;
+            const history = Schema.decodeUnknownSync(Schema.Array(C.JsonObject))(
+              request.body.input,
+            );
+            const assigned = JSON.parse(String(history[0]!.content)) as {
+              role: C.ReviewRole;
+              paths: string[];
+            };
+            const outputs = history
+              .filter((item) => item.type === "function_call_output")
+              .map((item) =>
+                Schema.decodeUnknownSync(C.JsonObject)(JSON.parse(String(item.output))),
+              );
+            const tool = (name: string, args: C.JsonObject) =>
+              frames([
+                {
+                  type: "function_call",
+                  id: `item-${requests}`,
+                  call_id: `call-${requests}`,
+                  name,
+                  arguments: JSON.stringify(args),
+                  status: "completed",
+                },
+              ]);
+            if (assigned.role === "discovery" && outputs.length === 0)
+              return tool("snapshot_read", { snapshot: "task", path: "app.ts" });
+            if (assigned.role === "discovery" && outputs.length === 1)
+              return tool("finding_submit", {
+                type: "production_defect",
+                claim: "Empty input returns null.",
+                conditions: "Input is empty.",
+                expected: "An array is expected.",
+                path: "app.ts",
+                line: 1,
+                requirementIds: [],
+                sourceArtifactIds: [String(outputs[0]!.artifactId)],
+              });
+            if (assigned.role !== "discovery" && outputs.length === 0)
+              return tool("snapshot_search", { snapshot: "task", query: "__review_context__" });
+            const context =
+              assigned.role === "discovery"
+                ? null
+                : Schema.decodeUnknownSync(C.JsonObject)(outputs[0]!.taskContext);
+            const candidates =
+              assigned.role === "discovery"
+                ? [Schema.decodeUnknownSync(C.Candidate)(outputs[1])]
+                : Schema.decodeUnknownSync(Schema.Array(C.Candidate))(context!.candidates);
+            if (options.requestedCheck && assigned.role === "investigation" && outputs.length === 1)
+              return tool("check_request", {
+                snapshot: "task",
+                source: {
+                  path: "check.test.ts",
+                  text: "test('empty', () => expect(empty()).toEqual([]));",
+                },
+                variant: null,
+                assertionRequirementIds: [],
+                profile: "vitest",
+              });
+            let artifact: C.RoleArtifact;
+            if (assigned.role === "discovery")
+              artifact = {
+                role: "discovery",
+                candidates,
+                reviewedPaths: assigned.paths,
+                unreviewedPaths: [],
+              };
+            else if (assigned.role === "investigation")
+              artifact = {
+                role: "investigation",
+                findingId: candidates[0]!.id,
+                requirementIds: [],
+                sourceArtifactIds: candidates[0]!.sourceArtifactIds,
+                checkRequests: [],
+                assumptions: [],
+                conflicts: [],
+              };
+            else if (assigned.role === "challenge")
+              artifact = { role: "challenge", findingId: candidates[0]!.id, objections: [] };
+            else
+              artifact = {
+                role: "reporting",
+                narrative: "The recorded source returns null. Execution support is not certified.",
+                findingIds: candidates.map((candidate) => candidate.id),
+                observationIds: [],
+              };
+            return frames([
+              {
+                type: "message",
+                id: `message-${requests}`,
+                role: "assistant",
+                status: "completed",
+                content: [{ type: "output_text", text: JSON.stringify(artifact), annotations: [] }],
+              },
+            ]);
+          }),
+      }),
+    );
+    const context = yield* Layer.build(
+      Application.layer.pipe(
+        Layer.provide(boundaryLayer),
+        Layer.provideMerge(Layer.succeedContext(baseContext)),
+      ),
+    );
+    const run = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+      operation.pipe(Effect.provide(context));
+
+    const engine = yield* run(Engine.AutomatedReviewService);
+    const settings = yield* run(Settings.ReviewSettingsService);
+    const auth = yield* run(Auth.EnvironmentAuth);
+    const issued = yield* run(auth.issueSession({ subject: "owner", scopes: ["access:write"] }));
+    const principal = {
+      sessionId: issued.sessionId,
+      subject: "owner",
+      method: "bearer-access-token" as const,
+      scopes: new Set<C.AuthEnvironmentScope>(["access:write"]),
+    };
+    const asOwner = <A, E>(operation: Effect.Effect<A, E, C.EnvironmentAuthenticatedPrincipal>) =>
+      run(operation.pipe(Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal)));
+    const routes = HttpRouter.toWebHandler(
+      HttpApiBuilder.layer(TestApi).pipe(
+        Layer.provide(authHttpApiLayer),
+        Layer.provide(Http.reviewHttpApiLayer),
+        Layer.provide(environmentAuthenticatedAuthLayer),
+        Layer.provide(Layer.succeedContext(context)),
+        Layer.provide(
+          HttpPlatform.layer.pipe(
+            Layer.provideMerge(Etag.layerWeak),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+      { disableLogger: true },
+    );
+    return {
+      run,
+      engine,
+      settings,
+      configuration,
+      reviews,
+      original,
+      principal,
+      root,
+      commit,
+      asOwner,
+      routes,
+      context,
+      issued,
+      counts: () => ({ sourceReads, credentialAcquisitions, nativeCalls, dockerCalls, requests }),
+      dispose: async () => {
+        await routes.dispose();
+
+        NodeFS.rmSync(directory, { recursive: true });
+      },
+    };
+  });
+
+it.live("registered_preparation_refuses_bytes_that_disagree_with_captured_manifest", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup({ mismatchedCaptureDigest: true });
+    try {
+      yield* grant(fixture);
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/v1/reviews/requirements/prepare",
+            { repositoryId: "repo-one", input: input.input, sourceIds: ["normative"] },
+            fixture.owner.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(403);
+      expect(yield* Effect.promise(() => response.text())).toContain("SOURCE_DENIED");
+      expect(fixture.captures).toBe(1);
+      expect(fixture.providerCalls).toBe(0);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("bom_prepare_create_freezes_raw_publication_and_renders_parsed_expectation", () =>
+  Effect.gen(function* () {
+    const rawDocument = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(documentText)]);
+    const fixture = yield* applicationFixture({ rawDocument });
+    const captured: C.SourceSnapshot[] = [];
+    const putSnapshot = fixture.reviews.putSnapshot.bind(fixture.reviews);
+    const observeSnapshot = vi
+      .spyOn(fixture.reviews, "putSnapshot")
+      .mockImplementation((snapshot) => {
+        captured.push(snapshot);
+        return putSnapshot(snapshot);
+      });
+    try {
+      const repository = yield* fixture.asOwner(
+        fixture.settings.registerRepository({
+          projectId: C.ProjectId.make("project"),
+          untrackedPaths: [],
+          capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+        }),
+      );
+      yield* fixture.asOwner(fixture.settings.activateSources());
+      yield* fixture.asOwner(
+        fixture.settings.saveSource({
+          repositoryId: repository.id,
+          sourceId: "normative",
+          expectedVersion: 0,
+          path: "spec.json",
+        }),
+      );
+      yield* fixture.run(
+        fixture.configuration.replaceGrants(fixture.principal.sessionId, [
+          { repositoryId: repository.id, operations: ["create", "read", "evidence"] },
+        ]),
+      );
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/v1/reviews/requirements/prepare",
+            {
+              repositoryId: repository.id,
+              input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+              sourceIds: ["normative"],
+            },
+            fixture.issued.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(200);
+      const prepared = Schema.decodeUnknownSync(C.PreparedReviewRequirements)(
+        yield* Effect.promise(() => response.json()),
+      );
+      const requirement = prepared.requirements[0]!;
+      const rawDigest = NodeCrypto.createHash("sha256").update(rawDocument).digest("hex");
+      expect(prepared.input).toEqual({
+        kind: "committed",
+        baseRef: fixture.commit,
+        headRef: fixture.commit,
+      });
+      expect(requirement).toEqual({
+        id: "empty-result",
+        source: "normative",
+        revision: fixture.commit,
+        text: `\ufeff${documentText}`,
+        digest: rawDigest,
+      });
+      expect(Buffer.from(requirement.text, "utf8")).toEqual(rawDocument);
+      expect(captured).toHaveLength(1);
+      expect(captured[0]!.files.find((file) => file.path === "spec.json")).toMatchObject({
+        kind: "file",
+        digest: rawDigest,
+      });
+      expect(Policy.decodeRegisteredDocument(Buffer.from(requirement.text, "utf8"))).toEqual(
+        Policy.decodeRegisteredDocument(rawDocument),
+      );
+      expect(fixture.counts().requests).toBe(0);
+      expect(fixture.counts().nativeCalls).toBe(0);
+      expect(fixture.counts().dockerCalls).toBe(0);
+      const connection = yield* fixture.asOwner(
+        fixture.settings.saveConnection({
+          kind: "openai-responses",
+          label: "BOM publication fixture",
+          endpoint: "https://api.example.invalid/v1/responses",
+        }),
+      );
+      const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+      const assigned = {
+        connectionId: connection.id,
+        model: "fixture",
+        options: {},
+        fallback: null,
+      };
+      yield* fixture.asOwner(
+        fixture.settings.saveProfile({
+          id: C.ProfileId.make("profile"),
+          expectedVersion: 0,
+          executionId,
+          routes: {
+            discovery: assigned,
+            investigation: assigned,
+            challenge: assigned,
+            reporting: assigned,
+          },
+          limits,
+        }),
+      );
+      const created = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          post(
+            "/api/v1/reviews",
+            {
+              input: {
+                ...input,
+                repositoryId: repository.id,
+                input: prepared.input,
+                requirements: prepared.requirements,
+              },
+              idempotencyKey: "bom-publication",
+            },
+            fixture.issued.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(created.status).toBe(200);
+      const job = Schema.decodeUnknownSync(C.ReviewJob)(
+        yield* Effect.promise(() => created.json()),
+      );
+      expect(job.input.requirements).toEqual(prepared.requirements);
+      const events = yield* fixture.run(fixture.reviews.events(job.id));
+      const binding = events.find((event) => event.type === "requirement.bound")!;
+      expect(binding.payload).toMatchObject({
+        path: "spec.json",
+        registrationVersion: 1,
+        applicability: {
+          state: "continuing",
+          base: { snapshotId: job.baseSnapshotId, fileDigest: rawDigest, revision: fixture.commit },
+          submitted: {
+            snapshotId: job.snapshotId,
+            fileDigest: rawDigest,
+            revision: fixture.commit,
+          },
+        },
+      });
+      const references = binding.payload.applicability as C.JsonObject;
+      for (const side of ["base", "submitted"]) {
+        const source = yield* fixture.run(
+          fixture.reviews.getArtifact(
+            C.ArtifactId.make(String((references[side] as C.JsonObject).sourceArtifactId)),
+          ),
+        );
+        expect(source?.content.text).toBe(`\ufeff${documentText}`);
+      }
+      const exported = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${job.id}/export?format=json`, fixture.issued.token),
+          fixture.context,
+        ),
+      );
+      expect(exported.status).toBe(200);
+      const report = JSON.parse(
+        Schema.decodeUnknownSync(C.ReviewExport)(yield* Effect.promise(() => exported.json()))
+          .content,
+      );
+      expect(report.requirements[0]).toMatchObject({
+        expectation: "Return an array for empty input.",
+        text: `\ufeff${documentText}`,
+        digest: rawDigest,
+      });
+    } finally {
+      observeSnapshot.mockRestore();
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+// Only Docker's external command protocol is synthetic. The graph constructs its real workers.
+const configuredDockerBoundary = Effect.fn(function* () {
+  type HeldPhase = {
+    id: string;
+    name: string;
+    image: string;
+    phase: string;
+    outputVolume: string;
+    release: Deferred.Deferred<void>;
+  };
+  const started = yield* Queue.unbounded<HeldPhase>();
+  const records: HeldPhase[] = [];
+  const live = new Set<string>();
+  const running = new Set<string>();
+  const volumes = new Set<string>();
+  const decodeControl = Schema.decodeUnknownSync(
+    Schema.Struct({
+      manifest: Schema.Array(C.JsonObject),
+      overlays: Schema.Array(C.JsonObject),
+      plan: Result.DependencyPlan,
+    }),
+  );
+  const controls = new Map<string, ReturnType<typeof decodeControl>>();
+  let maximum = 0;
+  const guard = {
+    method: "landlock-pre-node-v1",
+    landlockAbi: 6,
+    asyncWritesDenied: true,
+    descendantsRestricted: true,
+    inheritedFilesClosed: true,
+    parentSignalsDenied: true,
+    coordinatorPathWritesDenied: true,
+    protectedResultHandle: true,
+  };
+  const cli = (text = ""): Containers.DockerCommandResult => ({
+    exitCode: 0,
+    termination: "exited",
+    stdout: { data: Buffer.from(text), bytes: Buffer.byteLength(text), truncated: false },
+    stderr: { data: new Uint8Array(), bytes: 0, truncated: false },
+  });
+  const copiedFile = (text: string): Containers.DockerCommandResult => {
+    const header = Buffer.alloc(512);
+    header.write("result.json");
+    header.write(`${Buffer.byteLength(text).toString(8).padStart(11, "0")}\0`, 124);
+    header.write("0", 156);
+    const bytes = Buffer.concat([header, Buffer.from(text), Buffer.alloc(1024)]);
+    return { ...cli(), stdout: { data: bytes, bytes: bytes.length, truncated: false } };
+  };
+  const commands = Containers.DockerCommands.of({
+    run: (args, input) =>
+      Effect.gen(function* () {
+        if (args[0] === "ps")
+          return cli(
+            records
+              .filter((record) => live.has(record.id))
+              .map((record) => JSON.stringify({ ID: record.id, Names: record.name }))
+              .join("\n"),
+          );
+        if (args[0] === "image")
+          return cli(
+            JSON.stringify([
+              {
+                Id: args[2],
+                Os: "linux",
+                Architecture: "arm64",
+                Config: {
+                  Labels: {
+                    "t3.review.base": Result.BASE_IMAGE,
+                    "t3.review.vitest": "4.0.18",
+                    "t3.review.guard": guard.method,
+                  },
+                },
+              },
+            ]),
+          );
+        if (args[0] === "version") return cli("29.4.3");
+        if (args[0] === "volume") {
+          if (args[1] === "create") volumes.add(args.at(-1)!);
+          if (args[1] === "rm") for (const volume of args.slice(2)) volumes.delete(volume);
+          return cli();
+        }
+        if (args[0] === "create") {
+          const name = args[args.indexOf("--name") + 1]!;
+          const record = {
+            id: hash(name),
+            name,
+            image: args[args.indexOf("node") - 1]!,
+            phase: args.at(-1)!,
+            outputVolume: args.find((argument) => argument.endsWith("target=/output"))!,
+            release: yield* Deferred.make<void>(),
+          };
+          records.push(record);
+          live.add(record.id);
+          maximum = Math.max(maximum, live.size);
+          return cli(record.id);
+        }
+        if (args[0] === "inspect")
+          return cli(args[2] === "{{.State.Running}}" ? String(running.has(args[3]!)) : "0");
+        if (args[0] === "kill") running.delete(args[1]!);
+        if (args[0] === "rm") live.delete(args.at(-1)!);
+        if (args[0] === "start") {
+          const record = records.find((item) => item.id === args[2])!;
+          running.add(record.id);
+          yield* Queue.offer(started, record);
+          yield* Deferred.await(record.release).pipe(
+            Effect.ensuring(Effect.sync(() => running.delete(record.id))),
+          );
+          return cli();
+        }
+        if (args[0] === "cp" && input) {
+          const archive = Buffer.from(input);
+          for (let offset = 0; offset + 512 <= archive.length;) {
+            const name = archive
+              .subarray(offset, offset + 100)
+              .toString()
+              .split("\0")[0];
+            const size = Number.parseInt(
+              archive
+                .subarray(offset + 124, offset + 136)
+                .toString()
+                .replace(/\0/g, ""),
+              8,
+            );
+            if (!name || !Number.isSafeInteger(size)) break;
+            if (name === ".review-input.json") {
+              const record = records.find((item) => item.id === args.at(-1)!.split(":")[0])!;
+              controls.set(
+                record.outputVolume,
+                decodeControl(
+                  JSON.parse(archive.subarray(offset + 512, offset + 512 + size).toString()),
+                ),
+              );
+            }
+            offset += 512 + Math.ceil(size / 512) * 512;
+          }
+        }
+        if (args[0] === "cp" && !input) {
+          const record = records.find((item) => item.id === args[1]!.split(":")[0])!;
+          const tools = {
+            nodeVersion: "v24.13.1",
+            npmVersion: "11.8.0",
+            pnpmVersion: "11.10.0",
+            vitestVersion: record.phase === "check" ? "4.0.18" : null,
+            metadataGuard: guard,
+          };
+          const rawResult =
+            record.phase === "preparation"
+              ? JSON.stringify({ verified: true, limit: null, setupError: null })
+              : JSON.stringify({
+                  numTotalTests: 1,
+                  numPassedTests: 1,
+                  numFailedTests: 0,
+                  numPendingTests: 0,
+                  numTodoTests: 0,
+                  testResults: [
+                    {
+                      name: "/job/check.test.ts",
+                      status: "passed",
+                      message: "",
+                      assertionResults: [
+                        {
+                          title: "works",
+                          fullName: "works",
+                          ancestorTitles: [],
+                          status: "passed",
+                          failureMessages: [],
+                          duration: 2,
+                        },
+                      ],
+                    },
+                  ],
+                  managedSetupErrors: [],
+                  managedReporterComplete: { version: 1, vitestVersion: "4.0.18", completed: true },
+                });
+          if (args[1]!.endsWith("environment.json")) return copiedFile(JSON.stringify(tools));
+          if (args[1]!.endsWith("completion.json")) {
+            const control = controls.get(record.outputVolume)!;
+            return copiedFile(
+              JSON.stringify({
+                version: 1,
+                phase: record.phase,
+                guard,
+                snapshotDigest: hash(Result.canonicalJson(control.manifest)),
+                overlayDigest: hash(Result.canonicalJson(control.overlays)),
+                toolsDigest: hash(Result.canonicalJson(tools)),
+                resultDigest: hash(rawResult),
+                childExitCode: 0,
+                childSignal: null,
+                sourceVerified: true,
+                reporterComplete: record.phase === "check",
+                completed: true,
+                limit: null,
+                setupError: null,
+              }),
+            );
+          }
+          return copiedFile(rawResult);
+        }
+        return cli();
+      }),
+  });
+  return { commands, started, records, controls, live, volumes, maximum: () => maximum };
+});
+
+it.live(
+  "actual_configured_factory_preserves_two_identities_and_shares_capacity_across_jobs_and_phases",
+  () =>
+    Effect.gen(function* () {
+      const docker = yield* configuredDockerBoundary();
+      const fixture = yield* applicationFixture({
+        workerFiles: true,
+        dockerCommands: docker.commands,
+      });
+      const capacity = yield* fixture.run(Containers.ExecutionCapacity);
+      const resolver = yield* fixture.run(Resolver.ReviewRunnerResolver);
+      const thirdAttempt = yield* Deferred.make<void>();
+      const acquire = capacity.acquireContainer.bind(capacity);
+      let attempts = 0;
+      const observeCapacity = vi.spyOn(capacity, "acquireContainer").mockImplementation(() =>
+        Effect.gen(function* () {
+          if (++attempts === 3) yield* Deferred.succeed(thirdAttempt, undefined);
+          return yield* acquire();
+        }),
+      );
+      const fibers: Fiber.Fiber<C.CheckObservation, C.ReviewError>[] = [];
+      try {
+        const connection = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "openai-responses",
+            label: "configured synthetic",
+            endpoint: "https://api.example.invalid/v1/responses",
+          }),
+        );
+        const first = {
+          runtime: {
+            imageId: `sha256:${"a".repeat(64)}`,
+            dockerPath: "/synthetic/docker-a",
+            dockerHost: "unix:///synthetic-a.sock",
+          },
+          preparation: {
+            registry: "https://registry-a.example.invalid/",
+            commands: [["node", "--version"]],
+          },
+          scripts: false as const,
+        };
+        const second = {
+          runtime: {
+            imageId: `sha256:${"b".repeat(64)}`,
+            dockerPath: "/synthetic/docker-b",
+            dockerHost: "unix:///synthetic-b.sock",
+          },
+          preparation: {
+            registry: "https://registry-b.example.invalid/",
+            commands: [["npm", "--version"]],
+          },
+          scripts: false as const,
+        };
+        const configurations = [first, second];
+        const executionIds = yield* Effect.forEach(configurations, (configuration) =>
+          fixture.asOwner(fixture.settings.saveExecution(configuration)),
+        );
+        const assigned = {
+          connectionId: connection.id,
+          model: "owner-selected",
+          options: {},
+          fallback: null,
+        };
+        const profiles = yield* Effect.forEach(executionIds, (executionId, index) =>
+          fixture.asOwner(
+            fixture.settings.saveProfile({
+              id: C.ProfileId.make(`configured-${index}`),
+              expectedVersion: 0,
+              executionId,
+              routes: {
+                discovery: assigned,
+                investigation: assigned,
+                challenge: assigned,
+                reporting: assigned,
+              },
+              limits,
+            }),
+          ),
+        );
+        const jobs: C.ReviewJob[] = [];
+        const requests: C.CheckRequest[] = [];
+        for (const [index, profileIndex] of [0, 1, 0].entries()) {
+          const producing = profiles[profileIndex]!;
+          const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+            id: `configured-snapshot-${index}`,
+            repositoryId: input.repositoryId,
+            baseCommit: fixture.commit,
+            headCommit: fixture.commit,
+            root: fixture.root,
+            files: ["app.ts", "package.json", "package-lock.json"].map((path) => ({
+              path,
+              kind: "file",
+              mode: 0o100644,
+              digest: NodeCrypto.createHash("sha256")
+                .update(NodeFS.readFileSync(NodePath.join(fixture.root, path)))
+                .digest("hex"),
+            })),
+            requirementsDigest: hash("[]"),
+            configDigest: "synthetic-configured-graph",
+          });
+          yield* fixture.run(fixture.reviews.putSnapshot(snapshot));
+          const job = Schema.decodeUnknownSync(C.ReviewJob)({
+            id: `configured-job-${index}`,
+            state: "queued",
+            input: {
+              ...input,
+              profileId: producing.id,
+              input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+            },
+            profile: producing,
+            snapshotId: snapshot.id,
+            baseSnapshotId: snapshot.id,
+            cancellationReason: null,
+          });
+          yield* fixture.run(
+            fixture.reviews.accept(
+              job,
+              fixture.principal.sessionId,
+              `configured-key-${index}`,
+              `configured-digest-${index}`,
+            ),
+          );
+          const task = Schema.decodeUnknownSync(C.RoleTask)({
+            id: `configured-task-${index}`,
+            reviewId: job.id,
+            role: "investigation",
+            snapshotId: snapshot.id,
+            route: job.profile.routes.investigation,
+            remaining: limits,
+            contextArtifactIds: [],
+          });
+          yield* fixture.run(fixture.reviews.putTask(task));
+          const request = Schema.decodeUnknownSync(C.CheckRequest)({
+            taskId: task.id,
+            snapshotId: snapshot.id,
+            checkId: NodeCrypto.randomUUID(),
+            sourceArtifactId: `configured-source-${index}`,
+            variantArtifactId: null,
+            assertionRequirementIds: [],
+            profile: "vitest",
+            targetId: null,
+          });
+          const content = {
+            path: "check.test.ts",
+            text: "import {test,expect} from 'vitest'; test('works',()=>expect(1).toBe(1));",
+          };
+          yield* fixture.run(
+            fixture.reviews.putArtifact({
+              id: request.sourceArtifactId,
+              reviewId: job.id,
+              snapshotId: snapshot.id,
+              kind: "check-source",
+              content,
+              digest: hash(JSON.stringify(content)),
+            }),
+          );
+          yield* fixture.run(
+            fixture.reviews.putArtifact({
+              id: C.ArtifactId.make(`check-request-${request.checkId}`),
+              reviewId: job.id,
+              snapshotId: snapshot.id,
+              kind: "check-request",
+              content: request,
+              digest: hash(JSON.stringify(request)),
+            }),
+          );
+          jobs.push(job);
+          requests.push(request);
+        }
+        const selected = yield* Effect.forEach(jobs, (job) =>
+          fixture.run(resolver.select(job, null)),
+        );
+        expect(selected.map((selection) => selection.identity)).toEqual([
+          executionIds[0],
+          executionIds[1],
+          executionIds[0],
+        ]);
+        expect(selected[0]!.worker).toBe(selected[2]!.worker);
+        expect(selected[0]!.worker).not.toBe(selected[1]!.worker);
+        expect(Object.isFrozen(selected[0]!.worker)).toBe(true);
+        yield* fixture.asOwner(
+          fixture.settings.saveProfile({
+            id: profiles[0]!.id,
+            expectedVersion: 1,
+            executionId: executionIds[1]!,
+            routes: profiles[0]!.routes,
+            limits,
+          }),
+        );
+        expect(yield* fixture.run(resolver.select(jobs[0]!, null))).toBe(selected[0]);
+        for (const [index, configuration] of configurations.entries())
+          expect(
+            (yield* fixture.run(fixture.configuration.getExecution(executionIds[index]!)))!.value,
+          ).toEqual({ id: executionIds[index], ...configuration });
+
+        const launch = (index: number) =>
+          fixture
+            .run(
+              selected[index]!.worker.run(requests[index]!, limits, new AbortController().signal),
+            )
+            .pipe(Effect.forkChild);
+        fibers.push(yield* launch(0));
+        const preparationA = yield* Queue.take(docker.started);
+        fibers.push(yield* launch(1));
+        const preparationB = yield* Queue.take(docker.started);
+        expect([preparationA.phase, preparationB.phase]).toEqual(["preparation", "preparation"]);
+        expect([preparationA.image, preparationB.image]).toEqual([
+          first.runtime.imageId,
+          second.runtime.imageId,
+        ]);
+        for (const record of [preparationA, preparationB])
+          expect(yield* capacity.ownsContainer(record.id)).toBe(true);
+        fibers.push(yield* launch(2));
+        // A concurrent identical check waits in the actual same-job permit, then uses the retained result.
+        fibers.push(yield* launch(0));
+        yield* Deferred.await(thirdAttempt);
+        expect(docker.records).toHaveLength(2);
+        expect(docker.live.size).toBe(2);
+        yield* Deferred.succeed(preparationA.release, undefined);
+        let held = [preparationB, yield* Queue.take(docker.started)];
+        let phaseCount = 3;
+        let overlappingPreparationAndCheck = false;
+        // A released permit may go to either an awaiting job or this job's next phase.
+        // Release held preparation first; observe each real start without assuming FIFO scheduling.
+        while (phaseCount <= 6) {
+          expect(docker.live.size).toBe(2);
+          for (const record of held) {
+            expect(docker.live.has(record.id)).toBe(true);
+            expect(yield* capacity.ownsContainer(record.id)).toBe(true);
+          }
+          if (
+            held.some((record) => record.phase === "preparation") &&
+            held.some((record) => record.phase === "check")
+          )
+            overlappingPreparationAndCheck = true;
+          if (phaseCount === 6) break;
+          const released = held.find((record) => record.phase === "preparation") ?? held[0]!;
+          yield* Deferred.succeed(released.release, undefined);
+          held = [
+            ...held.filter((record) => record !== released),
+            yield* Queue.take(docker.started),
+          ];
+          phaseCount++;
+        }
+        expect(overlappingPreparationAndCheck).toBe(true);
+        for (const record of held) yield* Deferred.succeed(record.release, undefined);
+        const observations = yield* Fiber.joinAll(fibers);
+        expect(observations.every((observation) => observation.outcome === "completed")).toBe(true);
+        expect(observations[0]).toEqual(observations[3]);
+        expect(attempts).toBe(6);
+        expect(docker.records).toHaveLength(6);
+        expect(docker.records.filter((record) => record.phase === "preparation")).toHaveLength(3);
+        expect(docker.records.filter((record) => record.phase === "check")).toHaveLength(3);
+        expect(
+          docker.records.filter((record) => record.image === first.runtime.imageId),
+        ).toHaveLength(4);
+        expect(
+          docker.records.filter((record) => record.image === second.runtime.imageId),
+        ).toHaveLength(2);
+        expect(docker.maximum()).toBe(2);
+        expect(docker.live.size).toBe(0);
+        expect(docker.volumes.size).toBe(0);
+        for (const record of docker.records)
+          expect(yield* capacity.ownsContainer(record.id)).toBe(false);
+        for (const record of docker.records.filter((item) => item.phase === "preparation")) {
+          const expected = record.image === first.runtime.imageId ? first : second;
+          expect(docker.controls.get(record.outputVolume)!.plan).toEqual({
+            manager: "npm",
+            ...expected.preparation,
+          });
+        }
+        expect(fixture.counts().nativeCalls).toBe(0);
+        expect(fixture.counts().requests).toBe(0);
+        expect(fixture.counts().credentialAcquisitions).toBe(0);
+      } finally {
+        for (const record of docker.records) yield* Deferred.succeed(record.release, undefined);
+        yield* Fiber.interruptAll(fibers);
+        observeCapacity.mockRestore();
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live.each(["acceptance", "start"] as const)(
+  "startup_interrupts_%s_crash_without_replaying_or_reinterpreting_original_facts",
+  (crash) =>
+    Effect.gen(function* () {
+      const fixture = yield* applicationFixture({ crash });
+      try {
+        const original = fixture.original!;
+        const recovered = yield* fixture.run(fixture.reviews.get(original.id));
+        expect(recovered).toEqual({ ...original, state: "interrupted" });
+        expect(
+          yield* fixture.run(fixture.reviews.findReceipt("crash-session", "crash-key")),
+        ).toMatchObject({ reviewId: original.id, requestDigest: "original-digest" });
+        yield* fixture.run(fixture.engine.dispatchPending());
+        expect(fixture.counts()).toEqual({
+          sourceReads: 0,
+          credentialAcquisitions: 0,
+          nativeCalls: 0,
+          dockerCalls: 0,
+          requests: 0,
+        });
+        expect(
+          (yield* Effect.promise(() =>
+            fixture.routes.handler(
+              new Request("http://review.test/api/auth/session", {
+                headers: { authorization: `Bearer ${fixture.issued.token}` },
+              }),
+              fixture.context,
+            ),
+          )).status,
+        ).toBe(200);
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "unactivated_and_mismatched_storage_keep_status_and_http_available_without_optional_probes",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* applicationFixture();
+      try {
+        const status = yield* fixture.asOwner(fixture.settings.status());
+        expect(status.storage.status).toBe("limited");
+        expect(fixture.counts()).toEqual({
+          sourceReads: 0,
+          credentialAcquisitions: 0,
+          nativeCalls: 0,
+          dockerCalls: 0,
+          requests: 0,
+        });
+        const repositories = yield* fixture.asOwner(
+          fixture.settings.registerRepository({
+            projectId: C.ProjectId.make("project"),
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        );
+        yield* fixture.run(
+          fixture.configuration
+            .replaceGrants(fixture.principal.sessionId, [
+              { repositoryId: repositories.id, operations: ["create", "read"] },
+            ])
+            .pipe(
+              Effect.provideService(Configuration.ReviewConfigurationStore, fixture.configuration),
+            ),
+        );
+        const connection = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "openai-responses",
+            label: "direct",
+            endpoint: "https://api.example.invalid/v1/responses",
+          }),
+        );
+        const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+        const assigned = {
+          connectionId: connection.id,
+          model: "owner-model",
+          options: {},
+          fallback: null,
+        };
+        yield* fixture.asOwner(
+          fixture.settings.saveProfile({
+            id: C.ProfileId.make("profile"),
+            expectedVersion: 0,
+            executionId,
+            routes: {
+              discovery: assigned,
+              investigation: assigned,
+              challenge: assigned,
+              reporting: assigned,
+            },
+            limits,
+          }),
+        );
+        const missing = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/v1/reviews",
+              {
+                input: {
+                  ...input,
+                  repositoryId: repositories.id,
+                  input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+                },
+                idempotencyKey: "no-storage",
+              },
+              fixture.issued.token,
+            ),
+            fixture.context,
+          ),
+        );
+        expect(missing.status).toBe(400);
+        expect(yield* Effect.promise(() => missing.text())).toContain("SOURCE_NOT_ACTIVATED");
+        yield* fixture.run(
+          fixture.configuration.initializeStorage({
+            configuredPath: "/private/incorrect-review-binding",
+            root: "/private/incorrect-review-binding",
+          }),
+        );
+        const mismatched = yield* fixture.asOwner(fixture.settings.status());
+        expect(mismatched.storage.status).toBe("limited");
+        expect(fixture.counts()).toEqual({
+          sourceReads: 0,
+          credentialAcquisitions: 0,
+          nativeCalls: 0,
+          dockerCalls: 0,
+          requests: 0,
+        });
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live.each([false, true])(
+  "actual_application_source_only_discovery_reports_and_requested_check_%s_stays_unexecuted",
+  (requestedCheck) =>
+    Effect.gen(function* () {
+      const fixture = yield* applicationFixture({ requestedCheck });
+      try {
+        const repository = yield* fixture.asOwner(
+          fixture.settings.registerRepository({
+            projectId: C.ProjectId.make("project"),
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        );
+        yield* fixture.asOwner(fixture.settings.activateSources());
+        const connection = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "openai-responses",
+            label: "direct",
+            endpoint: "https://api.example.invalid/v1/responses",
+          }),
+        );
+        const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+        const assigned = {
+          connectionId: connection.id,
+          model: "owner-model",
+          options: {},
+          fallback: null,
+        };
+        yield* fixture.asOwner(
+          fixture.settings.saveProfile({
+            id: C.ProfileId.make("profile"),
+            expectedVersion: 0,
+            executionId,
+            routes: {
+              discovery: assigned,
+              investigation: assigned,
+              challenge: assigned,
+              reporting: assigned,
+            },
+            limits,
+          }),
+        );
+        yield* fixture.run(
+          fixture.configuration.replaceGrants(fixture.principal.sessionId, [
+            { repositoryId: repository.id, operations: ["create", "read", "evidence"] },
+          ]),
+        );
+        const created = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/v1/reviews",
+              {
+                input: {
+                  ...input,
+                  repositoryId: repository.id,
+                  input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+                },
+                idempotencyKey: "source-only",
+              },
+              fixture.issued.token,
+            ),
+            fixture.context,
+          ),
+        );
+        expect(created.status).toBe(200);
+        const job = Schema.decodeUnknownSync(C.ReviewJob)(
+          yield* Effect.promise(() => created.json()),
+        );
+        yield* fixture.run(fixture.engine.drain());
+        const events = yield* fixture.run(fixture.reviews.events(job.id));
+        expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(
+          fixture.counts().requests,
+        );
+        expect(yield* fixture.run(fixture.reviews.listCandidates(job.id))).toHaveLength(1);
+        expect(events.some((event) => event.type === "check.limited")).toBe(requestedCheck);
+        expect(yield* fixture.run(fixture.reviews.listObservations(job.id))).toEqual([]);
+        const reportResponse = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${job.id}/export?format=json`, fixture.issued.token),
+            fixture.context,
+          ),
+        );
+        expect(reportResponse.status).toBe(200);
+        const report = Schema.decodeUnknownSync(C.ReviewExport)(
+          yield* Effect.promise(() => reportResponse.json()),
+        );
+        expect(report.content).toContain("Empty input returns null");
+        expect(report.content).toContain("observed-direct-model");
+        expect(fixture.counts().nativeCalls).toBe(0);
+        expect(fixture.counts().dockerCalls).toBe(0);
+        expect(fixture.counts().requests).toBeGreaterThan(0);
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+const decodePublicConnection = Schema.decodeUnknownSync(C.PublicReviewConnection);
+const decodeCreatedJob = Schema.decodeUnknownSync(C.ReviewJob);
+const messagesMetadataCases = [
+  {
+    name: "ordinary identifiers",
+    model: "reported-http-messages",
+    id: "msg_01Synthetic",
+    privateCanary: null,
+    rejectedId: false,
+  },
+  {
+    name: "endpoint in reported model",
+    model: "https://api.example.invalid/v1/messages",
+    id: "msg_01Synthetic",
+    privateCanary: "https://api.example.invalid/v1/messages",
+    rejectedId: false,
+  },
+  {
+    name: "host path in reported model",
+    model: "/private/messages-metadata-path-canary",
+    id: "msg_01Synthetic",
+    privateCanary: "/private/messages-metadata-path-canary",
+    rejectedId: false,
+  },
+  {
+    name: "endpoint in reported id",
+    model: "reported-http-messages",
+    id: "https://api.example.invalid/v1/messages",
+    privateCanary: "https://api.example.invalid/v1/messages",
+    rejectedId: true,
+  },
+  {
+    name: "host path in reported id",
+    model: "reported-http-messages",
+    id: "/private/messages-metadata-path-canary",
+    privateCanary: "/private/messages-metadata-path-canary",
+    rejectedId: true,
+  },
+];
+it.live.each(messagesMetadataCases)(
+  "owner HTTP saves Messages with $name and keeps stored/public metadata private",
+  ({ model, id, privateCanary, rejectedId }) =>
+    Effect.gen(function* () {
+      const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
+      const fixture = yield* applicationFixture({
+        messagesHttp: {
+          post: (request) =>
+            Effect.sync(() => {
+              requests.push(structuredClone(request));
+              const history = request.body.messages as C.JsonObject[];
+              const assigned = JSON.parse(String(history[0]!.content)) as {
+                role: C.ReviewRole;
+                paths: string[];
+              };
+              const output =
+                assigned.role === "discovery"
+                  ? {
+                      role: "discovery",
+                      candidates: [],
+                      reviewedPaths: assigned.paths,
+                      unreviewedPaths: [],
+                    }
+                  : {
+                      role: "reporting",
+                      narrative: "Synthetic protocol result only.",
+                      findingIds: [],
+                      observationIds: [],
+                    };
+              const events = [
+                {
+                  type: "message_start",
+                  message: {
+                    id,
+                    type: "message",
+                    role: "assistant",
+                    model,
+                    content: [],
+                    usage: { input_tokens: 3 },
+                  },
+                },
+                {
+                  type: "content_block_start",
+                  index: 0,
+                  content_block: { type: "text", text: "" },
+                },
+                {
+                  type: "content_block_delta",
+                  index: 0,
+                  delta: { type: "text_delta", text: JSON.stringify(output) },
+                },
+                { type: "content_block_stop", index: 0 },
+                {
+                  type: "message_delta",
+                  delta: { stop_reason: "end_turn", stop_sequence: null },
+                  usage: { output_tokens: 2 },
+                },
+                { type: "message_stop" },
+              ];
+              return Stream.fromIterable(
+                events.map((event) =>
+                  Buffer.from(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
+                ),
+              );
+            }),
+        },
+      });
+      try {
+        const send = (path: string, body: unknown) =>
+          Effect.promise(() =>
+            fixture.routes.handler(post(path, body, fixture.issued.token), fixture.context),
+          );
+        const auth = yield* fixture.run(Auth.EnvironmentAuth);
+        const restricted = yield* fixture.run(
+          auth.issueSession({ subject: "review-only", scopes: ["review:write"] }),
+        );
+        const denied = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/reviews/settings/connections",
+              {
+                connection: {
+                  kind: "anthropic-messages",
+                  label: "Denied",
+                  endpoint: "https://api.example.invalid/v1/messages",
+                },
+                secret: "denied-secret-canary",
+              },
+              restricted.token,
+            ),
+            fixture.context,
+          ),
+        );
+        expect(denied.status).toBe(403);
+        expect(yield* fixture.run(fixture.configuration.listConnections())).toHaveLength(0);
+        expect(requests).toHaveLength(0);
+        const saved = yield* send("/api/reviews/settings/connections", {
+          connection: {
+            kind: "anthropic-messages",
+            label: "Messages owner",
+            endpoint: "https://api.example.invalid/v1/messages",
+          },
+          secret: "synthetic-provider-secret",
+        });
+        expect(saved.status).toBe(200);
+        const connection = decodePublicConnection(yield* Effect.promise(() => saved.json()));
+        expect(connection.kind).toBe("anthropic-messages");
+        expect(connection.availability.code).toBe("CREDENTIAL_NOT_CHECKED");
+        expect(JSON.stringify(connection)).not.toMatch(
+          /synthetic-provider-secret|endpoint|api.example/,
+        );
+        const repository = yield* fixture.asOwner(
+          fixture.settings.registerRepository({
+            projectId: C.ProjectId.make("project"),
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        );
+        yield* fixture.asOwner(fixture.settings.activateSources());
+        yield* fixture.run(
+          fixture.configuration.replaceGrants(fixture.principal.sessionId, [
+            { repositoryId: repository.id, operations: ["create", "read", "evidence"] },
+          ]),
+        );
+        const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+        const assigned = {
+          connectionId: connection.id,
+          model: "exact-http-owner-model",
+          options: {},
+          fallback: null,
+        };
+        const profile = yield* send("/api/reviews/settings/profiles", {
+          id: "profile",
+          expectedVersion: 0,
+          executionId,
+          routes: {
+            discovery: assigned,
+            investigation: assigned,
+            challenge: assigned,
+            reporting: assigned,
+          },
+          limits,
+        });
+        expect(profile.status).toBe(200);
+        const created = yield* send("/api/v1/reviews", {
+          input: {
+            ...input,
+            repositoryId: repository.id,
+            input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+          },
+          idempotencyKey: "messages-http",
+        });
+        expect(created.status).toBe(200);
+        const job = decodeCreatedJob(yield* Effect.promise(() => created.json()));
+        yield* fixture.run(fixture.engine.drain());
+        const completed = yield* fixture.run(fixture.reviews.get(job.id));
+        const events = yield* fixture.run(fixture.reviews.events(job.id));
+        const replay = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${job.id}/events/replay?afterSequence=0`, fixture.issued.token),
+            fixture.context,
+          ),
+        );
+        expect(replay.status).toBe(200);
+        const publicEvents = yield* Effect.promise(() => replay.text());
+        if (privateCanary !== null)
+          expect({
+            stored: JSON.stringify(events).includes(privateCanary),
+            public: publicEvents.includes(privateCanary),
+          }).toEqual({ stored: false, public: false });
+        expect(completed?.state).toBe(rejectedId ? "partial" : "completed");
+        expect(requests).toHaveLength(rejectedId ? 1 : 2);
+        expect(
+          requests.every(
+            (request) =>
+              request.endpoint === "https://api.example.invalid/v1/messages" &&
+              request.key === "synthetic-provider-secret" &&
+              request.body.model === "exact-http-owner-model",
+          ),
+        ).toBe(true);
+        expect(JSON.stringify(requests.map((request) => request.body))).not.toContain(
+          "synthetic-provider-secret",
+        );
+        expect(fixture.counts().nativeCalls).toBe(0);
+        expect(
+          events
+            .filter((event) => event.type === "model.request-reserved")
+            .map((event) => event.payload.kind),
+        ).toEqual(Array.from({ length: rejectedId ? 1 : 2 }, () => "messages-request"));
+        expect(JSON.stringify(events)).not.toMatch(/synthetic-provider-secret|api.example/);
+        const attempts = yield* fixture.run(fixture.reviews.listAttempts(job.id));
+        expect(attempts).toHaveLength(rejectedId ? 1 : 2);
+        expect(
+          attempts.every((attempt) =>
+            rejectedId
+              ? attempt.state === "failed" && attempt.remoteStop === "unknown"
+              : attempt.state === "completed" && attempt.remoteStop === "confirmed",
+          ),
+        ).toBe(true);
+        const produced = events.filter((event) => event.type === "task.completed");
+        expect(produced).toHaveLength(rejectedId ? 0 : 2);
+        expect(
+          produced.every(
+            (event) =>
+              event.payload.actualConnectionId === connection.id &&
+              event.payload.actualModel === (privateCanary === null ? model : "unknown"),
+          ),
+        ).toBe(true);
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+const chatMetadataCases: ReadonlyArray<{
+  name: string;
+  model: string;
+  id: string;
+  privateCanary: string | null;
+  rejectedId: boolean;
+  reflection?: "search" | "artifact";
+}> = [
+  {
+    name: "ordinary identifiers and a registered tool",
+    model: "reported-http-chat",
+    id: "chat_safe",
+    privateCanary: null,
+    rejectedId: false,
+  },
+  {
+    name: "endpoint in reported model",
+    model: "https://api.example.invalid/v1/chat/completions",
+    id: "chat_safe",
+    privateCanary: "https://api.example.invalid/v1/chat/completions",
+    rejectedId: false,
+  },
+  {
+    name: "host path in reported model",
+    model: "/private/chat-metadata-canary",
+    id: "chat_safe",
+    privateCanary: "/private/chat-metadata-canary",
+    rejectedId: false,
+  },
+  {
+    name: "relative host path in reported model",
+    model: "private/chat-metadata-canary",
+    id: "chat_safe",
+    privateCanary: "private/chat-metadata-canary",
+    rejectedId: false,
+  },
+  {
+    name: "selected key in reported model",
+    model: "synthetic-provider-secret",
+    id: "chat_safe",
+    privateCanary: "synthetic-provider-secret",
+    rejectedId: false,
+  },
+  {
+    name: "control character in reported model",
+    model: "private\u0001model",
+    id: "chat_safe",
+    privateCanary: "private\u0001model",
+    rejectedId: false,
+  },
+  {
+    name: "overlong reported model",
+    model: "x".repeat(257),
+    id: "chat_safe",
+    privateCanary: "x".repeat(257),
+    rejectedId: false,
+  },
+  {
+    name: "endpoint in completion id",
+    model: "reported-http-chat",
+    id: "https://api.example.invalid/v1/chat/completions",
+    privateCanary: "https://api.example.invalid/v1/chat/completions",
+    rejectedId: true,
+  },
+  {
+    name: "host path in completion id",
+    model: "reported-http-chat",
+    id: "/private/chat-metadata-canary",
+    privateCanary: "/private/chat-metadata-canary",
+    rejectedId: true,
+  },
+  {
+    name: "reflected selected key in search query",
+    model: "reported-http-chat",
+    id: "chat_safe",
+    privateCanary: "synthetic-provider-secret",
+    rejectedId: false,
+    reflection: "search",
+  },
+  {
+    name: "reflected selected key in final artifact",
+    model: "reported-http-chat",
+    id: "chat_safe",
+    privateCanary: "synthetic-provider-secret",
+    rejectedId: false,
+    reflection: "artifact",
+  },
+];
+it.live.each(chatMetadataCases)(
+  "owner HTTP saves Chat with $name and keeps stored/public metadata private",
+  ({ model, id, privateCanary, rejectedId, reflection }) =>
+    Effect.gen(function* () {
+      const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
+      const fixture = yield* applicationFixture({
+        chatHttp: {
+          post: (request) =>
+            Effect.sync(() => {
+              requests.push(structuredClone(request));
+              const history = request.body.messages as C.JsonObject[];
+              const assigned = JSON.parse(String(history[1]!.content)) as {
+                role: C.ReviewRole;
+                paths: string[];
+              };
+              const output =
+                assigned.role === "discovery"
+                  ? {
+                      role: "discovery",
+                      candidates: [],
+                      reviewedPaths: assigned.paths,
+                      unreviewedPaths: [],
+                    }
+                  : {
+                      role: "reporting",
+                      narrative: "Synthetic protocol result only.",
+                      findingIds: [],
+                      observationIds: [],
+                    };
+              const toolTurn =
+                assigned.role === "discovery" &&
+                !history.some((message) => message.role === "tool");
+              const reflected = reflection === "search" ? "synthetic-provider-secret" : "ordinary";
+              const delta = toolTurn
+                ? {
+                    role: "assistant",
+                    ...(privateCanary === null ? { content: "Source 🦊 is inert" } : {}),
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: `call_${requests.length}`,
+                        type: "function",
+                        function: {
+                          name: reflection === "search" ? "snapshot_search" : "snapshot_read",
+                          arguments: JSON.stringify(
+                            reflection === "search"
+                              ? { snapshot: "task", query: reflected }
+                              : { snapshot: "task", path: "app.ts" },
+                          ).replaceAll("s", "\\u0073"),
+                        },
+                      },
+                    ],
+                  }
+                : {
+                    role: "assistant",
+                    content: JSON.stringify(
+                      assigned.role === "reporting" && reflection === "artifact"
+                        ? { ...output, narrative: "synthetic-provider-secret" }
+                        : output,
+                    ).replaceAll("s", "\\u0073"),
+                  };
+              const event = {
+                id: `${id}_${requests.length}`,
+                object: "chat.completion.chunk",
+                model,
+                choices: [{ index: 0, delta, finish_reason: toolTurn ? "tool_calls" : "stop" }],
+                usage: { prompt_tokens: 3, completion_tokens: 2, private: "ignored" },
+              };
+              return Stream.fromIterable([
+                Buffer.from(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`),
+              ]);
+            }),
+        },
+      });
+      try {
+        const send = (path: string, body: unknown) =>
+          Effect.promise(() =>
+            fixture.routes.handler(post(path, body, fixture.issued.token), fixture.context),
+          );
+        const auth = yield* fixture.run(Auth.EnvironmentAuth);
+        const restricted = yield* fixture.run(
+          auth.issueSession({ subject: "review-only", scopes: ["review:write"] }),
+        );
+        const denied = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/reviews/settings/connections",
+              {
+                connection: {
+                  kind: "chat-completions",
+                  dialect: "openai-strict",
+                  label: "Denied",
+                  endpoint: "https://api.example.invalid/v1/chat/completions",
+                },
+                secret: "denied-secret-canary",
+              },
+              restricted.token,
+            ),
+            fixture.context,
+          ),
+        );
+        expect(denied.status).toBe(403);
+        expect(yield* fixture.run(fixture.configuration.listConnections())).toHaveLength(0);
+        expect(requests).toHaveLength(0);
+        const saved = yield* send("/api/reviews/settings/connections", {
+          connection: {
+            kind: "chat-completions",
+            dialect: "openai-strict",
+            label: "Chat owner",
+            endpoint: "https://api.example.invalid/v1/chat/completions",
+          },
+          secret: "synthetic-provider-secret",
+        });
+        expect(saved.status).toBe(200);
+        const connection = decodePublicConnection(yield* Effect.promise(() => saved.json()));
+        expect(connection.kind).toBe("chat-completions");
+        expect(connection.dialect).toBe("openai-strict");
+        expect(
+          (yield* fixture.run(fixture.configuration.getConnection(connection.id)))?.value,
+        ).toMatchObject({
+          kind: "chat-completions",
+          dialect: "openai-strict",
+          endpoint: "https://api.example.invalid/v1/chat/completions",
+        });
+        expect(connection.availability.code).toBe("CREDENTIAL_NOT_CHECKED");
+        expect(JSON.stringify(connection)).not.toMatch(
+          /synthetic-provider-secret|endpoint|api.example/,
+        );
+        const repository = yield* fixture.asOwner(
+          fixture.settings.registerRepository({
+            projectId: C.ProjectId.make("project"),
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        );
+        yield* fixture.asOwner(fixture.settings.activateSources());
+        yield* fixture.run(
+          fixture.configuration.replaceGrants(fixture.principal.sessionId, [
+            { repositoryId: repository.id, operations: ["create", "read", "evidence"] },
+          ]),
+        );
+        const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+        const assigned = {
+          connectionId: connection.id,
+          model: "exact-http-owner-model",
+          options: {},
+          fallback: null,
+        };
+        const profile = yield* send("/api/reviews/settings/profiles", {
+          id: "profile",
+          expectedVersion: 0,
+          executionId,
+          routes: {
+            discovery: assigned,
+            investigation: assigned,
+            challenge: assigned,
+            reporting: assigned,
+          },
+          limits,
+        });
+        expect(profile.status).toBe(200);
+        const created = yield* send("/api/v1/reviews", {
+          input: {
+            ...input,
+            repositoryId: repository.id,
+            input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+          },
+          idempotencyKey: "chat-http",
+        });
+        expect(created.status).toBe(200);
+        const job = decodeCreatedJob(yield* Effect.promise(() => created.json()));
+        yield* fixture.run(fixture.engine.drain());
+        const completed = yield* fixture.run(fixture.reviews.get(job.id));
+        const events = yield* fixture.run(fixture.reviews.events(job.id));
+        const replay = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${job.id}/events/replay?afterSequence=0`, fixture.issued.token),
+            fixture.context,
+          ),
+        );
+        expect(replay.status).toBe(200);
+        const publicEvents = yield* Effect.promise(() => replay.text());
+        if (privateCanary !== null)
+          expect({
+            stored: JSON.stringify(events).includes(privateCanary),
+            public: publicEvents.includes(privateCanary),
+          }).toEqual({ stored: false, public: false });
+        expect(completed?.state).toBe(
+          rejectedId || reflection !== undefined ? "partial" : "completed",
+        );
+        expect(requests).toHaveLength(rejectedId || reflection === "search" ? 1 : 3);
+        if (privateCanary === null)
+          expect((requests[1]!.body.messages as C.JsonObject[])[2]).toMatchObject({
+            role: "assistant",
+            content: "Source 🦊 is inert",
+          });
+        expect(
+          requests.every(
+            (request) =>
+              request.endpoint === "https://api.example.invalid/v1/chat/completions" &&
+              request.key === "synthetic-provider-secret" &&
+              request.body.model === "exact-http-owner-model",
+          ),
+        ).toBe(true);
+        expect(JSON.stringify(requests.map((request) => request.body))).not.toContain(
+          "synthetic-provider-secret",
+        );
+        expect(fixture.counts().nativeCalls).toBe(0);
+        expect(
+          events
+            .filter((event) => event.type === "model.request-reserved")
+            .map((event) => event.payload.kind),
+        ).toEqual(
+          Array.from(
+            { length: rejectedId || reflection === "search" ? 1 : 3 },
+            () => "chat-completions-request",
+          ),
+        );
+        expect(JSON.stringify(events)).not.toMatch(/synthetic-provider-secret|api.example/);
+        const attempts = yield* fixture.run(fixture.reviews.listAttempts(job.id));
+        expect(attempts).toHaveLength(rejectedId || reflection === "search" ? 1 : 2);
+        expect(
+          attempts.every(
+            (attempt) =>
+              attempt.remoteStop === (attempt.state === "completed" ? "confirmed" : "unknown"),
+          ),
+        ).toBe(true);
+        expect(JSON.stringify([events, publicEvents, attempts])).not.toContain(
+          "synthetic-provider-secret",
+        );
+        if (reflection !== undefined) {
+          const artifacts = yield* fixture.run(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              return yield* sql<{ body: string }>`SELECT body FROM review_artifacts`;
+            }),
+          );
+          expect(JSON.stringify(artifacts)).not.toContain("synthetic-provider-secret");
+          expect(events.filter((event) => event.type === "task.source-granted")).toHaveLength(
+            reflection === "search" ? 0 : 1,
+          );
+        }
+        const produced = events.filter((event) => event.type === "task.completed");
+        expect(produced).toHaveLength(
+          rejectedId || reflection === "search" ? 0 : reflection === "artifact" ? 1 : 2,
+        );
+        expect(
+          produced.every(
+            (event) =>
+              event.payload.actualConnectionId === connection.id &&
+              event.payload.actualModel ===
+                (reflection !== undefined || privateCanary === null ? model : "unknown"),
+          ),
+        ).toBe(true);
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "actual engine Chat preflight fallback and Responses followups share the durable automatic budget",
+  () =>
+    Effect.gen(function* () {
+      let unavailable: C.ConnectionId | undefined;
+      let chatPosts = 0;
+      const fixture = yield* applicationFixture({
+        credentialResolve: (id) =>
+          id === unavailable
+            ? Effect.fail(
+                Runner.error("CREDENTIAL_UNAVAILABLE", "The selected credential is unavailable."),
+              )
+            : Effect.succeed("synthetic-provider-secret"),
+        chatHttp: {
+          post: () => {
+            chatPosts++;
+            return Effect.die("Unkeyed Chat must not dispatch");
+          },
+        },
+      });
+      try {
+        const repository = yield* fixture.asOwner(
+          fixture.settings.registerRepository({
+            projectId: C.ProjectId.make("project"),
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        );
+        yield* fixture.asOwner(fixture.settings.activateSources());
+        const chat = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "chat-completions",
+            dialect: "openai-strict",
+            label: "Chat unavailable",
+            endpoint: "https://api.example.invalid/v1/chat/completions",
+          }),
+        );
+        const fallback = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "openai-responses",
+            label: "Fallback",
+            endpoint: "https://api.example.invalid/v1/responses",
+          }),
+        );
+        unavailable = chat.id;
+        const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+        const direct = {
+          connectionId: fallback.id,
+          model: "exact-responses-fallback",
+          options: {},
+          fallback: null,
+        };
+        yield* fixture.asOwner(
+          fixture.settings.saveProfile({
+            id: C.ProfileId.make("profile"),
+            expectedVersion: 0,
+            executionId,
+            routes: {
+              discovery: {
+                connectionId: chat.id,
+                model: "exact-unkeyed-chat",
+                options: {},
+                fallback: { connectionId: fallback.id, model: direct.model, options: {} },
+              },
+              investigation: direct,
+              challenge: direct,
+              reporting: direct,
+            },
+            limits,
+          }),
+        );
+        yield* fixture.run(
+          fixture.configuration.replaceGrants(fixture.principal.sessionId, [
+            { repositoryId: repository.id, operations: ["create", "read", "evidence"] },
+          ]),
+        );
+        const created = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/v1/reviews",
+              {
+                input: {
+                  ...input,
+                  mode: "automatic",
+                  repositoryId: repository.id,
+                  input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+                },
+                idempotencyKey: "chat-preflight-fallback",
+              },
+              fixture.issued.token,
+            ),
+            fixture.context,
+          ),
+        );
+        expect(created.status).toBe(200);
+        const job = decodeCreatedJob(yield* Effect.promise(() => created.json()));
+        yield* fixture.run(fixture.engine.drain());
+        const events = yield* fixture.run(fixture.reviews.events(job.id));
+        expect(chatPosts).toBe(0);
+        expect(fixture.counts().requests).toBe(6);
+        expect(
+          events
+            .filter((event) => event.type === "model.request-reserved")
+            .map((event) => event.payload.kind),
+        ).toEqual(Array.from({ length: 6 }, () => "responses-request"));
+        expect(
+          events.some(
+            (event) => event.type === "task.dispatch" && event.payload.purpose === "fallback",
+          ),
+        ).toBe(true);
+        expect(
+          events
+            .filter((event) => event.type === "task.completed")
+            .every((event) => event.payload.actualConnectionId === fallback.id),
+        ).toBe(true);
+        expect((yield* fixture.run(fixture.reviews.get(job.id)))?.state).toBe("partial");
+        expect([fixture.counts().nativeCalls, fixture.counts().dockerCalls]).toEqual([0, 0]);
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);

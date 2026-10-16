@@ -1,0 +1,195 @@
+import * as C from "@t3tools/contracts";
+import { Context, Effect, FileSystem, Layer, Option, Path } from "effect";
+import { ChildProcessSpawner } from "effect/unstable/process";
+import * as Engine from "./AutomatedReviewService.ts";
+import * as Authority from "./ReviewAuthority.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as Credentials from "./CredentialStore.ts";
+import * as Reader from "./ContainedSourceReader.ts";
+import * as Policy from "./EvidencePolicy.ts";
+import * as Reports from "./ReportRenderer.ts";
+import * as Resolver from "./ReviewRunnerResolver.ts";
+import * as Settings from "./ReviewSettingsService.ts";
+import * as Store from "./ReviewStore.ts";
+import * as Source from "./SourceAccess.ts";
+import * as Snapshots from "./SnapshotService.ts";
+import * as Containers from "./worker/ContainerController.ts";
+import * as Preparation from "./worker/DependencyPreparation.ts";
+import * as Worker from "./worker/ManagedWorker.ts";
+
+const unavailable = (code: string) =>
+  new C.ReviewError({
+    code,
+    message:
+      "The configured review prerequisite is unavailable. Check owner setup and recorded limits.",
+    field: null,
+    retry: "none",
+  });
+
+/** Host support probing is deferred until an explicit capture/source read needs it. */
+export const sourceReaderLayer = Layer.effect(
+  Reader.ContainedSourceReader,
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const scope = yield* Effect.scope;
+    const get = yield* Effect.cached(
+      Layer.buildWithScope(Reader.nodeLayer, scope).pipe(
+        Effect.provideService(Path.Path, path),
+        Effect.map((context) => Context.get(context, Reader.ContainedSourceReader)),
+      ),
+    );
+    return Reader.ContainedSourceReader.of({
+      assertRoot: (root) => get.pipe(Effect.flatMap((reader) => reader.assertRoot(root))),
+      read: (root, path) => get.pipe(Effect.flatMap((reader) => reader.read(root, path))),
+    });
+  }),
+);
+
+/** Keys stay in the existing credential service; acquisition and failures are lazy and masked. */
+export const credentialAccessLayer = Layer.effect(
+  Settings.CredentialAccess,
+  Effect.gen(function* () {
+    const scope = yield* Effect.scope;
+    const get = yield* Effect.cached(
+      Layer.buildWithScope(
+        Credentials.layer.pipe(Layer.provide(Credentials.nodeKeyringLayer)),
+        scope,
+      ).pipe(
+        Effect.map((context) => Context.get(context, Credentials.CredentialStore)),
+        Effect.mapError(() => unavailable("CREDENTIAL_UNAVAILABLE")),
+      ),
+    );
+    return Settings.CredentialAccess.of({ get: () => get });
+  }),
+);
+
+/** The actual factory is built only for a selected immutable runtime, under the application scope. */
+export const executionFactoryLayer = Layer.effect(
+  Resolver.ExecutionFactory,
+  Effect.gen(function* () {
+    const store = yield* Store.ReviewStore;
+    const source = yield* Source.SourceAccess;
+    const scope = yield* Effect.scope;
+    const suppliedCommands = yield* Effect.serviceOption(Containers.DockerCommands);
+    return Resolver.ExecutionFactory.of({
+      build: (configuration, capacity) =>
+        Effect.gen(function* () {
+          const runtime = Object.freeze({ ...configuration.runtime });
+          const preparation = Object.freeze({
+            registry: configuration.preparation.registry,
+            commands: Object.freeze(
+              configuration.preparation.commands.map((command) => Object.freeze([...command])),
+            ),
+          });
+          const runtimeLayer = Layer.succeed(Containers.ContainerRuntime, runtime);
+          const capacityLayer = Layer.succeed(Containers.ExecutionCapacity, capacity);
+          const commandsLayer = Option.isSome(suppliedCommands)
+            ? Layer.succeed(Containers.DockerCommands, suppliedCommands.value)
+            : Containers.nodeCommandsLayer.pipe(Layer.provide(runtimeLayer));
+          const controllerLayer = Containers.layer.pipe(
+            Layer.provide(commandsLayer),
+            Layer.provide(runtimeLayer),
+            Layer.provide(capacityLayer),
+          );
+          const preparationLayer = Preparation.layer.pipe(
+            Layer.provide(controllerLayer),
+            Layer.provide(
+              Layer.succeed(Preparation.Settings, { get: () => Effect.succeed(preparation) }),
+            ),
+          );
+          const workerLayer = Worker.layer.pipe(
+            Layer.provide(controllerLayer),
+            Layer.provide(preparationLayer),
+            Layer.provide(capacityLayer),
+            Layer.provide(Layer.succeed(Store.ReviewStore, store)),
+            Layer.provide(Layer.succeed(Source.SourceAccess, source)),
+          );
+          const context = yield* Layer.buildWithScope(workerLayer, scope);
+          return Context.get(context, Worker.ManagedWorker);
+        }),
+    });
+  }),
+);
+
+// Recovery completes before this store can reach settings, dispatch or HTTP. It never runs periodically.
+const recoveredStoreLayer = Layer.effect(
+  Store.ReviewStore,
+  Effect.gen(function* () {
+    const store = yield* Store.ReviewStore.pipe(Effect.provide(Store.layer));
+    yield* store.recoverInterrupted();
+    return store;
+  }),
+);
+const authorityLayer = Authority.layer.pipe(
+  Layer.provide(recoveredStoreLayer),
+  Layer.provide(Configuration.layer),
+);
+const settingsLayer = Settings.layer.pipe(
+  Layer.provide(authorityLayer),
+  Layer.provide(Configuration.layer),
+);
+const sourceLayer = Source.layer.pipe(Layer.provide(recoveredStoreLayer));
+
+/** No default storage root exists. Resolve the owner's retained binding only at the capture boundary. */
+const snapshotLayer = Layer.effect(
+  Snapshots.SnapshotService,
+  Effect.gen(function* () {
+    const settings = yield* Settings.ReviewSettingsService;
+    const reader = yield* Reader.ContainedSourceReader;
+    const store = yield* Store.ReviewStore;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    return Snapshots.SnapshotService.of({
+      capture: (repositoryId, input, requirements, exclusions) =>
+        Effect.gen(function* () {
+          const registered = yield* settings.sources();
+          const snapshots = yield* Snapshots.SnapshotService.pipe(
+            Effect.provide(Snapshots.layer),
+            Effect.provideService(Snapshots.RegisteredRepositories, registered),
+            Effect.provideService(Reader.ContainedSourceReader, reader),
+            Effect.provideService(Store.ReviewStore, store),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          );
+          return yield* snapshots.capture(repositoryId, input, requirements, exclusions);
+        }),
+    });
+  }),
+).pipe(Layer.provide(settingsLayer), Layer.provide(recoveredStoreLayer));
+
+const factoryLayer = executionFactoryLayer.pipe(
+  Layer.provide(sourceLayer),
+  Layer.provide(recoveredStoreLayer),
+);
+const resolverLayer = Resolver.layer.pipe(
+  Layer.provide(Configuration.layer),
+  Layer.provide(recoveredStoreLayer),
+  Layer.provide(factoryLayer),
+  Layer.provide(Containers.capacityLayer),
+);
+const enginePortsLayer = Layer.mergeAll(
+  Resolver.profilesLayer.pipe(Layer.provide(Configuration.layer)),
+  Resolver.runnerDispatchLayer.pipe(Layer.provide(resolverLayer)),
+  Resolver.executionSelectionLayer.pipe(Layer.provide(resolverLayer)),
+  Settings.registeredRequirementSourcesLayer.pipe(Layer.provide(settingsLayer)),
+  snapshotLayer,
+  sourceLayer,
+);
+
+/** One memoized graph owns engine/store/configuration/authority and aggregate execution capacity. */
+export const layer = Layer.mergeAll(
+  Engine.layer.pipe(
+    Layer.provide(enginePortsLayer),
+    Layer.provide(Policy.layer.pipe(Layer.provide(Policy.requirementVerificationLayer))),
+    Layer.provide(Reports.layer),
+    Layer.provide(recoveredStoreLayer),
+  ),
+  settingsLayer,
+  authorityLayer,
+  Configuration.layer,
+  recoveredStoreLayer,
+  resolverLayer,
+  Containers.capacityLayer,
+).pipe(Layer.provide(sourceLayer));
