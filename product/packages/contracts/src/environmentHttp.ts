@@ -657,6 +657,12 @@ class EnvironmentConnectHttpApi extends HttpApiGroup.make("connect")
 /** Owner commands may contain transient secrets/private paths; none are public settings DTOs. */
 export const ReviewConnectionCommand = Schema.Union([
   Schema.Struct({
+    kind: Schema.Literal("chat-completions"),
+    dialect: Schema.Literal("openai-strict"),
+    label: Schema.String,
+    endpoint: Schema.String,
+  }),
+  Schema.Struct({
     kind: Schema.Literal("anthropic-messages"),
     label: Schema.String,
     endpoint: Schema.String,

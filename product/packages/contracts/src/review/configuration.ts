@@ -111,7 +111,13 @@ export const ReviewAvailability = Schema.Struct({
 export type ReviewAvailability = typeof ReviewAvailability.Type;
 export const PublicReviewConnection = Schema.Struct({
   id: SavedReviewRoute.fields.connectionId,
-  kind: Schema.Literals(["claude-native", "openai-responses", "anthropic-messages"]),
+  kind: Schema.Literals([
+    "claude-native",
+    "openai-responses",
+    "anthropic-messages",
+    "chat-completions",
+  ]),
+  dialect: Schema.optionalKey(Schema.Literal("openai-strict")),
   label: ReviewTokenInput.fields.label,
   retired: Schema.Boolean,
   availability: ReviewAvailability,

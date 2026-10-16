@@ -44,12 +44,22 @@ export interface MessagesConnection {
   readonly identity: string;
   readonly endpoint: string;
 }
+export interface ChatConnection {
+  readonly kind: "chat-completions";
+  readonly dialect: "openai-strict";
+  readonly id: C.ConnectionId;
+  readonly identity: string;
+  readonly endpoint: string;
+}
 export class Connections extends Context.Service<
   Connections,
   {
     readonly resolve: (
       id: C.ConnectionId,
-    ) => Effect.Effect<NativeConnection | ResponsesConnection | MessagesConnection, C.ReviewError>;
+    ) => Effect.Effect<
+      NativeConnection | ResponsesConnection | MessagesConnection | ChatConnection,
+      C.ReviewError
+    >;
   }
 >()("t3/review/Connections") {}
 /** Required production dependency: the orchestrator supplies durable aggregate reservation. */
@@ -58,12 +68,57 @@ export class RequestBudget extends Context.Service<
   {
     readonly reserve: (
       task: C.RoleTask,
-      kind: "responses-request" | "messages-request" | "native-dispatch",
+      kind:
+        | "responses-request"
+        | "messages-request"
+        | "chat-completions-request"
+        | "native-dispatch",
     ) => Effect.Effect<void, C.ReviewError>;
   }
 >()("t3/review/RequestBudget") {}
 export const error = (code: string, message: string, retry: "none" | "uncertain" = "none") =>
   new C.ReviewError({ code, message, field: null, retry });
+
+/** Reject only the selected direct connection's known literals, including nested JSON strings.
+ * This is not general secret detection and never rewrites repository evidence or tool operations.
+ */
+export const assertNoPrivateValue = (value: unknown, key: string, endpoint: string) =>
+  Effect.try({
+    try: () => {
+      const inspect = (entry: unknown): void => {
+        if (typeof entry === "string") {
+          if (
+            (key.length > 0 && entry.includes(key)) ||
+            (endpoint.length > 0 && entry.includes(endpoint))
+          )
+            throw error(
+              "PRIVATE_VALUE_REFLECTION",
+              "Review input or output contains a private connection value.",
+            );
+          let nested: unknown;
+          try {
+            nested = JSON.parse(entry);
+          } catch {
+            return;
+          }
+          inspect(nested);
+        } else if (Array.isArray(entry)) {
+          for (const child of entry) inspect(child);
+        } else if (entry !== null && typeof entry === "object") {
+          for (const [name, child] of Object.entries(entry)) {
+            inspect(name);
+            inspect(child);
+          }
+        }
+      };
+      inspect(value);
+    },
+    catch: () =>
+      error(
+        "PRIVATE_VALUE_REFLECTION",
+        "Review input or output contains a private connection value.",
+      ),
+  });
 export const decode = <S extends Schema.Top & { readonly DecodingServices: never }>(
   schema: S,
   value: unknown,

@@ -103,7 +103,11 @@ export class ReviewStore extends Context.Service<
     ) => Effect.Effect<C.ReviewEvent, C.ReviewError>;
     readonly reserveRequest: (
       task: C.RoleTask,
-      kind: "responses-request" | "messages-request" | "native-dispatch",
+      kind:
+        | "responses-request"
+        | "messages-request"
+        | "chat-completions-request"
+        | "native-dispatch",
     ) => Effect.Effect<RequestReservation, C.ReviewError>;
     readonly registerCheckIntent: (
       task: C.RoleTask,
@@ -392,7 +396,7 @@ const make = Effect.gen(function* () {
   });
   const reserveRequest = Effect.fn("ReviewStore.reserveRequest")(function* (
     input: C.RoleTask,
-    kind: "responses-request" | "messages-request" | "native-dispatch",
+    kind: "responses-request" | "messages-request" | "chat-completions-request" | "native-dispatch",
   ) {
     const task = yield* decode(C.RoleTask, input);
     const job = yield* requireJob(task.reviewId);
@@ -402,7 +406,12 @@ const make = Effect.gen(function* () {
       canonical(saved) !== canonical(task) ||
       !["queued", "running"].includes(job.state) ||
       job.cancellationReason !== null ||
-      !["responses-request", "messages-request", "native-dispatch"].includes(kind)
+      ![
+        "responses-request",
+        "messages-request",
+        "chat-completions-request",
+        "native-dispatch",
+      ].includes(kind)
     )
       return yield* error("TASK_DENIED", "The request is not an active registered task.");
     yield* requireRegisteredFocus(task);

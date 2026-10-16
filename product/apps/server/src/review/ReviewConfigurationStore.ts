@@ -36,7 +36,14 @@ export const MessagesConnectionConfiguration = Schema.Struct({
   kind: Schema.Literal("anthropic-messages"),
   endpoint: Schema.String.check(Schema.isMaxLength(2048)),
 });
+export const ChatConnectionConfiguration = Schema.Struct({
+  ...connectionFields,
+  kind: Schema.Literal("chat-completions"),
+  dialect: Schema.Literal("openai-strict"),
+  endpoint: Schema.String.check(Schema.isMaxLength(2048)),
+});
 export const ConnectionConfiguration = Schema.Union([
+  ChatConnectionConfiguration,
   ResponsesConnectionConfiguration,
   NativeConnectionConfiguration,
   MessagesConnectionConfiguration,

@@ -10,6 +10,7 @@ import * as Resolver from "./ReviewRunnerResolver.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
 import * as Responses from "./runners/OpenAIResponsesRunner.ts";
 import * as Messages from "./runners/AnthropicMessagesRunner.ts";
+import * as Chat from "./runners/ChatCompletionsRunner.ts";
 import * as Native from "./runners/ClaudeReviewRunner.ts";
 import * as Tools from "./runners/ReviewTools.ts";
 import * as Containers from "./worker/ContainerController.ts";
@@ -84,10 +85,14 @@ const artifact = { role: "discovery", candidates: [], reviewedPaths: [], unrevie
 const tools: Runner.ReviewToolPorts = {
   invoke: () => Effect.fail(Runner.error("TOOL_DENIED", "This fixture invokes no tools.")),
 };
-const fixture = (messagesArtifacts: ReadonlyArray<C.JsonObject> = []) => {
+const fixture = (
+  messagesArtifacts: ReadonlyArray<C.JsonObject> = [],
+  chatArtifacts: ReadonlyArray<C.JsonObject> = [],
+) => {
   const keys = new Map<string, string>([[connection.id, "fixture-key"]]);
   const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
   const messagesRequests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
+  const chatRequests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
   const builds: Array<{
     configuration: Configuration.ExecutionConfiguration;
     capacity: Containers.ExecutionCapacity["Service"];
@@ -95,6 +100,29 @@ const fixture = (messagesArtifacts: ReadonlyArray<C.JsonObject> = []) => {
   let credentialAcquisitions = 0;
   let nativeProcesses = 0;
   const external = Layer.mergeAll(
+    Layer.succeed(Chat.ChatHttp, {
+      post: (request) =>
+        Effect.sync(() => {
+          const artifact = chatArtifacts[chatRequests.length];
+          if (!artifact) throw new Error("Unexpected Chat dispatch");
+          chatRequests.push(structuredClone(request));
+          const event = {
+            id: `chat_${chatRequests.length}`,
+            object: "chat.completion.chunk",
+            model: "reported-chat-model",
+            choices: [
+              {
+                index: 0,
+                delta: { role: "assistant", content: JSON.stringify(artifact) },
+                finish_reason: "stop",
+              },
+            ],
+          };
+          return Stream.fromIterable([
+            Buffer.from(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`),
+          ]);
+        }),
+    }),
     Layer.succeed(Messages.MessagesHttp, {
       post: (request) =>
         Effect.sync(() => {
@@ -230,6 +258,7 @@ const fixture = (messagesArtifacts: ReadonlyArray<C.JsonObject> = []) => {
     keys,
     requests,
     messagesRequests,
+    chatRequests,
     builds,
     credentialAcquisitions: () => credentialAcquisitions,
     nativeProcesses: () => nativeProcesses,
@@ -796,6 +825,215 @@ it.effect(
       yield* registerTask(reviews, substituted);
       expect((yield* Effect.flip(run(substituted))).code).toBe("PROFILE_UNAVAILABLE");
       expect(rig.nativeProcesses()).toBe(0);
+    }).pipe(Effect.provide(rig.layer));
+  },
+);
+
+const chatConnection = Schema.decodeUnknownSync(Configuration.ChatConnectionConfiguration)({
+  id: "chat-old",
+  identity: "chat-old",
+  label: "Chat old",
+  kind: "chat-completions",
+  dialect: "openai-strict",
+  endpoint: "https://api.example.invalid/v1/chat/completions",
+});
+it.effect(
+  "one retained strict Chat connection serves all four roles with its original identity and credential",
+  () => {
+    const outputs: C.JsonObject[] = [
+      artifact,
+      {
+        role: "investigation",
+        findingId: finding.id,
+        requirementIds: [],
+        sourceArtifactIds: [],
+        checkRequests: [],
+        assumptions: [],
+        conflicts: [],
+        impactAssessment: null,
+      },
+      { role: "challenge", findingId: finding.id, semanticAssessment: null, objections: [] },
+      { role: "reporting", narrative: "registered", findingIds: [finding.id], observationIds: [] },
+    ];
+    const rig = fixture([], outputs);
+    return Effect.gen(function* () {
+      const { configuration, reviews } = yield* seed;
+      const resolver = yield* Resolver.ReviewRunnerResolver;
+      yield* configuration.putConnection(chatConnection);
+      rig.keys.set(chatConnection.id, "original-chat-key");
+      const assignment = {
+        ...route,
+        connectionId: chatConnection.id,
+        model: "exact-owner-chat",
+      };
+      const saved = {
+        ...profile,
+        version: 2,
+        routes: {
+          discovery: assignment,
+          investigation: assignment,
+          challenge: assignment,
+          reporting: assignment,
+        },
+      };
+      yield* configuration.appendProfile({ profile: saved, executionId: execution.id }, 1);
+      const producing = {
+        ...job,
+        id: C.ReviewId.make("all-chat-job"),
+        input: { ...job.input, profileVersion: 2 },
+        profile: saved,
+      };
+      yield* reviews.accept(producing, "owner", "all-chat", "digest");
+      yield* reviews.putCandidate(producing.id, finding);
+      yield* configuration.retireConnection(chatConnection.id);
+      expect(yield* resolver.resolveConnection(chatConnection.id)).toEqual({
+        kind: "chat-completions",
+        dialect: "openai-strict",
+        id: chatConnection.id,
+        identity: "chat-old",
+        endpoint: "https://api.example.invalid/v1/chat/completions",
+      });
+      expect((yield* resolver.resolveProfile(profile.id, 2)).routes).toEqual(saved.routes);
+      const future = yield* Effect.result(
+        Effect.gen(function* () {
+          return yield* (yield* Engine.Profiles).resolve(saved.id, 2);
+        }).pipe(Effect.provide(Resolver.profilesLayer)),
+      );
+      expect(future._tag).toBe("Failure");
+      for (const [index, role] of (
+        ["discovery", "investigation", "challenge", "reporting"] as const
+      ).entries()) {
+        const task = decodeTask({
+          ...taskFor(producing),
+          id: `chat-${role}`,
+          role,
+          route: saved.routes[role],
+        });
+        yield* reviews.putTask(task);
+        yield* Tools.bindTaskFocus(
+          reviews,
+          task,
+          ["investigation", "challenge"].includes(role) ? [finding.id] : [],
+        );
+        const result = yield* resolver
+          .run(task, tools, new AbortController().signal)
+          .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
+        expect(result).toMatchObject({
+          status: "completed",
+          artifact: outputs[index],
+          actualConnectionId: chatConnection.id,
+          actualModel: "reported-chat-model",
+        });
+      }
+      expect(rig.chatRequests.map((request) => [request.key, request.body.model])).toEqual(
+        Array.from({ length: 4 }, () => ["original-chat-key", "exact-owner-chat"]),
+      );
+      expect(rig.requests).toHaveLength(0);
+      expect(rig.nativeProcesses()).toBe(0);
+    }).pipe(Effect.provide(rig.layer));
+  },
+);
+
+it.effect(
+  "mixed Chat, Messages and Responses routes share real reservations including a configured fallback",
+  () => {
+    const investigation = {
+      role: "investigation",
+      findingId: finding.id,
+      requirementIds: [],
+      sourceArtifactIds: [],
+      checkRequests: [],
+      assumptions: [],
+      conflicts: [],
+    };
+    const rig = fixture([investigation], [artifact]);
+    return Effect.gen(function* () {
+      const { configuration, reviews } = yield* seed;
+      const resolver = yield* Resolver.ReviewRunnerResolver;
+      yield* configuration.putConnection(chatConnection);
+      yield* configuration.putConnection(messagesConnection);
+      rig.keys.set(chatConnection.id, "chat-selected-key");
+      rig.keys.set(messagesConnection.id, "messages-selected-key");
+      const selected = {
+        ...route,
+        connectionId: chatConnection.id,
+        model: "exact-chat",
+        fallback: { connectionId: connection.id, model: "responses-fallback", options: {} },
+      };
+      const messageRoute = {
+        ...route,
+        connectionId: messagesConnection.id,
+        model: "exact-messages",
+      };
+      const saved = {
+        ...profile,
+        version: 2,
+        routes: {
+          discovery: selected,
+          investigation: messageRoute,
+          challenge: selected,
+          reporting: route,
+        },
+      };
+      yield* configuration.appendProfile({ profile: saved, executionId: execution.id }, 1);
+      const producing = {
+        ...job,
+        id: C.ReviewId.make("mixed-three-protocols"),
+        input: { ...job.input, profileVersion: 2 },
+        profile: saved,
+      };
+      yield* reviews.accept(producing, "owner", "mixed-three", "digest");
+      yield* reviews.putCandidate(producing.id, finding);
+      const initial = decodeTask({ ...taskFor(producing), route: selected });
+      yield* registerTask(reviews, initial);
+      const run = (task: C.RoleTask) =>
+        resolver
+          .run(task, tools, new AbortController().signal)
+          .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
+      expect((yield* run(initial)).actualConnectionId).toBe(chatConnection.id);
+      const fallback = decodeTask({
+        ...initial,
+        id: "chat-configured-fallback",
+        route: { ...selected.fallback, fallback: null },
+      });
+      yield* registerTask(reviews, fallback);
+      expect((yield* run(fallback)).actualConnectionId).toBe(connection.id);
+      const specialist = decodeTask({
+        ...initial,
+        id: "messages-specialist",
+        role: "investigation",
+        route: messageRoute,
+      });
+      yield* reviews.putTask(specialist);
+      yield* Tools.bindTaskFocus(reviews, specialist, [finding.id]);
+      expect((yield* run(specialist)).actualConnectionId).toBe(messagesConnection.id);
+      expect([
+        rig.chatRequests[0]!.key,
+        rig.messagesRequests[0]!.key,
+        rig.requests[0]!.key,
+      ]).toEqual(["chat-selected-key", "messages-selected-key", "fixture-key"]);
+      for (let i = 0; i < 3; i++) yield* reviews.reserveRequest(initial, "native-dispatch");
+      const exhausted = decodeTask({ ...fallback, id: "mixed-exhausted" });
+      yield* registerTask(reviews, exhausted);
+      expect((yield* Effect.flip(run(exhausted))).code).toBe("REQUEST_LIMIT");
+      expect([
+        rig.chatRequests.length,
+        rig.messagesRequests.length,
+        rig.requests.length,
+        rig.nativeProcesses(),
+      ]).toEqual([1, 1, 1, 0]);
+      expect(
+        (yield* reviews.events(producing.id))
+          .filter((event) => event.type === "model.request-reserved")
+          .map((event) => event.payload.kind),
+      ).toEqual([
+        "chat-completions-request",
+        "responses-request",
+        "messages-request",
+        "native-dispatch",
+        "native-dispatch",
+        "native-dispatch",
+      ]);
     }).pipe(Effect.provide(rig.layer));
   },
 );

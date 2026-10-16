@@ -28,6 +28,23 @@ const decodeConnection = Schema.decodeUnknownSync(Configuration.PublicReviewConn
 });
 
 describe("saved review configuration", () => {
+  it("Chat public connection admits only declared nonsecret dialect metadata", () => {
+    const connection = {
+      id: "chat-one",
+      kind: "chat-completions",
+      dialect: "openai-strict",
+      label: "Chat",
+      retired: false,
+      availability: { status: "limited", code: "CREDENTIAL_NOT_CHECKED", message: "Unverified" },
+    };
+    expect(() => decodeConnection(connection)).not.toThrow();
+    for (const extra of [
+      { dialect: "legacy" },
+      { endpoint: "https://private.invalid/chat/completions" },
+      { key: "synthetic-private" },
+    ])
+      expect(() => decodeConnection({ ...connection, ...extra })).toThrow();
+  });
   it("retains configured unverified Messages connections without exposing endpoint or key", () => {
     const connection = {
       id: "messages-one",

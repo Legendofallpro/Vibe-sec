@@ -10,6 +10,7 @@ import * as Source from "../SourceAccess.ts";
 import * as Native from "./ClaudeReviewRunner.ts";
 import * as Responses from "./OpenAIResponsesRunner.ts";
 import * as Messages from "./AnthropicMessagesRunner.ts";
+import * as Chat from "./ChatCompletionsRunner.ts";
 import * as MessagesSchema from "./MessagesSchema.ts";
 import * as Runner from "./ReviewRunner.ts";
 import * as Tools from "./ReviewTools.ts";
@@ -169,6 +170,7 @@ const fixture = (options: Options = {}) => {
         }),
     }),
     Layer.succeed(Responses.ResponsesHttp, { post: () => Effect.die("No Responses branch") }),
+    Layer.succeed(Chat.ChatHttp, { post: () => Effect.die("No Chat branch") }),
     Layer.succeed(Messages.MessagesHttp, {
       post: (request, signal) =>
         Effect.gen(function* () {
@@ -1228,3 +1230,51 @@ it.effect("unsafe Messages reported model after a safe turn resets to unknown", 
     }),
   );
 });
+
+it.effect.each(["messages-key-canary", connection.endpoint])(
+  "Messages rejects selected private literal before search effects or retained artifact: %s",
+  (value) =>
+    Effect.gen(function* () {
+      for (const mode of ["search", "final", "inert"] as const) {
+        const events =
+          mode === "final"
+            ? round([
+                textBlock(
+                  JSON.stringify({
+                    role: "reporting",
+                    narrative: value,
+                    findingIds: [],
+                    observationIds: [],
+                  }),
+                ),
+              ])
+            : round(
+                [
+                  ...(mode === "inert"
+                    ? [textBlock(value.slice(0, 5)), textBlock(value.slice(5))]
+                    : []),
+                  toolBlock("private-search", "snapshot_search", {
+                    snapshot: "task",
+                    query: mode === "search" ? value : "ordinary",
+                  }),
+                ],
+                "tool_use",
+              );
+        const rig = fixture({
+          role: mode === "final" ? "reporting" : "discovery",
+          rounds: [events],
+        });
+        yield* rig.use(({ run, store }) =>
+          Effect.gen(function* () {
+            const result = yield* Effect.result(run());
+            expect(result._tag).toBe("Failure");
+            if (result._tag === "Failure")
+              expect(result.failure.code).toBe("DISPATCHED_PRIVATE_VALUE_REFLECTION");
+            expect(rig.toolCalls()).toBe(0);
+            expect(rig.requests).toHaveLength(1);
+            expect(JSON.stringify([result, yield* store.events(job.id)])).not.toContain(value);
+          }),
+        );
+      }
+    }),
+);

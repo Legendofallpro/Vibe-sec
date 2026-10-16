@@ -29,6 +29,12 @@ const native = Configuration.NativeConnectionConfiguration;
 const messages = Configuration.MessagesConnectionConfiguration;
 export const TrustedReviewConnection = Schema.Union([
   Schema.Struct({
+    kind: Configuration.ChatConnectionConfiguration.fields.kind,
+    dialect: Configuration.ChatConnectionConfiguration.fields.dialect,
+    label: Configuration.ChatConnectionConfiguration.fields.label,
+    endpoint: Configuration.ChatConnectionConfiguration.fields.endpoint,
+  }),
+  Schema.Struct({
     kind: messages.fields.kind,
     label: messages.fields.label,
     endpoint: messages.fields.endpoint,
@@ -163,6 +169,7 @@ const publicConnection = (
 ): C.PublicReviewConnection => ({
   id: record.value.id,
   kind: record.value.kind,
+  ...(record.value.kind === "chat-completions" ? { dialect: record.value.dialect } : {}),
   label: record.value.label,
   retired: record.retired,
   availability: record.retired
@@ -177,7 +184,15 @@ const publicConnection = (
           "Save a new credential revision and select it. Availability is checked at dispatch.",
         ),
 });
-const validateUrl = (value: string, endpointSuffix: "/responses" | "/messages" | null) =>
+const directEndpointSuffixes = {
+  "openai-responses": "/responses",
+  "anthropic-messages": "/messages",
+  "chat-completions": "/chat/completions",
+} as const;
+const validateUrl = (
+  value: string,
+  endpointSuffix: "/responses" | "/messages" | "/chat/completions" | null,
+) =>
   Effect.try({
     try: () => {
       const url = new URL(value);
@@ -351,10 +366,7 @@ const make = Effect.gen(function* () {
     yield* authority.owner();
     const value = yield* strict(TrustedReviewConnection, input);
     if (value.kind !== "claude-native")
-      yield* validateUrl(
-        value.endpoint,
-        value.kind === "openai-responses" ? "/responses" : "/messages",
-      );
+      yield* validateUrl(value.endpoint, directEndpointSuffixes[value.kind]);
     const id = newConnectionId();
     const connection = yield* strict(Configuration.ConnectionConfiguration, {
       ...value,

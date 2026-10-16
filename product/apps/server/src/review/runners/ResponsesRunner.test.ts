@@ -49,6 +49,8 @@ const runCase = async (
     routeOptions?: C.JsonObject;
     cancelDuringRequest?: boolean;
     transportFailure?: boolean;
+    role?: C.ReviewRole;
+    tool?: Runner.ReviewToolPorts["invoke"];
   } = {},
 ) => {
   const rig = await makeReviewRig();
@@ -63,7 +65,7 @@ const runCase = async (
     const task = decodeRoleTask({
       id: "responses-task",
       reviewId: rig.job().id,
-      role: "discovery",
+      role: options.role ?? "discovery",
       snapshotId: rig.snapshot().id,
       route: { ...rig.job().profile.routes.discovery, options: options.routeOptions ?? {} },
       remaining: { ...rig.job().profile.limits, modelRequests: options.requestLimit ?? 6 },
@@ -126,6 +128,10 @@ const runCase = async (
             task,
             {
               invoke: (name, args, bound) => {
+                if (options.tool) {
+                  executedCalls++;
+                  return options.tool(name, args, bound);
+                }
                 expect(name).toBe("snapshot.read");
                 expect(args).toEqual({ snapshot: "task", path: "app.ts" });
                 expect(bound.id).toBe(task.id);
@@ -388,3 +394,56 @@ describe("Responses task runner", () => {
     expect(overflow.result._tag).toBe("Failure");
   });
 });
+
+it.each(["test-key-canary", "https://api.openai.com/v1/responses"])(
+  "Responses rejects selected private literal before search effects or retained artifact: %s",
+  async (value) => {
+    for (const mode of ["search", "final", "inert"] as const) {
+      const search = {
+        ...call,
+        name: "snapshot_search",
+        arguments: JSON.stringify({
+          snapshot: "task",
+          query: mode === "search" ? value : "ordinary",
+        }).replaceAll("s", "\\u0073"),
+      };
+      const message = {
+        ...final,
+        content: [
+          {
+            type: "output_text",
+            text:
+              mode === "final"
+                ? JSON.stringify({
+                    role: "reporting",
+                    narrative: value,
+                    findingIds: [],
+                    observationIds: [],
+                  })
+                : value,
+            annotations: [],
+          },
+        ],
+      };
+      const run = await runCase(
+        [
+          [
+            completed(
+              mode === "final" ? [message] : [...(mode === "inert" ? [message] : []), search],
+            ),
+          ],
+        ],
+        {
+          role: mode === "final" ? "reporting" : "discovery",
+          tool: () => Effect.succeed({ content: "ordinary" }),
+        },
+      );
+      expect(run.result._tag).toBe("Failure");
+      if (run.result._tag === "Failure")
+        expect(run.result.failure.code).toBe("DISPATCHED_PRIVATE_VALUE_REFLECTION");
+      expect(run.executedCalls).toBe(0);
+      expect(run.bodies).toHaveLength(1);
+      expect(JSON.stringify(run.result)).not.toContain(value);
+    }
+  },
+);

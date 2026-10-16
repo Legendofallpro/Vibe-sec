@@ -1,7 +1,6 @@
 import * as C from "@t3tools/contracts";
 import { Predicate } from "effect";
 import * as Runner from "./ReviewRunner.ts";
-import * as Tools from "./ReviewTools.ts";
 
 const unsupported = () =>
   Runner.error("SCHEMA_UNSUPPORTED", "The review schema is unsupported by the Messages adapter.");
@@ -183,23 +182,4 @@ export const project = (schemas: ReadonlyArray<C.JsonObject>) => {
   });
 };
 
-/** Project exactly one branch of the original union, including its generated definitions. */
-export const roleSchema = (role: C.ReviewRole): C.JsonObject => {
-  const document = Tools.inputSchema(C.RoleArtifact);
-  if (!Array.isArray(document.anyOf)) throw unsupported();
-  const selected = document.anyOf.find((entry) => {
-    const branch = object(entry);
-    const properties = object(branch.properties);
-    const discriminant = object(properties.role);
-    return (
-      Array.isArray(discriminant.enum) &&
-      discriminant.enum.length === 1 &&
-      discriminant.enum[0] === role
-    );
-  });
-  if (!selected) throw unsupported();
-  return {
-    ...object(selected),
-    ...(document.$defs === undefined ? {} : { $defs: document.$defs }),
-  };
-};
+export { roleSchema } from "./RoleArtifactSchema.ts";

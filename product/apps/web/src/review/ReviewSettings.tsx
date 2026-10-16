@@ -176,16 +176,23 @@ export function ReviewSettings({
             onSubmit={(event) =>
               submit(event, async (data) => {
                 const connection: C.ReviewConnectionCommand =
-                  kind !== "claude-native"
-                    ? { kind, label: value(data, "label"), endpoint: value(data, "endpoint") }
-                    : {
+                  kind === "chat-completions"
+                    ? {
                         kind,
+                        dialect: "openai-strict",
                         label: value(data, "label"),
-                        executable: value(data, "executable"),
-                        home: value(data, "home"),
-                        runtimeVersion: value(data, "runtimeVersion"),
-                        executableDigest: value(data, "executableDigest"),
-                      };
+                        endpoint: value(data, "endpoint"),
+                      }
+                    : kind !== "claude-native"
+                      ? { kind, label: value(data, "label"), endpoint: value(data, "endpoint") }
+                      : {
+                          kind,
+                          label: value(data, "label"),
+                          executable: value(data, "executable"),
+                          home: value(data, "home"),
+                          runtimeVersion: value(data, "runtimeVersion"),
+                          executableDigest: value(data, "executableDigest"),
+                        };
                 const secret = value(data, "secret");
                 const result = await client.saveConnection(
                   connection,
@@ -207,13 +214,18 @@ export function ReviewSettings({
                     setKind(
                       event.target.value === "claude-native"
                         ? "claude-native"
-                        : event.target.value === "anthropic-messages"
-                          ? "anthropic-messages"
-                          : "openai-responses",
+                        : event.target.value === "chat-completions"
+                          ? "chat-completions"
+                          : event.target.value === "anthropic-messages"
+                            ? "anthropic-messages"
+                            : "openai-responses",
                     )
                   }
                 >
                   <option value="openai-responses">Direct Responses</option>
+                  <option value="chat-completions">
+                    Chat Completions · openai-strict · unverified
+                  </option>
                   <option value="anthropic-messages">Anthropic Messages · unverified</option>
                   <option value="claude-native">Claude native · unverified</option>
                 </select>
@@ -225,9 +237,11 @@ export function ReviewSettings({
               {kind !== "claude-native" ? (
                 <>
                   <label>
-                    {kind === "anthropic-messages"
-                      ? "Messages HTTPS endpoint"
-                      : "Responses HTTPS endpoint"}
+                    {kind === "chat-completions"
+                      ? "Chat Completions HTTPS endpoint"
+                      : kind === "anthropic-messages"
+                        ? "Messages HTTPS endpoint"
+                        : "Responses HTTPS endpoint"}
                     <Input name="endpoint" type="url" required />
                   </label>
                   <label>

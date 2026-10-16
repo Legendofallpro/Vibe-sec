@@ -42,6 +42,7 @@ import * as Snapshots from "./SnapshotService.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
 import * as Responses from "./runners/OpenAIResponsesRunner.ts";
 import * as Messages from "./runners/AnthropicMessagesRunner.ts";
+import * as Chat from "./runners/ChatCompletionsRunner.ts";
 import * as Native from "./runners/ClaudeReviewRunner.ts";
 import * as Application from "./ReviewApplication.ts";
 import * as Containers from "./worker/ContainerController.ts";
@@ -1244,6 +1245,7 @@ const applicationFixture = (
     workerFiles?: boolean;
     dockerCommands?: Containers.DockerCommands["Service"];
     messagesHttp?: Messages.MessagesHttp["Service"];
+    chatHttp?: Chat.ChatHttp["Service"];
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -1394,6 +1396,10 @@ const applicationFixture = (
           return Effect.fail(Runner.error("EXECUTION_LIMIT", "No Docker boundary allowed."));
         },
       }),
+      Layer.succeed(
+        Chat.ChatHttp,
+        options.chatHttp ?? { post: () => Effect.die("No Chat branch") },
+      ),
       Layer.succeed(
         Messages.MessagesHttp,
         options.messagesHttp ?? {

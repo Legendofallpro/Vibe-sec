@@ -182,6 +182,7 @@ import * as ReviewApplication from "./review/ReviewApplication.ts";
 import * as ReviewSettings from "./review/ReviewSettingsService.ts";
 import * as ReviewResponses from "./review/runners/OpenAIResponsesRunner.ts";
 import * as ReviewMessages from "./review/runners/AnthropicMessagesRunner.ts";
+import * as ReviewChat from "./review/runners/ChatCompletionsRunner.ts";
 import * as ReviewNative from "./review/runners/ClaudeReviewRunner.ts";
 import { reviewHttpApiLayer } from "./review/http.ts";
 
@@ -665,6 +666,7 @@ const automatedReviewLayerLive = ReviewApplication.layer.pipe(
       ReviewApplication.credentialAccessLayer,
       ReviewResponses.httpLayer,
       ReviewMessages.httpLayer,
+      ReviewChat.httpLayer,
       ReviewNative.unverifiedPolicyLayer,
       ReviewNative.nodeProcessLayer,
     ),

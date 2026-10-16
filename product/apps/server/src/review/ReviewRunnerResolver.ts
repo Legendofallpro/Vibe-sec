@@ -9,6 +9,7 @@ import * as Credentials from "./CredentialStore.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
 import * as Responses from "./runners/OpenAIResponsesRunner.ts";
 import * as Messages from "./runners/AnthropicMessagesRunner.ts";
+import * as Chat from "./runners/ChatCompletionsRunner.ts";
 import * as Native from "./runners/ClaudeReviewRunner.ts";
 import type * as Worker from "./worker/ManagedWorker.ts";
 import * as Containers from "./worker/ContainerController.ts";
@@ -35,7 +36,10 @@ export class ReviewRunnerResolver extends Context.Service<
     readonly resolveConnection: (
       id: C.ConnectionId,
     ) => Effect.Effect<
-      Runner.NativeConnection | Runner.ResponsesConnection | Runner.MessagesConnection,
+      | Runner.NativeConnection
+      | Runner.ResponsesConnection
+      | Runner.MessagesConnection
+      | Runner.ChatConnection,
       C.ReviewError
     >;
     readonly run: (
@@ -69,6 +73,7 @@ const make = Effect.gen(function* () {
   const credentialAccess = yield* Settings.CredentialAccess;
   const responsesHttp = yield* Responses.ResponsesHttp;
   const messagesHttp = yield* Messages.MessagesHttp;
+  const chatHttp = yield* Chat.ChatHttp;
   const nativePolicy = yield* Native.NativePolicy;
   const nativeProcess = yield* Native.NativeProcess;
   const factory = yield* ExecutionFactory;
@@ -100,6 +105,14 @@ const make = Effect.gen(function* () {
       );
     const value = record.value;
     // Historical resolution deliberately ignores retirement; identities and producing values never change.
+    if (value.kind === "chat-completions")
+      return {
+        kind: value.kind,
+        dialect: value.dialect,
+        id: value.id,
+        identity: value.identity,
+        endpoint: value.endpoint,
+      };
     if (value.kind !== "claude-native")
       return { kind: value.kind, id: value.id, identity: value.identity, endpoint: value.endpoint };
     return {
@@ -157,15 +170,38 @@ const make = Effect.gen(function* () {
                 ),
               ),
             )
-          : Layer.fresh(Native.layer).pipe(
-              Layer.provide(
-                Layer.mergeAll(
-                  common,
-                  Layer.succeed(Native.NativePolicy, nativePolicy),
-                  Layer.succeed(Native.NativeProcess, nativeProcess),
+          : connection.kind === "chat-completions"
+            ? Layer.fresh(Chat.layer).pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    common,
+                    Layer.succeed(Credentials.CredentialStore, {
+                      put: (id, secret) =>
+                        Effect.flatMap(credentialAccess.get(), (credentials) =>
+                          credentials.put(id, secret),
+                        ),
+                      resolve: (id) =>
+                        Effect.flatMap(credentialAccess.get(), (credentials) =>
+                          credentials.resolve(id),
+                        ),
+                      remove: (id) =>
+                        Effect.flatMap(credentialAccess.get(), (credentials) =>
+                          credentials.remove(id),
+                        ),
+                    }),
+                    Layer.succeed(Chat.ChatHttp, chatHttp),
+                  ),
                 ),
-              ),
-            );
+              )
+            : Layer.fresh(Native.layer).pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    common,
+                    Layer.succeed(Native.NativePolicy, nativePolicy),
+                    Layer.succeed(Native.NativeProcess, nativeProcess),
+                  ),
+                ),
+              );
     return yield* Effect.gen(function* () {
       return yield* (yield* Runner.ReviewRunner).run(task, tools, signal);
     }).pipe(Effect.provide(runnerLayer));
