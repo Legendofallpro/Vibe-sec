@@ -1,6 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
-import { Effect, Layer, Schema, Stream } from "effect";
+import { Cause, Deferred, Effect, Fiber, Layer, Queue, Schema, Stream } from "effect";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Engine from "./AutomatedReviewService.ts";
@@ -14,6 +14,8 @@ import * as Chat from "./runners/ChatCompletionsRunner.ts";
 import * as Native from "./runners/ClaudeReviewRunner.ts";
 import * as Tools from "./runners/ReviewTools.ts";
 import * as Containers from "./worker/ContainerController.ts";
+import * as Spec from "./runners/NativeLaunchSpec.ts";
+import * as Result from "./worker/VitestResult.ts";
 const decodeTrustedNative = Schema.decodeUnknownSync(
   Configuration.NativeTrustedHostConnectionConfiguration,
 );
@@ -92,6 +94,7 @@ const fixture = (
   messagesArtifacts: ReadonlyArray<C.JsonObject> = [],
   chatArtifacts: ReadonlyArray<C.JsonObject> = [],
   withNativeSettings = true,
+  runTrusted?: NonNullable<Native.NativeProcess["Service"]["runTrusted"]>,
 ) => {
   const keys = new Map<string, string>([[connection.id, "fixture-key"]]);
   const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
@@ -264,6 +267,7 @@ const fixture = (
           Runner.error("NATIVE_UNAVAILABLE", "The native fixture must not dispatch."),
         );
       },
+      ...(runTrusted ? { runTrusted } : {}),
     }),
     Layer.succeed(Resolver.ExecutionFactory, {
       build: (configuration, capacity) =>
@@ -1156,5 +1160,380 @@ it.effect(
         "native-dispatch",
       ]);
     }).pipe(Effect.provide(rig.layer));
+  },
+);
+
+// Synthetic, in-process transport doubles only: this proves composition and persistence ordering
+// through the real resolver, store and sink. It is not runtime compatibility evidence.
+const decodeNativePrivate = Schema.decodeUnknownSync(Reviews.NativePrivateFacts);
+const trustedDigest = "b".repeat(64);
+const trustedModel = route.model;
+const trustedDescriptor: Spec.NativeRuntimeDescriptor = {
+  id: Schema.decodeUnknownSync(C.NativeSafeIdentifier)("descriptor-1"),
+  evidenceId: Schema.decodeUnknownSync(C.NativeSafeIdentifier)("evidence-1"),
+  platform: "darwin",
+  arch: "arm64",
+  artifact: { form: "native", dependencyForm: "none", sha256: [trustedDigest] },
+  runtimeVersion: Schema.decodeUnknownSync(C.NativeRuntimeVersion)("2.1.295"),
+  protocolRevision: "fixture-1",
+  inventoryContract: "review-four-operational-v1",
+  launchBuilderVersion: "review-native-trusted-host-launch-v1",
+  models: [
+    {
+      requested: trustedModel,
+      observed: [Schema.decodeUnknownSync(C.NativeSafeIdentifier)("reported-model")],
+    },
+  ],
+  roles: ["discovery", "investigation", "challenge", "reporting"],
+  inertEvents: ["system/status"],
+};
+interface HeldTransport {
+  allocations: number;
+  handler?: Native.NativeRequestHandler;
+  stdout?: Queue.Queue<Uint8Array, Cause.Done>;
+  readonly spawned: Deferred.Deferred<void>;
+  readonly stopped: Deferred.Deferred<void>;
+}
+const syntheticIO = (held: HeldTransport): Native.NativeProcessIO => ({
+  platform: "darwin",
+  arch: "arm64",
+  measureExecutable: () =>
+    Effect.succeed({
+      sha256: trustedDigest,
+      form: "native" as const,
+      facts: decodeNativePrivate({
+        schemaVersion: 1,
+        configuredExecutable: "/fixture/claude",
+        resolvedExecutable: "/fixture/resolved/claude",
+        device: "1",
+        inode: "2",
+        sizeBytes: 3,
+        mtimeMs: 4,
+      }),
+    }),
+  allocate: (onRequest) =>
+    Effect.gen(function* () {
+      held.allocations++;
+      held.handler = onRequest;
+      // Capacity one: an offer completes only after the reader took the previous frame.
+      const stdout = yield* Queue.bounded<Uint8Array, Cause.Done>(1);
+      held.stdout = stdout;
+      const stderr = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+      const exit = yield* Deferred.make<{ exitCode: number | null; signal: string | null }>();
+      return {
+        resources: {
+          directory: "/owned-canary",
+          cwd: "/owned-canary/work",
+          settingsPath: "/owned-canary/settings.json",
+          mcpPath: "/owned-canary/mcp.json",
+          endpoint: "http://127.0.0.1:41999/mcp",
+          token: "tokencanary0123456789abcdef",
+        },
+        start: (_plan, beforeSpawn) =>
+          beforeSpawn.pipe(
+            Effect.andThen(Deferred.succeed(held.spawned, undefined)),
+            Effect.asVoid,
+          ),
+        writeInput: () => Effect.void,
+        stdout: Stream.fromQueue(stdout),
+        stderr: Stream.fromQueue(stderr),
+        awaitChildExit: Deferred.await(exit),
+        closeInput: Effect.void,
+        killCapturedChild: Deferred.succeed(exit, { exitCode: null, signal: "SIGKILL" }).pipe(
+          Effect.asVoid,
+        ),
+        closeEndpoint: Effect.void,
+        closeStreams: Queue.end(stdout).pipe(Effect.andThen(Queue.end(stderr)), Effect.asVoid),
+        removeOwnedDirectory: Effect.void,
+      };
+    }),
+});
+const trustedConnectionBody = {
+  id: "trusted-native",
+  identity: "trusted-native",
+  label: "Native",
+  kind: "claude-native",
+  nativeContract: "native-trusted-host-v1",
+  inventoryContract: "review-four-operational-v1",
+  launchBuilderVersion: "review-native-trusted-host-launch-v1",
+  providerInstanceId: "claude-work",
+  providerBindingIdentity: "binding-1",
+  executable: "/fixture/claude",
+  executableDigest: trustedDigest,
+  expectedRuntimeVersion: "2.1.295",
+  osHome: "/fixture/os-home",
+  configDir: "/fixture/config-dir",
+};
+/** A registered trusted route with a running attempt, as the engine leaves it before dispatch. */
+const seedTrusted = (rig: ReturnType<typeof fixture>, withAttempt = true) =>
+  Effect.gen(function* () {
+    const { configuration, reviews } = yield* seed;
+    const trusted = decodeTrustedNative(trustedConnectionBody);
+    yield* configuration.putConnection(trusted);
+    const trustedProfile = {
+      ...profile,
+      version: 2,
+      routes: {
+        ...profile.routes,
+        discovery: {
+          ...route,
+          connectionId: trusted.id,
+          nativeContract: "native-trusted-host-v1" as const,
+        },
+      },
+    };
+    yield* configuration.appendProfile({ profile: trustedProfile, executionId: execution.id }, 1);
+    const trustedJob = {
+      ...job,
+      id: C.ReviewId.make("trusted-job"),
+      input: {
+        ...job.input,
+        profileVersion: 2,
+        nativeContractIntent: "native-trusted-host-v1" as const,
+      },
+      profile: trustedProfile,
+    };
+    yield* reviews.accept(trustedJob, "session", "trusted-key", "trusted-digest");
+    const task = taskFor(trustedJob, "trusted-task");
+    yield* registerTask(reviews, task);
+    if (withAttempt)
+      yield* reviews.putAttempt({
+        id: `model-attempt-${task.id}`,
+        taskId: task.id,
+        state: "running",
+        requestDigest: Result.digest(Result.canonicalJson(task)),
+        remoteStop: "unknown",
+      });
+    rig.nativeBindings.set(trusted.id, trusted);
+    return { reviews, trusted, trustedJob, task };
+  });
+const initializeRequest = (token: string, body: unknown) => ({
+  method: "POST",
+  path: "/mcp",
+  origin: undefined,
+  authorization: `Bearer ${token}`,
+  body: Stream.fromIterable([new TextEncoder().encode(JSON.stringify(body))]),
+});
+const frame = (value: unknown) => new TextEncoder().encode(JSON.stringify(value) + "\n");
+
+it.effect(
+  "trusted native route runs the sealed transport and persists ordered facts before any source grant",
+  () => {
+    const held: HeldTransport = {
+      allocations: 0,
+      spawned: Deferred.makeUnsafe<void>(),
+      stopped: Deferred.makeUnsafe<void>(),
+    };
+    const rig = fixture(
+      [],
+      [],
+      true,
+      Native.makeTrustedRun(syntheticIO(held), [trustedDescriptor]),
+    );
+    const token = "tokencanary0123456789abcdef";
+    return Effect.gen(function* () {
+      const { reviews, trustedJob, task } = yield* seedTrusted(rig);
+      const resolver = yield* Resolver.ReviewRunnerResolver;
+      const retained: string[] = [];
+      const owned: Runner.OwnedResourceSink = {
+        retainUntil: (taskId, whenStopped) =>
+          Effect.gen(function* () {
+            retained.push(taskId);
+            yield* Effect.forkDetach(
+              whenStopped.pipe(Effect.andThen(Deferred.succeed(held.stopped, undefined))),
+            );
+          }),
+      };
+      const sourceReads: number[] = [];
+      const grantingTools: Runner.ReviewToolPorts = {
+        invoke: () =>
+          reviews
+            .appendNext(trustedJob.id, {
+              type: "task.source-granted",
+              handler: "information",
+              at: new Date().toISOString(),
+              payload: { taskId: task.id, artifactId: "source" },
+            })
+            .pipe(
+              Effect.map((event) => {
+                sourceReads.push(event.sequence);
+                return { ok: true };
+              }),
+            ),
+      };
+      const fiber = yield* Effect.forkChild(
+        resolver
+          .run(task, grantingTools, new AbortController().signal, owned)
+          .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
+      );
+      // The real resolver must reach the captured spawn; an early end is a failed assertion.
+      const reached = yield* Effect.raceFirst(
+        Deferred.await(held.spawned).pipe(Effect.as("spawned" as const)),
+        Fiber.await(fiber).pipe(Effect.as("ended" as const)),
+      );
+      expect(reached).toBe("spawned");
+      const call = (body: unknown) => held.handler!(initializeRequest(token, body));
+      expect(
+        (yield* call({
+          jsonrpc: "2.0",
+          id: "i",
+          method: "initialize",
+          params: { protocolVersion: "2025-06-18" },
+        })).status,
+      ).toBe(200);
+      const toolCall = {
+        jsonrpc: "2.0",
+        id: "read",
+        method: "tools/call",
+        params: { name: "snapshot_read", arguments: { snapshot: "task", path: "app.ts" } },
+      };
+      // Sealed: initialization has not been delivered, so no operational call is admitted.
+      expect((yield* call(toolCall)).status).toBe(403);
+      expect(sourceReads).toEqual([]);
+      const stdout = held.stdout!;
+      yield* Queue.offer(
+        stdout,
+        frame({
+          type: "system",
+          subtype: "init",
+          claude_code_version: "2.1.295",
+          cwd: "/owned-canary/work",
+          tools: Spec.operationalTools,
+          model: "reported-model",
+          permissionMode: "dontAsk",
+          mcp_servers: [{ name: "review", status: "connected", source: "dynamic" }],
+          skills: [],
+          slash_commands: [],
+          plugins: [],
+          agents: [],
+        }),
+      );
+      // Two inert frames: the second offer returns once the reader finished the initialization frame.
+      yield* Queue.offer(stdout, frame({ type: "system", subtype: "status" }));
+      yield* Queue.offer(stdout, frame({ type: "system", subtype: "status" }));
+      expect((yield* call(toolCall)).status).toBe(200);
+      yield* Queue.offer(
+        stdout,
+        frame({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: JSON.stringify(artifact),
+          usage: { input_tokens: 5, output_tokens: 2 },
+        }),
+      );
+      const result = yield* Fiber.join(fiber);
+      yield* Deferred.await(held.stopped);
+
+      expect(result).toMatchObject({
+        status: "completed",
+        artifact,
+        actualConnectionId: "trusted-native",
+        actualModel: "reported-model",
+        remoteStop: "unknown",
+        native: { terminal: "normal", localStop: "confirmed-owned-resources", spawn: "attempted" },
+      });
+      expect(retained).toEqual(["trusted-task"]);
+      expect(rig.nativeProcesses()).toBe(0);
+      expect(rig.credentialAcquisitions()).toBe(0);
+      expect(rig.nativePolicies()).toBe(0);
+      const events = yield* reviews.events(trustedJob.id);
+      const reservation = events.find((event) => event.type === "model.request-reserved")!;
+      expect(reservation.payload).toMatchObject({
+        taskId: "trusted-task",
+        kind: "native-dispatch",
+      });
+      const progress = events.filter((event) => event.type === "native.progress");
+      expect(progress.map((event) => event.payload.phase)).toEqual([
+        "prepared",
+        "spawn-attempted",
+        "initialized",
+        "terminal",
+        "disposed",
+      ]);
+      expect(reservation.sequence).toBeLessThan(progress[0]!.sequence);
+      expect(progress[1]!.payload.progress).toMatchObject({
+        reservationSequence: reservation.sequence,
+      });
+      // Initialization is durable before the first source grant is possible.
+      expect(progress[2]!.sequence).toBeLessThan(sourceReads[0]!);
+      const attempt = (yield* reviews.listAttempts(trustedJob.id))[0]!;
+      expect(attempt.native).toEqual(result.native);
+      expect(attempt.nativePrivate?.resolvedExecutable).toBe("/fixture/resolved/claude");
+      const exported = JSON.stringify([events, result]);
+      for (const canary of [
+        "/fixture/claude",
+        "/fixture/resolved",
+        "/owned-canary",
+        token,
+        "41999",
+      ])
+        expect(exported).not.toContain(canary);
+    }).pipe(Effect.provide(rig.layer));
+  },
+);
+it.effect(
+  "trusted native route without an ownership sink, running attempt or reviewed descriptor refuses before reservation and allocation",
+  () => {
+    const held: HeldTransport = {
+      allocations: 0,
+      spawned: Deferred.makeUnsafe<void>(),
+      stopped: Deferred.makeUnsafe<void>(),
+    };
+    const rig = fixture(
+      [],
+      [],
+      true,
+      Native.makeTrustedRun(syntheticIO(held), [trustedDescriptor]),
+    );
+    const production = fixture(
+      [],
+      [],
+      true,
+      Native.makeTrustedRun(syntheticIO(held), Spec.supportedRuntimeDescriptors),
+    );
+    const sink: Runner.OwnedResourceSink = { retainUntil: () => Effect.void };
+    return Effect.gen(function* () {
+      const { reviews, trustedJob, task } = yield* seedTrusted(rig);
+      const resolver = yield* Resolver.ReviewRunnerResolver;
+      const run = (owned?: Runner.OwnedResourceSink) =>
+        resolver
+          .run(task, tools, new AbortController().signal, owned)
+          .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
+      expect((yield* Effect.flip(run())).code).toBe("NATIVE_UNAVAILABLE");
+      yield* reviews.putAttempt({
+        id: `model-attempt-${task.id}`,
+        taskId: task.id,
+        state: "failed",
+        requestDigest: Result.digest(Result.canonicalJson(task)),
+        remoteStop: "confirmed",
+      });
+      expect((yield* Effect.flip(run(sink))).code).toBe("TASK_DENIED");
+      const events = yield* reviews.events(trustedJob.id);
+      expect(events.filter((event) => event.type === "model.request-reserved")).toEqual([]);
+      expect(held.allocations).toBe(0);
+    }).pipe(
+      Effect.provide(rig.layer),
+      Effect.andThen(
+        Effect.gen(function* () {
+          const { reviews, trustedJob, task } = yield* seedTrusted(production);
+          const resolver = yield* Resolver.ReviewRunnerResolver;
+          const failure = yield* Effect.flip(
+            resolver
+              .run(task, tools, new AbortController().signal, sink)
+              .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
+          );
+          // The production list is empty: unavailable before reservation, preparation or allocation.
+          expect(failure.code).toBe("NATIVE_UNAVAILABLE");
+          expect(
+            (yield* reviews.events(trustedJob.id)).filter(
+              (event) =>
+                event.type === "model.request-reserved" || event.type === "native.progress",
+            ),
+          ).toEqual([]);
+          expect(held.allocations).toBe(0);
+        }).pipe(Effect.provide(production.layer)),
+      ),
+    );
   },
 );

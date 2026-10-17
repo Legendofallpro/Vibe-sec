@@ -134,7 +134,7 @@ const make = Effect.gen(function* () {
     input: C.RoleTask,
     tools: Runner.ReviewToolPorts,
     signal: AbortSignal,
-    _owned?: Runner.OwnedResourceSink,
+    owned?: Runner.OwnedResourceSink,
   ) {
     const task = yield* Runner.decode(C.RoleTask, input);
     const job = yield* Runner.authorize(reviews, task);
@@ -157,6 +157,12 @@ const make = Effect.gen(function* () {
     )
       return yield* profileUnavailable();
     const connection = yield* resolveConnection(task.route.connectionId);
+    const budget = yield* Runner.RequestBudget;
+    const common = Layer.mergeAll(
+      Layer.succeed(Runner.Connections, connections),
+      Layer.succeed(Runner.RequestBudget, budget),
+      Layer.succeed(Reviews.ReviewStore, reviews),
+    );
     if (connection.kind === "claude-native" && "nativeContract" in connection) {
       if (Option.isNone(settings))
         return yield* Runner.error(
@@ -164,18 +170,14 @@ const make = Effect.gen(function* () {
           "The selected native binding is unavailable.",
         );
       yield* settings.value.resolveNativeBinding(connection.id);
-      // No code-owned runtime descriptor has been qualified for this contract.
-      return yield* Runner.error(
-        "NATIVE_UNAVAILABLE",
-        "Exact runtime compatibility is unverified for the selected native contract.",
+      // The trusted layer refuses before reservation unless an exact reviewed runtime descriptor exists.
+      const trustedLayer = Layer.fresh(Native.trustedHostLayer).pipe(
+        Layer.provide(Layer.mergeAll(common, Layer.succeed(Native.NativeProcess, nativeProcess))),
       );
+      return yield* Effect.gen(function* () {
+        return yield* (yield* Runner.ReviewRunner).run(task, tools, signal, owned);
+      }).pipe(Effect.provide(trustedLayer));
     }
-    const budget = yield* Runner.RequestBudget;
-    const common = Layer.mergeAll(
-      Layer.succeed(Runner.Connections, connections),
-      Layer.succeed(Runner.RequestBudget, budget),
-      Layer.succeed(Reviews.ReviewStore, reviews),
-    );
     // Choose one exact protocol implementation; merging runners discards an implementation.
     const runnerLayer =
       connection.kind === "openai-responses"

@@ -67,6 +67,222 @@ export const StoredAttempt = Schema.Struct({
   nativePrivate: Schema.optionalKey(NativePrivateFacts),
 });
 export type StoredAttempt = typeof StoredAttempt.Type;
+/**
+ * Closed monotonic facts reported by the trusted native transport. Only `prepared` carries the
+ * bounded private filesystem projection; it is stored in the attempt body, never in an event.
+ */
+const nativeDigest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const nativeObservedModel = Schema.NullOr(
+  Schema.Union([C.NativeSafeIdentifier, Schema.Literal("unknown")]),
+);
+export const NativeProgress = Schema.Union([
+  Schema.Struct({
+    phase: Schema.Literal("prepared"),
+    descriptorId: C.NativeSafeIdentifier,
+    compatibilityEvidenceId: C.NativeSafeIdentifier,
+    measuredExecutableDigest: nativeDigest,
+    checkedAt: Schema.String,
+    private: NativePrivateFacts,
+  }),
+  Schema.Struct({ phase: Schema.Literal("spawn-attempted"), reservationSequence: C.PositiveInt }),
+  Schema.Struct({
+    phase: Schema.Literal("initialized"),
+    initialization: Schema.Literals(["accepted", "rejected"]),
+    observedRuntimeVersion: Schema.NullOr(C.NativeRuntimeVersion),
+    actualModel: nativeObservedModel,
+    cwdMatched: Schema.NullOr(Schema.Boolean),
+    inventoryMatched: Schema.NullOr(Schema.Boolean),
+    mcpSource: Schema.NullOr(Schema.Literal("dynamic")),
+  }),
+  Schema.Struct({
+    phase: Schema.Literal("terminal"),
+    terminal: Schema.Literals([
+      "normal",
+      "aborted",
+      "refused",
+      "limit",
+      "api-error",
+      "transport-error",
+    ]),
+    /** A later unsafe reported model only downgrades the summary to unknown; it never substitutes one. */
+    reportedModelUnsafe: Schema.Boolean,
+  }),
+  Schema.Struct({
+    phase: Schema.Literal("disposed"),
+    childExited: Schema.Boolean,
+    endpointClosed: Schema.Boolean,
+    toolsSettled: Schema.Boolean,
+    streamsClosed: Schema.Boolean,
+    disposalDeadlineExceeded: Schema.Boolean,
+  }),
+]);
+export type NativeProgress = typeof NativeProgress.Type;
+const decodeNativeProgress = Schema.decodeUnknownEffect(NativeProgress, {
+  onExcessProperty: "error",
+});
+/** The immutable producing connection facts that identify every native fact of one attempt. */
+export interface NativeFactsBinding {
+  readonly identity: C.NativeSafeIdentifier;
+  readonly providerInstanceId: C.ProviderInstanceId;
+  readonly providerBindingIdentity: C.NativeSafeIdentifier;
+  readonly expectedRuntimeVersion: C.NativeRuntimeVersion;
+  readonly executableDigest: string;
+}
+const nativeLimitations: ReadonlyArray<C.NativeLimitationCode> = [
+  "TRUSTED_HOST_POLICY",
+  "CLI_HOST_ACCESS",
+  "NATIVE_INTERNAL_REQUESTS_UNKNOWN",
+  "NATIVE_COST_UNKNOWN",
+  "DESCENDANT_STOP_UNKNOWN",
+  "REMOTE_STOP_UNKNOWN",
+];
+const nativeConflict = (message: string) =>
+  new C.ReviewError({ code: "conflict", message, field: null, retry: "none" });
+const parseNativeFacts = Schema.decodeUnknownEffect(C.NativeExecutionFacts);
+const decodeNativeFacts = (value: unknown) =>
+  parseNativeFacts(value).pipe(
+    Effect.mapError(() => nativeConflict("Native facts are not a valid closed observation.")),
+  );
+/** Every native observation starts unobserved; null and false never mean success. */
+export const initialNativeFacts = (
+  binding: NativeFactsBinding,
+  taskId: C.TaskId,
+  attemptId: string,
+) =>
+  decodeNativeFacts({
+    schemaVersion: 1,
+    contract: "native-trusted-host-v1",
+    inventoryContract: "review-four-operational-v1",
+    launchBuilderVersion: "review-native-trusted-host-launch-v1",
+    taskId,
+    attemptId,
+    connectionIdentity: binding.identity,
+    providerInstanceId: binding.providerInstanceId,
+    providerBindingIdentity: binding.providerBindingIdentity,
+    descriptorId: null,
+    compatibilityEvidenceId: null,
+    expectedRuntimeVersion: binding.expectedRuntimeVersion,
+    expectedExecutableDigest: binding.executableDigest,
+    measuredExecutableDigest: null,
+    observedRuntimeVersion: null,
+    actualModel: null,
+    checkedAt: null,
+    reservationSequence: null,
+    spawn: "not-attempted",
+    initialization: "not-observed",
+    cwdMatched: null,
+    inventoryMatched: null,
+    mcpSource: null,
+    terminal: "not-observed",
+    localStop: "not-started",
+    childExited: false,
+    endpointClosed: false,
+    toolsSettled: false,
+    streamsClosed: false,
+    disposalDeadlineExceeded: false,
+    descendantStop: "unknown",
+    limitations: nativeLimitations,
+  });
+/** Pure transition shared by the store and the transport; ordering across calls belongs to the store. */
+export const applyNativeProgress = (facts: C.NativeExecutionFacts, progress: NativeProgress) => {
+  const prepared = facts.descriptorId !== null;
+  const spawned = facts.spawn === "attempted";
+  switch (progress.phase) {
+    case "prepared":
+      if (prepared) return Effect.fail(nativeConflict("Native preparation was already recorded."));
+      return decodeNativeFacts({
+        ...facts,
+        descriptorId: progress.descriptorId,
+        compatibilityEvidenceId: progress.compatibilityEvidenceId,
+        measuredExecutableDigest: progress.measuredExecutableDigest,
+        checkedAt: progress.checkedAt,
+      });
+    case "spawn-attempted":
+      if (!prepared || spawned)
+        return Effect.fail(nativeConflict("Native spawn intent needs one preparation."));
+      return decodeNativeFacts({
+        ...facts,
+        spawn: "attempted",
+        reservationSequence: progress.reservationSequence,
+        localStop: "unknown",
+      });
+    case "initialized":
+      if (!spawned || facts.initialization !== "not-observed")
+        return Effect.fail(nativeConflict("Native initialization needs one spawned attempt."));
+      if (
+        progress.initialization === "accepted" &&
+        (progress.observedRuntimeVersion !== facts.expectedRuntimeVersion ||
+          progress.actualModel === null ||
+          progress.actualModel === "unknown" ||
+          progress.cwdMatched !== true ||
+          progress.inventoryMatched !== true ||
+          progress.mcpSource !== "dynamic")
+      )
+        return Effect.fail(nativeConflict("Accepted initialization lacks its required facts."));
+      return decodeNativeFacts({
+        ...facts,
+        initialization: progress.initialization,
+        observedRuntimeVersion: progress.observedRuntimeVersion,
+        actualModel: progress.actualModel,
+        cwdMatched: progress.cwdMatched,
+        inventoryMatched: progress.inventoryMatched,
+        mcpSource: progress.mcpSource,
+      });
+    case "terminal":
+      if (
+        facts.terminal !== "not-observed" ||
+        !prepared ||
+        (!spawned && progress.terminal !== "transport-error") ||
+        (progress.terminal === "normal" && facts.initialization !== "accepted")
+      )
+        return Effect.fail(nativeConflict("The native terminal state is not observable here."));
+      return decodeNativeFacts({
+        ...facts,
+        terminal: progress.terminal,
+        actualModel: progress.reportedModelUnsafe ? "unknown" : facts.actualModel,
+      });
+    case "disposed": {
+      if (!prepared) return Effect.fail(nativeConflict("Native disposal needs a preparation."));
+      const confirmed =
+        progress.childExited &&
+        progress.endpointClosed &&
+        progress.toolsSettled &&
+        progress.streamsClosed;
+      return decodeNativeFacts({
+        ...facts,
+        childExited: progress.childExited,
+        endpointClosed: progress.endpointClosed,
+        toolsSettled: progress.toolsSettled,
+        streamsClosed: progress.streamsClosed,
+        disposalDeadlineExceeded: progress.disposalDeadlineExceeded,
+        localStop: !spawned ? "not-started" : confirmed ? "confirmed-owned-resources" : "unknown",
+      });
+    }
+  }
+};
+const nativePhaseRank = {
+  prepared: 0,
+  "spawn-attempted": 1,
+  initialized: 2,
+  terminal: 3,
+  disposed: 4,
+} as const;
+const publicNativeProgress = (progress: NativeProgress) => {
+  if (progress.phase !== "prepared") return progress;
+  const { private: _private, ...visible } = progress;
+  return visible;
+};
+/** Only the safe selection facts of the immutable producing connection are needed here. */
+const TrustedBindingRow = Schema.Struct({
+  id: C.ConnectionId,
+  kind: Schema.Literal("claude-native"),
+  nativeContract: C.NativeContract,
+  identity: C.NativeSafeIdentifier,
+  providerInstanceId: C.ProviderInstanceId,
+  providerBindingIdentity: C.NativeSafeIdentifier,
+  executableDigest: nativeDigest,
+  expectedRuntimeVersion: C.NativeRuntimeVersion,
+});
 export const DispatchIntent = Schema.Struct({
   reviewId: C.ReviewId,
   sequence: Schema.Int,
@@ -164,6 +380,12 @@ export class ReviewStore extends Context.Service<
     readonly putTask: (task: C.RoleTask) => Effect.Effect<void, C.ReviewError>;
     readonly listTasks: (id: C.ReviewId) => Effect.Effect<ReadonlyArray<C.RoleTask>, C.ReviewError>;
     readonly putAttempt: (attempt: StoredAttempt) => Effect.Effect<void, C.ReviewError>;
+    /** Backend-only: the trusted native transport reports monotonic observed facts. */
+    readonly recordNativeProgress: (
+      taskId: C.TaskId,
+      attemptId: string,
+      fact: NativeProgress,
+    ) => Effect.Effect<void, C.ReviewError>;
     readonly listAttempts: (
       id: C.ReviewId,
     ) => Effect.Effect<ReadonlyArray<StoredAttempt>, C.ReviewError>;
@@ -681,14 +903,151 @@ const make = Effect.gen(function* () {
     const task = yield* read("review_tasks", attempt.taskId, C.RoleTask);
     if (!task) return yield* error("not_found", "Attempt task does not exist.");
     const existing = yield* read("review_attempts", attempt.id, StoredAttempt);
+    // Native facts have one writer, recordNativeProgress; ordinary attempt-state writes omit them.
+    if (
+      (attempt.native !== undefined && canonical(attempt.native) !== canonical(existing?.native)) ||
+      (attempt.nativePrivate !== undefined &&
+        canonical(attempt.nativePrivate) !== canonical(existing?.nativePrivate))
+    )
+      return yield* error("conflict", "Observed native facts cannot be replaced.");
+    const merged: StoredAttempt = {
+      ...attempt,
+      ...(existing?.native === undefined ? {} : { native: existing.native }),
+      ...(existing?.nativePrivate === undefined ? {} : { nativePrivate: existing.nativePrivate }),
+    };
     if (
       existing &&
-      (existing.taskId !== attempt.taskId ||
-        existing.requestDigest !== attempt.requestDigest ||
-        (existing.state === "uncertain" && canonical(existing) !== canonical(attempt)))
+      (existing.taskId !== merged.taskId ||
+        existing.requestDigest !== merged.requestDigest ||
+        (existing.state === "uncertain" && canonical(existing) !== canonical(merged)))
     )
       return yield* error("conflict", "Attempt identity or uncertain outcome cannot be replaced.");
-    yield* sql`INSERT INTO review_attempts (id, task_id, state, remote_stop, body) VALUES (${attempt.id}, ${attempt.taskId}, ${attempt.state}, ${attempt.remoteStop}, ${canonical(attempt)}) ON CONFLICT(id) DO UPDATE SET state = excluded.state, remote_stop = excluded.remote_stop, body = excluded.body`;
+    yield* sql`INSERT INTO review_attempts (id, task_id, state, remote_stop, body) VALUES (${merged.id}, ${merged.taskId}, ${merged.state}, ${merged.remoteStop}, ${canonical(merged)}) ON CONFLICT(id) DO UPDATE SET state = excluded.state, remote_stop = excluded.remote_stop, body = excluded.body`;
+  }, transaction);
+  const recordNativeProgress = Effect.fn("ReviewStore.recordNativeProgress")(function* (
+    taskId: C.TaskId,
+    attemptId: string,
+    input: NativeProgress,
+  ) {
+    const progress = yield* decodeNativeProgress(input).pipe(
+      Effect.mapError(() => error("invalid", "Invalid native progress.")),
+    );
+    const task = yield* read("review_tasks", taskId, C.RoleTask);
+    const attempt = yield* read("review_attempts", attemptId, StoredAttempt);
+    if (
+      !task ||
+      !attempt ||
+      attempt.taskId !== task.id ||
+      attempt.requestDigest !== Result.digest(Result.canonicalJson(task))
+    )
+      return yield* error("ownership", "The native attempt is not registered for this task.");
+    const job = yield* requireJob(task.reviewId);
+    const route = job.profile.routes[task.role];
+    if (
+      task.route.nativeContract !== "native-trusted-host-v1" ||
+      (canonical(task.route) !== canonical(route) &&
+        canonical(task.route) !==
+          canonical(route.fallback ? { ...route.fallback, fallback: null } : null))
+    )
+      return yield* error("ownership", "The task does not use the saved trusted native route.");
+    const rows = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_configuration_connections WHERE id = ${task.route.connectionId}`;
+    if (!rows[0])
+      return yield* error("ownership", "The producing native connection is unavailable.");
+    const connection = yield* parse(TrustedBindingRow, rows[0].body);
+    if (connection.nativeContract !== task.route.nativeContract)
+      return yield* error("ownership", "The producing connection contract differs from the route.");
+    const history = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'native.progress' AND json_extract(body, '$.payload.attemptId') = ${attempt.id} ORDER BY sequence`;
+    const recorded = yield* Effect.forEach(history, (row) => parse(C.ReviewEvent, row.body));
+    const visible = canonical(publicNativeProgress(progress));
+    const matching = (late: boolean) =>
+      recorded.find(
+        (event) => event.payload.phase === progress.phase && (event.payload.late === true) === late,
+      );
+    const same = matching(false);
+    if (
+      same &&
+      canonical(same.payload.progress) === visible &&
+      (progress.phase !== "prepared" ||
+        canonical(attempt.nativePrivate) === canonical(progress.private))
+    )
+      return;
+    // A disposal acknowledgement after a settled, uncertain or already-expired outcome is evidence,
+    // appended beside the immutable attempt rather than rewriting it.
+    const late =
+      progress.phase === "disposed" &&
+      (attempt.state !== "running" ||
+        (same !== undefined && attempt.native?.disposalDeadlineExceeded === true));
+    if (same && !late)
+      return yield* nativeConflict("A different native fact is already recorded for this phase.");
+    if (late) {
+      const previous = matching(true);
+      if (previous) {
+        if (canonical(previous.payload.progress) === visible) return;
+        return yield* nativeConflict("A different late disposal acknowledgement is recorded.");
+      }
+    } else {
+      if (
+        recorded.some(
+          (event) =>
+            event.payload.late !== true &&
+            nativePhaseRank[event.payload.phase as keyof typeof nativePhaseRank] >
+              nativePhaseRank[progress.phase],
+        )
+      )
+        return yield* nativeConflict("Native progress cannot move backward.");
+      if (attempt.state !== "running")
+        return yield* error("TASK_DENIED", "The native attempt is not running.");
+      if (
+        (progress.phase === "prepared" || progress.phase === "spawn-attempted") &&
+        (!["queued", "running"].includes(job.state) || job.cancellationReason !== null)
+      )
+        return yield* error("TASK_DENIED", "The review no longer admits native launch.");
+    }
+    if (
+      progress.phase === "prepared" &&
+      progress.measuredExecutableDigest !== connection.executableDigest
+    )
+      return yield* nativeConflict("The measured executable differs from the saved connection.");
+    if (progress.phase === "spawn-attempted") {
+      const reservations = yield* sql<{
+        body: string;
+      }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'model.request-reserved' AND json_extract(body, '$.payload.taskId') = ${task.id}`;
+      const events = yield* Effect.forEach(reservations, (row) => parse(C.ReviewEvent, row.body));
+      if (
+        events.length !== 1 ||
+        events[0]!.sequence !== progress.reservationSequence ||
+        events[0]!.payload.kind !== "native-dispatch"
+      )
+        return yield* nativeConflict("The spawn does not bind this task's one native reservation.");
+    }
+    const current = attempt.native ?? (yield* initialNativeFacts(connection, task.id, attempt.id));
+    if (progress.phase !== "prepared" && attempt.native === undefined)
+      return yield* nativeConflict("Native progress needs a recorded preparation.");
+    const next = yield* applyNativeProgress(current, progress);
+    if (!late)
+      yield* sql`UPDATE review_attempts SET body = ${canonical({
+        ...attempt,
+        native: next,
+        ...(progress.phase === "prepared" ? { nativePrivate: progress.private } : {}),
+      })} WHERE id = ${attempt.id}`;
+    yield* appendNextRaw(job.id, {
+      type: "native.progress",
+      handler: "information",
+      intentId: `native:${attempt.id}:${progress.phase}${late ? ":late" : ""}`,
+      at: new Date().toISOString(),
+      payload: yield* decode(C.JsonObject, {
+        taskId: task.id,
+        attemptId: attempt.id,
+        phase: progress.phase,
+        ...(late ? { late: true } : {}),
+        progress: publicNativeProgress(progress),
+        native: next,
+      }),
+    });
   }, transaction);
   const ordered = Effect.fnUntraced(function* <
     S extends Schema.Top & { readonly DecodingServices: never },
@@ -867,6 +1226,7 @@ const make = Effect.gen(function* () {
     putArtifact,
     putTask,
     putAttempt,
+    recordNativeProgress,
     putCandidate,
     putObservation,
     putDecision,
