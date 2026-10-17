@@ -197,8 +197,18 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
             command as unknown as Settings.TrustedReviewConnection,
           );
           expect(revision.id).not.toBe(saved.id);
+          // Status reads retained facts/declarations only, even after the owned fixture disappears.
+          yield* Effect.promise(() => NodeFSP.unlink(rig.executable));
+          const retainedStatus = yield* settings.status();
+          expect(
+            retainedStatus.connections.find((item) => item.id === saved.id)?.native,
+          ).toMatchObject({
+            credential: { mechanism: "native", status: "unknown" },
+            compatibility: [],
+            configuration: { code: "NATIVE_BINDING_SAVED" },
+          });
           expect(rig.credentialAcquisitions()).toBe(0);
-          expect(JSON.stringify([saved, yield* settings.status()])).not.toMatch(
+          expect(JSON.stringify([saved, retainedStatus])).not.toMatch(
             /private-config-canary|os-home-canary|private-continuation-canary|private-ordinary-arg|ambient-config-canary|executable/,
           );
         }).pipe(

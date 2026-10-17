@@ -10,6 +10,7 @@ import { randomUUID } from "../lib/utils";
 import { useEnvironments } from "../state/environments";
 import { ReviewClient } from "./ReviewClient";
 
+type SavedRoute = C.SavedReviewProfile["routes"]["discovery"];
 const terminalStates = new Set(["completed", "partial", "cancelled", "failed", "interrupted"]);
 const text = (form: FormData, field: string) => String(form.get(field) ?? "");
 const decodeCreateInput = Schema.decodeUnknownSync(C.CreateReviewInput);
@@ -29,6 +30,11 @@ export function ReviewMarkdown({ children }: { children: string }) {
 
 /** React presents recorded engine facts; it never derives evidence labels or stores a browser ledger. */
 export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewId?: C.ReviewId }) {
+  const [startProfile, setStartProfile] = useState<{
+    profile: C.SavedReviewProfile;
+    connections: ReadonlyArray<C.PublicReviewConnection>;
+  } | null>(null);
+  const profileRequest = useRef(0);
   const [history, setHistory] = useState<C.ReviewPageResult>({ jobs: [], nextCursor: null });
   const [selected, setSelected] = useState<C.ReviewId | null>(reviewId ?? null);
   useEffect(() => {
@@ -53,6 +59,8 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   useLayoutEffect(() => {
     connectionGeneration.current++;
     pending.current = null;
+    profileRequest.current++;
+    setStartProfile(null);
     setHistory({ jobs: [], nextCursor: null });
     setBusy(false);
     setRetained(false);
@@ -142,6 +150,33 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     window.addEventListener("online", resume);
     return () => window.removeEventListener("online", resume);
   }, []);
+  const loadProfile = async (form: HTMLFormElement) => {
+    const connection = connectionGeneration.current;
+    const view = viewGeneration.current;
+    const request = ++profileRequest.current;
+    const data = new FormData(form);
+    const id = text(data, "profileId");
+    const version = Number(text(data, "profileVersion"));
+    setStartProfile(null);
+    setError("");
+    try {
+      const settings = await client.settings();
+      if (connection !== connectionGeneration.current || request !== profileRequest.current) return;
+      const current = new FormData(form);
+      if (id !== text(current, "profileId") || version !== Number(text(current, "profileVersion")))
+        return;
+      const saved = settings.profiles.find(
+        (item) => item.profile.id === id && item.profile.version === version && !item.retired,
+      );
+      if (!saved)
+        throw new Error(
+          "The exact saved profile ID/version was not loaded. It is unavailable in the current setup list; select a listed version explicitly.",
+        );
+      setStartProfile({ profile: saved.profile, connections: settings.connections });
+    } catch (cause) {
+      if (request === profileRequest.current) reportError(cause, view, connection);
+    }
+  };
   const submit = async (form: HTMLFormElement) => {
     const view = viewGeneration.current;
     const connection = connectionGeneration.current;
@@ -181,7 +216,23 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
               text: manual,
             },
           ];
+        const trusted =
+          startProfile &&
+          Object.values(startProfile.profile.routes).some(
+            (route) =>
+              route.nativeContract === "native-trusted-host-v1" ||
+              route.fallback?.nativeContract === "native-trusted-host-v1",
+          );
+        if (
+          trusted &&
+          (startProfile.profile.id !== text(data, "profileId") ||
+            startProfile.profile.version !== Number(text(data, "profileVersion")))
+        )
+          throw new Error(
+            "Load the exact saved profile version before starting a trusted native review.",
+          );
         const input = decodeCreateInput({
+          ...(trusted ? { nativeContractIntent: "native-trusted-host-v1" } : {}),
           repositoryId,
           mode: text(data, "mode"),
           input: submitted,
@@ -300,11 +351,28 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           </label>
           <label>
             Saved profile ID
-            <Input name="profileId" required />
+            <Input
+              name="profileId"
+              required
+              onChange={() => {
+                profileRequest.current++;
+                setStartProfile(null);
+              }}
+            />
           </label>
           <label>
             Profile version
-            <Input name="profileVersion" type="number" min="1" defaultValue="1" required />
+            <Input
+              name="profileVersion"
+              type="number"
+              min="1"
+              defaultValue="1"
+              required
+              onChange={() => {
+                profileRequest.current++;
+                setStartProfile(null);
+              }}
+            />
           </label>
           <label>
             Mode
@@ -341,6 +409,57 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
             <textarea name="exclusions" rows={3} />
           </label>
         </fieldset>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={busy || retained}
+          onClick={(event) => {
+            const form = event.currentTarget.form;
+            if (form) void loadProfile(form);
+          }}
+        >
+          Load saved profile
+        </Button>
+        {startProfile && (
+          <section aria-label="Selected saved profile">
+            <p>
+              Selected environment {client.environmentId} · profile {startProfile.profile.id}{" "}
+              version {startProfile.profile.version}
+            </p>
+            {Object.values(startProfile.profile.routes).some(
+              (route) =>
+                route.nativeContract === "native-trusted-host-v1" ||
+                route.fallback?.nativeContract === "native-trusted-host-v1",
+            ) && (
+              <p>
+                Trusted host v1 · exact runtime unavailable. Internal requests, cost and
+                detached-process stop unknown. Host and administrator settings trusted; managed
+                execution is separate.
+              </p>
+            )}
+            {Object.entries(startProfile.profile.routes).map(([role, route]) => {
+              const describe = (assigned: SavedRoute | NonNullable<SavedRoute["fallback"]>) => {
+                const connection = startProfile.connections.find(
+                  (item) => item.id === assigned.connectionId,
+                );
+                const native = connection?.native;
+                const compatibility =
+                  native?.contract === "native-trusted-host-v1"
+                    ? (native.compatibility.find(
+                        (item) => item.role === role && item.requestedModel === assigned.model,
+                      )?.state ?? "unverified")
+                    : (connection?.availability.code ?? "unavailable");
+                return `${assigned.connectionId} · ${assigned.model} · ${assigned.nativeContract === "native-trusted-host-v1" ? "Trusted host v1" : native?.contract === "fixed-policy-v1" ? "Fixed policy v1 · unavailable" : "original contract"} · ${native?.contract === "native-trusted-host-v1" ? native.providerInstanceId : ""} · compatibility: ${compatibility}`;
+              };
+              return (
+                <p key={role}>
+                  {role}: {describe(route)}; fallback:{" "}
+                  {route.fallback ? describe(route.fallback) : "None"}
+                </p>
+              );
+            })}
+          </section>
+        )}
         <div className="flex gap-2">
           <Button type="submit" disabled={busy}>
             {retained ? "Retry original Create" : "Create review"}

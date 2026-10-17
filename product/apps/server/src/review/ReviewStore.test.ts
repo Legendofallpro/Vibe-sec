@@ -1,3 +1,4 @@
+import * as C from "@t3tools/contracts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -19,6 +20,7 @@ import * as Tools from "./runners/ReviewTools.ts";
 import * as Store from "./ReviewStore.ts";
 import * as Result from "./worker/VitestResult.ts";
 
+const decodeCompatibilityConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
 const decodeMixedSnapshot = Schema.decodeUnknownSync(Contracts.SourceSnapshot);
 const decodeMixedJob = Schema.decodeUnknownSync(Contracts.ReviewJob);
 const decodeMixedCandidate = Schema.decodeUnknownSync(Contracts.Candidate);
@@ -1207,8 +1209,19 @@ describe("native progress", () => {
         await record({ ...preparedFact, extra: true }),
         await record({ ...preparedFact, private: { ...preparedFact.private, extra: "field" } }),
         await record({ ...preparedFact, descriptorId: "https://private.invalid/path" }),
+        await record({
+          ...preparedFact,
+          private: { ...preparedFact.private, resolvedExecutable: "/" + "x".repeat(4096) },
+        }),
+        await record({
+          ...preparedFact,
+          private: {
+            ...preparedFact.private,
+            providerUsage: { private: "provider-private-canary" },
+          },
+        }),
       ];
-      expect(failures.map((entry) => entry._tag)).toEqual(Array(6).fill("Failure"));
+      expect(failures.map((entry) => entry._tag)).toEqual(Array(8).fill("Failure"));
       await record(preparedFact);
       const mismatches = [
         await record({
@@ -1475,6 +1488,132 @@ describe("native progress", () => {
       ).toEqual([]);
     } finally {
       await rig.dispose();
+    }
+  });
+});
+
+describe("retained native compatibility", () => {
+  it("native compatibility uses the latest original attempt per exact connection model role", async () => {
+    const f = await nativeFixture();
+    const { rig, task, attempt, record } = f;
+    const query = () => rig.run(rig.store.listNativeCompatibility([task.route.connectionId]));
+    try {
+      expect(await rig.run(rig.store.listNativeCompatibility([]))).toEqual([]);
+      expect(await query()).toMatchObject([
+        {
+          connectionId: "native-trusted",
+          role: "discovery",
+          requestedModel: "fixture-model",
+          state: "unverified",
+          native: null,
+        },
+      ]);
+      await progressThroughTerminal(f);
+      expect((await record(disposedFact))._tag).toBe("Success");
+      await rig.run(rig.store.putAttempt({ ...attempt, state: "completed" }));
+      expect(await query()).toMatchObject([
+        {
+          state: "compatible-at-last-attempt",
+          checkedAt: preparedFact.checkedAt,
+          native: { actualModel: "reported-model", localStop: "confirmed-owned-resources" },
+        },
+      ]);
+      const later = { ...task, id: decodeNativeTask({ ...task, id: "later-native-task" }).id };
+      await rig.run(rig.store.putTask(later));
+      await rig.run(
+        rig.store.putAttempt({
+          ...attempt,
+          id: "later-attempt",
+          taskId: later.id,
+          state: "failed",
+          requestDigest: Result.digest(Result.canonicalJson(later)),
+        }),
+      );
+      await rig.run(
+        rig.store.appendNext(f.job.id, {
+          type: "task.limited",
+          handler: "information",
+          at: "2026-10-17T11:00:00.000Z",
+          payload: { taskId: later.id, code: "NATIVE_UNAVAILABLE" },
+        }),
+      );
+      expect(await query()).toMatchObject([
+        { state: "unsupported", checkedAt: "2026-10-17T11:00:00.000Z", native: null },
+      ]);
+      expect(
+        await rig.run(
+          rig.store.listNativeCompatibility([
+            decodeCompatibilityConnectionId("different-connection"),
+          ]),
+        ),
+      ).toEqual([]);
+      expect(JSON.stringify(await query())).not.toContain("/private/canary");
+    } finally {
+      await rig.dispose();
+    }
+  });
+  it("native compatibility cannot promote late disposal after an uncertain original outcome", async () => {
+    const f = await nativeFixture();
+    try {
+      await progressThroughTerminal(f);
+      expect(
+        (await f.record({ ...disposedFact, childExited: false, disposalDeadlineExceeded: true }))
+          ._tag,
+      ).toBe("Success");
+      await f.rig.run(f.rig.store.putAttempt({ ...f.attempt, state: "uncertain" }));
+      expect((await f.record(disposedFact))._tag).toBe("Success");
+      expect(
+        await f.rig.run(f.rig.store.listNativeCompatibility([f.task.route.connectionId])),
+      ).toMatchObject([
+        { state: "failed", native: { localStop: "unknown", disposalDeadlineExceeded: true } },
+      ]);
+    } finally {
+      await f.rig.dispose();
+    }
+  });
+  it("native compatibility masks unsafe requested labels and ignores old direct task branches", async () => {
+    const f = await nativeFixture();
+    try {
+      const unsafe = decodeNativeTask({
+        ...f.task,
+        id: "unsafe-label-task",
+        route: { ...f.task.route, model: "private/requested-model-canary" },
+      });
+      await f.rig.run(f.rig.store.putTask(unsafe));
+      await f.rig.run(
+        f.rig.store.putAttempt({
+          ...f.attempt,
+          id: "unsafe-label-attempt",
+          taskId: unsafe.id,
+          requestDigest: Result.digest(Result.canonicalJson(unsafe)),
+        }),
+      );
+      const legacy = decodeNativeTask({
+        ...f.task,
+        id: "legacy-task",
+        route: {
+          connectionId: f.task.route.connectionId,
+          model: "legacy",
+          options: {},
+          fallback: null,
+        },
+      });
+      await f.rig.run(f.rig.store.putTask(legacy));
+      await f.rig.run(
+        f.rig.store.putAttempt({
+          ...f.attempt,
+          id: "legacy-attempt",
+          taskId: legacy.id,
+          requestDigest: Result.digest(Result.canonicalJson(legacy)),
+        }),
+      );
+      const status = await f.rig.run(
+        f.rig.store.listNativeCompatibility([f.task.route.connectionId]),
+      );
+      expect(status.map((item) => item.requestedModel)).toEqual(["unknown", "fixture-model"]);
+      expect(JSON.stringify(status)).not.toContain("private/requested-model-canary");
+    } finally {
+      await f.rig.dispose();
     }
   });
 });

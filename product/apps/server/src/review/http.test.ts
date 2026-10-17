@@ -4,6 +4,8 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
 import * as C from "@t3tools/contracts";
+import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import type { ProviderInstance } from "../provider/ProviderDriver.ts";
 import { expect, it, vi } from "@effect/vitest";
 import {
   Clock,
@@ -1251,6 +1253,8 @@ it.live("source_read_denies_before_capture_and_foreign_artifacts_deny_even_when_
 
 const applicationFixture = (
   options: {
+    nativeSelection?: boolean;
+    nativeTrusted?: NonNullable<Native.NativeProcess["Service"]["runTrusted"]>;
     crash?: "acceptance" | "start";
     requestedCheck?: boolean;
     rawDocument?: Uint8Array;
@@ -1397,6 +1401,7 @@ const applicationFixture = (
         },
       }),
       Layer.succeed(Native.NativeProcess, {
+        ...(options.nativeTrusted ? { runTrusted: options.nativeTrusted } : {}),
         run: () => {
           nativeCalls++;
           return Effect.fail(Runner.error("NATIVE_UNAVAILABLE", "No native process allowed."));
@@ -1520,9 +1525,55 @@ const applicationFixture = (
           }),
       }),
     );
+    const nativeExecutable = NodePath.join(directory, "private-native-executable-canary");
+    NodeFS.writeFileSync(nativeExecutable, "disposable executable bytes; never invoked", {
+      mode: 0o700,
+    });
+    let selectedNative = true;
+    const nativeInstance: ProviderInstance = {
+      instanceId: C.ProviderInstanceId.make("claude-work"),
+      driverKind: C.ProviderDriverKind.make("claudeAgent"),
+      enabled: true,
+      displayName: "Claude fixture",
+      continuationIdentity: {
+        driverKind: C.ProviderDriverKind.make("claudeAgent"),
+        continuationKey: "private-continuation-canary",
+      },
+      get snapshot(): never {
+        throw new Error("No status acquisition");
+      },
+      get orchestrationAdapter(): never {
+        throw new Error("No ordinary session");
+      },
+      get textGeneration(): never {
+        throw new Error("No generation");
+      },
+    };
+    const selection = options.nativeSelection
+      ? Layer.mergeAll(
+          ServerSettings.layerTest({
+            providerInstances: {
+              [nativeInstance.instanceId]: {
+                driver: "claudeAgent",
+                enabled: true,
+                config: {
+                  binaryPath: nativeExecutable,
+                  homePath: NodePath.join(directory, "private-config-canary"),
+                },
+              },
+            },
+          }),
+          Layer.mock(Instances.ProviderInstanceRegistry)({
+            getInstance: () => Effect.sync(() => (selectedNative ? nativeInstance : undefined)),
+            listInstances: Effect.sync(() => (selectedNative ? [nativeInstance] : [])),
+          }),
+          Layer.succeed(HostProcessPlatform, "darwin"),
+          Layer.succeed(HostProcessEnvironment, { HOME: directory, PATH: "/usr/bin:/bin" }),
+        )
+      : nativeSelectionFixtures;
     const context = yield* Layer.build(
       Application.layer.pipe(
-        Layer.provide(nativeSelectionFixtures),
+        Layer.provide(selection),
         Layer.provide(boundaryLayer),
         Layer.provideMerge(Layer.succeedContext(baseContext)),
       ),
@@ -1571,6 +1622,9 @@ const applicationFixture = (
       routes,
       context,
       issued,
+      removeNativeSelection: () => {
+        selectedNative = false;
+      },
       counts: () => ({ sourceReads, credentialAcquisitions, nativeCalls, dockerCalls, requests }),
       dispose: async () => {
         await routes.dispose();
@@ -2500,6 +2554,9 @@ it.live.each([false, true])(
     }).pipe(Effect.scoped),
 );
 
+const decodeNativeStatus = Schema.decodeUnknownSync(C.PublicReviewSettings);
+const decodeHttpNativeProgress = Schema.decodeUnknownSync(Store.NativeProgress);
+const decodeNativeIssuedToken = Schema.decodeUnknownSync(C.IssuedReviewToken);
 const decodePublicConnection = Schema.decodeUnknownSync(C.PublicReviewConnection);
 const decodeCreatedJob = Schema.decodeUnknownSync(C.ReviewJob);
 const messagesMetadataCases = [
@@ -3218,6 +3275,363 @@ it.live(
         ).toBe(true);
         expect((yield* fixture.run(fixture.reviews.get(job.id)))?.state).toBe("partial");
         expect([fixture.counts().nativeCalls, fixture.counts().dockerCalls]).toEqual([0, 0]);
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "trusted native setup saves through owner HTTP and separates missing binding from credentials and compatibility",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* applicationFixture({ nativeSelection: true });
+      try {
+        const send = (path: string, body: unknown) =>
+          Effect.promise(() =>
+            fixture.routes.handler(post(path, body, fixture.issued.token), fixture.context),
+          );
+        const saved = yield* send("/api/reviews/settings/connections", {
+          connection: {
+            kind: "claude-native",
+            nativeContract: "native-trusted-host-v1",
+            providerInstanceId: "claude-work",
+            expectedRuntimeVersion: "2.1.295",
+            label: "Trusted native",
+          },
+        });
+        expect(saved.status).toBe(200);
+        const connection = decodePublicConnection(yield* Effect.promise(() => saved.json()));
+        expect(connection.native).toMatchObject({
+          contract: "native-trusted-host-v1",
+          credential: { mechanism: "native", status: "unknown" },
+          compatibility: [],
+        });
+        const direct = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "openai-responses",
+            label: "Direct",
+            endpoint: "https://api.example.invalid/v1/responses",
+          }),
+        );
+        const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+        const trusted = {
+          connectionId: connection.id,
+          model: "claude-model",
+          options: {},
+          nativeContract: "native-trusted-host-v1",
+          fallback: null,
+        };
+        const plain = {
+          connectionId: direct.id,
+          model: "direct-model",
+          options: {},
+          fallback: null,
+        };
+        const profile = yield* send("/api/reviews/settings/profiles", {
+          id: "mixed",
+          expectedVersion: 0,
+          executionId,
+          limits,
+          routes: {
+            discovery: trusted,
+            investigation: plain,
+            challenge: plain,
+            reporting: { ...plain, fallback: { ...trusted, fallback: undefined } },
+          },
+        });
+        expect(profile.status).toBe(200);
+        fixture.removeNativeSelection();
+        const response = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get("/api/reviews/settings/status", fixture.issued.token),
+            fixture.context,
+          ),
+        );
+        expect(response.status).toBe(200);
+        const status = decodeNativeStatus(yield* Effect.promise(() => response.json()));
+        expect(status.connections.find((item) => item.id === connection.id)?.native).toMatchObject({
+          configuration: { code: "NATIVE_BINDING_UNAVAILABLE" },
+          credential: { mechanism: "native", status: "unknown" },
+          compatibility: [],
+        });
+        expect(JSON.stringify(status)).not.toMatch(
+          /private-native-executable-canary|private-config-canary|private-continuation-canary/,
+        );
+        expect(fixture.counts()).toMatchObject({
+          credentialAcquisitions: 0,
+          nativeCalls: 0,
+          dockerCalls: 0,
+          requests: 0,
+        });
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live.each([false, true])(
+  "trusted native API retains producing facts and privacy across inspect replay status exports (unsafe later model: %s)",
+  (unsafe) =>
+    Effect.gen(function* () {
+      const rejectedErrors: C.ReviewError[] = [];
+      const fixture = yield* applicationFixture({
+        nativeSelection: true,
+        nativeTrusted: (binding, task, _tools, _signal, control) =>
+          Effect.gen(function* () {
+            let native = yield* Store.initialNativeFacts(binding, task.id, control.attemptId);
+            const record = (progress: Store.NativeProgress) =>
+              Effect.gen(function* () {
+                yield* control.record(progress);
+                native = yield* Store.applyNativeProgress(native, progress);
+              });
+            yield* control.owned.retainUntil(task.id, Effect.void);
+            yield* record(
+              decodeHttpNativeProgress({
+                phase: "prepared",
+                descriptorId: "synthetic-http-descriptor",
+                compatibilityEvidenceId: "synthetic-http-evidence",
+                measuredExecutableDigest: binding.executableDigest,
+                checkedAt: "2026-10-17T12:00:00.000Z",
+                private: {
+                  schemaVersion: 1,
+                  configuredExecutable: binding.executable,
+                  resolvedExecutable: binding.executable,
+                  device: "1",
+                  inode: "2",
+                  sizeBytes: 40,
+                  mtimeMs: 10,
+                },
+              }),
+            );
+            yield* record({
+              phase: "spawn-attempted",
+              reservationSequence: yield* control.reserve(),
+            });
+            for (const privateCanary of [
+              binding.executable,
+              "http://127.0.0.1/private-endpoint-canary",
+              "private/key-canary",
+              "private\\windows-canary",
+              "private-token-canary\n",
+            ]) {
+              const rejected = yield* Effect.result(
+                control.record({
+                  phase: "initialized",
+                  initialization: "accepted",
+                  observedRuntimeVersion: "2.1.295",
+                  actualModel: privateCanary,
+                  cwdMatched: true,
+                  inventoryMatched: true,
+                  mcpSource: "dynamic",
+                } as unknown as Store.NativeProgress),
+              );
+              expect(rejected._tag).toBe("Failure");
+              if (rejected._tag === "Failure") rejectedErrors.push(rejected.failure);
+            }
+            yield* record(
+              decodeHttpNativeProgress({
+                phase: "initialized",
+                initialization: "accepted",
+                observedRuntimeVersion: "2.1.295",
+                actualModel: "safe-native-model",
+                cwdMatched: true,
+                inventoryMatched: true,
+                mcpSource: "dynamic",
+              }),
+            );
+            yield* record({
+              phase: "terminal",
+              terminal: unsafe ? "transport-error" : "normal",
+              reportedModelUnsafe: unsafe,
+            });
+            yield* record({
+              phase: "disposed",
+              childExited: true,
+              endpointClosed: true,
+              toolsSettled: true,
+              streamsClosed: true,
+              disposalDeadlineExceeded: false,
+            });
+            return {
+              artifact: unsafe
+                ? null
+                : {
+                    role: "discovery",
+                    candidates: [],
+                    reviewedPaths: ["app.ts"],
+                    unreviewedPaths: [],
+                  },
+              actualModel: native.actualModel ?? "unknown",
+              usage: { input_tokens: 3, output_tokens: 2 },
+              native,
+              failure: unsafe
+                ? Runner.error(
+                    "NATIVE_TRANSPORT",
+                    "The native review transport did not complete.",
+                    "uncertain",
+                  )
+                : null,
+            };
+          }),
+      });
+      try {
+        const send = (path: string, body: unknown, token = fixture.issued.token) =>
+          Effect.promise(() => fixture.routes.handler(post(path, body, token), fixture.context));
+        const native = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "claude-native",
+            nativeContract: "native-trusted-host-v1",
+            providerInstanceId: C.ProviderInstanceId.make("claude-work"),
+            expectedRuntimeVersion: C.NativeRuntimeVersion.make("2.1.295"),
+            label: "Native",
+          }),
+        );
+        const direct = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "openai-responses",
+            endpoint: "https://api.example.invalid/v1/responses",
+            label: "Direct",
+          }),
+        );
+        const repository = yield* fixture.asOwner(
+          fixture.settings.registerRepository({
+            projectId: C.ProjectId.make("project"),
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        );
+        yield* fixture.asOwner(fixture.settings.activateSources());
+        const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+        const assigned = {
+          connectionId: direct.id,
+          model: "owner-model",
+          options: {},
+          fallback: null,
+        };
+        yield* fixture.asOwner(
+          fixture.settings.saveProfile({
+            id: C.ProfileId.make("profile"),
+            expectedVersion: 0,
+            executionId,
+            limits,
+            routes: {
+              discovery: {
+                ...assigned,
+                connectionId: native.id,
+                nativeContract: "native-trusted-host-v1",
+              },
+              investigation: assigned,
+              challenge: assigned,
+              reporting: assigned,
+            },
+          }),
+        );
+        const issued = yield* send("/api/reviews/tokens", {
+          label: "Native API fixture",
+          ttlMs: 60000,
+          grants: [{ repositoryId: repository.id, operations: ["create", "read", "evidence"] }],
+        });
+        const token = decodeNativeIssuedToken(yield* Effect.promise(() => issued.json()));
+        expect(
+          (yield* Effect.promise(() =>
+            fixture.routes.handler(
+              get("/api/reviews/settings/status", token.token),
+              fixture.context,
+            ),
+          )).status,
+        ).toBe(403);
+        const submitted = {
+          ...input,
+          repositoryId: repository.id,
+          input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+          nativeContractIntent: "native-trusted-host-v1",
+        };
+        const missingIntent = { ...submitted };
+        delete (missingIntent as Partial<typeof submitted>).nativeContractIntent;
+        expect(
+          (yield* send(
+            "/api/v1/reviews",
+            { input: missingIntent, idempotencyKey: "missing-native-intent" },
+            token.token,
+          )).status,
+        ).toBe(400);
+        const created = yield* send(
+          "/api/v1/reviews",
+          { input: submitted, idempotencyKey: "native-api" },
+          token.token,
+        );
+        expect(created.status).toBe(200);
+        const job = decodeCreatedJob(yield* Effect.promise(() => created.json()));
+        yield* fixture.run(fixture.engine.drain());
+        const storedEvents = yield* fixture.run(fixture.reviews.events(job.id));
+        const retained = yield* fixture.run(fixture.reviews.listAttempts(job.id));
+        expect(retained.find((item) => item.native)?.native?.actualModel).toBe(
+          unsafe ? "unknown" : "safe-native-model",
+        );
+        expect(retained.find((item) => item.native)?.nativePrivate?.resolvedExecutable).toContain(
+          "private-native-executable-canary",
+        );
+        fixture.removeNativeSelection();
+        const status = yield* fixture.asOwner(fixture.settings.status());
+        expect(status.connections.find((item) => item.id === native.id)?.native).toMatchObject({
+          configuration: { code: "NATIVE_BINDING_UNAVAILABLE" },
+          credential: { mechanism: "native", status: "unknown" },
+          compatibility: [
+            {
+              connectionId: native.id,
+              role: "discovery",
+              requestedModel: "owner-model",
+              state: unsafe ? "failed" : "compatible-at-last-attempt",
+              native: { actualModel: unsafe ? "unknown" : "safe-native-model" },
+            },
+          ],
+        });
+        const publicValues: unknown[] = [status, storedEvents, rejectedErrors];
+        for (const suffix of [
+          "",
+          "/events/replay?afterSequence=0",
+          "/export?format=json",
+          "/export?format=markdown",
+        ]) {
+          const response = yield* Effect.promise(() =>
+            fixture.routes.handler(
+              get(`/api/v1/reviews/${job.id}${suffix}`, token.token),
+              fixture.context,
+            ),
+          );
+          expect(response.status).toBe(200);
+          publicValues.push(yield* Effect.promise(() => response.text()));
+        }
+        expect(JSON.stringify(publicValues)).not.toMatch(
+          /private-native-executable-canary|private-endpoint-canary|private\/key-canary|windows-canary|private-token-canary|nativePrivate|discarded-usage-canary/,
+        );
+        // Current profile edits cannot replace an old job or its replay body and producing routes.
+        yield* fixture.asOwner(
+          fixture.settings.saveProfile({
+            id: C.ProfileId.make("profile"),
+            expectedVersion: 1,
+            executionId,
+            limits,
+            routes: {
+              discovery: assigned,
+              investigation: assigned,
+              challenge: assigned,
+              reporting: assigned,
+            },
+          }),
+        );
+        const replay = yield* send(
+          "/api/v1/reviews",
+          { input: submitted, idempotencyKey: "native-api" },
+          token.token,
+        );
+        expect(replay.status).toBe(200);
+        expect(
+          decodeCreatedJob(yield* Effect.promise(() => replay.json())).profile.routes.discovery
+            .connectionId,
+        ).toBe(native.id);
+        expect(fixture.counts().nativeCalls).toBe(0);
       } finally {
         yield* Effect.promise(() => fixture.dispose());
       }

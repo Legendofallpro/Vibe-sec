@@ -28,6 +28,7 @@ const prepared: PreparedConnection = {
     connectionId: "connection-b",
   }),
 };
+const decodePublicConnection = Schema.decodeUnknownSync(C.PublicReviewConnection);
 const decodeSettings = Schema.decodeUnknownSync(C.PublicReviewSettings);
 const decodeProfileEdit = Schema.decodeUnknownSync(C.ReviewProfileEdit);
 const decodeRepository = Schema.decodeUnknownSync(C.ReviewRepositoryRegistration);
@@ -170,7 +171,16 @@ const fixture = Effect.fn(function* () {
     new Promise<C.PublicReviewSettings>((resolve) => {
       observeReload = resolve;
     });
-  return { client, calls, profiles, nextReload };
+  return {
+    client,
+    calls,
+    profiles,
+    nextReload,
+    synchronize: () => run.settle(),
+    seed: (value: unknown) => {
+      settings = decodeSettings(value);
+    },
+  };
 });
 const waitForText = (container: HTMLElement, expected: string) =>
   new Promise<void>((resolve) => {
@@ -457,6 +467,7 @@ it.live("unmount_clears_temporary_provider_secret_values", () =>
     const transport = yield* fixture();
     yield* Effect.promise(async () => {
       const container = document.createElement("div");
+      document.body.append(container);
       const root = createRoot(container);
       await act(async () =>
         root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
@@ -469,4 +480,250 @@ it.live("unmount_clears_temporary_provider_secret_values", () =>
       expect(input.value).toBe("");
     });
   }).pipe(Effect.scoped),
+);
+
+const trustedSetup = {
+  connections: [
+    {
+      id: "native-selected",
+      kind: "claude-native",
+      label: "Selected Claude",
+      retired: false,
+      availability,
+      native: {
+        contract: "native-trusted-host-v1",
+        providerInstanceId: "claude-work",
+        configuration: availability,
+        credential: { mechanism: "native", status: "unknown" },
+        compatibility: [],
+      },
+    },
+    {
+      id: "legacy-native",
+      kind: "claude-native",
+      label: "Retained strict",
+      retired: false,
+      availability,
+      native: { contract: "fixed-policy-v1" },
+    },
+  ],
+  profiles: [],
+  repositories: [],
+  sources: [],
+  execution: [{ id: "source-only-execution", retired: false, availability }],
+  storage: availability,
+  nativeInstances: [{ providerInstanceId: "claude-work", driver: "claudeAgent", availability }],
+};
+it.live(
+  "trusted native setup selects the environment instance and declares runtime without private inputs",
+  () =>
+    Effect.gen(function* () {
+      const transport = yield* fixture();
+      transport.seed(trustedSetup);
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await act(async () => transport.synchronize());
+          await waitForText(container, "Selected Claude");
+          const connection = form(container, "Save review connection");
+          await act(async () => {
+            const select = connection.querySelector("select")!;
+            select.value = "claude-native";
+            select.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          expect(connection.textContent).toContain("Trusted host v1");
+          expect(connection.textContent).toContain(
+            "This route uses the signed-in Claude installation on the selected environment.",
+          );
+          expect(container.textContent).toContain("Fixed policy v1 · unavailable");
+          await act(async () => {
+            const select = connection.querySelector("select")!;
+            select.value = "openai-responses";
+            select.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          await act(async () => {
+            const select = connection.querySelector("select")!;
+            select.value = "claude-native";
+            select.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          expect(connection.textContent).not.toContain(
+            "This route uses the signed-in Claude installation on the selected environment.",
+          );
+          expect(connection.elements.namedItem("executable")).toBeNull();
+          expect(connection.elements.namedItem("secret")).toBeNull();
+          fill(connection, "label", "Trusted Claude");
+          fill(connection, "providerInstanceId", "claude-work");
+          fill(connection, "expectedRuntimeVersion", "2.1.295");
+          await submit(connection, transport.nextReload);
+          expect(
+            transport.calls.find((call) => call.url.pathname.endsWith("/connections"))?.body,
+          ).toEqual({
+            connection: {
+              kind: "claude-native",
+              nativeContract: "native-trusted-host-v1",
+              label: "Trusted Claude",
+              providerInstanceId: "claude-work",
+              expectedRuntimeVersion: "2.1.295",
+            },
+          });
+          expect(container.textContent).toContain("native credential: unknown");
+          expect(container.textContent).toContain("compatibility: unverified");
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+it.live(
+  "native fallback retention preserves saved fallback and primary contract on profile revision",
+  () =>
+    Effect.gen(function* () {
+      const transport = yield* fixture();
+      const fallback = {
+        connectionId: "native-selected",
+        model: "fallback-model",
+        options: {},
+        nativeContract: "native-trusted-host-v1",
+      };
+      const assigned = {
+        connectionId: "native-selected",
+        model: "saved-model",
+        options: {},
+        nativeContract: "native-trusted-host-v1",
+        fallback,
+      };
+      transport.seed({
+        ...trustedSetup,
+        profiles: [
+          {
+            profile: {
+              id: "native-profile",
+              version: 3,
+              routes: {
+                discovery: assigned,
+                investigation: assigned,
+                challenge: assigned,
+                reporting: assigned,
+              },
+              limits: {
+                jobMs: 900000,
+                taskMs: 300000,
+                checkMs: 60000,
+                preparationMs: 300000,
+                modelRequests: 24,
+                interventionsPerCandidate: 8,
+              },
+            },
+            executionId: "source-only-execution",
+            retired: false,
+          },
+        ],
+      });
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await act(async () => transport.synchronize());
+          await waitForText(container, "Edit profile native-profile");
+          await act(async () => button(container, "Edit profile native-profile").click());
+          const edited = form(container, "Save review profile");
+          fill(edited, "discovery:model", "revised-model");
+          await submit(edited, transport.nextReload);
+          expect(transport.profiles.at(-1)?.routes.discovery.fallback).toEqual(fallback);
+          expect(transport.profiles.at(-1)?.routes.discovery.nativeContract).toBe(
+            "native-trusted-host-v1",
+          );
+          expect(container.textContent).toContain("fallback-model");
+          await act(async () => button(container, "Edit profile native-profile").click());
+          const remove = form(container, "Save review profile");
+          (remove.elements.namedItem("discovery:removeFallback") as HTMLInputElement).checked =
+            true;
+          await submit(remove, transport.nextReload);
+          expect(transport.profiles.at(-1)?.routes.discovery.fallback).toBeNull();
+          expect(transport.profiles.at(-1)?.routes.investigation.fallback).toEqual(fallback);
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "trusted native setup ignores a stale client mutation after switching the selected client",
+  () =>
+    Effect.gen(function* () {
+      const first = yield* fixture();
+      const second = yield* fixture();
+      second.seed(trustedSetup);
+      let release: (value: C.PublicReviewConnection) => void;
+      const response = new Promise<C.PublicReviewConnection>((resolve) => {
+        release = resolve;
+      });
+      let started: () => void;
+      const requestStarted = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const spy = vi.spyOn(first.client, "saveConnection").mockImplementation(() => {
+        started();
+        return response;
+      });
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={first.client} />),
+          );
+          await act(async () => first.synchronize());
+          const pending = form(container, "Save review connection");
+          fill(pending, "label", "Old pending");
+          fill(pending, "endpoint", "https://api.example.invalid/v1/responses");
+          await act(async () =>
+            pending.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(),
+          );
+          await requestStarted;
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={second.client} />),
+          );
+          await act(async () => second.synchronize());
+          const selected = form(container, "Save review connection");
+          await act(async () => {
+            const select = selected.querySelector("select")!;
+            select.value = "claude-native";
+            select.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          await act(async () => {
+            release(
+              decodePublicConnection({
+                id: "stale-native",
+                kind: "openai-responses",
+                label: "Stale native",
+                retired: false,
+                availability,
+              }),
+            );
+            await response;
+          });
+          expect(selected.querySelector("select")?.value).toBe("claude-native");
+          expect(container.textContent).not.toContain("Saved new connection stale-native");
+          expect(container.textContent).toContain("Selected Claude");
+        } finally {
+          spy.mockRestore();
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
 );

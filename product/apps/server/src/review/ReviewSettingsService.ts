@@ -5,6 +5,7 @@ import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hos
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import { Context, Effect, FileSystem, Layer, Path, Schema } from "effect";
 import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as Reviews from "./ReviewStore.ts";
 import type * as Credentials from "./CredentialStore.ts";
 import * as Snapshots from "./SnapshotService.ts";
 import * as Evidence from "./EvidencePolicy.ts";
@@ -257,6 +258,7 @@ const validateUrl = (
   });
 const make = Effect.gen(function* () {
   const store = yield* Configuration.ReviewConfigurationStore;
+  const reviews = yield* Reviews.ReviewStore;
   const authority = yield* Authority.ReviewAuthority;
   const projects = yield* ActiveProjects;
   const credentialAccess = yield* CredentialAccess;
@@ -668,10 +670,83 @@ const make = Effect.gen(function* () {
       (yield* store.listRepositories()).filter((record) => !record.retired),
       publicRepository,
     );
+    const connections = (yield* store.listConnections()).filter((record) => !record.retired);
+    const compatibility = yield* reviews.listNativeCompatibility(
+      connections
+        .filter(
+          (record) => record.value.kind === "claude-native" && "nativeContract" in record.value,
+        )
+        .map((record) => record.value.id),
+    );
+    const declaredInstances = yield* instances.listInstances;
+    const publicConnections = yield* serverSettings
+      .withSettingsSnapshot((settings) =>
+        Effect.forEach(connections, (record) =>
+          Effect.gen(function* () {
+            const visible = publicConnection(record);
+            if (
+              record.value.kind !== "claude-native" ||
+              !("nativeContract" in record.value) ||
+              visible.native?.contract !== "native-trusted-host-v1"
+            )
+              return visible;
+            const saved = record.value;
+            const declared = settings.providerInstances[saved.providerInstanceId];
+            const instance = declaredInstances.find(
+              (instance) => instance.instanceId === saved.providerInstanceId,
+            );
+            let available =
+              platform === "darwin" &&
+              declared?.driver === "claudeAgent" &&
+              declared.enabled !== false &&
+              (declared.environment?.length ?? 0) === 0 &&
+              instance?.driverKind === "claudeAgent" &&
+              instance.enabled;
+            if (available && declared) {
+              const decoded = yield* strict(C.ClaudeSettings, declared.config ?? {}).pipe(
+                Effect.result,
+              );
+              if (decoded._tag === "Failure") available = false;
+              else {
+                const configDir = yield* resolveClaudeHomePath(
+                  decoded.success,
+                  hostEnvironment,
+                ).pipe(Effect.provideService(Path.Path, path));
+                // Filesystem identity is checked only at dispatch. A configured path may be an alias
+                // for the retained real executable, so status cannot infer drift from pathname text.
+                available =
+                  configDir === saved.configDir &&
+                  path.resolve(hostEnvironment.HOME ?? NodeOS.homedir()) === saved.osHome;
+              }
+            }
+            return {
+              ...visible,
+              native: {
+                ...visible.native,
+                configuration: available
+                  ? visible.native.configuration
+                  : availability(
+                      "NATIVE_BINDING_UNAVAILABLE",
+                      "The selected native instance or its declared binding is unavailable. Save a new connection revision.",
+                    ),
+                compatibility: compatibility.filter((item) => item.connectionId === saved.id),
+              },
+            };
+          }),
+        ),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          cause instanceof C.ReviewError
+            ? cause
+            : error(
+                "NATIVE_STATUS_UNAVAILABLE",
+                "The selected native instance declarations are unavailable.",
+              ),
+        ),
+      );
     return yield* strict(C.PublicReviewSettings, {
-      connections: (yield* store.listConnections())
-        .filter((record) => !record.retired)
-        .map(publicConnection),
+      connections: publicConnections,
       repositories,
       profiles: (yield* store.listProfiles())
         .filter((record) => !record.retired)
@@ -703,7 +778,7 @@ const make = Effect.gen(function* () {
                   "Container availability is checked at execution. Preparation uses bridge networking with source validation.",
                 ),
         })),
-      nativeInstances: (yield* instances.listInstances)
+      nativeInstances: declaredInstances
         .filter((instance) => instance.driverKind === "claudeAgent")
         .map((instance) => ({
           providerInstanceId: instance.instanceId,
