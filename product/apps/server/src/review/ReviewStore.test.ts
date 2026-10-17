@@ -11,6 +11,8 @@ import * as Schema from "effect/Schema";
 import * as Contracts from "../../../../packages/contracts/src/review/contracts.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 import * as Tools from "./runners/ReviewTools.ts";
+import * as Store from "./ReviewStore.ts";
+import * as Result from "./worker/VitestResult.ts";
 
 const registered = async () => {
   const rig = await makeReviewRig();
@@ -825,6 +827,479 @@ describe("durable review acceptance", () => {
       scenarios.registered = async () => ({ value: "changed" });
       expect(rig.fixture("registered")).toEqual({ value: "original" });
       expect(await rig.check("registered")).toEqual({ value: "original" });
+    } finally {
+      await rig.dispose();
+    }
+  });
+});
+
+const decodeProfile = Schema.decodeUnknownSync(Contracts.ReviewProfile);
+const decodeNativeTask = Schema.decodeUnknownSync(Contracts.RoleTask);
+const decodeSafeIdentifier = Schema.decodeUnknownSync(Contracts.NativeSafeIdentifier);
+const decodeTaskId = Schema.decodeUnknownSync(Contracts.TaskId);
+const trustedConnection = {
+  id: "native-trusted",
+  identity: "native-trusted",
+  label: "Native",
+  kind: "claude-native",
+  nativeContract: "native-trusted-host-v1",
+  inventoryContract: "review-four-operational-v1",
+  launchBuilderVersion: "review-native-trusted-host-launch-v1",
+  providerInstanceId: "claude-work",
+  providerBindingIdentity: "binding-1",
+  executable: "/private/canary/claude",
+  executableDigest: "b".repeat(64),
+  expectedRuntimeVersion: "2.1.295",
+  osHome: "/private/canary/home",
+  configDir: "/private/canary/config",
+};
+const nativeRoute = {
+  connectionId: trustedConnection.id,
+  model: "fixture-model",
+  options: {},
+  nativeContract: "native-trusted-host-v1",
+  fallback: null,
+};
+/** A registered trusted-route task with a running attempt and exactly one persisted reservation. */
+const nativeFixture = async () => {
+  const rig = await registered();
+  await rig.run(
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO review_configuration_connections (id, body) VALUES (${trustedConnection.id}, ${JSON.stringify(trustedConnection)})`;
+    }),
+  );
+  const base = rig.job();
+  const profile = decodeProfile({
+    ...base.profile,
+    routes: {
+      discovery: nativeRoute,
+      investigation: nativeRoute,
+      challenge: nativeRoute,
+      reporting: nativeRoute,
+    },
+  });
+  const job = await rig.accept(
+    { ...base, input: { ...base.input, nativeContractIntent: "native-trusted-host-v1" }, profile },
+    "owner",
+    "native-progress",
+    "digest",
+  );
+  const task = decodeNativeTask({
+    id: "native-task",
+    reviewId: job.id,
+    role: "discovery",
+    snapshotId: job.snapshotId,
+    route: nativeRoute,
+    remaining: job.profile.limits,
+    contextArtifactIds: [],
+  });
+  await rig.run(rig.store.putTask(task));
+  await rig.run(Tools.bindTaskFocus(rig.store, task, []));
+  const attempt: Store.StoredAttempt = {
+    id: `model-attempt-${task.id}`,
+    taskId: task.id,
+    state: "running",
+    requestDigest: Result.digest(Result.canonicalJson(task)),
+    remoteStop: "unknown",
+  };
+  await rig.run(rig.store.putAttempt(attempt));
+  const reservation = await rig.run(rig.store.reserveRequest(task, "native-dispatch"));
+  const record = (fact: unknown) =>
+    rig.run(
+      Effect.result(
+        rig.store.recordNativeProgress(task.id, attempt.id, fact as Store.NativeProgress),
+      ),
+    );
+  const nativeEvents = async () =>
+    (await rig.events(job.id)).filter((event) => event.type === "native.progress");
+  const stored = async () => (await rig.run(rig.store.listAttempts(job.id)))[0]!;
+  return { rig, job, task, attempt, reservation, record, nativeEvents, stored };
+};
+const preparedFact = {
+  phase: "prepared",
+  descriptorId: "descriptor-1",
+  compatibilityEvidenceId: "evidence-1",
+  measuredExecutableDigest: "b".repeat(64),
+  checkedAt: "2026-10-17T10:00:00.000Z",
+  private: {
+    schemaVersion: 1,
+    configuredExecutable: "/private/canary/claude",
+    resolvedExecutable: "/private/canary/real/claude",
+    device: "16777220",
+    inode: "123456",
+    sizeBytes: 4096,
+    mtimeMs: 1760000000000,
+  },
+};
+const initializedFact = {
+  phase: "initialized",
+  initialization: "accepted",
+  observedRuntimeVersion: "2.1.295",
+  actualModel: "reported-model",
+  cwdMatched: true,
+  inventoryMatched: true,
+  mcpSource: "dynamic",
+};
+const disposedFact = {
+  phase: "disposed",
+  childExited: true,
+  endpointClosed: true,
+  toolsSettled: true,
+  streamsClosed: true,
+  disposalDeadlineExceeded: false,
+};
+const progressThroughTerminal = async (fixture: Awaited<ReturnType<typeof nativeFixture>>) => {
+  const { record, reservation } = fixture;
+  for (const fact of [
+    preparedFact,
+    { phase: "spawn-attempted", reservationSequence: reservation.event.sequence },
+    initializedFact,
+    { phase: "terminal", terminal: "normal", reportedModelUnsafe: false },
+  ])
+    expect((await record(fact))._tag).toBe("Success");
+};
+describe("native progress", () => {
+  it("native_progress_records_monotonic_public_facts_and_keeps_filesystem_facts_private", async () => {
+    const fixture = await nativeFixture();
+    try {
+      const { rig, job, reservation, record, nativeEvents, stored } = fixture;
+      await progressThroughTerminal(fixture);
+      expect((await record(disposedFact))._tag).toBe("Success");
+      const attempt = await stored();
+      expect(attempt.native).toMatchObject({
+        contract: "native-trusted-host-v1",
+        taskId: "native-task",
+        attemptId: "model-attempt-native-task",
+        connectionIdentity: "native-trusted",
+        providerInstanceId: "claude-work",
+        providerBindingIdentity: "binding-1",
+        descriptorId: "descriptor-1",
+        compatibilityEvidenceId: "evidence-1",
+        expectedExecutableDigest: "b".repeat(64),
+        measuredExecutableDigest: "b".repeat(64),
+        observedRuntimeVersion: "2.1.295",
+        actualModel: "reported-model",
+        reservationSequence: reservation.event.sequence,
+        spawn: "attempted",
+        initialization: "accepted",
+        terminal: "normal",
+        localStop: "confirmed-owned-resources",
+        childExited: true,
+        disposalDeadlineExceeded: false,
+        descendantStop: "unknown",
+      });
+      expect(attempt.nativePrivate?.resolvedExecutable).toBe("/private/canary/real/claude");
+      const events = await nativeEvents();
+      expect(events.map((event) => event.payload.phase)).toEqual([
+        "prepared",
+        "spawn-attempted",
+        "initialized",
+        "terminal",
+        "disposed",
+      ]);
+      // Filesystem projections, connection auth locations and executable paths stay in the private body.
+      expect(JSON.stringify(await rig.events(job.id))).not.toContain("/private/canary");
+    } finally {
+      await fixture.rig.dispose();
+    }
+  });
+  it("native_progress_repeats_identically_but_conflicts_without_changing_history", async () => {
+    const fixture = await nativeFixture();
+    try {
+      const { record, reservation, nativeEvents, stored } = fixture;
+      await record(preparedFact);
+      await record({ phase: "spawn-attempted", reservationSequence: reservation.event.sequence });
+      const before = { events: (await nativeEvents()).length, attempt: await stored() };
+      expect(
+        (
+          await record({
+            phase: "spawn-attempted",
+            reservationSequence: reservation.event.sequence,
+          })
+        )._tag,
+      ).toBe("Success");
+      expect((await nativeEvents()).length).toBe(before.events);
+      expect(await stored()).toEqual(before.attempt);
+      expect((await record({ ...preparedFact, descriptorId: "descriptor-2" }))._tag).toBe(
+        "Failure",
+      );
+      expect(
+        (
+          await record({
+            ...preparedFact,
+            private: { ...preparedFact.private, resolvedExecutable: "/private/canary/other" },
+          })
+        )._tag,
+      ).toBe("Failure");
+      expect((await nativeEvents()).length).toBe(before.events);
+      expect(await stored()).toEqual(before.attempt);
+    } finally {
+      await fixture.rig.dispose();
+    }
+  });
+  it("native_progress_refuses_foreign_unregistered_and_unreserved_facts_without_events", async () => {
+    const fixture = await nativeFixture();
+    try {
+      const { rig, task, attempt, reservation, record, nativeEvents, stored } = fixture;
+      const failures = [
+        await rig.run(
+          Effect.result(
+            rig.store.recordNativeProgress(
+              task.id,
+              "model-attempt-other",
+              preparedFact as unknown as Store.NativeProgress,
+            ),
+          ),
+        ),
+        await rig.run(
+          Effect.result(
+            rig.store.recordNativeProgress(
+              decodeTaskId("other-task"),
+              attempt.id,
+              preparedFact as unknown as Store.NativeProgress,
+            ),
+          ),
+        ),
+        await record({ ...preparedFact, measuredExecutableDigest: "c".repeat(64) }),
+        await record({ ...preparedFact, extra: true }),
+        await record({ ...preparedFact, private: { ...preparedFact.private, extra: "field" } }),
+        await record({ ...preparedFact, descriptorId: "https://private.invalid/path" }),
+      ];
+      expect(failures.map((entry) => entry._tag)).toEqual(Array(6).fill("Failure"));
+      await record(preparedFact);
+      const mismatches = [
+        await record({
+          phase: "spawn-attempted",
+          reservationSequence: reservation.event.sequence + 1,
+        }),
+        await record({ phase: "spawn-attempted", reservationSequence: 1 }),
+      ];
+      expect(mismatches.map((entry) => entry._tag)).toEqual(["Failure", "Failure"]);
+      expect((await nativeEvents()).map((event) => event.payload.phase)).toEqual(["prepared"]);
+      expect((await stored()).native?.spawn).toBe("not-attempted");
+    } finally {
+      await fixture.rig.dispose();
+    }
+  });
+  it("native_progress_cannot_skip_reorder_or_manufacture_observations", async () => {
+    const fixture = await nativeFixture();
+    try {
+      const { record, reservation, nativeEvents } = fixture;
+      // Nothing may precede preparation, including a failure that claims a normal terminal result.
+      expect((await record(initializedFact))._tag).toBe("Failure");
+      expect(
+        (await record({ phase: "terminal", terminal: "normal", reportedModelUnsafe: false }))._tag,
+      ).toBe("Failure");
+      expect((await record(disposedFact))._tag).toBe("Failure");
+      await record(preparedFact);
+      expect((await record(initializedFact))._tag).toBe("Failure");
+      await record({ phase: "spawn-attempted", reservationSequence: reservation.event.sequence });
+      // A normal terminal needs an accepted initialization; a transport failure does not.
+      expect(
+        (await record({ phase: "terminal", terminal: "normal", reportedModelUnsafe: false }))._tag,
+      ).toBe("Failure");
+      expect(
+        (
+          await record({
+            ...initializedFact,
+            initialization: "accepted",
+            cwdMatched: false,
+          })
+        )._tag,
+      ).toBe("Failure");
+      expect(
+        (
+          await record({
+            phase: "terminal",
+            terminal: "transport-error",
+            reportedModelUnsafe: false,
+          })
+        )._tag,
+      ).toBe("Success");
+      // Earlier phases cannot be introduced after later facts.
+      expect((await record(initializedFact))._tag).toBe("Failure");
+      expect((await nativeEvents()).map((event) => event.payload.phase)).toEqual([
+        "prepared",
+        "spawn-attempted",
+        "terminal",
+      ]);
+    } finally {
+      await fixture.rig.dispose();
+    }
+  });
+  it("native_progress_survives_ordinary_attempt_updates_and_rejects_replacement", async () => {
+    const fixture = await nativeFixture();
+    try {
+      const { rig, attempt, record, stored } = fixture;
+      await progressThroughTerminal(fixture);
+      const facts = (await stored()).native;
+      const privateFacts = (await stored()).nativePrivate;
+      // The engine writes attempt state without native fields; the observed facts must remain.
+      await rig.run(rig.store.putAttempt({ ...attempt, state: "failed", remoteStop: "unknown" }));
+      expect(await stored()).toMatchObject({
+        state: "failed",
+        native: facts,
+        nativePrivate: privateFacts,
+      });
+      const replacement = await rig.run(
+        Effect.result(
+          rig.store.putAttempt({
+            ...attempt,
+            state: "failed",
+            remoteStop: "unknown",
+            native: {
+              ...facts!,
+              actualModel: decodeSafeIdentifier("other-model"),
+            },
+          }),
+        ),
+      );
+      expect(replacement._tag).toBe("Failure");
+      const injection = await rig.run(
+        Effect.result(
+          rig.store.putAttempt({
+            ...attempt,
+            state: "failed",
+            remoteStop: "unknown",
+            nativePrivate: { ...privateFacts!, resolvedExecutable: "/private/canary/other" },
+          }),
+        ),
+      );
+      expect(injection._tag).toBe("Failure");
+      expect((await record(preparedFact))._tag).toBe("Success");
+      expect(await stored()).toMatchObject({ native: facts, nativePrivate: privateFacts });
+    } finally {
+      await fixture.rig.dispose();
+    }
+  });
+  it("native_late_disposal_after_uncertain_attempt_appends_evidence_without_rewriting_it", async () => {
+    const fixture = await nativeFixture();
+    try {
+      const { rig, attempt, record, nativeEvents, stored } = fixture;
+      await progressThroughTerminal(fixture);
+      // The deadline expired with the child still unconfirmed: this is the immutable outcome.
+      const unconfirmed = { ...disposedFact, childExited: false, disposalDeadlineExceeded: true };
+      expect((await record(unconfirmed))._tag).toBe("Success");
+      await rig.run(
+        rig.store.putAttempt({ ...attempt, state: "uncertain", remoteStop: "unknown" }),
+      );
+      const uncertain = await stored();
+      expect(uncertain.native).toMatchObject({
+        localStop: "unknown",
+        childExited: false,
+        disposalDeadlineExceeded: true,
+      });
+      const late = { ...disposedFact, disposalDeadlineExceeded: true };
+      expect((await record(late))._tag).toBe("Success");
+      expect(await stored()).toEqual(uncertain);
+      const events = await nativeEvents();
+      expect(events.map((event) => [event.payload.phase, event.payload.late ?? false])).toEqual([
+        ["prepared", false],
+        ["spawn-attempted", false],
+        ["initialized", false],
+        ["terminal", false],
+        ["disposed", false],
+        ["disposed", true],
+      ]);
+      expect(events.at(-1)?.payload.native).toMatchObject({
+        localStop: "confirmed-owned-resources",
+        disposalDeadlineExceeded: true,
+      });
+      // The acknowledgement is itself idempotent and cannot change into different evidence.
+      expect((await record(late))._tag).toBe("Success");
+      expect((await record({ ...late, toolsSettled: false }))._tag).toBe("Failure");
+      expect((await nativeEvents()).length).toBe(events.length);
+    } finally {
+      await fixture.rig.dispose();
+    }
+  });
+  it("native_progress_downgrades_only_unsafe_reported_models_to_unknown", async () => {
+    const fixture = await nativeFixture();
+    try {
+      const { record, reservation, nativeEvents, stored } = fixture;
+      await record(preparedFact);
+      await record({ phase: "spawn-attempted", reservationSequence: reservation.event.sequence });
+      await record(initializedFact);
+      await record({ phase: "terminal", terminal: "refused", reportedModelUnsafe: true });
+      expect((await stored()).native?.actualModel).toBe("unknown");
+      // The accepted initialization remains the historical event.
+      expect((await nativeEvents())[2]?.payload.native).toMatchObject({
+        actualModel: "reported-model",
+      });
+    } finally {
+      await fixture.rig.dispose();
+    }
+  });
+  it("native_progress_admits_launch_only_while_active_but_still_records_closing_facts", async () => {
+    const fixture = await nativeFixture();
+    try {
+      const { rig, job, reservation, record, stored } = fixture;
+      await record(preparedFact);
+      await rig.run(
+        rig.store.updateJob(job.id, { state: "cancelling", cancellationReason: "owner" }),
+      );
+      expect(
+        (
+          await record({
+            phase: "spawn-attempted",
+            reservationSequence: reservation.event.sequence,
+          })
+        )._tag,
+      ).toBe("Failure");
+      expect(
+        (
+          await record({
+            phase: "terminal",
+            terminal: "transport-error",
+            reportedModelUnsafe: false,
+          })
+        )._tag,
+      ).toBe("Success");
+      expect((await record({ ...disposedFact, childExited: false }))._tag).toBe("Success");
+      expect((await stored()).native).toMatchObject({
+        spawn: "not-attempted",
+        localStop: "not-started",
+      });
+    } finally {
+      await fixture.rig.dispose();
+    }
+  });
+  it("native_progress_rejects_a_non_trusted_task_route", async () => {
+    const rig = await registered();
+    try {
+      const job = await rig.accept(rig.job(), "owner", "direct", "digest");
+      const task = decodeNativeTask({
+        id: "direct-task",
+        reviewId: job.id,
+        role: "discovery",
+        snapshotId: job.snapshotId,
+        route: job.profile.routes.discovery,
+        remaining: job.profile.limits,
+        contextArtifactIds: [],
+      });
+      await rig.run(rig.store.putTask(task));
+      const attempt: Store.StoredAttempt = {
+        id: "direct-attempt",
+        taskId: task.id,
+        state: "running",
+        requestDigest: Result.digest(Result.canonicalJson(task)),
+        remoteStop: "unknown",
+      };
+      await rig.run(rig.store.putAttempt(attempt));
+      const result = await rig.run(
+        Effect.result(
+          rig.store.recordNativeProgress(
+            task.id,
+            attempt.id,
+            preparedFact as unknown as Store.NativeProgress,
+          ),
+        ),
+      );
+      expect(result._tag).toBe("Failure");
+      expect(
+        (await rig.events(job.id)).filter((event) => event.type === "native.progress"),
+      ).toEqual([]);
     } finally {
       await rig.dispose();
     }
