@@ -2,11 +2,17 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as C from "@t3tools/contracts";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Store from "./ReviewStore.ts";
+import * as Tools from "./runners/ReviewTools.ts";
 import * as NodeCrypto from "node:crypto";
 import * as Result from "./worker/VitestResult.ts";
 import * as Reports from "./ReportRenderer.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 
+const decodeNativeReportJob = Schema.decodeUnknownSync(C.ReviewJob);
+const decodeNativeReportTask = Schema.decodeUnknownSync(C.RoleTask);
+const decodeReportNativeProgress = Schema.decodeUnknownSync(Store.NativeProgress);
 describe("recorded review reports", () => {
   it("reports_uncertain_model_identity_and_preserves_manual_expectation_text", async () => {
     const rig = await makeReviewRig();
@@ -324,4 +330,167 @@ describe("recorded review reports", () => {
       await rig.dispose();
     }
   });
+});
+
+it("native reports whitelist original attempt facts and distinguish late owned stop without rewriting uncertainty", async () => {
+  const rig = await makeReviewRig();
+  try {
+    await rig.run(rig.store.putSnapshot(rig.snapshot()));
+    const connection = {
+      id: "native-report",
+      identity: "native-report",
+      kind: "claude-native",
+      nativeContract: "native-trusted-host-v1",
+      providerInstanceId: "claude-work",
+      providerBindingIdentity: "binding-report",
+      expectedRuntimeVersion: "2.1.295",
+      executableDigest: "b".repeat(64),
+    };
+    await rig.run(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO review_configuration_connections (id, body) VALUES (${connection.id}, ${JSON.stringify({ ...connection, executable: "/private/native-report-canary", osHome: "/private/home-canary", configDir: "/private/config-canary" })})`;
+      }),
+    );
+    const assigned = {
+      connectionId: connection.id,
+      model: "requested-native",
+      options: {},
+      nativeContract: "native-trusted-host-v1",
+      fallback: null,
+    };
+    const base = rig.job();
+    const job = decodeNativeReportJob({
+      ...base,
+      input: { ...base.input, nativeContractIntent: "native-trusted-host-v1" },
+      profile: {
+        ...base.profile,
+        routes: {
+          discovery: assigned,
+          investigation: assigned,
+          challenge: assigned,
+          reporting: assigned,
+        },
+      },
+    });
+    await rig.accept(job, "principal", "native-report", "digest");
+    const task = decodeNativeReportTask({
+      id: "native-report-task",
+      reviewId: job.id,
+      snapshotId: job.snapshotId,
+      role: "discovery",
+      route: assigned,
+      remaining: job.profile.limits,
+      contextArtifactIds: [],
+    });
+    await rig.run(rig.store.putTask(task));
+    await rig.run(Tools.bindTaskFocus(rig.store, task, []));
+    const attempt: Store.StoredAttempt = {
+      id: "native-report-attempt",
+      taskId: task.id,
+      state: "running",
+      remoteStop: "unknown",
+      requestDigest: Result.digest(Result.canonicalJson(task)),
+    };
+    await rig.run(rig.store.putAttempt(attempt));
+    const reservation = await rig.run(rig.store.reserveRequest(task, "native-dispatch"));
+    const record = (fact: Store.NativeProgress) =>
+      rig.run(rig.store.recordNativeProgress(task.id, attempt.id, fact));
+    await record(
+      decodeReportNativeProgress({
+        phase: "prepared",
+        descriptorId: "descriptor-report",
+        compatibilityEvidenceId: "synthetic-report-evidence",
+        measuredExecutableDigest: connection.executableDigest,
+        checkedAt: "2026-10-17T10:00:00.000Z",
+        private: {
+          schemaVersion: 1,
+          configuredExecutable: "/private/native-report-canary",
+          resolvedExecutable: "/private/resolved-canary",
+          device: "1",
+          inode: "2",
+          sizeBytes: 40,
+          mtimeMs: 10,
+        },
+      }),
+    );
+    await record({ phase: "spawn-attempted", reservationSequence: reservation.event.sequence });
+    await record(
+      decodeReportNativeProgress({
+        phase: "initialized",
+        initialization: "accepted",
+        observedRuntimeVersion: "2.1.295",
+        actualModel: "initial-safe-model",
+        cwdMatched: true,
+        inventoryMatched: true,
+        mcpSource: "dynamic",
+      }),
+    );
+    await record({ phase: "terminal", terminal: "transport-error", reportedModelUnsafe: true });
+    await record({
+      phase: "disposed",
+      childExited: false,
+      endpointClosed: true,
+      toolsSettled: true,
+      streamsClosed: true,
+      disposalDeadlineExceeded: true,
+    });
+    await rig.run(rig.store.putAttempt({ ...attempt, state: "uncertain" }));
+    await record({
+      phase: "disposed",
+      childExited: true,
+      endpointClosed: true,
+      toolsSettled: true,
+      streamsClosed: true,
+      disposalDeadlineExceeded: false,
+    });
+    const render = (format: "json" | "markdown") =>
+      rig.run(
+        Effect.gen(function* () {
+          const renderer = yield* Reports.ReportRenderer;
+          return yield* renderer.render(job, format);
+        }).pipe(Effect.provide(Reports.layer)),
+      );
+    const json = await render("json");
+    const report = JSON.parse(json.content);
+    expect(report.safetyCertified).toBe(false);
+    expect(report.actualRoutes[0]).toMatchObject({
+      actualConnectionId: connection.id,
+      actualModel: "unknown",
+      remoteStop: "unknown",
+      usage: {
+        controllableDispatches: 1,
+        nativeInternalRequests: "unknown",
+        nativeCost: "unknown",
+      },
+    });
+    expect(report.nativeAttempts[0]).toMatchObject({
+      state: "uncertain",
+      native: {
+        contract: "native-trusted-host-v1",
+        expectedRuntimeVersion: "2.1.295",
+        measuredExecutableDigest: connection.executableDigest,
+        observedRuntimeVersion: "2.1.295",
+        actualModel: "unknown",
+        localStop: "unknown",
+      },
+    });
+    expect(report.nativeAttempts[0].lifecycle.at(-1)).toMatchObject({
+      phase: "disposed",
+      late: true,
+      native: { localStop: "confirmed-owned-resources" },
+    });
+    const markdown = await render("markdown");
+    expect(markdown.content).toContain("later disposal does not change the original outcome");
+    expect(markdown.content).toContain('"state": "uncertain"');
+    for (const exported of [json, markdown])
+      expect(exported.content).not.toMatch(
+        /nativePrivate|configuredExecutable|resolvedExecutable|private\/native-report-canary|private\/resolved-canary|private\/home-canary|private\/config-canary/,
+      );
+    expect(
+      (await rig.run(rig.store.listAttempts(job.id)))[0]?.nativePrivate?.resolvedExecutable,
+    ).toBe("/private/resolved-canary");
+  } finally {
+    await rig.dispose();
+  }
 });

@@ -1,10 +1,19 @@
 import * as C from "@t3tools/contracts";
 import { Schema } from "effect";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { ReviewClient } from "./ReviewClient";
 
+type SavedRoute = C.SavedReviewProfile["routes"]["discovery"];
 const limits: C.ReviewLimits = {
   jobMs: 900000,
   taskMs: 300000,
@@ -67,11 +76,36 @@ export function ReviewSettings({
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const firstUseShown = useRef(false);
+  const [showFirstUse, setShowFirstUse] = useState(false);
+  const generation = useRef(0);
   const [kind, setKind] = useState<C.ReviewConnectionCommand["kind"]>("openai-responses");
   const [editing, setEditing] = useState<C.PublicReviewSettings["profiles"][number] | null>(null);
   const [issued, setIssued] = useState<C.IssuedReviewToken | null>(null);
   const root = useRef<HTMLElement>(null);
-  const load = useCallback(async () => setSettings(await client.settings()), [client]);
+  useLayoutEffect(() => {
+    generation.current++;
+    setSettings(null);
+    setProjects([]);
+    setEditing(null);
+    setIssued(null);
+    setError("");
+    setNotice("");
+    setBusy(false);
+    setKind("openai-responses");
+    setShowFirstUse(false);
+    firstUseShown.current = false;
+    return () => {
+      generation.current++;
+    };
+  }, [client, environmentId]);
+  const load = useCallback(
+    async (current: number) => {
+      const status = await client.settings();
+      if (current === generation.current) setSettings(status);
+    },
+    [client],
+  );
   useEffect(() => {
     if (client.environmentId !== environmentId) return;
     let active = true;
@@ -101,31 +135,57 @@ export function ReviewSettings({
         input.value = "";
     };
   }, []);
-  const save = async (operation: () => Promise<string | void>, form?: HTMLFormElement) => {
+  const save = async (
+    operation: (isCurrent: () => boolean) => Promise<string | void>,
+    form?: HTMLFormElement,
+  ) => {
+    const current = generation.current;
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const message = await operation();
+      const message = await operation(() => current === generation.current);
+      if (current !== generation.current) return;
       form?.reset();
       setNotice(message ?? "Review setup saved.");
-      await load();
+      await load(current);
     } catch {
+      if (current !== generation.current) return;
       setError(
         "Review setup could not be saved. Check owner access, exact versions and input values. Private values were not returned by status.",
       );
     } finally {
-      setBusy(false);
+      if (current === generation.current) setBusy(false);
     }
   };
   const submit = (
     event: FormEvent<HTMLFormElement>,
-    operation: (data: FormData) => Promise<string | void>,
+    operation: (data: FormData, isCurrent: () => boolean) => Promise<string | void>,
   ) => {
     event.preventDefault();
     const form = event.currentTarget;
     const data = new FormData(form);
-    void save(() => operation(data), form);
+    void save((isCurrent) => operation(data, isCurrent), form);
+  };
+  const describeRoute = (
+    role: C.ReviewRole,
+    route: SavedRoute | NonNullable<SavedRoute["fallback"]>,
+  ) => {
+    const connection = settings?.connections.find((item) => item.id === route.connectionId);
+    const native = connection?.native;
+    const mode =
+      route.nativeContract === "native-trusted-host-v1"
+        ? "Trusted host v1"
+        : native?.contract === "fixed-policy-v1"
+          ? "Fixed policy v1 · unavailable"
+          : (connection?.kind ?? "original contract");
+    const compatibility =
+      native?.contract === "native-trusted-host-v1"
+        ? (native.compatibility.find(
+            (item) => item.role === role && item.requestedModel === route.model,
+          )?.state ?? "unverified")
+        : (connection?.availability.code ?? "unavailable");
+    return `${route.connectionId} · ${route.model} · ${mode} · compatibility: ${compatibility}`;
   };
   const retire = (operation: () => Promise<unknown>) =>
     void save(async () => {
@@ -144,9 +204,9 @@ export function ReviewSettings({
         </p>
         <p className="text-sm text-muted-foreground">
           Direct Responses and Anthropic Messages routes are configured but live support is
-          unverified. Native startup policy remains unverified and refuses work. Source-only
-          execution is useful; optional checks remain unavailable until a supported managed runtime
-          is configured.
+          unverified. Trusted host v1 requires exact runtime qualification and remains unavailable.
+          Fixed policy v1 remains unavailable. Source-only execution is useful; optional checks
+          remain unavailable until a supported managed runtime is configured.
         </p>
       </div>
       {error && <p role="alert">{error}</p>}
@@ -174,7 +234,7 @@ export function ReviewSettings({
           <form
             aria-label="Save review connection"
             onSubmit={(event) =>
-              submit(event, async (data) => {
+              submit(event, async (data, isCurrent) => {
                 const connection: C.ReviewConnectionCommand =
                   kind === "chat-completions"
                     ? {
@@ -188,17 +248,20 @@ export function ReviewSettings({
                       : {
                           kind,
                           label: value(data, "label"),
-                          executable: value(data, "executable"),
-                          home: value(data, "home"),
-                          runtimeVersion: value(data, "runtimeVersion"),
-                          executableDigest: value(data, "executableDigest"),
+                          nativeContract: "native-trusted-host-v1",
+                          providerInstanceId: C.ProviderInstanceId.make(
+                            value(data, "providerInstanceId"),
+                          ),
+                          expectedRuntimeVersion: C.NativeRuntimeVersion.make(
+                            value(data, "expectedRuntimeVersion"),
+                          ),
                         };
                 const secret = value(data, "secret");
                 const result = await client.saveConnection(
                   connection,
                   kind !== "claude-native" && secret ? secret : undefined,
                 );
-                setKind("openai-responses");
+                if (isCurrent()) setKind("openai-responses");
                 return `Saved new connection ${result.id}. Select this ID in a new profile version.`;
               })
             }
@@ -210,24 +273,29 @@ export function ReviewSettings({
                 Review route
                 <select
                   value={kind}
-                  onChange={(event) =>
+                  onChange={(event) => {
+                    const selected = event.target.value;
                     setKind(
-                      event.target.value === "claude-native"
+                      selected === "claude-native"
                         ? "claude-native"
-                        : event.target.value === "chat-completions"
+                        : selected === "chat-completions"
                           ? "chat-completions"
-                          : event.target.value === "anthropic-messages"
+                          : selected === "anthropic-messages"
                             ? "anthropic-messages"
                             : "openai-responses",
-                    )
-                  }
+                    );
+                    setShowFirstUse(selected === "claude-native" && !firstUseShown.current);
+                    if (selected === "claude-native") firstUseShown.current = true;
+                  }}
                 >
                   <option value="openai-responses">Direct Responses</option>
                   <option value="chat-completions">
                     Chat Completions · openai-strict · unverified
                   </option>
                   <option value="anthropic-messages">Anthropic Messages · unverified</option>
-                  <option value="claude-native">Claude native · unverified</option>
+                  <option value="claude-native">
+                    Claude native · Trusted host v1 · unavailable
+                  </option>
                 </select>
               </label>
               <label>
@@ -251,25 +319,41 @@ export function ReviewSettings({
                 </>
               ) : (
                 <>
+                  <p>Trusted host v1 · environment {environmentId} · exact runtime unavailable</p>
+                  {showFirstUse && (
+                    <p>
+                      This route uses the signed-in Claude installation on the selected environment.
+                      It trusts that host and its administrator settings. Review tools and evidence
+                      are checked by the engine; the CLI can run local configuration or helpers.
+                      Internal requests, billing and detached-process stop are unknown. Exact
+                      runtime compatibility is required.
+                    </p>
+                  )}
                   <label>
-                    Owner-entered native executable
-                    <Input name="executable" required />
+                    Selected environment Claude instance
+                    <select name="providerInstanceId" required defaultValue="">
+                      <option value="" disabled>
+                        Select Claude instance
+                      </option>
+                      {(settings.nativeInstances ?? []).map((instance) => (
+                        <option
+                          key={instance.providerInstanceId}
+                          value={instance.providerInstanceId}
+                          disabled={instance.availability.status !== "configured"}
+                        >
+                          {instance.providerInstanceId} · {instance.availability.code}
+                        </option>
+                      ))}
+                    </select>
                   </label>
                   <label>
-                    Owner-entered native HOME
-                    <Input name="home" required />
-                  </label>
-                  <label>
-                    Native runtime version
-                    <Input name="runtimeVersion" required />
-                  </label>
-                  <label>
-                    Native executable SHA-256
-                    <Input name="executableDigest" required />
+                    Expected runtime declaration
+                    <Input name="expectedRuntimeVersion" required placeholder="2.1.295" />
                   </label>
                   <p>
-                    These private command inputs are not loaded from status. Native accounts retain
-                    their existing integration mechanism.
+                    Sign in with Claude on this environment using its native sign-in. Saving retains
+                    an unverified revision; native credential status stays unknown. Managed
+                    execution is configured separately.
                   </p>
                 </>
               )}
@@ -285,6 +369,24 @@ export function ReviewSettings({
                 <p>
                   {connection.availability.code}: {connection.availability.message}
                 </p>
+                {connection.native && (
+                  <p>
+                    {connection.native.contract === "fixed-policy-v1" ? (
+                      "Fixed policy v1 · unavailable"
+                    ) : (
+                      <>
+                        Trusted host v1 · {connection.native.providerInstanceId} · configuration:{" "}
+                        {connection.native.configuration.code} · native credential:{" "}
+                        {connection.native.credential.status} · compatibility:{" "}
+                        {connection.native.compatibility.length
+                          ? connection.native.compatibility
+                              .map((item) => `${item.role}/${item.requestedModel}: ${item.state}`)
+                              .join(", ")
+                          : "unverified"}
+                      </>
+                    )}
+                  </p>
+                )}
                 {!connection.retired && (
                   <Button
                     variant="outline"
@@ -414,17 +516,33 @@ export function ReviewSettings({
             key={editing ? `${editing.profile.id}:${editing.profile.version}` : "new-profile"}
             aria-label="Save review profile"
             onSubmit={(event) =>
-              submit(event, async (data) => {
+              submit(event, async (data, isCurrent) => {
                 const routes = Object.fromEntries(
-                  roles.map((role) => [
-                    role,
-                    {
-                      connectionId: value(data, `${role}:connection`),
-                      model: value(data, `${role}:model`),
-                      options: {},
-                      fallback: null,
-                    },
-                  ]),
+                  roles.map((role) => {
+                    const previous = editing?.profile.routes[role];
+                    const connectionId = value(data, `${role}:connection`);
+                    const connection = settings.connections.find(
+                      (item) => item.id === connectionId,
+                    );
+                    const contract =
+                      connection?.native?.contract === "native-trusted-host-v1"
+                        ? "native-trusted-host-v1"
+                        : previous?.connectionId === connectionId
+                          ? previous.nativeContract
+                          : undefined;
+                    return [
+                      role,
+                      {
+                        connectionId,
+                        model: value(data, `${role}:model`),
+                        options: previous?.connectionId === connectionId ? previous.options : {},
+                        ...(contract ? { nativeContract: contract } : {}),
+                        fallback: data.has(`${role}:removeFallback`)
+                          ? null
+                          : (previous?.fallback ?? null),
+                      },
+                    ];
+                  }),
                 );
                 const edit = decodeProfileEdit({
                   id: value(data, "profileId"),
@@ -436,7 +554,7 @@ export function ReviewSettings({
                   ),
                 });
                 const saved = await client.saveProfile(edit);
-                setEditing(null);
+                if (isCurrent()) setEditing(null);
                 return `Saved profile ${saved.id} version ${saved.version}.`;
               })
             }
@@ -480,7 +598,9 @@ export function ReviewSettings({
                         .filter((connection) => !connection.retired)
                         .map((connection) => (
                           <option key={connection.id} value={connection.id}>
-                            {connection.label} · {connection.id} · {connection.availability.code}
+                            {connection.label} · {connection.id} ·{" "}
+                            {connection.native?.contract ?? connection.kind} ·{" "}
+                            {connection.availability.code}
                           </option>
                         ))}
                     </select>
@@ -493,6 +613,21 @@ export function ReviewSettings({
                       required
                     />
                   </label>
+                  {editing && (
+                    <p>
+                      Saved primary: {describeRoute(role, editing.profile.routes[role])}; fallback:{" "}
+                      {editing.profile.routes[role].fallback
+                        ? describeRoute(role, editing.profile.routes[role].fallback)
+                        : "None"}
+                      .
+                    </p>
+                  )}
+                  {editing?.profile.routes[role].fallback && (
+                    <label>
+                      <input type="checkbox" name={`${role}:removeFallback`} />
+                      Remove saved {role} fallback
+                    </label>
+                  )}
                 </div>
               ))}
               {Object.entries(limits).map(([name, maximum]) => (
@@ -510,7 +645,8 @@ export function ReviewSettings({
               ))}
               <p>
                 Automatic mode additionally caps jobs at 90 seconds and six controllable requests.
-                Fallback is disabled; no route options or eligibility switch are offered.
+                New routes default to no fallback. Existing fallback selections are retained unless
+                explicitly removed.
               </p>
             </fieldset>
             <Button type="submit" disabled={busy}>
@@ -527,6 +663,14 @@ export function ReviewSettings({
               <li key={`${record.profile.id}:${record.profile.version}`}>
                 {record.profile.id} version {record.profile.version} · execution{" "}
                 {record.executionId}
+                {roles.map((role) => (
+                  <p key={role}>
+                    {role}: {describeRoute(role, record.profile.routes[role])}; fallback:{" "}
+                    {record.profile.routes[role].fallback
+                      ? describeRoute(role, record.profile.routes[role].fallback)
+                      : "None"}
+                  </p>
+                ))}
                 {!record.retired && (
                   <>
                     <Button variant="outline" disabled={busy} onClick={() => setEditing(record)}>
@@ -679,13 +823,13 @@ export function ReviewSettings({
           <form
             aria-label="Issue application review token"
             onSubmit={(event) =>
-              submit(event, async (data) => {
+              submit(event, async (data, isCurrent) => {
                 const token = await client.issueToken({
                   label: value(data, "tokenLabel"),
                   ttlMs: Number(value(data, "ttlMs")),
                   grants: grantsFrom(data, settings.repositories),
                 });
-                setIssued(token);
+                if (isCurrent()) setIssued(token);
                 return "Token returned once; store it privately outside the browser.";
               })
             }
@@ -730,9 +874,9 @@ export function ReviewSettings({
           <form
             aria-label="Revoke application review token"
             onSubmit={(event) =>
-              submit(event, async (data) => {
+              submit(event, async (data, isCurrent) => {
                 await client.revokeToken(C.AuthSessionId.make(value(data, "sessionId")));
-                setIssued(null);
+                if (isCurrent()) setIssued(null);
                 return "Review grants and application session revoked.";
               })
             }

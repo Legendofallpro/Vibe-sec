@@ -71,6 +71,7 @@ export type StoredAttempt = typeof StoredAttempt.Type;
  * Closed monotonic facts reported by the trusted native transport. Only `prepared` carries the
  * bounded private filesystem projection; it is stored in the attempt body, never in an event.
  */
+const isNativeIdentifier = Schema.is(C.NativeSafeIdentifier);
 const nativeDigest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const nativeObservedModel = Schema.NullOr(
   Schema.Union([C.NativeSafeIdentifier, Schema.Literal("unknown")]),
@@ -389,6 +390,9 @@ export class ReviewStore extends Context.Service<
     readonly listAttempts: (
       id: C.ReviewId,
     ) => Effect.Effect<ReadonlyArray<StoredAttempt>, C.ReviewError>;
+    readonly listNativeCompatibility: (
+      connectionIds: readonly C.ConnectionId[],
+    ) => Effect.Effect<readonly C.NativeCompatibilitySummary[], C.ReviewError>;
     readonly listDispatches: (
       id: C.ReviewId,
     ) => Effect.Effect<ReadonlyArray<DispatchIntent>, C.ReviewError>;
@@ -1159,6 +1163,97 @@ const make = Effect.gen(function* () {
     }>`SELECT a.body FROM review_attempts a JOIN review_tasks t ON t.id = a.task_id WHERE t.review_id = ${id} ORDER BY a.id`;
     return yield* Effect.forEach(rows, (row) => parse(StoredAttempt, row.body));
   }, Effect.mapError(mapError));
+  const listNativeCompatibility = Effect.fn("ReviewStore.listNativeCompatibility")(function* (
+    connectionIds: readonly C.ConnectionId[],
+  ) {
+    if (connectionIds.length === 0) return [];
+    // Rank original attempts, not late lifecycle events. Bound the public status projection even
+    // when a connection has accumulated many historical model/role combinations.
+    const rows = yield* sql<{
+      connectionId: string;
+      role: string;
+      requestedModel: string;
+      taskId: string;
+      attemptId: string;
+      state: string;
+      native: string | null;
+      connection: string;
+      terminal: string | null;
+    }>`WITH observations AS (
+      SELECT json_extract(t.body, '$.route.connectionId') AS connectionId,
+        json_extract(t.body, '$.role') AS role, json_extract(t.body, '$.route.model') AS requestedModel,
+        t.id AS taskId, a.id AS attemptId, a.state AS state, json_extract(a.body, '$.native') AS native,
+        c.body AS connection,
+        (SELECT e.body FROM review_events e WHERE e.review_id = t.review_id
+          AND json_extract(e.body, '$.payload.taskId') = t.id
+          AND json_extract(e.body, '$.type') IN ('task.completed', 'task.limited')
+          ORDER BY e.sequence DESC LIMIT 1) AS terminal,
+        row_number() OVER (PARTITION BY json_extract(t.body, '$.route.connectionId'), json_extract(t.body, '$.route.model'), json_extract(t.body, '$.role') ORDER BY a.rowid DESC) AS position,
+        a.rowid AS observationOrder
+      FROM review_attempts a JOIN review_tasks t ON t.id = a.task_id
+        JOIN review_configuration_connections c ON c.id = json_extract(t.body, '$.route.connectionId')
+      WHERE json_extract(t.body, '$.route.nativeContract') = 'native-trusted-host-v1'
+        AND json_extract(c.body, '$.nativeContract') = 'native-trusted-host-v1'
+        AND c.id IN (SELECT value FROM json_each(${JSON.stringify(connectionIds)}))
+    ) SELECT connectionId, role, requestedModel, taskId, attemptId, state, native, connection, terminal
+      FROM observations WHERE position = 1 ORDER BY observationOrder DESC LIMIT 512`;
+    return yield* Effect.forEach(rows, (row) =>
+      Effect.gen(function* () {
+        const connection = yield* parse(TrustedBindingRow, row.connection);
+        const native =
+          row.native === null ? null : yield* parse(C.NativeExecutionFacts, row.native);
+        const terminal = row.terminal === null ? null : yield* parse(C.ReviewEvent, row.terminal);
+        if (
+          native &&
+          (native.taskId !== row.taskId ||
+            native.attemptId !== row.attemptId ||
+            native.connectionIdentity !== connection.identity ||
+            native.providerInstanceId !== connection.providerInstanceId ||
+            native.providerBindingIdentity !== connection.providerBindingIdentity ||
+            native.expectedRuntimeVersion !== connection.expectedRuntimeVersion ||
+            native.expectedExecutableDigest !== connection.executableDigest)
+        )
+          return yield* nativeConflict(
+            "The retained compatibility observation differs from its producing binding.",
+          );
+        const compatible =
+          row.state === "completed" &&
+          native?.initialization === "accepted" &&
+          native.spawn === "attempted" &&
+          native.reservationSequence !== null &&
+          native.descriptorId !== null &&
+          native.compatibilityEvidenceId !== null &&
+          native.measuredExecutableDigest === connection.executableDigest &&
+          native.observedRuntimeVersion === native.expectedRuntimeVersion &&
+          native.cwdMatched === true &&
+          native.inventoryMatched === true &&
+          native.mcpSource === "dynamic" &&
+          native.terminal === "normal" &&
+          native.localStop === "confirmed-owned-resources" &&
+          native.childExited &&
+          native.endpointClosed &&
+          native.toolsSettled &&
+          native.streamsClosed &&
+          !native.disposalDeadlineExceeded &&
+          native.actualModel !== null &&
+          native.actualModel !== "unknown";
+        return yield* decode(C.NativeCompatibilitySummary, {
+          connectionId: row.connectionId,
+          role: row.role,
+          requestedModel: isNativeIdentifier(row.requestedModel) ? row.requestedModel : "unknown",
+          checkedAt: native?.checkedAt ?? terminal?.at ?? null,
+          state: compatible
+            ? "compatible-at-last-attempt"
+            : terminal?.payload.code === "NATIVE_UNAVAILABLE" && native?.spawn !== "attempted"
+              ? "unsupported"
+              : ["failed", "cancelled", "uncertain"].includes(row.state)
+                ? "failed"
+                : "unverified",
+          native,
+        });
+      }),
+    );
+  }, Effect.mapError(mapError));
   const listDispatches = Effect.fn("ReviewStore.listDispatches")(function* (id: C.ReviewId) {
     const rows = yield* sql<{
       reviewId: string;
@@ -1231,6 +1326,7 @@ const make = Effect.gen(function* () {
     putObservation,
     putDecision,
     listAttempts,
+    listNativeCompatibility,
     listDispatches,
     claimDispatch,
     completeDispatch,

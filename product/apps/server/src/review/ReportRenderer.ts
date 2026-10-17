@@ -46,6 +46,66 @@ const sanitize = (value: unknown, roots: ReadonlyArray<string>): unknown => {
     );
   return value;
 };
+/** Closed native facts are copied explicitly; private attempt fields never enter the export tree. */
+const publicNative = (facts: C.NativeExecutionFacts) => ({
+  schemaVersion: facts.schemaVersion,
+  contract: facts.contract,
+  inventoryContract: facts.inventoryContract,
+  launchBuilderVersion: facts.launchBuilderVersion,
+  taskId: facts.taskId,
+  attemptId: facts.attemptId,
+  connectionIdentity: facts.connectionIdentity,
+  providerInstanceId: facts.providerInstanceId,
+  providerBindingIdentity: facts.providerBindingIdentity,
+  descriptorId: facts.descriptorId,
+  compatibilityEvidenceId: facts.compatibilityEvidenceId,
+  expectedRuntimeVersion: facts.expectedRuntimeVersion,
+  expectedExecutableDigest: facts.expectedExecutableDigest,
+  measuredExecutableDigest: facts.measuredExecutableDigest,
+  observedRuntimeVersion: facts.observedRuntimeVersion,
+  actualModel: facts.actualModel,
+  checkedAt: facts.checkedAt,
+  reservationSequence: facts.reservationSequence,
+  spawn: facts.spawn,
+  initialization: facts.initialization,
+  cwdMatched: facts.cwdMatched,
+  inventoryMatched: facts.inventoryMatched,
+  mcpSource: facts.mcpSource,
+  terminal: facts.terminal,
+  localStop: facts.localStop,
+  childExited: facts.childExited,
+  endpointClosed: facts.endpointClosed,
+  toolsSettled: facts.toolsSettled,
+  streamsClosed: facts.streamsClosed,
+  disposalDeadlineExceeded: facts.disposalDeadlineExceeded,
+  descendantStop: facts.descendantStop,
+  limitations: facts.limitations,
+});
+const isJsonObject = Schema.is(C.JsonObject);
+const isNativeIdentifier = Schema.is(C.NativeSafeIdentifier);
+const decodePublicNative = Schema.decodeUnknownOption(C.NativeExecutionFacts);
+const nativeUsage = (facts: C.NativeExecutionFacts, value: unknown) => {
+  const usage = isJsonObject(value) ? value : {};
+  const provider = isJsonObject(usage.providerUsage) ? usage.providerUsage : {};
+  return {
+    controllableDispatches: facts.reservationSequence === null ? 0 : 1,
+    nativeInternalRequests: "unknown",
+    nativeCost: "unknown",
+    providerUsage: Object.fromEntries(
+      [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+      ].flatMap((key) => {
+        const value = provider[key];
+        return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+          ? [[key, value]]
+          : [];
+      }),
+    ),
+  };
+};
 /** Inline report values cannot open headings, links, HTML or additional records. */
 const prose = (value: unknown): string =>
   String(value)
@@ -82,6 +142,7 @@ const make = Effect.gen(function* () {
       return yield* error("EVIDENCE_DENIED", "The report snapshots are unavailable.");
     const events = yield* store.events(job.id);
     const tasks = yield* store.listTasks(job.id);
+    const attempts = yield* store.listAttempts(job.id);
     const candidates = yield* store.listCandidates(job.id);
     const decisions = yield* store.listDecisions(job.id);
     const limitations = [
@@ -244,8 +305,15 @@ const make = Effect.gen(function* () {
           role,
           connectionId: route.connectionId,
           model: route.model,
+          ...(route.nativeContract ? { nativeContract: route.nativeContract } : {}),
           fallback: route.fallback
-            ? { connectionId: route.fallback.connectionId, model: route.fallback.model }
+            ? {
+                connectionId: route.fallback.connectionId,
+                model: route.fallback.model,
+                ...(route.fallback.nativeContract
+                  ? { nativeContract: route.fallback.nativeContract }
+                  : {}),
+              }
             : null,
         })),
         actualRoutes: tasks.map((task) => {
@@ -254,16 +322,71 @@ const make = Effect.gen(function* () {
               ["task.completed", "task.limited"].includes(event.type) &&
               event.payload.taskId === task.id,
           );
+          const attempt = attempts.findLast((attempt) => attempt.taskId === task.id);
+          const native =
+            task.route.nativeContract === "native-trusted-host-v1" ? attempt?.native : undefined;
           return {
             taskId: task.id,
             role: task.role,
             requestedConnectionId: task.route.connectionId,
             requestedModel: task.route.model,
-            actualConnectionId: event?.payload.actualConnectionId ?? null,
-            actualModel: event?.payload.actualModel ?? "unknown",
-            usage: event?.payload.usage ?? null,
-            remoteStop: event?.payload.remoteStop ?? "unknown",
+            actualConnectionId: native
+              ? task.route.connectionId
+              : (event?.payload.actualConnectionId ?? null),
+            actualModel: native
+              ? (native.actualModel ?? "unknown")
+              : (event?.payload.actualModel ?? "unknown"),
+            usage: native
+              ? nativeUsage(native, event?.payload.usage)
+              : (event?.payload.usage ?? null),
+            remoteStop: event?.payload.remoteStop ?? attempt?.remoteStop ?? "unknown",
+            native: native ? publicNative(native) : null,
+            nativeFacts: native ? "recorded" : "original contract / native facts not recorded",
           };
+        }),
+        nativeAttempts: attempts.flatMap((attempt) => {
+          const task = tasks.find((task) => task.id === attempt.taskId);
+          if (!task || task.route.nativeContract !== "native-trusted-host-v1") return [];
+          return [
+            {
+              taskId: task.id,
+              attemptId: attempt.id,
+              connectionId: task.route.connectionId,
+              role: task.role,
+              requestedModel: isNativeIdentifier(task.route.model) ? task.route.model : "unknown",
+              state: attempt.state,
+              remoteStop: attempt.remoteStop,
+              native: attempt.native ? publicNative(attempt.native) : null,
+              facts: attempt.native ? "recorded" : "facts not recorded",
+              lifecycle: events.flatMap((event) => {
+                if (
+                  event.type !== "native.progress" ||
+                  event.payload.attemptId !== attempt.id ||
+                  event.payload.taskId !== task.id
+                )
+                  return [];
+                const decoded = decodePublicNative(event.payload.native);
+                if (decoded._tag === "None") return [];
+                return [
+                  {
+                    sequence: event.sequence,
+                    at: event.at,
+                    phase: [
+                      "prepared",
+                      "spawn-attempted",
+                      "initialized",
+                      "terminal",
+                      "disposed",
+                    ].includes(String(event.payload.phase))
+                      ? event.payload.phase
+                      : "unknown",
+                    late: event.payload.late === true,
+                    native: publicNative(decoded.value),
+                  },
+                ];
+              }),
+            },
+          ];
         }),
         executionConfiguration:
           events.find((event) => event.type === "execution.selected")?.payload.identity ?? null,
@@ -464,6 +587,16 @@ const make = Effect.gen(function* () {
       writeRecord("Reporting narrative", json.narrative);
       writeRecord("Cancellation reason", json.cancellationReason);
       writeRecord("Requested routes including fallback", json.routes);
+      writeRecord("Actual producing routes and original stop facts", json.actualRoutes);
+      if ((json.nativeAttempts as C.JsonObject[]).length) {
+        lines.push(
+          "Trusted host v1: host and administrator settings trusted; internal requests, cost, remote and detached-process stop unknown.",
+        );
+        writeRecord(
+          "Recorded native attempts and later lifecycle facts (later disposal does not change the original outcome)",
+          json.nativeAttempts,
+        );
+      }
       lines.push(
         "## Routes and configuration",
         ...(json.routes as C.JsonObject[]).map(
@@ -475,7 +608,7 @@ const make = Effect.gen(function* () {
             `- ${prose(route.role)} task ${prose(route.taskId)}: observed model ${prose(route.actualModel)}, connection ${prose(route.actualConnectionId ?? "unknown")}, stop ${prose(route.remoteStop)}.\nUsage for task ${prose(route.taskId)}: ${prose(JSON.stringify(route.usage ?? null))}`,
         ),
         `Execution configuration: ${prose(json.executionConfiguration ?? "unavailable")}.`,
-        `Model requests: ${prose(json.requestCount)}; repairs: ${prose(json.repairAttempts)}.`,
+        `Engine-controllable dispatch reservations: ${prose(json.requestCount)}; repairs: ${prose(json.repairAttempts)}.`,
         "",
         "## Missing work",
         ...((json.missingWork as string[]).length

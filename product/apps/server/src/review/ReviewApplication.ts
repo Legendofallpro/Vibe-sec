@@ -125,6 +125,7 @@ const authorityLayer = Authority.layer.pipe(
   Layer.provide(Configuration.layer),
 );
 const settingsLayer = Settings.layer.pipe(
+  Layer.provide(recoveredStoreLayer),
   Layer.provide(authorityLayer),
   Layer.provide(Configuration.layer),
 );

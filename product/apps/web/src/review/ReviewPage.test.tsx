@@ -72,6 +72,7 @@ const sampleJob = Schema.decodeUnknownSync(C.ReviewJob)({
   },
   cancellationReason: null,
 });
+const decodeSavedProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
 const decodeCreate = Schema.decodeUnknownSync(
   Schema.Struct({ input: C.CreateReviewInput, idempotencyKey: Schema.String }),
 );
@@ -87,8 +88,10 @@ const fixture = Effect.fn(function* (
   options: {
     rejectCreateOnce?: boolean;
     holdNextFindings?: boolean;
-    holdAction?: "evidence" | "export" | "cancel" | "create";
+    holdAction?: "evidence" | "export" | "cancel" | "create" | "profile";
+    selectedEnvironmentId?: C.EnvironmentId;
     initialJob?: boolean;
+    savedProfile?: C.SavedReviewProfile;
   } = {},
 ) {
   const calls: { url: URL; method: string; authorization: string | null; body: unknown }[] = [];
@@ -119,6 +122,7 @@ const fixture = Effect.fn(function* (
         body,
       });
       if (
+        (options.holdAction === "profile" && url.pathname.endsWith("/settings/status")) ||
         (options.holdAction === "evidence" && url.pathname.includes("/evidence/")) ||
         (options.holdAction === "export" && url.searchParams.get("format") === "markdown") ||
         (options.holdAction === "cancel" && url.pathname.endsWith("/cancel")) ||
@@ -130,7 +134,18 @@ const fixture = Effect.fn(function* (
         return actionResponse;
       }
       let response: unknown;
-      if (url.pathname === "/api/v1/reviews/requirements/prepare")
+      if (url.pathname.endsWith("/settings/status"))
+        response = {
+          connections: [],
+          repositories: [],
+          sources: [],
+          execution: [],
+          storage: { status: "limited", code: "UNAVAILABLE", message: "Source only" },
+          profiles: options.savedProfile
+            ? [{ profile: options.savedProfile, executionId: "execution", retired: false }]
+            : [],
+        };
+      else if (url.pathname === "/api/v1/reviews/requirements/prepare")
         response = {
           input: { kind: "committed", baseRef: "b".repeat(40), headRef: "a".repeat(40) },
           requirements: [
@@ -259,7 +274,11 @@ const fixture = Effect.fn(function* (
     }),
   );
   const run = yield* promiseRunner(context);
-  const client = new ReviewClient(environmentId, { prepared: () => prepared(environmentId), run });
+  const selectedEnvironment = options.selectedEnvironmentId ?? environmentId;
+  const client = new ReviewClient(selectedEnvironment, {
+    prepared: () => prepared(selectedEnvironment),
+    run,
+  });
   return {
     client,
     calls,
@@ -923,6 +942,7 @@ it.live("manual_expectations_keep_literal_text_and_digest_without_registered_pre
     const transport = yield* fixture();
     yield* Effect.promise(async () => {
       const container = document.createElement("div");
+      document.body.append(container);
       const root = createRoot(container);
       const manual = "Retain literal <script> text and whitespace.\n";
       document.body.append(container);
@@ -1305,4 +1325,180 @@ it.live("sse_uses_selected_relay_proofs_and_renews_once_before_consuming_the_str
       }
     });
   }).pipe(Effect.scoped),
+);
+
+it.live(
+  "trusted native start displays exact saved primary and fallback limits before adding intent",
+  () =>
+    Effect.gen(function* () {
+      const savedProfile = decodeSavedProfile({
+        ...sampleJob.profile,
+        version: 4,
+        routes: {
+          ...sampleJob.profile.routes,
+          discovery: {
+            ...route,
+            fallback: {
+              connectionId: "native-fallback",
+              model: "claude-model",
+              options: {},
+              nativeContract: "native-trusted-host-v1",
+            },
+          },
+        },
+      });
+      const transport = yield* fixture({ savedProfile, rejectCreateOnce: true });
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () => root.render(<ReviewPage client={transport.client} />));
+          const form = container.querySelector<HTMLFormElement>(
+            'form[aria-label="Create review"]',
+          )!;
+          fill(form, "repositoryId", "registered-repo");
+          fill(form, "profileId", savedProfile.id);
+          fill(form, "profileVersion", "4");
+          fill(form, "baseRef", "main");
+          fill(form, "headRef", "feature");
+          expect(button(container, "Load saved profile")).toBeDefined();
+          await act(async () => button(container, "Load saved profile").click());
+          expect(container.textContent).toContain("Trusted host v1");
+          expect(container.textContent).toContain("native-fallback");
+          expect(container.textContent).toContain(
+            "Internal requests, cost and detached-process stop unknown",
+          );
+          expect(form.checkValidity()).toBe(true);
+          await act(async () => button(container, "Create review").click());
+          await waitForText(container, "could not complete the review request");
+          fill(form, "profileVersion", "99");
+          await act(async () => button(container, "Retry original Create").click());
+          await waitForText(container, "Review review-wire");
+          const requests = transport.calls.filter(
+            (call) => call.method === "POST" && call.url.pathname === "/api/v1/reviews",
+          );
+          expect(requests).toHaveLength(2);
+          expect(requests[1]?.body).toEqual(requests[0]?.body);
+          const request = transport.calls.find(
+            (call) => call.method === "POST" && call.url.pathname === "/api/v1/reviews",
+          );
+          expect(request?.body).toMatchObject({
+            input: {
+              profileId: savedProfile.id,
+              profileVersion: 4,
+              nativeContractIntent: "native-trusted-host-v1",
+            },
+          });
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live("trusted native profile loading discards a stale environment response", () =>
+  Effect.gen(function* () {
+    const nativeProfile = decodeSavedProfile({
+      ...sampleJob.profile,
+      routes: {
+        ...sampleJob.profile.routes,
+        discovery: { ...route, nativeContract: "native-trusted-host-v1" },
+      },
+    });
+    const first = yield* fixture({
+      savedProfile: nativeProfile,
+      holdAction: "profile",
+      selectedEnvironmentId: C.EnvironmentId.make("environment-a"),
+    });
+    const second = yield* fixture({ savedProfile: sampleJob.profile });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => root.render(<ReviewPage client={first.client} />));
+        let form = container.querySelector<HTMLFormElement>('form[aria-label="Create review"]')!;
+        fill(form, "profileId", "saved-profile");
+        await act(async () => button(container, "Load saved profile").click());
+        await first.actionStarted;
+        await act(async () => root.render(<ReviewPage client={second.client} />));
+        await act(async () => {
+          first.releaseAction(
+            Response.json({
+              connections: [],
+              profiles: [{ profile: nativeProfile, executionId: "execution", retired: false }],
+              repositories: [],
+              sources: [],
+              execution: [],
+              storage: { status: "limited", code: "UNAVAILABLE", message: "Source only" },
+            }),
+          );
+          await first.synchronize();
+        });
+        expect(container.querySelector('[aria-label="Selected saved profile"]')).toBeNull();
+        expect(container.textContent).not.toContain("Trusted host v1");
+        form = container.querySelector<HTMLFormElement>('form[aria-label="Create review"]')!;
+        fill(form, "repositoryId", "registered-repo");
+        fill(form, "baseRef", "main");
+        fill(form, "headRef", "feature");
+        await act(async () => button(container, "Create review").click());
+        await waitForText(container, "Review review-wire");
+        const create = second.calls.find(
+          (call) => call.method === "POST" && call.url.pathname === "/api/v1/reviews",
+        );
+        expect(create?.body).toMatchObject({
+          input: { profileId: "saved-profile", profileVersion: 1 },
+        });
+        expect(decodeCreate(create?.body).input.nativeContractIntent).toBeUndefined();
+        expect(create?.url.origin).toBe("https://environment-b.example.invalid");
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live(
+  "trusted native start does not substitute a current version for an unavailable exact version",
+  () =>
+    Effect.gen(function* () {
+      const current = decodeSavedProfile({
+        ...sampleJob.profile,
+        version: 4,
+        routes: {
+          ...sampleJob.profile.routes,
+          discovery: { ...route, nativeContract: "native-trusted-host-v1" },
+        },
+      });
+      const transport = yield* fixture({ savedProfile: current });
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () => root.render(<ReviewPage client={transport.client} />));
+          const form = container.querySelector<HTMLFormElement>(
+            'form[aria-label="Create review"]',
+          )!;
+          fill(form, "profileId", current.id);
+          fill(form, "profileVersion", "3");
+          await act(async () => button(container, "Load saved profile").click());
+          await waitForText(container, "The exact saved profile ID/version was not loaded.");
+          expect(container.querySelector('[aria-label="Selected saved profile"]')).toBeNull();
+          expect(container.textContent).not.toContain("Trusted host v1");
+          expect((form.elements.namedItem("profileVersion") as HTMLInputElement).value).toBe("3");
+          expect(
+            transport.calls.some(
+              (call) => call.method === "POST" && call.url.pathname === "/api/v1/reviews",
+            ),
+          ).toBe(false);
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
 );
