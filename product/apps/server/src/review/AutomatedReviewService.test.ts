@@ -11,6 +11,8 @@ import * as Scope from "effect/Scope";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Fiber from "effect/Fiber";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
@@ -377,14 +379,35 @@ const nativeSetup = Effect.fnUntraced(function* (
     transform?: (result: C.RunnerResult) => C.RunnerResult;
     ignoreOwnership?: boolean;
     beforeResult?: () => Effect.Effect<void>;
+    onFinalValidation?: () => Effect.Effect<void>;
+    onCompletionPersistence?: () => Effect.Effect<void>;
+    onCompletionCommit?: () => Effect.Effect<void, C.ReviewError>;
     worker?: Worker.ManagedWorker["Service"];
     onSession?: (session: NativeRig.Rig, task: C.RoleTask) => Effect.Effect<void, C.ReviewError>;
   } = {},
 ) {
   const scope = yield* Scope.fork(yield* Effect.scope);
+  const database = yield* Layer.buildWithScope(SqlitePersistenceMemory, scope);
+  const sql = Context.get(database, SqlClient.SqlClient);
+  // Gate the real transaction after all completion writes, before SQLite commits/releases its permit.
+  const completionSql = new Proxy(sql, {
+    get: (target, property, receiver) =>
+      property === "withTransaction"
+        ? <A, E, R>(work: Effect.Effect<A, E, R>) =>
+            sql.withTransaction(
+              work.pipe(
+                Effect.tap((value) =>
+                  value === "completed"
+                    ? (options.onCompletionCommit?.() ?? Effect.void)
+                    : Effect.void,
+                ),
+              ),
+            )
+        : Reflect.get(target, property, receiver),
+  });
   const data = yield* Layer.buildWithScope(
     Layer.mergeAll(Store.layer, Configuration.layer).pipe(
-      Layer.provideMerge(SqlitePersistenceMemory),
+      Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, completionSql)),
     ),
     scope,
   );
@@ -417,8 +440,22 @@ const nativeSetup = Effect.fnUntraced(function* (
     finishes.set(id, created);
     return created;
   };
+  let resultDelivered = false;
+  let validationGated = false;
   const store: Store.ReviewStore["Service"] = {
     ...actualStore,
+    getSnapshot: (id) =>
+      Effect.suspend(() => {
+        if (resultDelivered && !validationGated && options.onFinalValidation) {
+          validationGated = true;
+          return options.onFinalValidation().pipe(Effect.andThen(actualStore.getSnapshot(id)));
+        }
+        return actualStore.getSnapshot(id);
+      }),
+    completeNativeTask: (task, attemptId, output) =>
+      (options.onCompletionPersistence?.() ?? Effect.void).pipe(
+        Effect.andThen(actualStore.completeNativeTask(task, attemptId, output)),
+      ),
     appendNext: (id, event) =>
       actualStore
         .appendNext(id, event)
@@ -646,6 +683,7 @@ const nativeSetup = Effect.fnUntraced(function* (
           resolved.run(task, tools, signal, owned).pipe(
             Effect.tap(() =>
               Effect.sync(() => {
+                resultDelivered = true;
                 if (options.settlementBindingFailure && !failedBindingRead) failBindingRead = true;
               }).pipe(Effect.andThen(options.beforeResult?.() ?? Effect.void)),
             ),
@@ -1133,6 +1171,208 @@ describe("automated review engine", () => {
       }),
   );
 
+  it.effect("native completion commits atomically before an already pending cancellation", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const cancelStarted = yield* Deferred.make<void>();
+      const cancelFinished = yield* Deferred.make<void>();
+      const test = yield* nativeSetup({
+        onCompletionCommit: () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      });
+      try {
+        const job = yield* test.service.create(
+          test.input,
+          principal,
+          "native-commit-before-cancel",
+        );
+        yield* Deferred.await(entered);
+        const cancellation = yield* Effect.forkChild(
+          Deferred.succeed(cancelStarted, undefined).pipe(
+            Effect.andThen(test.service.cancel(job.id, principal, "owner requested stop")),
+            Effect.tap(() => Deferred.succeed(cancelFinished, undefined)),
+          ),
+        );
+        yield* Deferred.await(cancelStarted);
+        expect(yield* Deferred.isDone(cancelFinished)).toBe(false);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(cancellation);
+        yield* test.service.drain();
+        const attempts = yield* test.store.listAttempts(job.id);
+        const task = test.sessions[0]!.task;
+        expect(attempts.find((attempt) => attempt.taskId === task.id)).toMatchObject({
+          state: "completed",
+          remoteStop: "unknown",
+        });
+        expect(
+          attempts
+            .filter((attempt) => attempt.taskId !== task.id)
+            .every((attempt) => attempt.state !== "completed" && attempt.native === undefined),
+        ).toBe(true);
+        expect(
+          yield* test.store.getArtifact(decodeArtifactId(`role-output-${task.id}`)),
+        ).toMatchObject({ kind: "role-artifact", content: { role: "discovery" } });
+        const events = yield* test.store.events(job.id);
+        const completed = events.filter((event) => event.type === "task.completed");
+        expect(completed).toHaveLength(1);
+        expect(completed[0]!.sequence).toBeLessThan(
+          events.find((event) => event.type === "review.cancel-requested")!.sequence,
+        );
+        const replay = yield* Stream.runCollect(test.service.events(job.id, principal, 0));
+        expect(replay.filter((event) => event.type === "task.completed")).toHaveLength(1);
+        expect((yield* test.service.inspect(job.id, principal)).state).toBe("cancelled");
+        expect(test.sessions.filter(({ rig }) => rig.log.includes("spawn"))).toHaveLength(1);
+        for (const { rig } of test.sessions.slice(1)) {
+          expect(rig.log).not.toContain("allocate");
+          expect(rig.log).not.toContain("spawn");
+          expect(rig.invocations).toEqual([]);
+          expect(rig.recorded).toEqual([]);
+        }
+        expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(1);
+      } finally {
+        yield* Deferred.succeed(release, undefined);
+        yield* test.dispose();
+      }
+    }),
+  );
+  it.effect(
+    "a failed native completion transaction rolls back accepted output and stays uncertain",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* nativeSetup({
+          fallback: true,
+          onCompletionCommit: () =>
+            Effect.fail(
+              Runner.error("persistence", "The synthetic completion transaction failed."),
+            ),
+        });
+        try {
+          const job = yield* test.service.create(
+            test.input,
+            principal,
+            "native-completion-persistence-failure",
+          );
+          yield* test.service.drain();
+          const attempts = yield* test.store.listAttempts(job.id);
+          expect(attempts).toHaveLength(1);
+          expect(attempts[0]).toMatchObject({
+            state: "uncertain",
+            remoteStop: "unknown",
+            native: { localStop: "confirmed-owned-resources" },
+          });
+          expect(
+            yield* test.store.getArtifact(
+              decodeArtifactId(`role-output-${test.sessions[0]!.task.id}`),
+            ),
+          ).toBeNull();
+          expect(
+            (yield* test.store.events(job.id)).some((event) => event.type === "task.completed"),
+          ).toBe(false);
+          expect(
+            (yield* Stream.runCollect(test.service.events(job.id, principal, 0))).some(
+              (event) => event.type === "task.completed",
+            ),
+          ).toBe(false);
+          expect((yield* test.service.inspect(job.id, principal)).state).toBe("interrupted");
+          expect(test.sessions).toHaveLength(1);
+        } finally {
+          yield* test.dispose();
+        }
+      }),
+  );
+  it.effect(
+    "unsafe later native identity stops paid continuation and retains unknown provenance",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* nativeSetup({
+          fallback: true,
+          onSession: (rig) =>
+            Effect.gen(function* () {
+              yield* rig.emit({ type: "assistant", message: { model: NativeRig.ENDPOINT } });
+              yield* rig.sync;
+              expect((yield* rig.request(NativeRig.toolCall("after-unsafe"))).status).toBe(403);
+            }),
+        });
+        try {
+          const job = yield* test.service.create(test.input, principal, "native-unsafe-identity");
+          yield* test.service.drain();
+          expect((yield* test.store.listAttempts(job.id))[0]).toMatchObject({
+            state: "uncertain",
+            remoteStop: "unknown",
+            native: {
+              actualModel: "unknown",
+              terminal: "transport-error",
+              localStop: "confirmed-owned-resources",
+            },
+          });
+          expect((yield* test.service.inspect(job.id, principal)).state).toBe("interrupted");
+          expect(test.sessions).toHaveLength(1);
+          expect(test.sessions[0]!.rig.invocations).toEqual([]);
+          const events = yield* test.store.events(job.id);
+          const replay = yield* Stream.runCollect(test.service.events(job.id, principal, 0));
+          expect(events.some((event) => event.type === "task.completed")).toBe(false);
+          expect(replay.some((event) => event.type === "task.completed")).toBe(false);
+          expect(JSON.stringify({ events, replay })).not.toContain(NativeRig.ENDPOINT);
+          expect(yield* test.store.listNativeCompatibility([NativeRig.binding.id])).toMatchObject([
+            { state: "failed" },
+          ]);
+        } finally {
+          yield* test.dispose();
+        }
+      }),
+  );
+  it.effect.each(["final validation", "completion persistence"] as const)(
+    "cancellation wins during %s without publishing native completion",
+    (boundary) =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const gate = () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)));
+        const test = yield* nativeSetup(
+          boundary === "final validation"
+            ? { onFinalValidation: gate }
+            : { onCompletionPersistence: gate },
+        );
+        try {
+          const job = yield* test.service.create(
+            test.input,
+            principal,
+            `native-cancel-${boundary}`,
+          );
+          yield* Deferred.await(entered);
+          yield* test.service.cancel(job.id, principal, "owner requested stop");
+          yield* Deferred.succeed(release, undefined);
+          yield* test.service.drain();
+          const attempts = yield* test.store.listAttempts(job.id);
+          expect(attempts).toHaveLength(1);
+          expect(attempts[0]).toMatchObject({
+            state: "cancelled",
+            remoteStop: "unknown",
+            native: { localStop: "confirmed-owned-resources" },
+          });
+          expect(
+            yield* test.store.getArtifact(
+              decodeArtifactId(`role-output-${test.sessions[0]!.task.id}`),
+            ),
+          ).toBeNull();
+          expect(
+            (yield* test.store.events(job.id)).filter((event) => event.type === "task.completed"),
+          ).toEqual([]);
+          expect((yield* test.service.inspect(job.id, principal)).state).toBe("cancelled");
+          const replay = yield* Stream.runCollect(test.service.events(job.id, principal, 0));
+          expect(replay.some((event) => event.type === "task.completed")).toBe(false);
+          expect(yield* test.store.listNativeCompatibility([NativeRig.binding.id])).toMatchObject([
+            { state: "failed" },
+          ]);
+          expect(test.sessions).toHaveLength(1);
+        } finally {
+          yield* Deferred.succeed(release, undefined);
+          yield* test.dispose();
+        }
+      }),
+  );
   it.effect(
     "trusted native cancellation during result delivery discards the artifact after owned stop",
     () =>

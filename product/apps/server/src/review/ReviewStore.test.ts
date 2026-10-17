@@ -981,6 +981,9 @@ const decodeSafeIdentifier = Schema.decodeUnknownSync(Contracts.NativeSafeIdenti
 const decodeTaskId = Schema.decodeUnknownSync(Contracts.TaskId);
 const decodeProviderInstance = Schema.decodeUnknownSync(ProviderInstanceId);
 const decodeNativePrivate = Schema.decodeUnknownSync(Store.NativePrivateFacts);
+const decodeNativeRunnerResult = Schema.decodeUnknownSync(C.RunnerResult);
+const decodeNativeOutputId = Schema.decodeUnknownSync(C.ArtifactId);
+const decodeCompletionNativeFacts = Schema.decodeUnknownSync(C.NativeExecutionFacts);
 const trustedConnection = {
   id: "native-trusted",
   identity: "native-trusted",
@@ -1103,6 +1106,198 @@ const progressThroughTerminal = async (fixture: Awaited<ReturnType<typeof native
   ])
     expect((await record(fact))._tag).toBe("Success");
 };
+/** Complete actual monotonic progress, then expose an envelope tied to that exact original attempt. */
+const nativeCompletionFixture = async () => {
+  const fixture = await nativeFixture();
+  const { rig, job, task, attempt, record, stored } = fixture;
+  await rig.run(rig.store.updateJob(job.id, { state: "running" }));
+  await rig.run(
+    rig.store.appendNext(job.id, {
+      type: "task.dispatch",
+      handler: "dispatch",
+      at: new Date().toISOString(),
+      payload: { taskId: task.id, attemptId: attempt.id, role: task.role },
+    }),
+  );
+  await progressThroughTerminal(fixture);
+  expect((await record(disposedFact))._tag).toBe("Success");
+  const original = await stored();
+  const output = decodeNativeRunnerResult({
+    status: "completed",
+    artifact: { role: "discovery", candidates: [], reviewedPaths: [], unreviewedPaths: [] },
+    actualConnectionId: task.route.connectionId,
+    actualModel: original.native!.actualModel,
+    usage: null,
+    remoteStop: "unknown",
+    native: original.native,
+  });
+  const outputId = decodeNativeOutputId(`role-output-${task.id}`);
+  return { ...fixture, original, output, outputId };
+};
+describe("atomic native completion", () => {
+  it("commits the exact artifact attempt and event with original private facts", async () => {
+    const f = await nativeCompletionFixture();
+    try {
+      expect(await f.rig.run(f.rig.store.completeNativeTask(f.task, f.attempt.id, f.output))).toBe(
+        "completed",
+      );
+      expect(await f.stored()).toEqual({ ...f.original, state: "completed" });
+      expect(await f.rig.run(f.rig.store.getArtifact(f.outputId))).toMatchObject({
+        kind: "role-artifact",
+        content: f.output.artifact,
+      });
+      const completed = (await f.rig.events(f.job.id)).filter(
+        (event) => event.type === "task.completed",
+      );
+      expect(completed).toHaveLength(1);
+      expect(completed[0]!.payload).toMatchObject({
+        artifactId: f.outputId,
+        native: f.original.native,
+        remoteStop: "unknown",
+      });
+      expect(JSON.stringify(completed)).not.toContain("/private/canary");
+    } finally {
+      await f.rig.dispose();
+    }
+  });
+  it.each([
+    "task",
+    "attempt",
+    "native",
+    "model",
+    "connection",
+    "remote stop",
+    "binding",
+    "settled attempt",
+  ] as const)("rejects a changed %s without publishing any partial completion", async (changed) => {
+    const f = await nativeCompletionFixture();
+    try {
+      const task =
+        changed === "task" ? { ...f.task, remaining: { ...f.task.remaining, taskMs: 1 } } : f.task;
+      const output = {
+        ...f.output,
+        ...(changed === "native"
+          ? { native: { ...f.output.native!, actualModel: decodeSafeIdentifier("forged") } }
+          : {}),
+        ...(changed === "model" ? { actualModel: "forged" } : {}),
+        ...(changed === "connection"
+          ? { actualConnectionId: decodeCompatibilityConnectionId("foreign") }
+          : {}),
+        ...(changed === "remote stop" ? { remoteStop: "confirmed" as const } : {}),
+      };
+      if (changed === "settled attempt")
+        await f.rig.run(f.rig.store.putAttempt({ ...f.attempt, state: "uncertain" }));
+      if (changed === "binding") {
+        // Simulate corrupt persisted provenance without changing immutable connection history.
+        const native = decodeCompletionNativeFacts({
+          ...f.original.native!,
+          providerBindingIdentity: "different",
+        });
+        output.native = native;
+        await f.rig.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`UPDATE review_attempts SET body = ${JSON.stringify({ ...f.original, native })} WHERE id = ${f.attempt.id}`;
+          }),
+        );
+      }
+      const before = await f.stored();
+      expect(
+        (
+          await f.rig.run(
+            Effect.result(
+              f.rig.store.completeNativeTask(
+                task,
+                changed === "attempt" ? "foreign" : f.attempt.id,
+                output,
+              ),
+            ),
+          )
+        )._tag,
+      ).toBe("Failure");
+      expect(await f.stored()).toEqual(before);
+      expect(await f.rig.run(f.rig.store.getArtifact(f.outputId))).toBeNull();
+      expect((await f.rig.events(f.job.id)).some((event) => event.type === "task.completed")).toBe(
+        false,
+      );
+    } finally {
+      await f.rig.dispose();
+    }
+  });
+  it.each(["cancel", "task deadline", "job deadline"] as const)(
+    "%s winning retains a controlled cancelled attempt with no accepted output",
+    async (winner) => {
+      const f = await nativeCompletionFixture();
+      try {
+        if (winner === "cancel")
+          await f.rig.run(
+            f.rig.store.updateJob(f.job.id, {
+              state: "cancelling",
+              cancellationReason: "owner requested stop",
+            }),
+          );
+        else
+          await f.rig.run(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const rows = yield* sql<{
+                sequence: number;
+                body: string;
+              }>`SELECT sequence, body FROM review_events WHERE review_id = ${f.job.id}`;
+              const row = rows.find((entry) =>
+                winner === "job deadline"
+                  ? entry.sequence === 1
+                  : JSON.parse(entry.body).type === "task.dispatch",
+              )!;
+              const original = JSON.parse(row.body);
+              yield* sql`UPDATE review_events SET body = ${JSON.stringify({ ...original, at: "1999-01-01T00:00:00.000Z" })} WHERE review_id = ${f.job.id} AND sequence = ${row.sequence}`;
+            }),
+          );
+        expect(
+          await f.rig.run(f.rig.store.completeNativeTask(f.task, f.attempt.id, f.output)),
+        ).toBe(winner === "cancel" ? "cancelled" : "expired");
+        expect(await f.stored()).toEqual({ ...f.original, state: "cancelled" });
+        expect(await f.rig.run(f.rig.store.getArtifact(f.outputId))).toBeNull();
+        const events = await f.rig.events(f.job.id);
+        expect(events.some((event) => event.type === "task.completed")).toBe(false);
+        expect(events.at(-1)!.payload).toMatchObject({
+          code: winner === "cancel" ? "CANCELLED" : "TIME_LIMIT",
+          remoteStop: "unknown",
+        });
+        expect(
+          await f.rig.run(f.rig.store.listNativeCompatibility([f.task.route.connectionId])),
+        ).toMatchObject([{ state: "failed" }]);
+      } finally {
+        await f.rig.dispose();
+      }
+    },
+  );
+  it("rolls back every completion write when the final event cannot persist", async () => {
+    const f = await nativeCompletionFixture();
+    try {
+      await f.rig.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`CREATE TRIGGER deny_native_completion BEFORE INSERT ON review_events WHEN json_extract(NEW.body, '$.type') = 'task.completed' BEGIN SELECT RAISE(ABORT, 'fixture completion persistence failure'); END`;
+        }),
+      );
+      expect(
+        (
+          await f.rig.run(
+            Effect.result(f.rig.store.completeNativeTask(f.task, f.attempt.id, f.output)),
+          )
+        )._tag,
+      ).toBe("Failure");
+      expect(await f.stored()).toEqual(f.original);
+      expect(await f.rig.run(f.rig.store.getArtifact(f.outputId))).toBeNull();
+      expect((await f.rig.events(f.job.id)).some((event) => event.type === "task.completed")).toBe(
+        false,
+      );
+    } finally {
+      await f.rig.dispose();
+    }
+  });
+});
 describe("native progress", () => {
   it("native_progress_records_monotonic_public_facts_and_keeps_filesystem_facts_private", async () => {
     const fixture = await nativeFixture();
