@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
-import { ReviewConnectionCommand } from "./environmentHttp.ts";
+import { EnvironmentHttpApi, ReviewConnectionCommand } from "./environmentHttp.ts";
 
 import {
   EnvironmentAuthInvalidError,
@@ -12,6 +12,120 @@ import {
 } from "./environmentHttp.ts";
 
 const traceId = "trace-1";
+const saveConnectionEndpoint = EnvironmentHttpApi.groups.reviews.endpoints.saveConnection;
+type SaveConnectionPayload = (typeof saveConnectionEndpoint)["~Payload"];
+// Runtime payload maps erase schema types; retain the endpoint's declared payload type here.
+const saveConnectionPayload = Schema.Union(
+  [...saveConnectionEndpoint.payload.values()].flatMap(({ schemas }) => schemas),
+) as unknown as Schema.Codec<SaveConnectionPayload["Type"], SaveConnectionPayload["Encoded"]>;
+const decodeSaveConnectionPayload = Schema.decodeUnknownSync(saveConnectionPayload);
+const decodeStrictSaveConnectionPayload = Schema.decodeUnknownSync(saveConnectionPayload, {
+  onExcessProperty: "error",
+});
+const encodeSaveConnectionPayload = Schema.encodeSync(saveConnectionPayload);
+const trustedNativeCommand = {
+  kind: "claude-native",
+  nativeContract: "native-trusted-host-v1",
+  providerInstanceId: "claude-work",
+  expectedRuntimeVersion: "2.1.295",
+  label: "Work native",
+} as const;
+const legacyNativeCommand = {
+  kind: "claude-native",
+  label: "Old strict",
+  executable: "/fixture/claude",
+  home: "/fixture/home",
+  runtimeVersion: "old-runtime",
+  executableDigest: "a".repeat(64),
+} as const;
+
+describe("review connection HTTP payload", () => {
+  it("roundtrips the valid trusted command through the default nested endpoint decoder", () => {
+    const payload = { connection: trustedNativeCommand };
+    const decoded = decodeSaveConnectionPayload(JSON.parse(JSON.stringify(payload)));
+    expect(decoded).toEqual(payload);
+    expect(encodeSaveConnectionPayload(decoded)).toEqual(payload);
+  });
+
+  it.each([
+    ["executable", { executable: "/fixture/private-command-canary" }],
+    ["home", { home: "/fixture/private-home-canary" }],
+    ["secret", { secret: "private-token-canary" }],
+    ["options", { options: {} }],
+  ])(
+    "rejects forbidden trusted command %s under default endpoint decoding",
+    (_field, extension) => {
+      expect(() =>
+        decodeSaveConnectionPayload({ connection: { ...trustedNativeCommand, ...extension } }),
+      ).toThrow();
+    },
+  );
+
+  it.each([
+    [
+      "trusted marker with only legacy fields",
+      { ...legacyNativeCommand, nativeContract: "native-trusted-host-v1" },
+    ],
+    [
+      "unknown marker with legacy and trusted selector fields",
+      {
+        ...legacyNativeCommand,
+        nativeContract: "future",
+        providerInstanceId: "claude-work",
+        expectedRuntimeVersion: "2.1.295",
+      },
+    ],
+    ["null marker with legacy fields", { ...legacyNativeCommand, nativeContract: null }],
+    [
+      "trusted marker with a direct kind",
+      {
+        kind: "anthropic-messages",
+        label: "Direct",
+        endpoint: "https://example.invalid",
+        nativeContract: "native-trusted-host-v1",
+      },
+    ],
+  ])("refuses %s instead of projecting away its contract", (_name, connection) => {
+    expect(() => decodeSaveConnectionPayload({ connection })).toThrow();
+  });
+
+  it("preserves the complete unmarked legacy command without a contract default", () => {
+    const decoded = decodeSaveConnectionPayload({ connection: legacyNativeCommand });
+    expect(decoded).toEqual({ connection: legacyNativeCommand });
+    expect(encodeSaveConnectionPayload(decoded)).toEqual({ connection: legacyNativeCommand });
+    expect(Object.hasOwn(decoded.connection, "nativeContract")).toBe(false);
+    expect(
+      decodeSaveConnectionPayload({
+        connection: { ...legacyNativeCommand, historicalExtension: true },
+      }),
+    ).toEqual({ connection: legacyNativeCommand });
+    expect(() =>
+      decodeStrictSaveConnectionPayload({
+        connection: { ...legacyNativeCommand, historicalExtension: true },
+      }),
+    ).toThrow();
+  });
+
+  it.each([
+    {
+      kind: "chat-completions",
+      dialect: "openai-strict",
+      label: "Chat",
+      endpoint: "https://example.invalid/chat",
+    },
+    { kind: "anthropic-messages", label: "Messages", endpoint: "https://example.invalid/messages" },
+    { kind: "openai-responses", label: "Responses", endpoint: "https://example.invalid/responses" },
+  ])("retains unmarked $kind projection and caller-requested strictness", (connection) => {
+    expect(
+      decodeSaveConnectionPayload({ connection: { ...connection, historicalExtension: true } }),
+    ).toEqual({ connection });
+    expect(() =>
+      decodeStrictSaveConnectionPayload({
+        connection: { ...connection, historicalExtension: true },
+      }),
+    ).toThrow();
+  });
+});
 
 describe("environment HTTP errors", () => {
   it("native contract owner command selects an instance without accepting private host inputs", () => {

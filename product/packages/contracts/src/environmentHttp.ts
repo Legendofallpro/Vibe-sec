@@ -1,6 +1,9 @@
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as SchemaParser from "effect/SchemaParser";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as HttpApi from "effect/unstable/httpapi/HttpApi";
 import * as HttpApiEndpoint from "effect/unstable/httpapi/HttpApiEndpoint";
 import * as HttpApiGroup from "effect/unstable/httpapi/HttpApiGroup";
@@ -656,14 +659,14 @@ class EnvironmentConnectHttpApi extends HttpApiGroup.make("connect")
   ) {}
 
 /** Owner commands may contain transient secrets/private paths; none are public settings DTOs. */
-export const ReviewConnectionCommand = Schema.Union([
-  Schema.Struct({
-    kind: Schema.Literal("claude-native"),
-    nativeContract: Review.NativeContract,
-    providerInstanceId: ProviderInstanceId,
-    expectedRuntimeVersion: Review.NativeRuntimeVersion,
-    label: ReviewConfiguration.ReviewTokenInput.fields.label,
-  }),
+const trustedNativeReviewConnectionCommand = Schema.Struct({
+  kind: Schema.Literal("claude-native"),
+  nativeContract: Review.NativeContract,
+  providerInstanceId: ProviderInstanceId,
+  expectedRuntimeVersion: Review.NativeRuntimeVersion,
+  label: ReviewConfiguration.ReviewTokenInput.fields.label,
+});
+const historicalReviewConnectionCommand = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("chat-completions"),
     dialect: Schema.Literal("openai-strict"),
@@ -689,6 +692,32 @@ export const ReviewConnectionCommand = Schema.Union([
     executableDigest: Schema.String,
   }),
 ]);
+const reviewConnectionCommandShape = Schema.Union([
+  trustedNativeReviewConnectionCommand,
+  historicalReviewConnectionCommand,
+]);
+const decodeTrustedNativeReviewConnectionCommand = SchemaParser.decodeUnknownEffect(
+  trustedNativeReviewConnectionCommand,
+);
+const decodeHistoricalReviewConnectionCommand = SchemaParser.decodeUnknownEffect(
+  historicalReviewConnectionCommand,
+);
+export const ReviewConnectionCommand = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    reviewConnectionCommandShape,
+    SchemaTransformation.transformEffect<typeof reviewConnectionCommandShape.Encoded, unknown>({
+      // Select from raw input before a historical branch can erase an explicit contract.
+      decode: (input, options) =>
+        typeof input === "object" && input !== null && "nativeContract" in input
+          ? decodeTrustedNativeReviewConnectionCommand(input, {
+              ...options,
+              onExcessProperty: "error",
+            })
+          : decodeHistoricalReviewConnectionCommand(input, options),
+      encode: (value) => Effect.succeed(value),
+    }),
+  ),
+);
 export type ReviewConnectionCommand = typeof ReviewConnectionCommand.Type;
 export const ReviewExecutionCommand = Schema.Struct({
   runtime: Schema.optional(
