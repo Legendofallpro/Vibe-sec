@@ -717,7 +717,7 @@ export const makeTrustedRun =
         Effect.gen(function* () {
           // The pipe belongs to the child: once its exit is confirmed a failed input close is moot,
           // and it must never keep the captured child from being signalled.
-          yield* Effect.ignore(current.closeInput);
+          yield* Effect.ignoreCause(current.closeInput);
           if (!state.childExited) yield* current.killCapturedChild;
           yield* current.awaitChildExit;
         });
@@ -797,6 +797,20 @@ export const makeTrustedRun =
       /** Record the terminal fact, dispose within the fixed deadline, then record what was observed. */
       const conclude = Effect.fnUntraced(function* (end: SessionEnd) {
         let final = end;
+        yield* startDisposal;
+        // Teardown and its deadline run even while a terminal fact is waiting for storage.
+        const disposalWait = yield* Effect.forkChild(
+          Effect.timeoutOption(
+            Deferred.await(settled),
+            Duration.millis(Spec.nativeLimits.disposalMs),
+          ).pipe(
+            Effect.tap((waited) =>
+              Effect.sync(() => {
+                state.deadlineExceeded = Option.isNone(waited);
+              }),
+            ),
+          ),
+        );
         const terminal = end.ok ? "normal" : end.terminal;
         if (terminal !== null && (facts.spawn === "attempted" || terminal === "transport-error")) {
           const recorded = yield* Effect.result(
@@ -805,12 +819,7 @@ export const makeTrustedRun =
           if (recorded._tag === "Failure" && end.ok)
             final = { ok: false, failure: recorded.failure, terminal: null };
         }
-        yield* startDisposal;
-        const waited = yield* Effect.timeoutOption(
-          Deferred.await(settled),
-          Duration.millis(Spec.nativeLimits.disposalMs),
-        );
-        state.deadlineExceeded = Option.isNone(waited);
+        yield* Fiber.join(disposalWait);
         const disposed = yield* Effect.result(
           progress({
             phase: "disposed",
@@ -868,11 +877,11 @@ export const makeTrustedRun =
         return yield* Effect.gen(function* () {
           const started = yield* Effect.result(
             Effect.gen(function* () {
+              yield* control.owned.retainUntil(task.id, Deferred.await(stopped));
               const plan = yield* Effect.try({
                 try: () => Spec.buildLaunch(binding, task, descriptor, current.resources),
                 catch: asReviewError,
               });
-              yield* control.owned.retainUntil(task.id, Deferred.await(stopped));
               yield* current.start(
                 plan,
                 // A decided end (cancellation, deadline) must never start a paid session.
@@ -885,8 +894,13 @@ export const makeTrustedRun =
                       )
                     : progress({ phase: "spawn-attempted", reservationSequence: sequence }).pipe(
                         Effect.andThen(
-                          Effect.sync(() => {
+                          Effect.suspend(() => {
+                            if (state.decided || signal.aborted)
+                              return Effect.fail(
+                                Runner.error("CANCELLED", "The native review task was cancelled."),
+                              );
                             state.childStarted = true;
+                            return Effect.void;
                           }),
                         ),
                       ),

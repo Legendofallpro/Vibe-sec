@@ -1,13 +1,16 @@
 import * as NodeCrypto from "node:crypto";
+import * as NodeUtil from "node:util";
 import * as C from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as Store from "./ReviewStore.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Snapshots from "./SnapshotService.ts";
 import * as Source from "./SourceAccess.ts";
 import * as Policy from "./EvidencePolicy.ts";
@@ -173,6 +176,7 @@ const candidateGroups = (candidates: ReadonlyArray<C.Candidate>) => {
 };
 const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
+  const configuration = yield* Effect.serviceOption(Configuration.ReviewConfigurationStore);
   const snapshots = yield* Snapshots.SnapshotService;
   const profiles = yield* Profiles;
   const source = yield* Source.SourceAccess;
@@ -194,7 +198,17 @@ const make = Effect.gen(function* () {
   const scope = yield* Effect.scope;
   const scheduler = yield* Semaphore.make(1);
   const waiting = new Map<C.ReviewId, { job: C.ReviewJob; execution: FrozenExecution }>();
-  const active = new Map<C.ReviewId, { job: C.ReviewJob; controller: AbortController }>();
+  const active = new Map<
+    C.ReviewId,
+    {
+      job: C.ReviewJob;
+      controller: AbortController;
+      currentTask: C.TaskId | null;
+      pendingOwned: Set<C.TaskId>;
+      pipelineFinished: boolean;
+      nativeSettlementFailed: boolean;
+    }
+  >();
   let idle = yield* Deferred.make<void, C.ReviewError>();
   yield* Deferred.succeed(idle, undefined);
   const record = (job: C.ReviewJob, type: string, payload: C.JsonObject, intentId?: string) =>
@@ -404,118 +418,308 @@ const make = Effect.gen(function* () {
         dispatch: (request) => runCheck(job, frozen, signal, request),
       }),
     );
-    const result = yield* dispatch
-      .run(task, tools, signal)
-      .pipe(Effect.provideService(Runner.RequestBudget, budget), Effect.result);
-    yield* store.completeDispatch(job.id, intent.sequence);
-    if (result._tag === "Failure") {
-      const paid = (yield* store.events(job.id)).some(
-        (event) => event.type === "model.request-reserved" && event.payload.taskId === task.id,
-      );
-      yield* store.putAttempt({
-        ...attempt,
-        state: result.failure.retry === "uncertain" ? "uncertain" : "failed",
-        remoteStop: paid ? "unknown" : "confirmed",
-      });
-      yield* record(job, "task.limited", {
-        taskId: task.id,
-        role,
-        code: result.failure.code,
-        reason: result.failure.message,
-        remoteStop: paid ? "unknown" : "confirmed",
-      });
-      return {
-        artifact: null,
-        failure: result.failure,
-        deadline: Date.parse(intent.at) + task.remaining.taskMs,
-        stop:
-          result.failure.retry === "uncertain" ||
-          (paid && result.failure.code !== "DISPATCHED_INVALID_OUTPUT"),
-      };
-    }
-    const output = yield* strict(C.RunnerResult, result.success);
-    if (output.actualConnectionId !== task.route.connectionId)
-      return yield* error("INVALID_OUTPUT", "The runner used an unassigned connection.");
-    if (
-      output.status !== "completed" ||
-      output.artifact === null ||
-      output.remoteStop !== "confirmed"
-    ) {
-      yield* store.putAttempt({
-        ...attempt,
-        state:
-          output.status === "uncertain" || output.remoteStop === "unknown"
+    const running = active.get(job.id);
+    if (!running) return yield* error("TASK_DENIED", "The review is not active.");
+    running.currentTask = task.id;
+    const ownedAck = yield* Deferred.make<void>();
+    let retained = false;
+    let acknowledged = false;
+    const owned: Runner.OwnedResourceSink = {
+      retainUntil: (registeredTask, stopped) =>
+        Effect.gen(function* () {
+          // Register before allocation can start a child; only this active dispatch can retain capacity.
+          if (
+            registeredTask !== task.id ||
+            running.currentTask !== task.id ||
+            active.get(job.id) !== running ||
+            running.pipelineFinished ||
+            retained ||
+            task.route.nativeContract !== "native-trusted-host-v1"
+          )
+            return yield* error(
+              "TASK_DENIED",
+              "The owned resources do not belong to this active task.",
+            );
+          retained = true;
+          running.pendingOwned.add(task.id);
+          yield* Effect.forkIn(
+            stopped.pipe(
+              Effect.andThen(
+                Effect.gen(function* () {
+                  acknowledged = true;
+                  running.pendingOwned.delete(task.id);
+                  yield* Deferred.succeed(ownedAck, undefined);
+                  if (running.pipelineFinished) yield* finish(job);
+                }),
+              ),
+            ),
+            scope,
+          );
+        }).pipe(Effect.uninterruptible),
+    };
+    const trusted = task.route.nativeContract === "native-trusted-host-v1";
+    const result = yield* (
+      trusted ? dispatch.run(task, tools, signal, owned) : dispatch.run(task, tools, signal)
+    ).pipe(Effect.provideService(Runner.RequestBudget, budget), Effect.result);
+    return yield* Effect.gen(function* () {
+      running.currentTask = null;
+      yield* store.completeDispatch(job.id, intent.sequence);
+      const stored = (yield* store.listAttempts(job.id)).find((item) => item.id === attempt.id);
+      const native = stored?.native;
+      // Facts are accepted only from the store's monotonic writer and the original saved binding.
+      const connection =
+        trusted && Option.isSome(configuration)
+          ? (yield* configuration.value.getConnection(task.route.connectionId))?.value
+          : undefined;
+      const bound =
+        trusted &&
+        connection?.kind === "claude-native" &&
+        "nativeContract" in connection &&
+        connection.nativeContract === task.route.nativeContract &&
+        native !== undefined &&
+        native.taskId === task.id &&
+        native.attemptId === attempt.id &&
+        native.connectionIdentity === connection.identity &&
+        native.providerInstanceId === connection.providerInstanceId &&
+        native.providerBindingIdentity === connection.providerBindingIdentity &&
+        native.expectedRuntimeVersion === connection.expectedRuntimeVersion &&
+        native.expectedExecutableDigest === connection.executableDigest &&
+        native.measuredExecutableDigest === connection.executableDigest &&
+        native.descriptorId !== null &&
+        native.compatibilityEvidenceId !== null;
+      const confirmed =
+        bound &&
+        retained &&
+        native.childExited &&
+        native.endpointClosed &&
+        native.toolsSettled &&
+        native.streamsClosed &&
+        native.localStop === "confirmed-owned-resources" &&
+        !native.disposalDeadlineExceeded;
+      const normal =
+        confirmed &&
+        native.initialization === "accepted" &&
+        native.observedRuntimeVersion === native.expectedRuntimeVersion &&
+        native.cwdMatched === true &&
+        native.inventoryMatched === true &&
+        native.mcpSource === "dynamic" &&
+        native.actualModel !== null &&
+        native.actualModel !== "unknown" &&
+        native.terminal === "normal" &&
+        native.spawn === "attempted" &&
+        native.reservationSequence !== null;
+      if (result._tag === "Failure") {
+        const paid = (yield* store.events(job.id)).some(
+          (event) => event.type === "model.request-reserved" && event.payload.taskId === task.id,
+        );
+        const repairable = trusted && normal && result.failure.code === "DISPATCHED_INVALID_OUTPUT";
+        if (trusted && confirmed && result.failure.retry !== "uncertain")
+          yield* Deferred.await(ownedAck);
+        const uncertain = trusted
+          ? (retained && !acknowledged) ||
+            result.failure.retry === "uncertain" ||
+            (paid &&
+              (!bound ||
+                (native?.spawn === "attempted" &&
+                  native.initialization !== "rejected" &&
+                  [
+                    "DISPATCHED_NATIVE_TRANSPORT",
+                    "DISPATCHED_NATIVE_PROGRESS_UNAVAILABLE",
+                  ].includes(result.failure.code))))
+          : result.failure.retry === "uncertain";
+        yield* store.putAttempt({
+          ...attempt,
+          state: uncertain
             ? "uncertain"
-            : output.status === "cancelled"
+            : trusted &&
+                ["DISPATCHED_TIME_LIMIT", "DISPATCHED_CANCELLED", "CANCELLED"].includes(
+                  result.failure.code,
+                )
               ? "cancelled"
               : "failed",
-        remoteStop: output.remoteStop,
+          remoteStop: paid ? "unknown" : "confirmed",
+        });
+        yield* record(job, "task.limited", {
+          taskId: task.id,
+          role,
+          code: result.failure.code,
+          reason: result.failure.message,
+          ...(native === undefined ? {} : { native }),
+          remoteStop: paid ? "unknown" : "confirmed",
+        });
+        return {
+          artifact: null,
+          failure: result.failure,
+          deadline: Date.parse(intent.at) + task.remaining.taskMs,
+          interrupted: trusted && uncertain,
+          stop: trusted
+            ? uncertain || (paid && !repairable)
+            : result.failure.retry === "uncertain" ||
+              (paid && result.failure.code !== "DISPATCHED_INVALID_OUTPUT"),
+        };
+      }
+      const decoded = yield* strict(C.RunnerResult, result.success).pipe(Effect.result);
+      if (decoded._tag === "Failure") {
+        if (!trusted) return yield* decoded.failure;
+        yield* store.putAttempt({ ...attempt, state: "uncertain", remoteStop: "unknown" });
+        yield* record(job, "task.limited", {
+          taskId: task.id,
+          role,
+          code: "INVALID_OUTPUT",
+          remoteStop: "unknown",
+          ...(native === undefined ? {} : { native }),
+        });
+        return {
+          artifact: null,
+          failure: decoded.failure,
+          deadline: Date.parse(intent.at) + task.remaining.taskMs,
+          stop: true,
+          interrupted: true,
+        };
+      }
+      const output = decoded.success;
+      const identityMatches = output.actualConnectionId === task.route.connectionId;
+      if (!trusted && !identityMatches)
+        return yield* error("INVALID_OUTPUT", "The runner used an unassigned connection.");
+      const nativeMatches =
+        bound &&
+        NodeUtil.isDeepStrictEqual(output.native, native) &&
+        output.actualModel === (native.actualModel ?? "unknown") &&
+        identityMatches &&
+        output.remoteStop === "unknown";
+      if (trusted && confirmed && nativeMatches && output.status !== "uncertain")
+        yield* Deferred.await(ownedAck);
+      const nativeCancelled =
+        trusted &&
+        confirmed &&
+        nativeMatches &&
+        acknowledged &&
+        (output.status === "cancelled" || signal.aborted);
+      const nativeCompletion =
+        trusted && nativeMatches && normal && acknowledged && !signal.aborted;
+      if (
+        output.status !== "completed" ||
+        output.artifact === null ||
+        (trusted
+          ? !nativeCompletion
+          : output.remoteStop !== "confirmed" || output.native !== undefined)
+      ) {
+        // A rejected trusted envelope cannot supply retained provenance, usage or stop claims.
+        const metadata =
+          trusted && !nativeMatches
+            ? {
+                actualConnectionId: task.route.connectionId,
+                actualModel: native?.actualModel ?? "unknown",
+                usage: null,
+                remoteStop: "unknown" as const,
+              }
+            : {
+                actualConnectionId: output.actualConnectionId,
+                actualModel: output.actualModel,
+                usage: output.usage,
+                remoteStop: output.remoteStop,
+              };
+        yield* store.putAttempt({
+          ...attempt,
+          state: trusted
+            ? nativeCancelled
+              ? "cancelled"
+              : "uncertain"
+            : output.status === "uncertain" || output.remoteStop === "unknown"
+              ? "uncertain"
+              : output.status === "cancelled"
+                ? "cancelled"
+                : "failed",
+          remoteStop: metadata.remoteStop,
+        });
+        yield* record(job, "task.limited", {
+          taskId: task.id,
+          role,
+          code: output.status === "uncertain" ? "UNCERTAIN_DISPATCH" : "RUNNER_INCOMPLETE",
+          ...(native === undefined ? {} : { native }),
+          ...metadata,
+        });
+        return {
+          artifact: null,
+          failure: null,
+          deadline: Date.parse(intent.at) + task.remaining.taskMs,
+          interrupted: trusted && !nativeCancelled,
+          stop: trusted || output.remoteStop === "unknown" || output.status === "cancelled",
+        };
+      }
+      const validated = yield* Tools.validateFocusedArtifact(store, task, output.artifact).pipe(
+        Effect.result,
+      );
+      if (validated._tag === "Failure") {
+        yield* store.putAttempt({ ...attempt, state: "failed", remoteStop: output.remoteStop });
+        yield* record(job, "task.limited", {
+          taskId: task.id,
+          role,
+          code: validated.failure.code,
+          reason: validated.failure.message,
+          actualConnectionId: output.actualConnectionId,
+          actualModel: output.actualModel,
+          usage: output.usage,
+          remoteStop: output.remoteStop,
+        });
+        return {
+          artifact: null,
+          failure: validated.failure,
+          deadline: Date.parse(intent.at) + task.remaining.taskMs,
+          stop: false,
+        };
+      }
+      const outputId = artifactId(`role-output-${task.id}`);
+      yield* store.putArtifact({
+        id: outputId,
+        reviewId: job.id,
+        snapshotId: job.snapshotId,
+        kind: "role-artifact",
+        content: Schema.decodeUnknownSync(C.JsonObject)(validated.success),
+        digest: Result.digest(Result.canonicalJson(validated.success)),
       });
-      yield* record(job, "task.limited", {
+      yield* store.putAttempt({ ...attempt, state: "completed", remoteStop: output.remoteStop });
+      yield* record(job, "task.completed", {
         taskId: task.id,
         role,
-        code: output.status === "uncertain" ? "UNCERTAIN_DISPATCH" : "RUNNER_INCOMPLETE",
+        artifactId: outputId,
+        ...(native === undefined ? {} : { native }),
+        requestedConnectionId: task.route.connectionId,
+        requestedModel: task.route.model,
         actualConnectionId: output.actualConnectionId,
         actualModel: output.actualModel,
         usage: output.usage,
         remoteStop: output.remoteStop,
       });
       return {
-        artifact: null,
+        artifact: validated.success,
         failure: null,
-        deadline: Date.parse(intent.at) + task.remaining.taskMs,
-        stop: output.remoteStop === "unknown" || output.status === "cancelled",
-      };
-    }
-    const validated = yield* Tools.validateFocusedArtifact(store, task, output.artifact).pipe(
-      Effect.result,
-    );
-    if (validated._tag === "Failure") {
-      yield* store.putAttempt({ ...attempt, state: "failed", remoteStop: output.remoteStop });
-      yield* record(job, "task.limited", {
-        taskId: task.id,
-        role,
-        code: validated.failure.code,
-        reason: validated.failure.message,
-        actualConnectionId: output.actualConnectionId,
-        actualModel: output.actualModel,
-        usage: output.usage,
-        remoteStop: output.remoteStop,
-      });
-      return {
-        artifact: null,
-        failure: validated.failure,
         deadline: Date.parse(intent.at) + task.remaining.taskMs,
         stop: false,
       };
-    }
-    const outputId = artifactId(`role-output-${task.id}`);
-    yield* store.putArtifact({
-      id: outputId,
-      reviewId: job.id,
-      snapshotId: job.snapshotId,
-      kind: "role-artifact",
-      content: Schema.decodeUnknownSync(C.JsonObject)(validated.success),
-      digest: Result.digest(Result.canonicalJson(validated.success)),
-    });
-    yield* store.putAttempt({ ...attempt, state: "completed", remoteStop: output.remoteStop });
-    yield* record(job, "task.completed", {
-      taskId: task.id,
-      role,
-      artifactId: outputId,
-      requestedConnectionId: task.route.connectionId,
-      requestedModel: task.route.model,
-      actualConnectionId: output.actualConnectionId,
-      actualModel: output.actualModel,
-      usage: output.usage,
-      remoteStop: output.remoteStop,
-    });
-    return {
-      artifact: validated.success,
-      failure: null,
-      deadline: Date.parse(intent.at) + task.remaining.taskMs,
-      stop: false,
-    };
+    }).pipe(
+      Effect.catch((failure) => {
+        if (!trusted) return Effect.fail(failure);
+        // Loss of settlement authority after dispatch cannot start another paid task.
+        running.nativeSettlementFailed = true;
+        return Effect.gen(function* () {
+          yield* store.putAttempt({ ...attempt, state: "uncertain", remoteStop: "unknown" });
+          yield* record(job, "task.limited", {
+            taskId: task.id,
+            role,
+            code: "NATIVE_SETTLEMENT_UNAVAILABLE",
+            remoteStop: "unknown",
+          });
+          return {
+            artifact: null,
+            failure,
+            deadline: Date.parse(intent.at) + task.remaining.taskMs,
+            stop: true,
+            interrupted: true,
+          };
+        });
+      }),
+    );
   });
   const runRole = Effect.fnUntraced(function* (
     job: C.ReviewJob,
@@ -527,6 +731,7 @@ const make = Effect.gen(function* () {
     const route = job.profile.routes[role];
     let outcome = yield* runTask(job, frozen, signal, role, findingIds, "initial", route);
     if (
+      !outcome.stop &&
       outcome.failure?.code === "DISPATCHED_INVALID_OUTPUT" &&
       !(yield* store.events(job.id)).some(
         (event) => event.type === "task.dispatch" && event.payload.purpose === "repair",
@@ -575,6 +780,7 @@ const make = Effect.gen(function* () {
     const job = yield* store.updateJob(initial.id, { state: "running" });
     let partial = false;
     let stopped = false;
+    let interrupted = false;
     const attemptRole = Effect.fnUntraced(function* (
       role: C.ReviewRole,
       findingIds: ReadonlyArray<C.FindingId>,
@@ -588,10 +794,15 @@ const make = Effect.gen(function* () {
       );
       if (outcome._tag === "Failure") {
         partial = true;
+        if (active.get(job.id)?.nativeSettlementFailed) {
+          stopped = true;
+          interrupted = true;
+        }
         yield* record(job, "review.limited", { role, code: outcome.failure.code });
       } else {
         partial ||= outcome.success.artifact === null;
         stopped ||= outcome.success.stop;
+        interrupted ||= "interrupted" in outcome.success && outcome.success.interrupted === true;
         if (outcome.success.artifact?.role === "discovery") {
           const snapshot = yield* store.getSnapshot(job.snapshotId);
           const discovery = outcome.success.artifact;
@@ -695,10 +906,14 @@ const make = Effect.gen(function* () {
       const final = yield* store.updateJob(job.id, {
         state:
           current.cancellationReason !== null
-            ? "cancelled"
-            : partial || stopped || controller.signal.aborted
-              ? "partial"
-              : "completed",
+            ? (active.get(job.id)?.pendingOwned.size ?? 0) > 0
+              ? "cancelling"
+              : "cancelled"
+            : interrupted
+              ? "interrupted"
+              : partial || stopped || controller.signal.aborted
+                ? "partial"
+                : "completed",
       });
       yield* record(job, "review.finished", { state: final.state });
       const report = yield* renderer.render(final, "json");
@@ -719,13 +934,23 @@ const make = Effect.gen(function* () {
       ),
     );
   });
-  const finish = Effect.fnUntraced(function* (job: C.ReviewJob) {
-    active.delete(job.id);
-    yield* pump().pipe(
-      Effect.catch((failure) => Deferred.fail(idle, failure)),
-      Effect.asVoid,
-    );
-  });
+  const finish = Effect.fnUntraced(
+    function* (job: C.ReviewJob) {
+      const running = active.get(job.id);
+      if (!running) return;
+      running.pipelineFinished = true;
+      if (running.pendingOwned.size > 0) return;
+      const current = yield* store.get(job.id);
+      if (current?.state === "cancelling") yield* store.updateJob(job.id, { state: "cancelled" });
+      active.delete(job.id);
+      yield* pump().pipe(
+        Effect.catch((failure) => Deferred.fail(idle, failure)),
+        Effect.asVoid,
+      );
+    },
+    Effect.catch((failure) => Deferred.fail(idle, failure)),
+    Effect.asVoid,
+  );
   const pump = (): Effect.Effect<void, C.ReviewError> =>
     scheduler.withPermits(1)(
       Effect.gen(function* () {
@@ -755,14 +980,28 @@ const make = Effect.gen(function* () {
           if (!current || current.cancellationReason !== null || current.state !== "queued")
             continue;
           const controller = new AbortController();
-          active.set(current.id, { job: current, controller });
+          active.set(current.id, {
+            job: current,
+            controller,
+            currentTask: null,
+            pendingOwned: new Set(),
+            pipelineFinished: false,
+            nativeSettlementFailed: false,
+          });
           const work = runPipeline(current, chosen.execution, controller).pipe(
             Effect.catch((failure) =>
               Effect.gen(function* () {
                 const saved = yield* store.get(current.id);
                 if (saved)
                   yield* store.updateJob(current.id, {
-                    state: saved.cancellationReason !== null ? "cancelled" : "partial",
+                    state:
+                      (active.get(current.id)?.pendingOwned.size ?? 0) > 0
+                        ? saved.cancellationReason !== null
+                          ? "cancelling"
+                          : "interrupted"
+                        : saved.cancellationReason !== null
+                          ? "cancelled"
+                          : "partial",
                   });
                 yield* record(current, "review.limited", { code: failure.code });
               }),

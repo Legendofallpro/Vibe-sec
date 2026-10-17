@@ -6,6 +6,10 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { runMigrations } from "../persistence/Migrations.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Engine from "./AutomatedReviewService.ts";
+import * as Runner from "./runners/ReviewRunner.ts";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Schema from "effect/Schema";
 import * as Contracts from "../../../../packages/contracts/src/review/contracts.ts";
@@ -15,12 +19,147 @@ import * as Tools from "./runners/ReviewTools.ts";
 import * as Store from "./ReviewStore.ts";
 import * as Result from "./worker/VitestResult.ts";
 
+const decodeMixedSnapshot = Schema.decodeUnknownSync(Contracts.SourceSnapshot);
+const decodeMixedJob = Schema.decodeUnknownSync(Contracts.ReviewJob);
+const decodeMixedCandidate = Schema.decodeUnknownSync(Contracts.Candidate);
+const decodeMixedTask = Schema.decodeUnknownSync(Contracts.RoleTask);
 const registered = async () => {
   const rig = await makeReviewRig();
   await rig.run(rig.store.putSnapshot(rig.snapshot()));
   return rig;
 };
 describe("durable review acceptance", () => {
+  it.effect.each([
+    ["automatic", 6],
+    ["detailed", 24],
+  ] as const)(
+    "%s mixed direct and trusted work shares the exact aggregate reservation ceiling",
+    ([mode, ceiling]) =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const budget = yield* Runner.RequestBudget;
+        const snapshot = decodeMixedSnapshot({
+          id: "mixed-snapshot",
+          repositoryId: "repo",
+          baseCommit: "base",
+          headCommit: "head",
+          files: [],
+          root: "/fixture/mixed",
+          requirementsDigest: "requirements",
+          configDigest: "configuration",
+        });
+        yield* store.putSnapshot(snapshot);
+        const route = (connectionId: string) => ({
+          connectionId,
+          model: "model",
+          options: {},
+          fallback: null,
+        });
+        const job = decodeMixedJob({
+          id: `mixed-${mode}`,
+          state: "queued",
+          snapshotId: snapshot.id,
+          baseSnapshotId: snapshot.id,
+          cancellationReason: null,
+          input: {
+            repositoryId: "repo",
+            mode,
+            input: { kind: "committed", baseRef: "base", headRef: "head" },
+            profileId: "mixed-profile",
+            profileVersion: 1,
+            requirements: [],
+            exclusions: [],
+            limits: null,
+            targetProfileId: null,
+            nativeContractIntent: "native-trusted-host-v1",
+          },
+          profile: {
+            id: "mixed-profile",
+            version: 1,
+            routes: {
+              discovery: { ...route("native"), nativeContract: "native-trusted-host-v1" },
+              investigation: route("chat"),
+              challenge: route("messages"),
+              reporting: route("responses"),
+            },
+            limits: {
+              jobMs: 900000,
+              taskMs: 300000,
+              checkMs: 60000,
+              preparationMs: 300000,
+              modelRequests: 24,
+              interventionsPerCandidate: 8,
+            },
+          },
+        });
+        yield* store.accept(job, "owner", `mixed-${mode}`, "request-digest");
+        const candidate = decodeMixedCandidate({
+          id: "mixed-candidate",
+          type: "production_defect",
+          claim: "Null output",
+          conditions: "Empty input",
+          expected: "Array",
+          path: "app.ts",
+          line: 1,
+          requirementIds: [],
+          sourceArtifactIds: [],
+        });
+        yield* store.putCandidate(job.id, candidate);
+        const tasks = yield* Effect.forEach(
+          ["discovery", "investigation", "challenge", "reporting"] as const,
+          (role) =>
+            Effect.gen(function* () {
+              const task = decodeMixedTask({
+                id: `mixed-${role}`,
+                reviewId: job.id,
+                role,
+                snapshotId: snapshot.id,
+                route: job.profile.routes[role],
+                remaining: { ...Store.effectiveLimits(job) },
+                contextArtifactIds: [],
+              });
+              yield* store.putTask(task);
+              yield* Tools.bindTaskFocus(
+                store,
+                task,
+                role === "investigation" || role === "challenge" ? [candidate.id] : [],
+              );
+              return task;
+            }),
+        );
+        const ioStarts: string[] = [];
+        const start = (
+          task: Contracts.RoleTask,
+          kind: Parameters<Runner.RequestBudget["Service"]["reserve"]>[1],
+        ) =>
+          budget.reserve(task, kind).pipe(Effect.andThen(Effect.sync(() => ioStarts.push(kind))));
+        yield* start(tasks[0]!, "native-dispatch");
+        yield* start(tasks[1]!, "chat-completions-request");
+        yield* start(tasks[2]!, "messages-request");
+        for (let index = 3; index < ceiling; index++) yield* start(tasks[3]!, "responses-request");
+        expect(ioStarts).toHaveLength(ceiling);
+        expect((yield* Effect.flip(start(tasks[3]!, "responses-request"))).code).toBe(
+          "REQUEST_LIMIT",
+        );
+        expect(ioStarts).toHaveLength(ceiling);
+        const reservations = (yield* store.events(job.id)).filter(
+          (event) => event.type === "model.request-reserved",
+        );
+        expect(reservations).toHaveLength(ceiling);
+        expect(reservations.at(-1)?.payload.requestCount).toBe(ceiling);
+        expect(
+          reservations.filter((event) => event.payload.kind === "native-dispatch"),
+        ).toHaveLength(1);
+      }).pipe(
+        Effect.provide(
+          Engine.requestBudgetLayer.pipe(
+            Layer.provideMerge(Store.layer),
+            Layer.provideMerge(SqlitePersistenceMemory),
+          ),
+        ),
+      ),
+  );
+
   it("legacy_task_without_recorded_focus_cannot_reserve_paid_work", async () => {
     const rig = await registered();
     try {

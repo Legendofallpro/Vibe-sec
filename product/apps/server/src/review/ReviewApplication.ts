@@ -182,6 +182,7 @@ const enginePortsLayer = Layer.mergeAll(
 /** One memoized graph owns engine/store/configuration/authority and aggregate execution capacity. */
 export const layer = Layer.mergeAll(
   Engine.layer.pipe(
+    Layer.provide(Configuration.layer),
     Layer.provide(enginePortsLayer),
     Layer.provide(Policy.layer.pipe(Layer.provide(Policy.requirementVerificationLayer))),
     Layer.provide(Reports.layer),
