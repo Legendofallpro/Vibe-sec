@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Schema from "effect/Schema";
 import * as Contracts from "../../../../packages/contracts/src/review/contracts.ts";
+import { ProviderInstanceId } from "../../../../packages/contracts/src/providerInstance.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 import * as Tools from "./runners/ReviewTools.ts";
 import * as Store from "./ReviewStore.ts";
@@ -837,6 +838,8 @@ const decodeProfile = Schema.decodeUnknownSync(Contracts.ReviewProfile);
 const decodeNativeTask = Schema.decodeUnknownSync(Contracts.RoleTask);
 const decodeSafeIdentifier = Schema.decodeUnknownSync(Contracts.NativeSafeIdentifier);
 const decodeTaskId = Schema.decodeUnknownSync(Contracts.TaskId);
+const decodeProviderInstance = Schema.decodeUnknownSync(ProviderInstanceId);
+const decodeNativePrivate = Schema.decodeUnknownSync(Store.NativePrivateFacts);
 const trustedConnection = {
   id: "native-trusted",
   identity: "native-trusted",
@@ -1169,6 +1172,37 @@ describe("native progress", () => {
       expect(injection._tag).toBe("Failure");
       expect((await record(preparedFact))._tag).toBe("Success");
       expect(await stored()).toMatchObject({ native: facts, nativePrivate: privateFacts });
+    } finally {
+      await fixture.rig.dispose();
+    }
+  });
+  it("native_facts_cannot_be_injected_through_an_ordinary_attempt_write", async () => {
+    const fixture = await nativeFixture();
+    try {
+      const { rig, attempt, task, stored } = fixture;
+      const facts = await rig.run(
+        Store.initialNativeFacts(
+          {
+            identity: decodeSafeIdentifier("native-trusted"),
+            providerInstanceId: decodeProviderInstance("claude-work"),
+            providerBindingIdentity: decodeSafeIdentifier("binding-1"),
+            expectedRuntimeVersion: Schema.decodeUnknownSync(Contracts.NativeRuntimeVersion)(
+              "2.1.295",
+            ),
+            executableDigest: "b".repeat(64),
+          },
+          task.id,
+          attempt.id,
+        ),
+      );
+      const injections = [
+        { ...attempt, native: facts },
+        { ...attempt, nativePrivate: decodeNativePrivate(preparedFact.private) },
+      ];
+      for (const injected of injections)
+        expect((await rig.run(Effect.result(rig.store.putAttempt(injected))))._tag).toBe("Failure");
+      expect((await stored()).native).toBeUndefined();
+      expect((await stored()).nativePrivate).toBeUndefined();
     } finally {
       await fixture.rig.dispose();
     }

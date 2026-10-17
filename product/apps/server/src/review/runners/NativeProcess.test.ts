@@ -145,6 +145,16 @@ interface RigOptions {
   readonly holdTool?: boolean;
   readonly foreignEvidence?: boolean;
   readonly failRetain?: boolean;
+  readonly closeFailure?: {
+    readonly effect:
+      | "closeInput"
+      | "kill"
+      | "closeEndpoint"
+      | "closeStreams"
+      | "removeOwnedDirectory";
+    readonly mode: "fail" | "die";
+  };
+  readonly uncancellableTool?: boolean;
   readonly failStart?: "before-intent" | "after-intent";
   readonly abortDuringAllocate?: AbortController;
   readonly signal?: AbortSignal;
@@ -176,6 +186,16 @@ const makeRig = (options: RigOptions = {}) =>
     const inputWritten = yield* Deferred.make<void>();
     let handler: Claude.NativeRequestHandler | undefined;
     const sinkTasks: string[] = [];
+    /** One close effect can be made to fail or die, so the disposal failure path really runs. */
+    const breakable = (
+      name: string,
+      work: Effect.Effect<void>,
+    ): Effect.Effect<void, C.ReviewError> =>
+      options.closeFailure?.effect !== name
+        ? work
+        : options.closeFailure.mode === "die"
+          ? Effect.die(new Error("fixture defect"))
+          : Effect.fail(Runner.error("NATIVE_TRANSPORT", "The fixture could not close."));
     const io: Claude.NativeProcessIO = {
       platform: options.host?.platform ?? "darwin",
       arch: options.host?.arch ?? "arm64",
@@ -226,19 +246,37 @@ const makeRig = (options: RigOptions = {}) =>
             stdout: Stream.fromQueue(stdout),
             stderr: Stream.fromQueue(stderr),
             awaitChildExit: Deferred.await(childExit),
-            closeInput: Effect.sync(() => void log.push("closeInput")),
-            killCapturedChild: Effect.gen(function* () {
-              log.push("kill");
-              if (options.exitOnKill !== false)
-                yield* Deferred.succeed(childExit, { exitCode: null, signal: "SIGKILL" });
+            closeInput: breakable(
+              "closeInput",
+              Effect.sync(() => void log.push("closeInput")),
+            ),
+            killCapturedChild: breakable(
+              "kill",
+              Effect.gen(function* () {
+                log.push("kill");
+                if (options.exitOnKill !== false)
+                  yield* Deferred.succeed(childExit, { exitCode: null, signal: "SIGKILL" });
+              }),
+            ),
+            closeEndpoint: breakable(
+              "closeEndpoint",
+              Effect.sync(() => void log.push("closeEndpoint")),
+            ),
+            closeStreams: breakable(
+              "closeStreams",
+              Effect.gen(function* () {
+                log.push("closeStreams");
+                yield* Queue.end(stdout);
+                yield* Queue.end(stderr);
+              }),
+            ),
+            removeOwnedDirectory: Effect.suspend(() => {
+              log.push("attempt:removeOwnedDirectory");
+              return breakable(
+                "removeOwnedDirectory",
+                Effect.sync(() => void log.push("removeOwnedDirectory")),
+              );
             }),
-            closeEndpoint: Effect.sync(() => void log.push("closeEndpoint")),
-            closeStreams: Effect.gen(function* () {
-              log.push("closeStreams");
-              yield* Queue.end(stdout);
-              yield* Queue.end(stderr);
-            }),
-            removeOwnedDirectory: Effect.sync(() => void log.push("removeOwnedDirectory")),
           };
           return transport;
         }),
@@ -286,6 +324,10 @@ const makeRig = (options: RigOptions = {}) =>
           invocations.push(name);
           if (options.foreignEvidence)
             return yield* Runner.error("TOOL_DENIED", "The evidence is not granted to this task.");
+          if (options.uncancellableTool) {
+            yield* Deferred.succeed(toolEntered, undefined);
+            yield* Effect.uninterruptible(Deferred.await(toolRelease));
+          }
           if (options.holdTool) {
             yield* Deferred.succeed(toolEntered, undefined);
             yield* Deferred.await(toolRelease).pipe(
@@ -1237,7 +1279,7 @@ describe("trusted native transport", () => {
         expect((yield* rig.request(toolCall(1))).status).toBe(403);
       }),
     );
-    it.effect("a disposal step failure is never swallowed or reported as confirmed", () =>
+    it.effect("an unkillable child with a failing result stays uncertain until the deadline", () =>
       Effect.gen(function* () {
         const { rig, fiber } = yield* open({ exitOnKill: false });
         yield* activate(rig);
@@ -1245,9 +1287,133 @@ describe("trusted native transport", () => {
         yield* TestClock.adjust("5 seconds");
         const outcome = yield* Fiber.join(fiber);
         expect(outcome.native.localStop).toBe("unknown");
+        expect(outcome.native.disposalDeadlineExceeded).toBe(true);
         expect(outcome.failure?.retry).toBe("uncertain");
       }),
     );
+    const stepFailures: ReadonlyArray<
+      [string, NonNullable<RigOptions["closeFailure"]>, Partial<C.NativeExecutionFacts>]
+    > = [
+      [
+        "a failing closeEndpoint",
+        { effect: "closeEndpoint", mode: "fail" },
+        { endpointClosed: false },
+      ],
+      [
+        "a defect in closeEndpoint",
+        { effect: "closeEndpoint", mode: "die" },
+        { endpointClosed: false },
+      ],
+      [
+        "a failing closeStreams",
+        { effect: "closeStreams", mode: "fail" },
+        { streamsClosed: false },
+      ],
+      [
+        "a failing kill of the captured child",
+        { effect: "kill", mode: "fail" },
+        { childExited: false },
+      ],
+      [
+        "a failing removeOwnedDirectory",
+        { effect: "removeOwnedDirectory", mode: "fail" },
+        { childExited: true },
+      ],
+    ];
+    it.effect.each(stepFailures)(
+      "%s is never reported as confirmed and never releases capacity",
+      ([, closeFailure, facts]) =>
+        Effect.gen(function* () {
+          const { rig, fiber } = yield* open({ closeFailure });
+          yield* activate(rig);
+          yield* rig.emit(resultEvent());
+          const outcome = yield* Fiber.join(fiber);
+          expect(outcome.artifact).toBeNull();
+          expect(outcome.failure).toMatchObject({
+            code: "NATIVE_DISPOSAL_UNCONFIRMED",
+            retry: "uncertain",
+          });
+          expect(outcome.native).toMatchObject({ ...facts, disposalDeadlineExceeded: false });
+          // The failed step was an owned handle, so the sink's slot is never released.
+          yield* TestClock.adjust("10 seconds");
+          expect(yield* Deferred.isDone(rig.stopped)).toBe(false);
+          expect(rig.recorded.at(-1)).toMatchObject({ phase: "disposed", ...facts });
+          // Owned data is deleted only after every handle was confirmed, so only that step is attempted.
+          expect(rig.log.includes("attempt:removeOwnedDirectory")).toBe(
+            closeFailure.effect === "removeOwnedDirectory",
+          );
+          expect(rig.log).not.toContain("removeOwnedDirectory");
+        }),
+    );
+    it.effect("a failing input close still stops the captured child and confirms the stop", () =>
+      Effect.gen(function* () {
+        const { rig, fiber } = yield* open({
+          closeFailure: { effect: "closeInput", mode: "fail" },
+        });
+        yield* activate(rig);
+        yield* rig.emit(resultEvent());
+        const outcome = yield* Fiber.join(fiber);
+        expect(rig.log).toContain("kill");
+        expect(outcome.failure).toBeNull();
+        yield* Deferred.await(rig.stopped);
+      }),
+    );
+    it.effect("tool work that cannot be cancelled holds the stop open past the deadline", () =>
+      Effect.gen(function* () {
+        const { rig, fiber } = yield* open({ uncancellableTool: true });
+        yield* activate(rig);
+        const call = yield* Effect.forkChild(rig.request(toolCall(1)));
+        yield* Deferred.await(rig.toolEntered);
+        yield* rig.emit(resultEvent());
+        yield* TestClock.adjust("5 seconds");
+        const outcome = yield* Fiber.join(fiber);
+        expect(outcome.native).toMatchObject({ toolsSettled: false, localStop: "unknown" });
+        expect(outcome.failure?.code).toBe("NATIVE_DISPOSAL_UNCONFIRMED");
+        expect(yield* Deferred.isDone(rig.stopped)).toBe(false);
+        yield* Deferred.succeed(rig.toolRelease, undefined);
+        yield* Deferred.await(rig.stopped);
+        expect(rig.recorded.at(-1)).toMatchObject({ phase: "disposed", toolsSettled: true });
+        yield* Fiber.await(call);
+      }),
+    );
+    describe("a caller interrupted while concluding", () => {
+      it.effect("still has its disposal fact persisted exactly once (terminal write pending)", () =>
+        Effect.gen(function* () {
+          const { rig, fiber } = yield* open({ gateTerminal: true });
+          yield* activate(rig);
+          yield* rig.emit(resultEvent());
+          yield* Deferred.await(rig.terminalReceived);
+          yield* Fiber.interrupt(fiber);
+          yield* Deferred.await(rig.stopped);
+          expect(phases(rig).filter((phase) => phase === "disposed")).toHaveLength(1);
+          expect(rig.recorded.at(-1)).toMatchObject({
+            phase: "disposed",
+            childExited: true,
+            endpointClosed: true,
+            toolsSettled: true,
+            streamsClosed: true,
+            disposalDeadlineExceeded: false,
+          });
+        }),
+      );
+      it.effect("still has its disposal fact persisted exactly once (stop wait pending)", () =>
+        Effect.gen(function* () {
+          const { rig, fiber } = yield* open({ exitOnKill: false });
+          yield* activate(rig);
+          yield* rig.emit(resultEvent());
+          yield* Deferred.await(rig.terminalReceived);
+          yield* TestClock.adjust("1 second");
+          yield* Fiber.interrupt(fiber);
+          // The child has not stopped: nothing is recorded as stopped and capacity stays held.
+          expect(phases(rig)).not.toContain("disposed");
+          expect(yield* Deferred.isDone(rig.stopped)).toBe(false);
+          yield* Deferred.succeed(rig.childExit, { exitCode: null, signal: "SIGKILL" });
+          yield* Deferred.await(rig.stopped);
+          expect(phases(rig).filter((phase) => phase === "disposed")).toHaveLength(1);
+          expect(rig.recorded.at(-1)).toMatchObject({ phase: "disposed", childExited: true });
+        }),
+      );
+    });
   });
   it.effect(
     "distinct private canaries reflected through every protocol label are never retained",

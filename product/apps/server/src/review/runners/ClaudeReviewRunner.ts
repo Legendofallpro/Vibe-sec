@@ -412,6 +412,8 @@ export const makeTrustedRun =
       const outputDone = yield* Deferred.make<void>();
       const settled = yield* Deferred.make<void>();
       const stopped = yield* Deferred.make<void>();
+      /** Who persists the disposal fact: the caller once it did so, otherwise the acknowledgement fiber. */
+      const recording = yield* Deferred.make<"caller" | "acknowledgement">();
       const toolScope = yield* Scope.make();
       const toolLock = yield* Semaphore.make(1);
       const replies = new Map<string | number, { fingerprint: string; reply: C.JsonObject }>();
@@ -429,7 +431,6 @@ export const makeTrustedRun =
         childStarted: false,
         childExited: false,
         disposalStarted: false,
-        concluding: false,
         deadlineExceeded: false,
       };
       const milestones = {
@@ -714,7 +715,9 @@ export const makeTrustedRun =
       // ---- disposal: milestones are independent; the deadline never abandons the handles
       const stopChild = (current: NativeOwnedTransport) =>
         Effect.gen(function* () {
-          yield* current.closeInput;
+          // The pipe belongs to the child: once its exit is confirmed a failed input close is moot,
+          // and it must never keep the captured child from being signalled.
+          yield* Effect.ignore(current.closeInput);
           if (!state.childExited) yield* current.killCapturedChild;
           yield* current.awaitChildExit;
         });
@@ -722,7 +725,8 @@ export const makeTrustedRun =
         const current = transport;
         const step = (work: Effect.Effect<void, C.ReviewError>, done: () => void) =>
           work.pipe(
-            Effect.matchEffect({
+            // A failure or a defect in a close effect is an unconfirmed stop, never a lost fiber.
+            Effect.matchCauseEffect({
               onSuccess: () => Effect.sync(done),
               onFailure: () =>
                 Effect.sync(() => {
@@ -761,9 +765,10 @@ export const makeTrustedRun =
       const acknowledgement = Effect.gen(function* () {
         yield* disposal;
         yield* Deferred.succeed(settled, undefined);
-        // The caller records the observed state itself; this fiber records only what the caller cannot:
-        // an interrupted caller, or an acknowledgement that arrived after the fixed deadline.
-        if (!state.concluding || state.deadlineExceeded)
+        // The caller persists the disposal fact whenever it is still alive; this fiber persists it for an
+        // interrupted caller, and appends the late acknowledgement after the fixed deadline passed.
+        const owner = yield* Deferred.await(recording);
+        if (owner === "acknowledgement" || state.deadlineExceeded)
           yield* control
             .record({
               phase: "disposed",
@@ -791,7 +796,6 @@ export const makeTrustedRun =
       });
       /** Record the terminal fact, dispose within the fixed deadline, then record what was observed. */
       const conclude = Effect.fnUntraced(function* (end: SessionEnd) {
-        state.concluding = true;
         let final = end;
         const terminal = end.ok ? "normal" : end.terminal;
         if (terminal !== null && (facts.spawn === "attempted" || terminal === "transport-error")) {
@@ -817,6 +821,8 @@ export const makeTrustedRun =
             disposalDeadlineExceeded: state.deadlineExceeded,
           }),
         );
+        // Handed over only once the write finished; an interruption before this leaves it to the fiber.
+        yield* Deferred.succeed(recording, "caller");
         if (disposed._tag === "Failure" && final.ok)
           final = { ok: false, failure: disposed.failure, terminal: null };
         return final;
@@ -854,69 +860,79 @@ export const makeTrustedRun =
         conclude({ ok: false, failure, terminal: "transport-error" }).pipe(
           Effect.andThen(Effect.fail(failure)),
         );
-      const allocated = yield* Effect.result(io.allocate(onRequest));
-      if (allocated._tag === "Failure") return yield* preSpawn(allocated.failure);
-      transport = allocated.success;
-      const current = allocated.success;
       return yield* Effect.gen(function* () {
-        const started = yield* Effect.result(
-          Effect.gen(function* () {
-            const plan = yield* Effect.try({
-              try: () => Spec.buildLaunch(binding, task, descriptor, current.resources),
-              catch: asReviewError,
-            });
-            yield* control.owned.retainUntil(task.id, Deferred.await(stopped));
-            yield* current.start(
-              plan,
-              // A decided end (cancellation, deadline) must never start a paid session.
-              Effect.suspend(() =>
-                state.decided
-                  ? Deferred.await(finished).pipe(
-                      Effect.flatMap((end) => Effect.fail(end.ok ? nativeFailure() : end.failure)),
-                    )
-                  : progress({ phase: "spawn-attempted", reservationSequence: sequence }).pipe(
-                      Effect.andThen(
-                        Effect.sync(() => {
-                          state.childStarted = true;
-                        }),
+        const allocated = yield* Effect.result(io.allocate(onRequest));
+        if (allocated._tag === "Failure") return yield* preSpawn(allocated.failure);
+        transport = allocated.success;
+        const current = allocated.success;
+        return yield* Effect.gen(function* () {
+          const started = yield* Effect.result(
+            Effect.gen(function* () {
+              const plan = yield* Effect.try({
+                try: () => Spec.buildLaunch(binding, task, descriptor, current.resources),
+                catch: asReviewError,
+              });
+              yield* control.owned.retainUntil(task.id, Deferred.await(stopped));
+              yield* current.start(
+                plan,
+                // A decided end (cancellation, deadline) must never start a paid session.
+                Effect.suspend(() =>
+                  state.decided
+                    ? Deferred.await(finished).pipe(
+                        Effect.flatMap((end) =>
+                          Effect.fail(end.ok ? nativeFailure() : end.failure),
+                        ),
+                      )
+                    : progress({ phase: "spawn-attempted", reservationSequence: sequence }).pipe(
+                        Effect.andThen(
+                          Effect.sync(() => {
+                            state.childStarted = true;
+                          }),
+                        ),
                       ),
-                    ),
-              ),
+                ),
+              );
+            }),
+          );
+          if (started._tag === "Failure") {
+            // Nothing was committed before the spawn: no process can exist.
+            if (facts.spawn !== "attempted") return yield* preSpawn(started.failure);
+            yield* fail(started.failure);
+          } else {
+            yield* Effect.forkChild(readOutput(current));
+            yield* Effect.forkChild(readErrors(current));
+            yield* Effect.forkChild(watchExit(current));
+            const wrote = yield* Effect.result(
+              current.writeInput(Spec.bootstrapMessage(task.role)),
             );
-          }),
-        );
-        if (started._tag === "Failure") {
-          // Nothing was committed before the spawn: no process can exist.
-          if (facts.spawn !== "attempted") return yield* preSpawn(started.failure);
-          yield* fail(started.failure);
-        } else {
-          yield* Effect.forkChild(readOutput(current));
-          yield* Effect.forkChild(readErrors(current));
-          yield* Effect.forkChild(watchExit(current));
-          const wrote = yield* Effect.result(current.writeInput(Spec.bootstrapMessage(task.role)));
-          if (wrote._tag === "Failure") yield* fail(wrote.failure);
-        }
-        const end = yield* conclude(yield* Deferred.await(finished));
-        const confirmed =
-          !state.deadlineExceeded &&
-          !milestones.failed &&
-          facts.localStop === "confirmed-owned-resources";
-        return {
-          artifact: confirmed && end.ok ? end.artifact : null,
-          actualModel: facts.actualModel ?? ("unknown" as const),
-          usage: state.usage,
-          native: facts,
-          failure: !confirmed
-            ? Runner.error(
-                "NATIVE_DISPOSAL_UNCONFIRMED",
-                "The native process or its owned resources were not confirmed stopped.",
-                "uncertain",
-              )
-            : end.ok
-              ? null
-              : end.failure,
-        };
-      }).pipe(Effect.onInterrupt(() => startDisposal));
+            if (wrote._tag === "Failure") yield* fail(wrote.failure);
+          }
+          const end = yield* conclude(yield* Deferred.await(finished));
+          const confirmed =
+            !state.deadlineExceeded &&
+            !milestones.failed &&
+            facts.localStop === "confirmed-owned-resources";
+          return {
+            artifact: confirmed && end.ok ? end.artifact : null,
+            actualModel: facts.actualModel ?? ("unknown" as const),
+            usage: state.usage,
+            native: facts,
+            failure: !confirmed
+              ? Runner.error(
+                  "NATIVE_DISPOSAL_UNCONFIRMED",
+                  "The native process or its owned resources were not confirmed stopped.",
+                  "uncertain",
+                )
+              : end.ok
+                ? null
+                : end.failure,
+          };
+        }).pipe(Effect.onInterrupt(() => startDisposal));
+      }).pipe(
+        Effect.onInterrupt(() => startDisposal),
+        // Whatever ends the caller, the acknowledgement fiber is never left waiting for a hand-off.
+        Effect.ensuring(Deferred.succeed(recording, "acknowledgement")),
+      );
     });
 
 const decodePrivateFacts = Schema.decodeUnknownSync(Store.NativePrivateFacts);
