@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as SchemaParser from "effect/SchemaParser";
 import { NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "../baseSchemas.ts";
+import { ProviderInstanceId } from "../providerInstance.ts";
 
 export const JsonObject = Schema.JsonObject;
 export type JsonObject = typeof JsonObject.Type;
@@ -62,10 +63,108 @@ export const ReviewLimits = Schema.Struct({
   modelRequests: PositiveInt,
   interventionsPerCandidate: PositiveInt,
 });
+export const NativeContract = Schema.Literal("native-trusted-host-v1");
+export const NativeSafeIdentifier = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/),
+).pipe(Schema.brand("NativeSafeIdentifier"));
+export type NativeSafeIdentifier = typeof NativeSafeIdentifier.Type;
+const isNativeSafeIdentifier = Schema.is(NativeSafeIdentifier);
+export const NativeRuntimeVersion = Schema.String.check(
+  Schema.isPattern(/^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$/),
+).pipe(Schema.brand("NativeRuntimeVersion"));
+export type NativeRuntimeVersion = typeof NativeRuntimeVersion.Type;
+const nativeDigest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const nativeTimestamp = Schema.String.check(
+  Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+  Schema.makeFilter((value) => {
+    const parsed = new Date(value);
+    return Number.isFinite(parsed.getTime()) && parsed.toISOString() === value;
+  }),
+);
+export const NativeLimitationCode = Schema.Literals([
+  "TRUSTED_HOST_POLICY",
+  "CLI_HOST_ACCESS",
+  "NATIVE_INTERNAL_REQUESTS_UNKNOWN",
+  "NATIVE_COST_UNKNOWN",
+  "DESCENDANT_STOP_UNKNOWN",
+  "REMOTE_STOP_UNKNOWN",
+]);
+export type NativeLimitationCode = typeof NativeLimitationCode.Type;
+const nativeExecutionFactsShape = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  contract: NativeContract,
+  inventoryContract: Schema.Literal("review-four-operational-v1"),
+  launchBuilderVersion: Schema.Literal("review-native-trusted-host-launch-v1"),
+  taskId: TaskId.check(Schema.makeFilter(isNativeSafeIdentifier)),
+  attemptId: NativeSafeIdentifier,
+  connectionIdentity: NativeSafeIdentifier,
+  providerInstanceId: ProviderInstanceId,
+  providerBindingIdentity: NativeSafeIdentifier,
+  descriptorId: Schema.NullOr(NativeSafeIdentifier),
+  compatibilityEvidenceId: Schema.NullOr(NativeSafeIdentifier),
+  expectedRuntimeVersion: NativeRuntimeVersion,
+  expectedExecutableDigest: nativeDigest,
+  measuredExecutableDigest: Schema.NullOr(nativeDigest),
+  observedRuntimeVersion: Schema.NullOr(NativeRuntimeVersion),
+  actualModel: Schema.NullOr(Schema.Union([NativeSafeIdentifier, Schema.Literal("unknown")])),
+  checkedAt: Schema.NullOr(nativeTimestamp),
+  reservationSequence: Schema.NullOr(PositiveInt),
+  spawn: Schema.Literals(["not-attempted", "attempted"]),
+  initialization: Schema.Literals(["not-observed", "accepted", "rejected"]),
+  cwdMatched: Schema.NullOr(Schema.Boolean),
+  inventoryMatched: Schema.NullOr(Schema.Boolean),
+  mcpSource: Schema.NullOr(Schema.Literal("dynamic")),
+  terminal: Schema.Literals([
+    "not-observed",
+    "normal",
+    "aborted",
+    "refused",
+    "limit",
+    "api-error",
+    "transport-error",
+  ]),
+  localStop: Schema.Literals(["not-started", "confirmed-owned-resources", "unknown"]),
+  childExited: Schema.Boolean,
+  endpointClosed: Schema.Boolean,
+  toolsSettled: Schema.Boolean,
+  streamsClosed: Schema.Boolean,
+  disposalDeadlineExceeded: Schema.Boolean,
+  descendantStop: Schema.Literal("unknown"),
+  limitations: Schema.Array(NativeLimitationCode).check(Schema.isMaxLength(6)),
+}).check(
+  Schema.makeFilter(
+    (value) =>
+      (value.spawn !== "attempted" || value.localStop !== "not-started") &&
+      (value.localStop !== "confirmed-owned-resources" ||
+        (value.childExited && value.endpointClosed && value.toolsSettled && value.streamsClosed)),
+  ),
+);
+export const NativeExecutionFacts = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    nativeExecutionFactsShape,
+    SchemaTransformation.transformEffect<typeof nativeExecutionFactsShape.Encoded, unknown>({
+      decode: SchemaParser.decodeUnknownEffect(nativeExecutionFactsShape, {
+        onExcessProperty: "error",
+      }),
+      encode: (value) => Effect.succeed(value),
+    }),
+  ),
+);
+export type NativeExecutionFacts = typeof NativeExecutionFacts.Type;
+export const NativeCompatibilitySummary = Schema.Struct({
+  connectionId: ConnectionId.check(Schema.makeFilter(isNativeSafeIdentifier)),
+  role: ReviewRole,
+  requestedModel: Schema.Union([NativeSafeIdentifier, Schema.Literal("unknown")]),
+  checkedAt: Schema.NullOr(nativeTimestamp),
+  state: Schema.Literals(["unverified", "unsupported", "compatible-at-last-attempt", "failed"]),
+  native: Schema.NullOr(NativeExecutionFacts),
+});
+export type NativeCompatibilitySummary = typeof NativeCompatibilitySummary.Type;
 export const RouteAssignmentWithoutFallback = Schema.Struct({
   connectionId: ConnectionId,
   model: Schema.String,
   options: JsonObject,
+  nativeContract: Schema.optionalKey(NativeContract),
 });
 export const RouteAssignment = Schema.Struct({
   ...RouteAssignmentWithoutFallback.fields,
@@ -92,6 +191,7 @@ export const CreateReviewInput = Schema.Struct({
   exclusions: Schema.Array(Schema.String),
   limits: Schema.NullOr(ReviewLimits),
   targetProfileId: Schema.NullOr(Schema.String),
+  nativeContractIntent: Schema.optionalKey(NativeContract),
 });
 export const ReviewPrincipal = Schema.Struct({
   id: Schema.String,
@@ -279,7 +379,16 @@ const runnerResultShape = Schema.Struct({
   actualModel: Schema.String,
   usage: Schema.NullOr(JsonObject),
   remoteStop: Schema.Literals(["confirmed", "unknown"]),
-});
+  native: Schema.optionalKey(NativeExecutionFacts),
+}).check(
+  Schema.makeFilter(
+    (value) =>
+      (value.native === undefined ||
+        (isNativeSafeIdentifier(value.actualModel) &&
+          isNativeSafeIdentifier(value.actualConnectionId))) &&
+      (value.native?.spawn !== "attempted" || value.remoteStop === "unknown"),
+  ),
+);
 export const RunnerResult = Schema.Unknown.pipe(
   Schema.decodeTo(
     runnerResultShape,

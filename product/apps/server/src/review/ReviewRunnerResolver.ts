@@ -1,6 +1,6 @@
 import * as NodeUtil from "node:util";
 import * as C from "@t3tools/contracts";
-import { Context, Effect, Layer, Semaphore } from "effect";
+import { Context, Effect, Layer, Option, Semaphore } from "effect";
 import * as Engine from "./AutomatedReviewService.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Reviews from "./ReviewStore.ts";
@@ -37,6 +37,7 @@ export class ReviewRunnerResolver extends Context.Service<
       id: C.ConnectionId,
     ) => Effect.Effect<
       | Runner.NativeConnection
+      | Runner.NativeTrustedHostConnection
       | Runner.ResponsesConnection
       | Runner.MessagesConnection
       | Runner.ChatConnection,
@@ -46,6 +47,7 @@ export class ReviewRunnerResolver extends Context.Service<
       task: C.RoleTask,
       tools: Runner.ReviewToolPorts,
       signal: AbortSignal,
+      owned?: Runner.OwnedResourceSink,
     ) => Effect.Effect<C.RunnerResult, C.ReviewError, Runner.RequestBudget>;
     readonly select: (
       job: C.ReviewJob,
@@ -71,6 +73,7 @@ const make = Effect.gen(function* () {
   const configuration = yield* Configuration.ReviewConfigurationStore;
   const reviews = yield* Reviews.ReviewStore;
   const credentialAccess = yield* Settings.CredentialAccess;
+  const settings = yield* Effect.serviceOption(Settings.ReviewSettingsService);
   const responsesHttp = yield* Responses.ResponsesHttp;
   const messagesHttp = yield* Messages.MessagesHttp;
   const chatHttp = yield* Chat.ChatHttp;
@@ -115,6 +118,7 @@ const make = Effect.gen(function* () {
       };
     if (value.kind !== "claude-native")
       return { kind: value.kind, id: value.id, identity: value.identity, endpoint: value.endpoint };
+    if ("nativeContract" in value) return value;
     return {
       kind: value.kind,
       id: value.id,
@@ -130,6 +134,7 @@ const make = Effect.gen(function* () {
     input: C.RoleTask,
     tools: Runner.ReviewToolPorts,
     signal: AbortSignal,
+    _owned?: Runner.OwnedResourceSink,
   ) {
     const task = yield* Runner.decode(C.RoleTask, input);
     const job = yield* Runner.authorize(reviews, task);
@@ -141,7 +146,30 @@ const make = Effect.gen(function* () {
       !NodeUtil.isDeepStrictEqual(task.route, fallback)
     )
       return yield* profileUnavailable();
+    const primary = yield* configuration.getConnection(route.connectionId);
+    const fallbackConnection = route.fallback
+      ? yield* configuration.getConnection(route.fallback.connectionId)
+      : null;
+    if (
+      !primary ||
+      (route.fallback && !fallbackConnection) ||
+      !Configuration.routeContractsMatch(route, primary.value, fallbackConnection?.value ?? null)
+    )
+      return yield* profileUnavailable();
     const connection = yield* resolveConnection(task.route.connectionId);
+    if (connection.kind === "claude-native" && "nativeContract" in connection) {
+      if (Option.isNone(settings))
+        return yield* Runner.error(
+          "NATIVE_BINDING_UNAVAILABLE",
+          "The selected native binding is unavailable.",
+        );
+      yield* settings.value.resolveNativeBinding(connection.id);
+      // No code-owned runtime descriptor has been qualified for this contract.
+      return yield* Runner.error(
+        "NATIVE_UNAVAILABLE",
+        "Exact runtime compatibility is unverified for the selected native contract.",
+      );
+    }
     const budget = yield* Runner.RequestBudget;
     const common = Layer.mergeAll(
       Layer.succeed(Runner.Connections, connections),
@@ -255,14 +283,18 @@ export const profilesLayer = Layer.effect(
       if (!record || record.retired) return yield* profileUnavailable();
       const execution = yield* configuration.getExecution(record.value.executionId);
       if (!execution || execution.retired) return yield* profileUnavailable();
-      const connectionIds = new Set<C.ConnectionId>();
       for (const route of Object.values(record.value.profile.routes)) {
-        connectionIds.add(route.connectionId);
-        if (route.fallback) connectionIds.add(route.fallback.connectionId);
-      }
-      for (const connectionId of connectionIds) {
-        const connection = yield* configuration.getConnection(connectionId);
-        if (!connection || connection.retired) return yield* profileUnavailable();
+        const connection = yield* configuration.getConnection(route.connectionId);
+        const fallback = route.fallback
+          ? yield* configuration.getConnection(route.fallback.connectionId)
+          : null;
+        if (
+          !connection ||
+          connection.retired ||
+          (route.fallback && (!fallback || fallback.retired)) ||
+          !Configuration.routeContractsMatch(route, connection.value, fallback?.value ?? null)
+        )
+          return yield* profileUnavailable();
       }
       return record.value.profile;
     });

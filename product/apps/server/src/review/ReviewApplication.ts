@@ -164,6 +164,7 @@ const factoryLayer = executionFactoryLayer.pipe(
   Layer.provide(recoveredStoreLayer),
 );
 const resolverLayer = Resolver.layer.pipe(
+  Layer.provide(settingsLayer),
   Layer.provide(Configuration.layer),
   Layer.provide(recoveredStoreLayer),
   Layer.provide(factoryLayer),

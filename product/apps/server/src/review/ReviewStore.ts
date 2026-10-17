@@ -2,6 +2,8 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as SchemaParser from "effect/SchemaParser";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as C from "@t3tools/contracts";
 import * as Result from "./worker/VitestResult.ts";
@@ -23,12 +25,46 @@ export const StoredArtifact = Schema.Struct({
   digest: Schema.String,
 });
 export type StoredArtifact = typeof StoredArtifact.Type;
+const nativePrivatePath = Schema.String.check(
+  Schema.makeFilter(
+    (value) => value.startsWith("/") && !/[\r\n\0]/.test(value) && Buffer.byteLength(value) <= 4096,
+  ),
+);
+const nativeFileNumber = Schema.Number.check(
+  Schema.makeFilter(
+    (value) => Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER,
+  ),
+);
+/** Engine-owned measured filesystem facts. Never copy this object into an event or public DTO. */
+const nativePrivateFactsShape = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  configuredExecutable: nativePrivatePath,
+  resolvedExecutable: nativePrivatePath,
+  device: Schema.String.check(Schema.isPattern(/^[0-9]{1,20}$/)),
+  inode: Schema.String.check(Schema.isPattern(/^[0-9]{1,20}$/)),
+  sizeBytes: nativeFileNumber.check(Schema.makeFilter(Number.isSafeInteger)),
+  mtimeMs: nativeFileNumber,
+}).check(Schema.makeFilter((value) => Buffer.byteLength(JSON.stringify(value)) <= 16 * 1024));
+export const NativePrivateFacts = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    nativePrivateFactsShape,
+    SchemaTransformation.transformEffect<typeof nativePrivateFactsShape.Encoded, unknown>({
+      decode: SchemaParser.decodeUnknownEffect(nativePrivateFactsShape, {
+        onExcessProperty: "error",
+      }),
+      encode: (value) => Effect.succeed(value),
+    }),
+  ),
+);
+export type NativePrivateFacts = typeof NativePrivateFacts.Type;
 export const StoredAttempt = Schema.Struct({
   id: Schema.String.check(Schema.isNonEmpty()),
   taskId: C.TaskId,
   state: Schema.Literals(["planned", "running", "completed", "failed", "cancelled", "uncertain"]),
   requestDigest: Schema.String,
   remoteStop: Schema.Literals(["confirmed", "unknown"]),
+  native: Schema.optionalKey(C.NativeExecutionFacts),
+  nativePrivate: Schema.optionalKey(NativePrivateFacts),
 });
 export type StoredAttempt = typeof StoredAttempt.Type;
 export const DispatchIntent = Schema.Struct({

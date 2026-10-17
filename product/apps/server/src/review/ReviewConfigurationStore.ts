@@ -31,6 +31,25 @@ export const NativeConnectionConfiguration = Schema.Struct({
   runtimeVersion: text,
   executableDigest: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
 });
+/** Immutable selection and private auth-location binding; no runtime qualification is implied. */
+export const NativeTrustedHostConnectionConfiguration = Schema.Struct({
+  id: C.ConnectionId.check(Schema.makeFilter(Schema.is(C.NativeSafeIdentifier))),
+  identity: C.NativeSafeIdentifier,
+  label: connectionFields.label,
+  kind: Schema.Literal("claude-native"),
+  nativeContract: C.NativeContract,
+  inventoryContract: Schema.Literal("review-four-operational-v1"),
+  providerInstanceId: C.ProviderInstanceId,
+  providerBindingIdentity: C.NativeSafeIdentifier,
+  executable: hostPath.check(Schema.makeFilter((value) => Buffer.byteLength(value) <= 4096)),
+  executableDigest: NativeConnectionConfiguration.fields.executableDigest,
+  expectedRuntimeVersion: C.NativeRuntimeVersion,
+  osHome: hostPath.check(Schema.makeFilter((value) => Buffer.byteLength(value) <= 4096)),
+  configDir: hostPath.check(Schema.makeFilter((value) => Buffer.byteLength(value) <= 4096)),
+  launchBuilderVersion: Schema.Literal("review-native-trusted-host-launch-v1"),
+});
+export type NativeTrustedHostConnectionConfiguration =
+  typeof NativeTrustedHostConnectionConfiguration.Type;
 export const MessagesConnectionConfiguration = Schema.Struct({
   ...connectionFields,
   kind: Schema.Literal("anthropic-messages"),
@@ -43,12 +62,33 @@ export const ChatConnectionConfiguration = Schema.Struct({
   endpoint: Schema.String.check(Schema.isMaxLength(2048)),
 });
 export const ConnectionConfiguration = Schema.Union([
+  NativeTrustedHostConnectionConfiguration,
   ChatConnectionConfiguration,
   ResponsesConnectionConfiguration,
   NativeConnectionConfiguration,
   MessagesConnectionConfiguration,
 ]);
 export type ConnectionConfiguration = typeof ConnectionConfiguration.Type;
+/** Compare both saved selections; a strict primary cannot silently lower its trust contract. */
+export const routeContractsMatch = (
+  route: C.RouteAssignment,
+  connection: ConnectionConfiguration,
+  fallback: ConnectionConfiguration | null,
+): boolean => {
+  const contract = (value: ConnectionConfiguration) =>
+    value.kind === "claude-native" && "nativeContract" in value ? value.nativeContract : undefined;
+  return (
+    route.nativeContract === contract(connection) &&
+    (route.fallback === null ||
+      (fallback !== null &&
+        route.fallback.nativeContract === contract(fallback) &&
+        !(
+          connection.kind === "claude-native" &&
+          !("nativeContract" in connection) &&
+          contract(fallback) === "native-trusted-host-v1"
+        )))
+  );
+};
 export const ExecutionConfiguration = Schema.Struct({
   id: C.ReviewConfigurationId,
   runtime: Schema.NullOr(
@@ -366,8 +406,15 @@ const make = Effect.gen(function* () {
           );
         yield* active(yield* getExecution(value.executionId));
         for (const route of Object.values(value.profile.routes)) {
-          yield* active(yield* getConnection(route.connectionId));
-          if (route.fallback) yield* active(yield* getConnection(route.fallback.connectionId));
+          const connection = yield* active(yield* getConnection(route.connectionId));
+          const fallback = route.fallback
+            ? yield* active(yield* getConnection(route.fallback.connectionId))
+            : null;
+          if (!routeContractsMatch(route, connection, fallback))
+            return yield* error(
+              "NATIVE_CONTRACT_MISMATCH",
+              "Saved route contracts must match their original connections.",
+            );
         }
         if (expectedVersion === 0)
           yield* sql`INSERT INTO review_configuration_profiles (id, current_version) VALUES (${value.profile.id}, 0) ON CONFLICT(id) DO NOTHING`;

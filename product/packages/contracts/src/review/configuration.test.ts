@@ -28,6 +28,34 @@ const decodeConnection = Schema.decodeUnknownSync(Configuration.PublicReviewConn
 });
 
 describe("saved review configuration", () => {
+  it("native contract is explicit on primary and fallback routes and absent on legacy routes", () => {
+    const trusted = { ...route, nativeContract: "native-trusted-host-v1" };
+    const input = {
+      ...profile,
+      routes: {
+        ...profile.routes,
+        discovery: {
+          ...trusted,
+          fallback: {
+            connectionId: route.connectionId,
+            model: route.model,
+            options: {},
+            nativeContract: "native-trusted-host-v1",
+          },
+        },
+      },
+    };
+    expect(() => decode(input)).not.toThrow();
+    expect(decode(input).routes.discovery).toEqual(input.routes.discovery);
+    expect(decode(profile)).toEqual(profile);
+    expect(Object.hasOwn(decode(profile).routes.discovery, "nativeContract")).toBe(false);
+    expect(() =>
+      decode({
+        ...profile,
+        routes: { ...profile.routes, discovery: { ...trusted, nativeContract: "future" } },
+      }),
+    ).toThrow();
+  });
   it("Chat public connection admits only declared nonsecret dialect metadata", () => {
     const connection = {
       id: "chat-one",

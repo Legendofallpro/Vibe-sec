@@ -1,8 +1,143 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import * as Contracts from "./contracts.ts";
+const decodeRunnerResult = Schema.decodeUnknownSync(Contracts.RunnerResult);
+const encodeNativeFacts = Schema.encodeSync(Contracts.NativeExecutionFacts);
+
+const nativeFacts = {
+  schemaVersion: 1,
+  contract: "native-trusted-host-v1",
+  inventoryContract: "review-four-operational-v1",
+  launchBuilderVersion: "review-native-trusted-host-launch-v1",
+  taskId: "task-1",
+  attemptId: "attempt-1",
+  connectionIdentity: "connection-1",
+  providerInstanceId: "claude-work",
+  providerBindingIdentity: "binding-1",
+  descriptorId: null,
+  compatibilityEvidenceId: null,
+  expectedRuntimeVersion: "2.1.295",
+  expectedExecutableDigest: "a".repeat(64),
+  measuredExecutableDigest: null,
+  observedRuntimeVersion: null,
+  actualModel: null,
+  checkedAt: null,
+  reservationSequence: null,
+  spawn: "not-attempted",
+  initialization: "not-observed",
+  cwdMatched: null,
+  inventoryMatched: null,
+  mcpSource: null,
+  terminal: "not-observed",
+  localStop: "not-started",
+  childExited: false,
+  endpointClosed: false,
+  toolsSettled: false,
+  streamsClosed: false,
+  disposalDeadlineExceeded: false,
+  descendantStop: "unknown",
+  limitations: [
+    "TRUSTED_HOST_POLICY",
+    "CLI_HOST_ACCESS",
+    "NATIVE_INTERNAL_REQUESTS_UNKNOWN",
+    "NATIVE_COST_UNKNOWN",
+    "DESCENDANT_STOP_UNKNOWN",
+    "REMOTE_STOP_UNKNOWN",
+  ],
+};
 
 describe("review wire boundaries", () => {
+  it("native contract facts are closed safe projections and cannot claim remote stop after spawn", () => {
+    const decode = Schema.decodeUnknownSync(Contracts.NativeExecutionFacts);
+    expect(decode(nativeFacts)).toEqual(nativeFacts);
+    expect(encodeNativeFacts(decode(nativeFacts))).toEqual(nativeFacts);
+    for (const invalid of [
+      { taskId: "path/id" },
+      { attemptId: "https://private.invalid" },
+      { connectionIdentity: "a.b" },
+      { providerInstanceId: "1-invalid" },
+      { providerBindingIdentity: "private value" },
+      { descriptorId: "a".repeat(257) },
+      { compatibilityEvidenceId: "C:\\private" },
+      { expectedRuntimeVersion: "2.1.295-canary" },
+      { observedRuntimeVersion: "1.2.1234567" },
+      { actualModel: "/private/model" },
+      { expectedExecutableDigest: "A".repeat(64) },
+      { measuredExecutableDigest: "a".repeat(63) },
+      { checkedAt: "2026-02-30T01:00:00.000Z" },
+      { checkedAt: "2026-10-16T01:00:00.000+01:00" },
+      { reservationSequence: 0 },
+      { limitations: ["SAFETY_CERTIFIED"] },
+      { endpoint: "private-canary" },
+      { spawn: "attempted" },
+      { localStop: "confirmed-owned-resources" },
+    ])
+      expect(() => decode({ ...nativeFacts, ...invalid })).toThrow();
+    const result = {
+      status: "failed",
+      artifact: null,
+      actualConnectionId: "connection-1",
+      actualModel: "unknown",
+      usage: null,
+      remoteStop: "confirmed",
+    };
+    expect(decodeRunnerResult(result)).toEqual(result);
+    expect(Object.hasOwn(decodeRunnerResult(result), "native")).toBe(false);
+    const dispatched = {
+      ...nativeFacts,
+      spawn: "attempted",
+      localStop: "unknown",
+      checkedAt: "2026-10-16T01:00:00.000Z",
+      reservationSequence: 1,
+    };
+    expect(() => decodeRunnerResult({ ...result, native: dispatched })).toThrow();
+    expect(() =>
+      decodeRunnerResult({
+        ...result,
+        remoteStop: "unknown",
+        native: dispatched,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      decodeRunnerResult({
+        ...result,
+        remoteStop: "unknown",
+        native: dispatched,
+        actualModel: "/private/model-canary",
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeRunnerResult({
+        ...result,
+        remoteStop: "unknown",
+        native: dispatched,
+        actualConnectionId: "/private/connection-canary",
+      }),
+    ).toThrow();
+    expect(() => decodeRunnerResult({ ...result, nativePrivate: {} })).toThrow();
+  });
+  it("native contract start intent is optional only as an absent legacy key", () => {
+    const input = {
+      repositoryId: "repo",
+      mode: "automatic",
+      input: { kind: "saved", baseRef: "main" },
+      profileId: "profile",
+      profileVersion: 1,
+      requirements: [],
+      exclusions: [],
+      limits: null,
+      targetProfileId: null,
+    };
+    const decode = Schema.decodeUnknownSync(Contracts.CreateReviewInput, {
+      onExcessProperty: "error",
+    });
+    expect(decode(input)).toEqual(input);
+    expect(
+      decode({ ...input, nativeContractIntent: "native-trusted-host-v1" }).nativeContractIntent,
+    ).toBe("native-trusted-host-v1");
+    expect(() => decode({ ...input, nativeContractIntent: "fixed-policy-v1" })).toThrow();
+    expect(() => decode({ ...input, nativeContractIntent: null })).toThrow();
+  });
   it("optional_semantic_judgment_is_closed_and_cannot_supply_an_evidence_state", () => {
     const challenge = { role: "challenge", findingId: "finding", objections: [] };
     expect(Schema.decodeUnknownSync(Contracts.RoleArtifact)(challenge)).toEqual(challenge);
