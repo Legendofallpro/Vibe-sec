@@ -604,6 +604,21 @@ const make = Effect.gen(function* () {
           ? !nativeCompletion
           : output.remoteStop !== "confirmed" || output.native !== undefined)
       ) {
+        // A rejected trusted envelope cannot supply retained provenance, usage or stop claims.
+        const metadata =
+          trusted && !nativeMatches
+            ? {
+                actualConnectionId: task.route.connectionId,
+                actualModel: native?.actualModel ?? "unknown",
+                usage: null,
+                remoteStop: "unknown" as const,
+              }
+            : {
+                actualConnectionId: output.actualConnectionId,
+                actualModel: output.actualModel,
+                usage: output.usage,
+                remoteStop: output.remoteStop,
+              };
         yield* store.putAttempt({
           ...attempt,
           state: trusted
@@ -615,17 +630,14 @@ const make = Effect.gen(function* () {
               : output.status === "cancelled"
                 ? "cancelled"
                 : "failed",
-          remoteStop: output.remoteStop,
+          remoteStop: metadata.remoteStop,
         });
         yield* record(job, "task.limited", {
           taskId: task.id,
           role,
           code: output.status === "uncertain" ? "UNCERTAIN_DISPATCH" : "RUNNER_INCOMPLETE",
           ...(native === undefined ? {} : { native }),
-          actualConnectionId: output.actualConnectionId,
-          actualModel: output.actualModel,
-          usage: output.usage,
-          remoteStop: output.remoteStop,
+          ...metadata,
         });
         return {
           artifact: null,

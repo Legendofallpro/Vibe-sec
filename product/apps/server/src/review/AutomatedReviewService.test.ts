@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
@@ -869,6 +870,87 @@ describe("automated review engine", () => {
       yield* test.dispose();
     }),
   );
+  it.effect.each(["missing-native", "wrong-connection", "wrong-model", "forged-native"] as const)(
+    "trusted native rejected metadata discards %s provenance from storage and public replay",
+    (change) =>
+      Effect.gen(function* () {
+        const canaries = {
+          path: "/private/native-rejection-canary/model.json",
+          endpoint: "http://127.0.0.1:45123/native-rejection-canary",
+          token: "rejectedNativeTokenCanary0874",
+        };
+        const forgedConnection = "forged-native-connection";
+        const forgedModel = "forged-native-model";
+        const test = yield* nativeSetup({
+          transform: (result) => {
+            const usage = { privateDetails: [canaries.path, canaries.endpoint, canaries.token] };
+            if (change === "missing-native") {
+              const { native: _native, ...withoutNative } = result;
+              return {
+                ...withoutNative,
+                actualConnectionId: decodeConnectionId(canaries.endpoint),
+                actualModel: canaries.path,
+                usage,
+                remoteStop: "confirmed",
+              };
+            }
+            return {
+              ...result,
+              usage,
+              ...(change === "wrong-connection"
+                ? { actualConnectionId: decodeConnectionId(forgedConnection) }
+                : change === "wrong-model"
+                  ? { actualModel: forgedModel }
+                  : {
+                      native: {
+                        ...result.native!,
+                        descriptorId: decodeNativeIdentifier("forged-native-descriptor"),
+                      },
+                    }),
+            };
+          },
+        });
+        const job = yield* test.service.create(test.input, principal, `native-rejected-${change}`);
+        yield* test.service.drain();
+        const attempts = yield* test.store.listAttempts(job.id);
+        const events = yield* test.store.events(job.id);
+        const limited = events.find((event) => event.type === "task.limited")!;
+        const replay = yield* Stream.runCollect(test.service.events(job.id, principal, 0));
+        const resumed = yield* Stream.runCollect(
+          test.service.events(job.id, principal, limited.sequence - 1),
+        );
+        for (const retained of [events, replay, resumed]) {
+          const json = JSON.stringify(retained);
+          for (const canary of Object.values(canaries)) expect(json).not.toContain(canary);
+          expect(json).not.toContain(forgedConnection);
+          expect(json).not.toContain(forgedModel);
+          expect(json).not.toContain("forged-native-descriptor");
+        }
+        expect(attempts).toHaveLength(1);
+        expect(attempts[0]).toMatchObject({
+          state: "uncertain",
+          remoteStop: "unknown",
+          native: {
+            spawn: "attempted",
+            actualModel: "reported-model",
+            localStop: "confirmed-owned-resources",
+          },
+        });
+        expect(limited.payload).toMatchObject({
+          actualConnectionId: test.sessions[0]!.task.route.connectionId,
+          actualModel: attempts[0]!.native!.actualModel,
+          usage: null,
+          remoteStop: "unknown",
+          native: attempts[0]!.native,
+        });
+        expect(replay.find((event) => event.sequence === limited.sequence)).toEqual(limited);
+        expect(resumed.find((event) => event.sequence === limited.sequence)).toEqual(limited);
+        expect((yield* test.service.inspect(job.id, principal)).state).toBe("interrupted");
+        expect(events.some((event) => event.type === "task.completed")).toBe(false);
+        expect(test.sessions).toHaveLength(1);
+        yield* test.dispose();
+      }),
+  );
   it.effect.each(["cancel", "deadline"] as const)(
     "trusted native %s with owned confirmation accepts no artifact",
     (cause) =>
@@ -1169,6 +1251,26 @@ describe("automated review engine", () => {
             descendantStop: "unknown",
           },
         });
+      const events = yield* test.store.events(job.id);
+      const completed = events.filter((event) => event.type === "task.completed");
+      const replay = yield* Stream.runCollect(test.service.events(job.id, principal, 0));
+      expect(completed).toHaveLength(2);
+      for (const event of completed) {
+        const attempt = attempts.find((item) => item.taskId === event.payload.taskId)!;
+        expect(event.payload).toMatchObject({
+          actualConnectionId: NativeRig.binding.id,
+          actualModel: "reported-model",
+          native: attempt.native,
+          remoteStop: "unknown",
+          usage: {
+            controllableDispatches: 1,
+            nativeInternalRequests: "unknown",
+            nativeCost: "unknown",
+            providerUsage: { input_tokens: 5, output_tokens: 2, cache_read_input_tokens: 1 },
+          },
+        });
+        expect(replay.find((item) => item.sequence === event.sequence)).toEqual(event);
+      }
       yield* test.dispose();
     }),
   );
