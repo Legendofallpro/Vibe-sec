@@ -2,18 +2,23 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
+import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import { Effect, FileSystem, Layer, Schema } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Auth from "../auth/EnvironmentAuth.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import type { ProviderInstance } from "../provider/ProviderDriver.ts";
+import * as Instances from "../provider/Services/ProviderInstanceRegistry.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Reviews from "./ReviewStore.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Credentials from "./CredentialStore.ts";
 import * as Settings from "./ReviewSettingsService.ts";
+const decodeTrustedConnection = Schema.decodeUnknownSync(Settings.TrustedReviewConnection);
 
 const projectId = Schema.decodeUnknownSync(C.ProjectId)("project-one");
 const principal = C.EnvironmentAuthenticatedPrincipal.of({
@@ -33,12 +38,39 @@ const runtime = {
   dockerPath: "/fixture/private/docker",
   dockerHost: "unix:///fixture/private/docker.sock",
 };
-const fixture = Effect.gen(function* () {
+const makeFixture = Effect.fnUntraced(function* (platform: NodeJS.Platform = "darwin") {
   const directory = yield* Effect.acquireRelease(
     Effect.promise(() => NodeFSP.mkdtemp("/private/tmp/task6a-settings-")),
     (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
   );
   const projects = new Map<C.ProjectId, { path: string; active: boolean }>();
+  const instanceId = C.ProviderInstanceId.make("claude-review");
+  const executable = `${directory}/claude-fixture`;
+  yield* Effect.promise(() =>
+    NodeFSP.writeFile(executable, "owned executable fixture", { mode: 0o700 }),
+  );
+  const nativeConfigDir = `${directory}/private-config-canary`;
+  const osHome = `${directory}/os-home-canary`;
+  const nativeInstance: ProviderInstance = {
+    instanceId,
+    driverKind: C.ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    displayName: "Ordinary label",
+    continuationIdentity: {
+      driverKind: C.ProviderDriverKind.make("claudeAgent"),
+      continuationKey: "private-continuation-canary",
+    },
+    get snapshot(): never {
+      throw new Error("Review settings must not acquire provider status.");
+    },
+    get orchestrationAdapter(): never {
+      throw new Error("Review settings must not run ordinary sessions.");
+    },
+    get textGeneration(): never {
+      throw new Error("Review settings must not generate text.");
+    },
+  };
+  const instances = new Map<C.ProviderInstanceId, ProviderInstance>([[instanceId, nativeInstance]]);
   const entries = new Map<string, string>();
   let credentialAcquisitions = 0;
   let failNewKey = false;
@@ -79,6 +111,35 @@ const fixture = Effect.gen(function* () {
     Layer.provideMerge(dependencies),
     Layer.provideMerge(access),
     Layer.provideMerge(
+      ServerSettings.layerTest({
+        providerInstances: {
+          [instanceId]: {
+            driver: "claudeAgent",
+            enabled: true,
+            config: {
+              binaryPath: executable,
+              homePath: nativeConfigDir,
+              launchArgs: "--chrome private-ordinary-arg",
+            },
+          },
+        },
+      }),
+    ),
+    Layer.provideMerge(
+      Layer.mock(Instances.ProviderInstanceRegistry)({
+        getInstance: (id) => Effect.sync(() => instances.get(id)),
+        listInstances: Effect.sync(() => [...instances.values()]),
+      }),
+    ),
+    Layer.provideMerge(
+      Layer.succeed(HostProcessEnvironment, {
+        HOME: osHome,
+        PATH: directory,
+        CLAUDE_CONFIG_DIR: `${directory}/ambient-config-canary`,
+      }),
+    ),
+    Layer.provideMerge(Layer.succeed(HostProcessPlatform, platform)),
+    Layer.provideMerge(
       Layer.succeed(Settings.ActiveProjects, {
         get: (id) => Effect.succeed(projects.get(id) ?? null),
       }),
@@ -89,14 +150,308 @@ const fixture = Effect.gen(function* () {
     projects,
     entries,
     layer,
+    instanceId,
+    nativeInstance,
+    instances,
+    executable,
+    nativeConfigDir,
+    osHome,
     credentialAcquisitions: () => credentialAcquisitions,
     failProvisioning: () => {
       failNewKey = true;
     },
   };
 });
+const fixture = makeFixture();
 
 it.layer(NodeServices.layer)("review owner settings", (it) => {
+  it.effect(
+    "native contract saves an immutable unverified selected-host revision without credentials",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const command = {
+            kind: "claude-native",
+            nativeContract: "native-trusted-host-v1",
+            providerInstanceId: rig.instanceId,
+            expectedRuntimeVersion: "2.1.295",
+            label: "Native review",
+          };
+          const result = yield* Effect.result(
+            settings.saveConnection(command as unknown as Settings.TrustedReviewConnection),
+          );
+          expect(result._tag).toBe("Success");
+          if (result._tag !== "Success") return;
+          const saved = result.success;
+          expect(saved.availability.status).toBe("limited");
+          expect((yield* store.getConnection(saved.id))?.value).toMatchObject({
+            nativeContract: "native-trusted-host-v1",
+            executable: rig.executable,
+            osHome: rig.osHome,
+            configDir: rig.nativeConfigDir,
+          });
+          const revision = yield* settings.saveConnection(
+            command as unknown as Settings.TrustedReviewConnection,
+          );
+          expect(revision.id).not.toBe(saved.id);
+          expect(rig.credentialAcquisitions()).toBe(0);
+          expect(JSON.stringify([saved, yield* settings.status()])).not.toMatch(
+            /private-config-canary|os-home-canary|private-continuation-canary|private-ordinary-arg|ambient-config-canary|executable/,
+          );
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect(
+    "native contract binding ignores ordinary chat edits but refuses selected-host or executable drift",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const configuration = yield* Configuration.ReviewConfigurationStore;
+          const serverSettings = yield* ServerSettings.ServerSettingsService;
+          const command = decodeTrustedConnection({
+            kind: "claude-native",
+            nativeContract: "native-trusted-host-v1",
+            providerInstanceId: rig.instanceId,
+            expectedRuntimeVersion: "2.1.295",
+            label: "Native",
+          });
+          const saved = yield* settings.saveConnection(command);
+          const original = yield* settings.resolveNativeBinding(saved.id);
+          expect(original.osHome).not.toBe(original.configDir);
+          expect(original.providerBindingIdentity).toMatch(/^[a-f0-9]{64}$/);
+          const ordinary = {
+            driver: C.ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            environment: [],
+            displayName: "Changed ordinary name",
+            config: {
+              binaryPath: rig.executable,
+              homePath: rig.nativeConfigDir,
+              launchArgs: "--ordinary-other-arg",
+              customModels: [],
+            },
+          };
+          yield* serverSettings.updateProviderInstance({
+            operation: "upsert",
+            instanceId: rig.instanceId,
+            instance: ordinary,
+          });
+          expect(yield* settings.resolveNativeBinding(saved.id)).toEqual(original);
+          yield* serverSettings.updateProviderInstance({
+            operation: "upsert",
+            instanceId: rig.instanceId,
+            instance: {
+              ...ordinary,
+              config: { ...ordinary.config, homePath: `${rig.directory}/changed-private-config` },
+            },
+          });
+          const changed = yield* Effect.flip(settings.resolveNativeBinding(saved.id));
+          expect(changed.code).toBe("NATIVE_BINDING_UNAVAILABLE");
+          expect(JSON.stringify(changed)).not.toContain("changed-private-config");
+          yield* serverSettings.updateProviderInstance({
+            operation: "upsert",
+            instanceId: rig.instanceId,
+            instance: ordinary,
+          });
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(rig.executable, "changed owned executable fixture"),
+          );
+          expect((yield* Effect.flip(settings.resolveNativeBinding(saved.id))).code).toBe(
+            "NATIVE_BINDING_UNAVAILABLE",
+          );
+          expect((yield* configuration.getConnection(saved.id))?.value).toEqual(original);
+          const revised = yield* settings.saveConnection(command);
+          const replacement = yield* settings.resolveNativeBinding(revised.id);
+          expect(revised.id).not.toBe(saved.id);
+          expect(replacement.executableDigest).not.toBe(original.executableDigest);
+          yield* Effect.promise(() => NodeFSP.unlink(rig.executable));
+          const status = yield* settings.status();
+          expect(status.connections.find((value) => value.id === saved.id)?.native).toMatchObject({
+            credential: { mechanism: "native", status: "unknown" },
+            compatibility: [],
+          });
+          expect(rig.credentialAcquisitions()).toBe(0);
+          expect(JSON.stringify([original, replacement])).not.toMatch(
+            /private-continuation-canary|private-ordinary-arg|ordinary-other-arg|environment|launchArgs/,
+          );
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect(
+    "native contract requires an enabled local Claude instance and refuses custom environment overrides",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const serverSettings = yield* ServerSettings.ServerSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const command = decodeTrustedConnection({
+            kind: "claude-native",
+            nativeContract: "native-trusted-host-v1",
+            providerInstanceId: rig.instanceId,
+            expectedRuntimeVersion: "2.1.295",
+            label: "Native",
+          });
+          const base = {
+            driver: C.ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            config: { binaryPath: rig.executable, homePath: rig.nativeConfigDir },
+          };
+          const update = (instance: C.ProviderInstanceConfig) =>
+            serverSettings.updateProviderInstance({
+              operation: "upsert",
+              instanceId: rig.instanceId,
+              instance,
+            });
+          for (const instance of [
+            { ...base, enabled: false },
+            { ...base, driver: C.ProviderDriverKind.make("codex") },
+            { ...base, driver: C.ProviderDriverKind.make("unknown-driver") },
+            {
+              ...base,
+              environment: [
+                { name: "HARMLESS_CUSTOM", value: "custom-value-canary", sensitive: false },
+              ],
+            },
+            {
+              ...base,
+              environment: [
+                { name: "ANTHROPIC_AUTH_TOKEN", value: "auth-value-canary", sensitive: true },
+              ],
+            },
+          ]) {
+            yield* update(instance);
+            const rejected = yield* Effect.flip(settings.saveConnection(command));
+            expect(rejected.code).toBe("NATIVE_BINDING_UNAVAILABLE");
+            expect(JSON.stringify(rejected)).not.toMatch(/custom-value-canary|auth-value-canary/);
+          }
+          yield* update({ ...base, environment: [] });
+          const disabled = Object.create(rig.nativeInstance) as ProviderInstance;
+          Object.defineProperty(disabled, "enabled", { value: false });
+          rig.instances.set(rig.instanceId, disabled);
+          expect((yield* Effect.flip(settings.saveConnection(command))).code).toBe(
+            "NATIVE_BINDING_UNAVAILABLE",
+          );
+          const wrongDriver = Object.create(rig.nativeInstance) as ProviderInstance;
+          Object.defineProperty(wrongDriver, "driverKind", {
+            value: C.ProviderDriverKind.make("codex"),
+          });
+          rig.instances.set(rig.instanceId, wrongDriver);
+          expect((yield* Effect.flip(settings.saveConnection(command))).code).toBe(
+            "NATIVE_BINDING_UNAVAILABLE",
+          );
+          rig.instances.delete(rig.instanceId);
+          expect((yield* Effect.flip(settings.saveConnection(command))).code).toBe(
+            "NATIVE_BINDING_UNAVAILABLE",
+          );
+          rig.instances.set(rig.instanceId, rig.nativeInstance);
+          expect(
+            (yield* Effect.flip(
+              settings.saveConnection({
+                ...command,
+                providerInstanceId: C.ProviderInstanceId.make("other-environment"),
+              } as Settings.TrustedReviewConnection),
+            )).code,
+          ).toBe("NATIVE_BINDING_UNAVAILABLE");
+          expect((yield* store.listConnections()).length).toBe(0);
+          const saved = yield* settings.saveConnection(command);
+          expect((yield* settings.resolveNativeBinding(saved.id)).providerInstanceId).toBe(
+            rig.instanceId,
+          );
+          expect(rig.credentialAcquisitions()).toBe(0);
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect(
+    "native contract registration requires owner scope and never accepts a secret or private command extension",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const command = decodeTrustedConnection({
+            kind: "claude-native",
+            nativeContract: "native-trusted-host-v1",
+            providerInstanceId: rig.instanceId,
+            expectedRuntimeVersion: "2.1.295",
+            label: "Native",
+          });
+          for (const scopes of [["review:write"], ["access:read"], []] as const) {
+            const limited = { ...principal, scopes: new Set<C.AuthEnvironmentScope>(scopes) };
+            expect(
+              (yield* Effect.flip(
+                settings
+                  .saveConnection(command)
+                  .pipe(Effect.provideService(C.EnvironmentAuthenticatedPrincipal, limited)),
+              )).code,
+            ).toBe("FORBIDDEN");
+          }
+          expect(
+            (yield* Effect.flip(settings.saveConnection(command, "private-native-secret-canary")))
+              .code,
+          ).toBe("CREDENTIAL_UNAVAILABLE");
+          for (const extra of [
+            { endpoint: "private-endpoint-canary" },
+            { executable: "/private/command-canary" },
+            { environment: { SECRET: "private-env-canary" } },
+            { nativeContract: "future" },
+          ])
+            expect(
+              (yield* Effect.flip(
+                settings.saveConnection({
+                  ...command,
+                  ...extra,
+                } as Settings.TrustedReviewConnection),
+              )).code,
+            ).toBe("CONFIGURATION_INVALID");
+          expect(yield* store.listConnections()).toEqual([]);
+          expect(rig.credentialAcquisitions()).toBe(0);
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect(
+    "native contract is unavailable on an unsupported host platform without acquiring credentials",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* makeFixture("linux");
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const command = decodeTrustedConnection({
+            kind: "claude-native",
+            nativeContract: "native-trusted-host-v1",
+            providerInstanceId: rig.instanceId,
+            expectedRuntimeVersion: "2.1.295",
+            label: "Native",
+          });
+          expect((yield* Effect.flip(settings.saveConnection(command))).code).toBe(
+            "NATIVE_BINDING_UNAVAILABLE",
+          );
+          expect(rig.credentialAcquisitions()).toBe(0);
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
   it.effect("Messages credentials retain immutable revisions, retirement and public masking", () =>
     Effect.gen(function* () {
       const rig = yield* fixture;

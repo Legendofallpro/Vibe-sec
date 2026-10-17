@@ -34,6 +34,7 @@ export class RunnerDispatch extends Context.Service<
       task: C.RoleTask,
       tools: Runner.ReviewToolPorts,
       signal: AbortSignal,
+      owned?: Runner.OwnedResourceSink,
     ) => Effect.Effect<C.RunnerResult, C.ReviewError, Runner.RequestBudget>;
   }
 >()("t3/review/RunnerDispatch") {}
@@ -986,6 +987,16 @@ const make = Effect.gen(function* () {
       )
     )
       return yield* error("PROFILE_INVALID", "The exact saved profile or route is unavailable.");
+    const trusted = Object.values(profile.routes).some(
+      (route) =>
+        route.nativeContract === "native-trusted-host-v1" ||
+        route.fallback?.nativeContract === "native-trusted-host-v1",
+    );
+    if (trusted !== (input.nativeContractIntent === "native-trusted-host-v1"))
+      return yield* error(
+        "NATIVE_CONTRACT_INTENT",
+        "Review start intent must match the selected profile's native contract.",
+      );
     const cap = Store.effectiveLimits({ input, profile });
     if (
       input.limits &&

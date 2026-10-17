@@ -627,7 +627,11 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         yield* Runner.authorize(store, task);
         const configured = yield* connections.resolve(task.route.connectionId);
-        if (configured.kind !== "claude-native" || configured.id !== task.route.connectionId)
+        if (
+          configured.kind !== "claude-native" ||
+          configured.id !== task.route.connectionId ||
+          "nativeContract" in configured
+        )
           return yield* Runner.error(
             "CONNECTION_UNAVAILABLE",
             "The selected connection is not native Claude.",

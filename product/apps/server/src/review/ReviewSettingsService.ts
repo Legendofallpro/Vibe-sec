@@ -1,5 +1,8 @@
 import * as NodeCrypto from "node:crypto";
+import * as NodeOS from "node:os";
 import * as C from "@t3tools/contracts";
+import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { resolveCommandPath } from "@t3tools/shared/shell";
 import { Context, Effect, FileSystem, Layer, Path, Schema } from "effect";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import type * as Credentials from "./CredentialStore.ts";
@@ -7,6 +10,10 @@ import * as Snapshots from "./SnapshotService.ts";
 import * as Evidence from "./EvidencePolicy.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as Instances from "../provider/Services/ProviderInstanceRegistry.ts";
+import { resolveClaudeHomePath } from "../provider/Drivers/ClaudeHome.ts";
+import { expandHomePath } from "../pathExpansion.ts";
 
 /** Adapt this to active environment-local project records; request JSON cannot supply a host path. */
 export class ActiveProjects extends Context.Service<
@@ -26,8 +33,16 @@ export class CredentialAccess extends Context.Service<
 >()("t3/review/CredentialAccess") {}
 const responses = Configuration.ResponsesConnectionConfiguration;
 const native = Configuration.NativeConnectionConfiguration;
+const trustedNative = Configuration.NativeTrustedHostConnectionConfiguration;
 const messages = Configuration.MessagesConnectionConfiguration;
 export const TrustedReviewConnection = Schema.Union([
+  Schema.Struct({
+    kind: trustedNative.fields.kind,
+    nativeContract: trustedNative.fields.nativeContract,
+    providerInstanceId: trustedNative.fields.providerInstanceId,
+    expectedRuntimeVersion: trustedNative.fields.expectedRuntimeVersion,
+    label: trustedNative.fields.label,
+  }),
   Schema.Struct({
     kind: Configuration.ChatConnectionConfiguration.fields.kind,
     dialect: Configuration.ChatConnectionConfiguration.fields.dialect,
@@ -140,6 +155,9 @@ export class ReviewSettingsService extends Context.Service<
       { readonly path: string; readonly registrationVersion: number } | null,
       C.ReviewError
     >;
+    readonly resolveNativeBinding: (
+      connectionId: C.ConnectionId,
+    ) => Effect.Effect<Configuration.NativeTrustedHostConnectionConfiguration, C.ReviewError>;
   }
 >()("t3/review/ReviewSettingsService") {}
 const error = (code: string, message: string) =>
@@ -175,14 +193,39 @@ const publicConnection = (
   availability: record.retired
     ? availability("CONNECTION_RETIRED", "Select an active connection.", "retired")
     : record.value.kind === "claude-native"
-      ? availability(
-          "NATIVE_POLICY_UNVERIFIED",
-          "A verified native startup policy is required; this integration is not yet supported.",
-        )
+      ? "nativeContract" in record.value
+        ? availability(
+            "NATIVE_RUNTIME_UNVERIFIED",
+            "Exact runtime compatibility has not been qualified for this native contract.",
+          )
+        : availability(
+            "NATIVE_POLICY_UNVERIFIED",
+            "A verified native startup policy is required; this integration is not yet supported.",
+          )
       : availability(
           "CREDENTIAL_NOT_CHECKED",
           "Save a new credential revision and select it. Availability is checked at dispatch.",
         ),
+  ...(record.value.kind !== "claude-native"
+    ? {}
+    : {
+        native:
+          "nativeContract" in record.value
+            ? {
+                contract: record.value.nativeContract,
+                providerInstanceId: record.value.providerInstanceId,
+                configuration: record.retired
+                  ? availability("CONNECTION_RETIRED", "Select an active connection.", "retired")
+                  : availability(
+                      "NATIVE_BINDING_SAVED",
+                      "An immutable selected-host binding is saved; it is checked before launch.",
+                      "configured",
+                    ),
+                credential: { mechanism: "native", status: "unknown" },
+                compatibility: [],
+              }
+            : { contract: "fixed-policy-v1" },
+      }),
 });
 const directEndpointSuffixes = {
   "openai-responses": "/responses",
@@ -220,6 +263,101 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const instances = yield* Instances.ProviderInstanceRegistry;
+  const hostEnvironment = yield* HostProcessEnvironment;
+  const platform = yield* HostProcessPlatform;
+  const nativeBindingUnavailable = () =>
+    error(
+      "NATIVE_BINDING_UNAVAILABLE",
+      "The selected native instance or its saved host binding is unavailable. Save a new connection revision.",
+    );
+  const nativeProjection = Effect.fnUntraced(function* (providerInstanceId: C.ProviderInstanceId) {
+    if (platform !== "darwin") return yield* nativeBindingUnavailable();
+    // Keep the settings lock short. Read only selection inputs, never provider snapshots/accounts.
+    const selected = yield* serverSettings
+      .withSettingsSnapshot((settings) =>
+        Effect.gen(function* () {
+          const configured = settings.providerInstances[providerInstanceId];
+          const instance = yield* instances.getInstance(providerInstanceId);
+          if (
+            !configured ||
+            configured.driver !== "claudeAgent" ||
+            configured.enabled === false ||
+            !instance ||
+            instance.instanceId !== providerInstanceId ||
+            instance.driverKind !== "claudeAgent" ||
+            !instance.enabled ||
+            (configured.environment?.length ?? 0) !== 0
+          )
+            return yield* nativeBindingUnavailable();
+          const decoded = yield* strict(C.ClaudeSettings, configured.config ?? {});
+          return { binaryPath: decoded.binaryPath, homePath: decoded.homePath };
+        }),
+      )
+      .pipe(Effect.mapError(nativeBindingUnavailable));
+    return yield* Effect.gen(function* () {
+      const configuredExecutable = expandHomePath(selected.binaryPath);
+      const command = yield* resolveCommandPath(configuredExecutable, {
+        env: hostEnvironment,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(HostProcessPlatform, platform),
+      );
+      const executable = yield* fs.realPath(command);
+      const before = yield* fs.stat(executable);
+      if (!path.isAbsolute(executable) || before.type !== "File")
+        return yield* nativeBindingUnavailable();
+      const bytes = yield* fs.readFile(executable);
+      const after = yield* fs.stat(executable);
+      if (
+        before.size !== after.size ||
+        JSON.stringify(before.ino) !== JSON.stringify(after.ino) ||
+        before.dev !== after.dev ||
+        JSON.stringify(before.mtime) !== JSON.stringify(after.mtime) ||
+        BigInt(bytes.length) !== after.size
+      )
+        return yield* nativeBindingUnavailable();
+      const executableDigest = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+      const osHome = path.resolve(hostEnvironment.HOME ?? NodeOS.homedir());
+      const configDir = yield* resolveClaudeHomePath(selected, hostEnvironment).pipe(
+        Effect.provideService(Path.Path, path),
+      );
+      const providerBindingIdentity = NodeCrypto.createHash("sha256")
+        .update(
+          JSON.stringify({
+            providerInstanceId,
+            driver: "claudeAgent",
+            configuredExecutable,
+            executable,
+            osHome,
+            configDir,
+            inventoryContract: "review-four-operational-v1",
+            launchBuilderVersion: "review-native-trusted-host-launch-v1",
+          }),
+        )
+        .digest("hex");
+      return { executable, executableDigest, osHome, configDir, providerBindingIdentity };
+    }).pipe(Effect.mapError(nativeBindingUnavailable));
+  });
+  const resolveNativeBinding = Effect.fn("ReviewSettingsService.resolveNativeBinding")(function* (
+    connectionId: C.ConnectionId,
+  ) {
+    const saved = yield* store.getConnection(connectionId);
+    if (!saved || saved.value.kind !== "claude-native" || !("nativeContract" in saved.value))
+      return yield* nativeBindingUnavailable();
+    const current = yield* nativeProjection(saved.value.providerInstanceId);
+    if (
+      current.providerBindingIdentity !== saved.value.providerBindingIdentity ||
+      current.executableDigest !== saved.value.executableDigest ||
+      current.executable !== saved.value.executable ||
+      current.osHome !== saved.value.osHome ||
+      current.configDir !== saved.value.configDir
+    )
+      return yield* nativeBindingUnavailable();
+    return saved.value;
+  });
   const configuredPath = path.join(config.stateDir, "review-snapshots");
   const storage = Effect.fnUntraced(function* () {
     const saved = yield* store.getStorage();
@@ -365,9 +503,26 @@ const make = Effect.gen(function* () {
   ) {
     yield* authority.owner();
     const value = yield* strict(TrustedReviewConnection, input);
+    if (value.kind === "claude-native" && secret !== undefined)
+      return yield* error(
+        "CREDENTIAL_UNAVAILABLE",
+        "Native connections use their integration's account mechanism.",
+      );
     if (value.kind !== "claude-native")
       yield* validateUrl(value.endpoint, directEndpointSuffixes[value.kind]);
     const id = newConnectionId();
+    if (value.kind === "claude-native" && "nativeContract" in value) {
+      const projected = yield* nativeProjection(value.providerInstanceId);
+      const connection = yield* strict(Configuration.NativeTrustedHostConnectionConfiguration, {
+        ...value,
+        ...projected,
+        id,
+        identity: id,
+        inventoryContract: "review-four-operational-v1",
+        launchBuilderVersion: "review-native-trusted-host-launch-v1",
+      });
+      return yield* provision(connection);
+    }
     const connection = yield* strict(Configuration.ConnectionConfiguration, {
       ...value,
       id,
@@ -548,6 +703,22 @@ const make = Effect.gen(function* () {
                   "Container availability is checked at execution. Preparation uses bridge networking with source validation.",
                 ),
         })),
+      nativeInstances: (yield* instances.listInstances)
+        .filter((instance) => instance.driverKind === "claudeAgent")
+        .map((instance) => ({
+          providerInstanceId: instance.instanceId,
+          driver: "claudeAgent",
+          availability: instance.enabled
+            ? availability(
+                "NATIVE_INSTANCE_DECLARED",
+                "The selected environment declares this Claude instance. Runtime compatibility is unverified.",
+                "configured",
+              )
+            : availability(
+                "NATIVE_INSTANCE_DISABLED",
+                "Enable the instance before saving a native review connection.",
+              ),
+        })),
     });
   });
   const ownerMutation = <A>(effect: Effect.Effect<A, C.ReviewError>) =>
@@ -570,6 +741,7 @@ const make = Effect.gen(function* () {
     activateSources,
     sources,
     resolveRequirementSource,
+    resolveNativeBinding,
   });
 });
 export const layer = Layer.effect(ReviewSettingsService, make);

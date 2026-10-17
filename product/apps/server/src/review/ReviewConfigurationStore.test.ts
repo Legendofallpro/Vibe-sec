@@ -6,8 +6,11 @@ import { Effect, Layer, Schema } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Migrations from "../persistence/Migrations.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as Reviews from "./ReviewStore.ts";
+const decodeAttempt = Schema.decodeUnknownSync(Reviews.StoredAttempt);
+const encodeNativePrivate = Schema.encodeSync(Reviews.NativePrivateFacts);
 
-const direct = Schema.decodeUnknownSync(Configuration.ConnectionConfiguration)({
+const direct = Schema.decodeUnknownSync(Configuration.ResponsesConnectionConfiguration)({
   id: "direct-one",
   identity: "direct-one",
   label: "Direct",
@@ -70,6 +73,203 @@ const seed = Effect.gen(function* () {
   yield* store.putRepository(repository);
   return store;
 });
+
+const trusted = Schema.decodeUnknownSync(Configuration.NativeTrustedHostConnectionConfiguration)({
+  id: "native-new",
+  identity: "native-new",
+  label: "Native",
+  kind: "claude-native",
+  nativeContract: "native-trusted-host-v1",
+  inventoryContract: "review-four-operational-v1",
+  launchBuilderVersion: "review-native-trusted-host-launch-v1",
+  providerInstanceId: "claude-work",
+  providerBindingIdentity: "binding-new",
+  executable: "/fixture/private/claude",
+  executableDigest: "b".repeat(64),
+  expectedRuntimeVersion: "2.1.295",
+  osHome: "/fixture/os-home",
+  configDir: "/fixture/config-dir",
+});
+const legacyNative = Schema.decodeUnknownSync(Configuration.NativeConnectionConfiguration)({
+  id: "native-legacy",
+  identity: "native-legacy",
+  label: "Legacy",
+  kind: "claude-native",
+  executable: "/fixture/legacy/claude",
+  executableDigest: "a".repeat(64),
+  home: "/fixture/legacy-home",
+  runtimeVersion: "original-runtime",
+});
+it.effect(
+  "native contract binds both route versions and refuses mismatched or lowered fallbacks",
+  () =>
+    database(
+      Effect.gen(function* () {
+        const store = yield* seed;
+        yield* store.putConnection(trusted);
+        yield* store.putConnection(legacyNative);
+        const trustedRoute = {
+          ...route,
+          connectionId: trusted.id,
+          nativeContract: "native-trusted-host-v1" as const,
+        };
+        for (const invalid of [
+          { ...route, connectionId: trusted.id },
+          { ...route, nativeContract: "native-trusted-host-v1" as const },
+          { ...route, fallback: { connectionId: trusted.id, model: "native-model", options: {} } },
+          {
+            ...route,
+            connectionId: legacyNative.id,
+            fallback: {
+              connectionId: trusted.id,
+              model: "native-model",
+              options: {},
+              nativeContract: "native-trusted-host-v1" as const,
+            },
+          },
+        ]) {
+          const candidate = {
+            ...profile,
+            profile: {
+              ...profile.profile,
+              routes: { ...profile.profile.routes, discovery: invalid },
+            },
+          };
+          expect((yield* Effect.flip(store.appendProfile(candidate, 0))).code).toBe(
+            "NATIVE_CONTRACT_MISMATCH",
+          );
+        }
+        yield* store.appendProfile(profile, 0);
+        const revised = {
+          ...profile,
+          profile: {
+            ...profile.profile,
+            version: 2,
+            routes: { ...profile.profile.routes, discovery: trustedRoute },
+          },
+        };
+        yield* store.appendProfile(revised, 1);
+        expect((yield* store.getProfile(profile.profile.id, 1))?.value).toEqual(profile);
+        expect((yield* store.getProfile(profile.profile.id, 2))?.value).toEqual(revised);
+        expect(
+          (yield* Effect.flip(
+            store.putConnection({ ...trusted, executableDigest: "c".repeat(64) }),
+          )).code,
+        ).toBe("CONFIGURATION_CONFLICT");
+      }),
+    ),
+);
+it.effect("native contract reads exact legacy connection and profile bodies without backfill", () =>
+  database(
+    Effect.gen(function* () {
+      const store = yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const body = JSON.stringify(legacyNative, null, 2);
+      yield* sql`INSERT INTO review_configuration_connections (id, body) VALUES (${legacyNative.id}, ${body})`;
+      const oldRoute = { ...route, connectionId: legacyNative.id };
+      const oldProfile = {
+        ...profile,
+        profile: { ...profile.profile, routes: { ...profile.profile.routes, discovery: oldRoute } },
+      };
+      yield* store.appendProfile(oldProfile, 0);
+      const storedProfile = (yield* sql<{
+        body: string;
+      }>`SELECT body FROM review_configuration_profile_versions WHERE id = ${profile.profile.id}`)[0]!
+        .body;
+      expect((yield* store.getConnection(legacyNative.id))?.value).toEqual(legacyNative);
+      expect((yield* store.getProfile(profile.profile.id, 1))?.value).toEqual(oldProfile);
+      expect(
+        (yield* sql<{
+          body: string;
+        }>`SELECT body FROM review_configuration_connections WHERE id = ${legacyNative.id}`)[0]
+          ?.body,
+      ).toBe(body);
+      expect(
+        (yield* sql<{
+          body: string;
+        }>`SELECT body FROM review_configuration_profile_versions WHERE id = ${profile.profile.id}`)[0]
+          ?.body,
+      ).toBe(storedProfile);
+      expect(body).not.toContain("nativeContract");
+      expect(storedProfile).not.toContain("nativeContract");
+    }),
+  ),
+);
+it.effect("native private facts retain only bounded measured filesystem fields", () =>
+  Effect.sync(() => {
+    const decode = Schema.decodeUnknownSync(Reviews.NativePrivateFacts);
+    const value = {
+      schemaVersion: 1,
+      configuredExecutable: "/fixture/configured",
+      resolvedExecutable: "/fixture/resolved",
+      device: "123",
+      inode: "456",
+      sizeBytes: 0,
+      mtimeMs: 0,
+    };
+    expect(decode(value)).toEqual(value);
+    expect(encodeNativePrivate(decode(value))).toEqual(value);
+    expect(() =>
+      decode({
+        ...value,
+        configuredExecutable: `/${"a".repeat(4095)}`,
+        resolvedExecutable: `/${"a".repeat(4095)}`,
+      }),
+    ).not.toThrow();
+    for (const invalid of [
+      { configuredExecutable: "relative" },
+      { resolvedExecutable: "C:\\private" },
+      { configuredExecutable: "/a\nprivate" },
+      { configuredExecutable: `/${"a".repeat(4096)}` },
+      { resolvedExecutable: `/${"界".repeat(1366)}` },
+      {
+        configuredExecutable: `/${"\\".repeat(4095)}`,
+        resolvedExecutable: `/${"\\".repeat(4095)}`,
+      },
+      { device: "1".repeat(21) },
+      { inode: "-1" },
+      { sizeBytes: 0.5 },
+      { sizeBytes: Number.MAX_SAFE_INTEGER + 1 },
+      { mtimeMs: Number.POSITIVE_INFINITY },
+      { mtimeMs: -1 },
+      { endpoint: "private-endpoint" },
+      { environment: {} },
+      { stdout: "private-canary" },
+    ])
+      expect(() => decode({ ...value, ...invalid })).toThrow();
+    const oldAttempt = {
+      id: "old",
+      taskId: "old-task",
+      state: "failed",
+      requestDigest: "original-digest",
+      remoteStop: "unknown",
+    };
+    expect(decodeAttempt(oldAttempt)).toEqual(oldAttempt);
+  }),
+);
+it.effect("native private nested attempt schema refuses provider fields by default", () =>
+  Effect.sync(() => {
+    expect(() =>
+      decodeAttempt({
+        id: "old",
+        taskId: "old-task",
+        state: "failed",
+        requestDigest: "original-digest",
+        remoteStop: "unknown",
+        nativePrivate: {
+          schemaVersion: 1,
+          configuredExecutable: "/fixture/configured",
+          resolvedExecutable: "/fixture/resolved",
+          device: "123",
+          inode: "456",
+          sizeBytes: 0,
+          mtimeMs: 0,
+          endpoint: "private-nested-canary",
+        },
+      }),
+    ).toThrow();
+  }),
+);
 
 it.effect("reopens immutable saved versions with their original worker and connection", () =>
   Effect.gen(function* () {

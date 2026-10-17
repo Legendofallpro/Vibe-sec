@@ -14,15 +14,18 @@ import * as Chat from "./runners/ChatCompletionsRunner.ts";
 import * as Native from "./runners/ClaudeReviewRunner.ts";
 import * as Tools from "./runners/ReviewTools.ts";
 import * as Containers from "./worker/ContainerController.ts";
+const decodeTrustedNative = Schema.decodeUnknownSync(
+  Configuration.NativeTrustedHostConnectionConfiguration,
+);
 
-const connection = Schema.decodeUnknownSync(Configuration.ConnectionConfiguration)({
+const connection = Schema.decodeUnknownSync(Configuration.ResponsesConnectionConfiguration)({
   id: "direct-old",
   identity: "direct-old",
   label: "Direct old",
   kind: "openai-responses",
   endpoint: "https://api.openai.com/v1/responses",
 });
-const native = Schema.decodeUnknownSync(Configuration.ConnectionConfiguration)({
+const native = Schema.decodeUnknownSync(Configuration.NativeConnectionConfiguration)({
   id: "native-old",
   identity: "native-old",
   label: "Native old",
@@ -88,6 +91,7 @@ const tools: Runner.ReviewToolPorts = {
 const fixture = (
   messagesArtifacts: ReadonlyArray<C.JsonObject> = [],
   chatArtifacts: ReadonlyArray<C.JsonObject> = [],
+  withNativeSettings = true,
 ) => {
   const keys = new Map<string, string>([[connection.id, "fixture-key"]]);
   const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
@@ -99,7 +103,27 @@ const fixture = (
   }> = [];
   let credentialAcquisitions = 0;
   let nativeProcesses = 0;
+  let nativePolicies = 0;
+  const nativeBindings = new Map<
+    C.ConnectionId,
+    Configuration.NativeTrustedHostConnectionConfiguration
+  >();
+  let nativeBindingResolutions = 0;
   const external = Layer.mergeAll(
+    withNativeSettings
+      ? Layer.mock(Settings.ReviewSettingsService)({
+          resolveNativeBinding: (id) =>
+            Effect.suspend(() => {
+              nativeBindingResolutions++;
+              const binding = nativeBindings.get(id);
+              return binding
+                ? Effect.succeed(binding)
+                : Effect.fail(
+                    Runner.error("NATIVE_BINDING_UNAVAILABLE", "No trusted fixture binding."),
+                  );
+            }),
+        })
+      : Layer.empty,
     Layer.succeed(Chat.ChatHttp, {
       post: (request) =>
         Effect.sync(() => {
@@ -223,7 +247,16 @@ const fixture = (
           );
         }),
     }),
-    Native.unverifiedPolicyLayer,
+    Layer.succeed(Native.NativePolicy, {
+      inspect: () =>
+        Effect.sync(() => {
+          nativePolicies++;
+          return {
+            status: "unknown" as const,
+            reason: "A verified startup policy invariant is required.",
+          };
+        }),
+    }),
     Layer.succeed(Native.NativeProcess, {
       run: () => {
         nativeProcesses++;
@@ -262,6 +295,9 @@ const fixture = (
     builds,
     credentialAcquisitions: () => credentialAcquisitions,
     nativeProcesses: () => nativeProcesses,
+    nativePolicies: () => nativePolicies,
+    nativeBindings,
+    nativeBindingResolutions: () => nativeBindingResolutions,
   };
 };
 const seed = Effect.gen(function* () {
@@ -301,6 +337,91 @@ const registerTask = (reviews: Reviews.ReviewStore["Service"], task: C.RoleTask)
 const budgetFor = (reviews: Reviews.ReviewStore["Service"]): Runner.RequestBudget["Service"] => ({
   reserve: (task, kind) => reviews.reserveRequest(task, kind).pipe(Effect.asVoid),
 });
+
+it.effect.each([true, false])(
+  "native contract resolves an immutable binding with settings %s but refuses before strict policy, credentials, reservation or process",
+  (withNativeSettings) => {
+    const rig = fixture([], [], withNativeSettings);
+    return Effect.gen(function* () {
+      const { configuration, reviews } = yield* seed;
+      const trusted = decodeTrustedNative({
+        id: "trusted-native",
+        identity: "trusted-native",
+        label: "Native",
+        kind: "claude-native",
+        nativeContract: "native-trusted-host-v1",
+        inventoryContract: "review-four-operational-v1",
+        launchBuilderVersion: "review-native-trusted-host-launch-v1",
+        providerInstanceId: "claude-work",
+        providerBindingIdentity: "binding-1",
+        executable: "/fixture/claude",
+        executableDigest: "b".repeat(64),
+        expectedRuntimeVersion: "2.1.295",
+        osHome: "/fixture/os-home",
+        configDir: "/fixture/config-dir",
+      });
+      yield* configuration.putConnection(trusted);
+      const trustedProfile = {
+        ...profile,
+        version: 2,
+        routes: {
+          ...profile.routes,
+          discovery: {
+            ...route,
+            connectionId: trusted.id,
+            nativeContract: "native-trusted-host-v1" as const,
+          },
+        },
+      };
+      yield* configuration.appendProfile({ profile: trustedProfile, executionId: execution.id }, 1);
+      const trustedJob = {
+        ...job,
+        id: C.ReviewId.make("trusted-job"),
+        input: {
+          ...job.input,
+          profileVersion: 2,
+          nativeContractIntent: "native-trusted-host-v1" as const,
+        },
+        profile: trustedProfile,
+      };
+      yield* reviews.accept(trustedJob, "session", "trusted-key", "trusted-digest");
+      const task = taskFor(trustedJob, "trusted-task");
+      yield* registerTask(reviews, task);
+      rig.nativeBindings.set(trusted.id, trusted);
+      const resolver = yield* Resolver.ReviewRunnerResolver;
+      expect(yield* resolver.resolveConnection(trusted.id)).toEqual(trusted);
+      const result = yield* Effect.flip(
+        resolver
+          .run(task, tools, new AbortController().signal)
+          .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
+      );
+      expect(result.code).toBe(
+        withNativeSettings ? "NATIVE_UNAVAILABLE" : "NATIVE_BINDING_UNAVAILABLE",
+      );
+      expect(rig.nativeBindingResolutions()).toBe(withNativeSettings ? 1 : 0);
+      expect(rig.nativeProcesses()).toBe(0);
+      expect(rig.nativePolicies()).toBe(0);
+      expect(rig.credentialAcquisitions()).toBe(0);
+      expect(rig.requests).toEqual([]);
+      expect(
+        (yield* reviews.events(trustedJob.id)).filter(
+          (event) => event.type === "model.request-reserved",
+        ),
+      ).toEqual([]);
+      const strict = yield* Runner.ReviewRunner.pipe(
+        Effect.provide(Native.layer),
+        Effect.provideService(Runner.Connections, { resolve: () => Effect.succeed(trusted) }),
+        Effect.provideService(Runner.RequestBudget, budgetFor(reviews)),
+      );
+      const strictResult = yield* Effect.result(
+        strict.run(task, tools, new AbortController().signal),
+      );
+      expect(strictResult._tag).toBe("Failure");
+      expect(rig.nativePolicies()).toBe(0);
+      expect(rig.nativeProcesses()).toBe(0);
+    }).pipe(Effect.provide(rig.layer));
+  },
+);
 
 it.effect(
   "configuration lookup and layer acquisition do not dispatch or probe optional integrations",

@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
+import * as Schema from "effect/Schema";
+import { ReviewConnectionCommand } from "./environmentHttp.ts";
 
 import {
   EnvironmentAuthInvalidError,
@@ -12,6 +14,36 @@ import {
 const traceId = "trace-1";
 
 describe("environment HTTP errors", () => {
+  it("native contract owner command selects an instance without accepting private host inputs", () => {
+    const command = {
+      kind: "claude-native",
+      nativeContract: "native-trusted-host-v1",
+      providerInstanceId: "claude-work",
+      expectedRuntimeVersion: "2.1.295",
+      label: "Work native",
+    };
+    const decode = Schema.decodeUnknownSync(ReviewConnectionCommand, { onExcessProperty: "error" });
+    expect(decode(command)).toEqual(command);
+    for (const invalid of [
+      { executable: "/private/bin" },
+      { secret: "private-token" },
+      { nativeContract: "future" },
+      { providerInstanceId: "remote/path" },
+      { expectedRuntimeVersion: "https://private.invalid" },
+      { options: {} },
+    ])
+      expect(() => decode({ ...command, ...invalid })).toThrow();
+    const legacy = {
+      kind: "claude-native",
+      label: "Old strict",
+      executable: "/fixture/claude",
+      home: "/fixture/home",
+      runtimeVersion: "old-runtime",
+      executableDigest: "a".repeat(64),
+    };
+    expect(decode(legacy)).toEqual(legacy);
+    expect(Object.hasOwn(decode(legacy), "nativeContract")).toBe(false);
+  });
   // A client squashes the cause and shows `message`; an empty one becomes a generic
   // "The environment request failed." that names nothing the reader can act on.
   it("each carries a message that names its reason", () => {

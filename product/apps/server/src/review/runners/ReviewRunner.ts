@@ -13,6 +13,12 @@ export interface ReviewToolPorts {
     task: C.RoleTask,
   ) => Effect.Effect<C.JsonObject, C.ReviewError>;
 }
+export interface OwnedResourceSink {
+  readonly retainUntil: (
+    taskId: C.TaskId,
+    stopped: Effect.Effect<void>,
+  ) => Effect.Effect<void, C.ReviewError>;
+}
 export class ReviewRunner extends Context.Service<
   ReviewRunner,
   {
@@ -20,6 +26,7 @@ export class ReviewRunner extends Context.Service<
       task: C.RoleTask,
       tools: ReviewToolPorts,
       signal: AbortSignal,
+      owned?: OwnedResourceSink,
     ) => Effect.Effect<C.RunnerResult, C.ReviewError>;
   }
 >()("t3/review/ReviewRunner") {}
@@ -31,6 +38,21 @@ export interface NativeConnection {
   readonly home: string;
   readonly runtimeVersion: string;
   readonly executableDigest: string;
+}
+export interface NativeTrustedHostConnection {
+  readonly kind: "claude-native";
+  readonly nativeContract: "native-trusted-host-v1";
+  readonly inventoryContract: "review-four-operational-v1";
+  readonly launchBuilderVersion: "review-native-trusted-host-launch-v1";
+  readonly id: C.ConnectionId;
+  readonly identity: C.NativeSafeIdentifier;
+  readonly providerInstanceId: C.ProviderInstanceId;
+  readonly providerBindingIdentity: C.NativeSafeIdentifier;
+  readonly executable: string;
+  readonly executableDigest: string;
+  readonly expectedRuntimeVersion: C.NativeRuntimeVersion;
+  readonly osHome: string;
+  readonly configDir: string;
 }
 export interface ResponsesConnection {
   readonly kind: "openai-responses";
@@ -57,7 +79,11 @@ export class Connections extends Context.Service<
     readonly resolve: (
       id: C.ConnectionId,
     ) => Effect.Effect<
-      NativeConnection | ResponsesConnection | MessagesConnection | ChatConnection,
+      | NativeConnection
+      | NativeTrustedHostConnection
+      | ResponsesConnection
+      | MessagesConnection
+      | ChatConnection,
       C.ReviewError
     >;
   }

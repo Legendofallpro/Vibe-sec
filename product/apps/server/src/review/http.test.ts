@@ -28,6 +28,8 @@ import * as Sessions from "../auth/SessionStore.ts";
 import { authHttpApiLayer, environmentAuthenticatedAuthLayer } from "../auth/http.ts";
 import * as Config from "../config.ts";
 import * as Environment from "../environment/ServerEnvironment.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as Instances from "../provider/Services/ProviderInstanceRegistry.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Store from "./ReviewStore.ts";
@@ -65,6 +67,14 @@ const domainLayer = Authority.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(Configuration.layer, Store.layer)),
   Layer.provideMerge(authLayer),
   Layer.provideMerge(NodeServices.layer),
+);
+// Only declared metadata is needed; these fixtures must never construct an ordinary runtime.
+const nativeSelectionFixtures = Layer.mergeAll(
+  ServerSettings.layerTest({ providerInstances: {} }),
+  Layer.mock(Instances.ProviderInstanceRegistry)({
+    getInstance: () => Effect.succeed(undefined),
+    listInstances: Effect.succeed([]),
+  }),
 );
 const post = (path: string, body: unknown, token: string, extra?: Record<string, string>) =>
   new Request(`http://review.test${path}`, {
@@ -263,6 +273,7 @@ const setup = (
       Layer.provideMerge(Source.layer),
       Layer.provideMerge(snapshots),
       Layer.provideMerge(Settings.layer),
+      Layer.provideMerge(nativeSelectionFixtures),
       Layer.provideMerge(boundaries),
       Layer.provideMerge(domainLayer),
     );
@@ -1511,6 +1522,7 @@ const applicationFixture = (
     );
     const context = yield* Layer.build(
       Application.layer.pipe(
+        Layer.provide(nativeSelectionFixtures),
         Layer.provide(boundaryLayer),
         Layer.provideMerge(Layer.succeedContext(baseContext)),
       ),

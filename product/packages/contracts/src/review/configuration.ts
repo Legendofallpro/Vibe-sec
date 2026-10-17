@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import * as Review from "./contracts.ts";
 import { AuthSessionId, NonNegativeInt, PositiveInt, ProjectId } from "../baseSchemas.ts";
+import { ProviderInstanceId } from "../providerInstance.ts";
 
 /** Opaque local identities never select a pathname or a wildcard grant. */
 export const ReviewConfigurationId = Schema.String.check(
@@ -28,6 +29,7 @@ const route = Schema.Struct({
   connectionId: ReviewConfigurationId.pipe(Schema.brand("ConnectionId")),
   model: exactModel,
   options: Review.JsonObject.check(Schema.makeFilter((value) => Object.keys(value).length === 0)),
+  nativeContract: Schema.optionalKey(Review.NativeContract),
 });
 export const SavedReviewRoute = Schema.Struct({ ...route.fields, fallback: Schema.NullOr(route) });
 const bounded = (maximum: number) => PositiveInt.check(Schema.isLessThanOrEqualTo(maximum));
@@ -109,6 +111,19 @@ export const ReviewAvailability = Schema.Struct({
   message: Schema.String,
 });
 export type ReviewAvailability = typeof ReviewAvailability.Type;
+const publicNativeConnection = Schema.Union([
+  Schema.Struct({ contract: Schema.Literal("fixed-policy-v1") }),
+  Schema.Struct({
+    contract: Review.NativeContract,
+    providerInstanceId: ProviderInstanceId,
+    configuration: ReviewAvailability,
+    credential: Schema.Struct({
+      mechanism: Schema.Literal("native"),
+      status: Schema.Literal("unknown"),
+    }),
+    compatibility: Schema.Array(Review.NativeCompatibilitySummary),
+  }),
+]);
 export const PublicReviewConnection = Schema.Struct({
   id: SavedReviewRoute.fields.connectionId,
   kind: Schema.Literals([
@@ -121,6 +136,7 @@ export const PublicReviewConnection = Schema.Struct({
   label: ReviewTokenInput.fields.label,
   retired: Schema.Boolean,
   availability: ReviewAvailability,
+  native: Schema.optionalKey(publicNativeConnection),
 });
 export type PublicReviewConnection = typeof PublicReviewConnection.Type;
 export const PublicReviewRepository = Schema.Struct({
@@ -157,6 +173,15 @@ export const PublicReviewSettings = Schema.Struct({
       retired: Schema.Boolean,
       availability: ReviewAvailability,
     }),
+  ),
+  nativeInstances: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        providerInstanceId: ProviderInstanceId,
+        driver: Schema.Literal("claudeAgent"),
+        availability: ReviewAvailability,
+      }),
+    ),
   ),
 });
 export type PublicReviewSettings = typeof PublicReviewSettings.Type;

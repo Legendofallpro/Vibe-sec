@@ -51,6 +51,7 @@ const setup = Effect.fnUntraced(function* (
     worker?: Worker.ManagedWorker["Service"];
     submitDuring?: C.ReviewRole;
     duplicateSubmission?: boolean;
+    profile?: (profile: C.ReviewProfile) => C.ReviewProfile;
   } = {},
 ) {
   const scope = yield* Scope.fork(yield* Effect.scope);
@@ -61,7 +62,7 @@ const setup = Effect.fnUntraced(function* (
     scope,
     Effect.promise(() => rig.dispose()),
   );
-  const profile = Schema.decodeUnknownSync(C.ReviewProfile)({
+  const baseProfile = Schema.decodeUnknownSync(C.ReviewProfile)({
     ...rig.job().profile,
     limits: {
       jobMs: 900000,
@@ -72,6 +73,7 @@ const setup = Effect.fnUntraced(function* (
       interventionsPerCandidate: 8,
     },
   });
+  const profile = options.profile?.(baseProfile) ?? baseProfile;
   const input = Schema.decodeUnknownSync(C.CreateReviewInput)({
     ...rig.job().input,
     mode: "detailed",
@@ -328,6 +330,120 @@ const setup = Effect.fnUntraced(function* (
 });
 
 describe("automated review engine", () => {
+  it.live("native contract intent is required before capture for primary and fallback routes", () =>
+    Effect.gen(function* () {
+      for (const placement of ["primary", "fallback"] as const) {
+        const test = yield* setup({
+          profile: (base) => {
+            const route = base.routes.discovery;
+            const trusted = {
+              connectionId: route.connectionId,
+              model: route.model,
+              options: {},
+              nativeContract: "native-trusted-host-v1" as const,
+            };
+            return {
+              ...base,
+              routes: {
+                ...base.routes,
+                discovery:
+                  placement === "primary"
+                    ? { ...trusted, fallback: null }
+                    : { ...route, fallback: trusted },
+              },
+            };
+          },
+        });
+        try {
+          const result = yield* test.run(
+            Effect.result(test.service.create(test.input, principal, `native-${placement}`)),
+          );
+          expect(result._tag).toBe("Failure");
+          if (result._tag === "Failure") expect(result.failure.code).toBe("NATIVE_CONTRACT_INTENT");
+          expect(test.captures()).toBe(0);
+          expect(test.calls()).toBe(0);
+        } finally {
+          yield* test.dispose();
+        }
+      }
+    }),
+  );
+  it.live(
+    "native contract intent cannot opt direct or historical strict profiles into trusted review",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* setup();
+        try {
+          const input = { ...test.input, nativeContractIntent: "native-trusted-host-v1" as const };
+          expect(
+            (yield* test.run(
+              Effect.flip(test.service.create(input, principal, "extraneous-native-intent")),
+            )).code,
+          ).toBe("NATIVE_CONTRACT_INTENT");
+          expect(test.captures()).toBe(0);
+          expect(test.calls()).toBe(0);
+          const accepted = yield* test.run(
+            test.service.create(test.input, principal, "original-no-native-intent"),
+          );
+          yield* test.run(test.service.drain());
+          Object.assign(test.profile.routes.discovery, {
+            nativeContract: "native-trusted-host-v1",
+          });
+          const replay = yield* test.run(
+            test.service.create(test.input, principal, "original-no-native-intent"),
+          );
+          expect(replay.id).toBe(accepted.id);
+          expect(Object.hasOwn(replay.input, "nativeContractIntent")).toBe(false);
+          expect(Object.hasOwn(replay.profile.routes.discovery, "nativeContract")).toBe(false);
+          expect(test.captures()).toBe(1);
+          expect(
+            (yield* test.run(
+              Effect.flip(test.service.create(input, principal, "original-no-native-intent")),
+            )).code,
+          ).toBe("conflict");
+        } finally {
+          yield* test.dispose();
+        }
+      }),
+  );
+  it.live(
+    "native contract intent is retained in the original accepted request and its replay",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* setup({
+          profile: (base) => ({
+            ...base,
+            routes: {
+              ...base.routes,
+              discovery: { ...base.routes.discovery, nativeContract: "native-trusted-host-v1" },
+            },
+          }),
+        });
+        try {
+          const input = { ...test.input, nativeContractIntent: "native-trusted-host-v1" as const };
+          const accepted = yield* test.run(
+            test.service.create(input, principal, "original-trusted-intent"),
+          );
+          yield* test.run(test.service.drain());
+          Object.assign(test.profile, { version: 2 });
+          const replay = yield* test.run(
+            test.service.create(input, principal, "original-trusted-intent"),
+          );
+          expect(replay.id).toBe(accepted.id);
+          expect(replay.input.nativeContractIntent).toBe("native-trusted-host-v1");
+          expect(replay.profile.version).toBe(1);
+          expect(replay.profile.routes.discovery.nativeContract).toBe("native-trusted-host-v1");
+          expect(
+            (yield* test.run(
+              Effect.flip(test.service.create(test.input, principal, "original-trusted-intent")),
+            )).code,
+          ).toBe("conflict");
+          expect(test.captures()).toBe(1);
+        } finally {
+          yield* test.dispose();
+        }
+      }),
+  );
   it.live("public_reads_redact_private_transport_fields_while_retaining_original_artifacts", () =>
     Effect.gen(function* () {
       const test = yield* setup();

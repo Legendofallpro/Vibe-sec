@@ -10,6 +10,7 @@ import * as HttpServerRespondable from "effect/unstable/http/HttpServerRespondab
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
 import * as Review from "./review/contracts.ts";
 import * as ReviewConfiguration from "./review/configuration.ts";
+import { ProviderInstanceId } from "./providerInstance.ts";
 
 import {
   AuthAccessTokenResult,
@@ -656,6 +657,13 @@ class EnvironmentConnectHttpApi extends HttpApiGroup.make("connect")
 
 /** Owner commands may contain transient secrets/private paths; none are public settings DTOs. */
 export const ReviewConnectionCommand = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("claude-native"),
+    nativeContract: Review.NativeContract,
+    providerInstanceId: ProviderInstanceId,
+    expectedRuntimeVersion: Review.NativeRuntimeVersion,
+    label: ReviewConfiguration.ReviewTokenInput.fields.label,
+  }),
   Schema.Struct({
     kind: Schema.Literal("chat-completions"),
     dialect: Schema.Literal("openai-strict"),
