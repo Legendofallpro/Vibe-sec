@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
+import * as Capabilities from "./review/capabilities.ts";
 import { EnvironmentHttpApi, ReviewConnectionCommand } from "./environmentHttp.ts";
 
 import {
@@ -294,5 +295,20 @@ it("DeepSeek rejects a requested OpenRouter routing field without downgrading", 
         routing: { selection: "router-selected" },
       },
     }),
+  ).toThrow();
+});
+
+it("capability inspection endpoint carries only the closed current selection and public summary", () => {
+  const endpoint = EnvironmentHttpApi.groups.reviews.endpoints.connectionCapabilities;
+  expect(endpoint.method).toBe("GET");
+  expect(endpoint.path).toBe("/api/reviews/settings/connections/:id/capabilities");
+  const query = endpoint.query as typeof Capabilities.CapabilityInspectionQuery;
+  const decode = Schema.decodeUnknownSync(query);
+  expect(decode({ model: "vendor/exact-model", role: "challenge" })).toEqual({
+    model: "vendor/exact-model",
+    role: "challenge",
+  });
+  expect(() =>
+    decode({ model: "vendor/exact-model", role: "challenge", status: "validated" }),
   ).toThrow();
 });

@@ -20,6 +20,8 @@ import {
   Stream,
 } from "effect";
 import { HttpRouter } from "effect/unstable/http";
+import { ChildProcessSpawner } from "effect/unstable/process";
+import * as CapabilityKey from "./ReviewCapabilityKey.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as HttpPlatform from "effect/unstable/http/HttpPlatform";
 import * as Etag from "effect/unstable/http/Etag";
@@ -34,6 +36,8 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as Instances from "../provider/Services/ProviderInstanceRegistry.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as Capabilities from "./ReviewCapabilityService.ts";
+import * as CapabilityStore from "./ReviewCapabilityStore.ts";
 import * as Store from "./ReviewStore.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Http from "./http.ts";
@@ -53,6 +57,16 @@ import * as Application from "./ReviewApplication.ts";
 import * as Containers from "./worker/ContainerController.ts";
 import * as Resolver from "./ReviewRunnerResolver.ts";
 import * as Result from "./worker/VitestResult.ts";
+
+const decodeCapabilityRecord = Schema.decodeUnknownSync(C.CapabilityRecord);
+const decodeCapabilityInspection = Schema.decodeUnknownSync(C.PublicCapabilityInspection);
+const decodeCapabilityNative = Schema.decodeUnknownSync(
+  Configuration.NativeConnectionConfiguration,
+);
+const decodeCapabilityRepository = Schema.decodeUnknownSync(
+  Configuration.RepositoryRegistrationConfiguration,
+);
+const decodeCapabilityToken = Schema.decodeUnknownSync(C.ReviewTokenInput);
 
 class TestApi extends HttpApi.make("environment")
   .add(C.EnvironmentHttpApi.groups.auth)
@@ -275,6 +289,8 @@ const setup = (
       Layer.provideMerge(Source.layer),
       Layer.provideMerge(snapshots),
       Layer.provideMerge(Settings.layer),
+      Layer.provideMerge(Capabilities.layer),
+      Layer.provideMerge(CapabilityStore.layer),
       Layer.provideMerge(nativeSelectionFixtures),
       Layer.provideMerge(boundaries),
       Layer.provideMerge(domainLayer),
@@ -1254,6 +1270,7 @@ it.live("source_read_denies_before_capture_and_foreign_artifacts_deny_even_when_
 const applicationFixture = (
   options: {
     nativeSelection?: boolean;
+    inspectionOnly?: boolean;
     nativeTrusted?: NonNullable<Native.NativeProcess["Service"]["runTrusted"]>;
     crash?: "acceptance" | "start";
     requestedCheck?: boolean;
@@ -1362,15 +1379,30 @@ const applicationFixture = (
           `data: ${JSON.stringify({ type: "response.completed", response: { id: `response-${requests}`, status: "completed", model: "observed-direct-model", usage: { input_tokens: 3 }, output } })}\n\n`,
         ),
       ]);
+    const inspectionPort = () => {
+      if (options.inspectionOnly)
+        throw new Error("Inspection must not touch an execution, network or credential port");
+    };
     const boundaryLayer = Layer.mergeAll(
+      options.inspectionOnly
+        ? Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+            spawn: () => Effect.die("Inspection cannot spawn"),
+            exitCode: () => Effect.die("Inspection cannot execute"),
+            streamString: () => Stream.die("Inspection cannot stream a process"),
+            streamLines: () => Stream.die("Inspection cannot stream a process"),
+            lines: () => Effect.die("Inspection cannot execute"),
+            string: () => Effect.die("Inspection cannot execute"),
+          })
+        : Layer.empty,
       Layer.succeed(Settings.ActiveProjects, {
         get: () => Effect.succeed({ path: root, active: true }),
       }),
       Layer.succeed(Reader.ContainedSourceReader, {
-        assertRoot: () => Effect.void,
+        assertRoot: () => Effect.sync(inspectionPort),
         read: (sourceRoot, relative) =>
           Effect.try({
             try: () => {
+              inspectionPort();
               sourceReads++;
               return {
                 bytes: NodeFS.readFileSync(NodePath.join(sourceRoot, relative)),
@@ -1382,6 +1414,7 @@ const applicationFixture = (
       }),
       Layer.succeed(Settings.CredentialAccess, {
         get: () => {
+          inspectionPort();
           credentialAcquisitions++;
           return Effect.succeed({
             put: () => Effect.void,
@@ -1393,6 +1426,7 @@ const applicationFixture = (
       }),
       Layer.succeed(Native.NativePolicy, {
         inspect: () => {
+          inspectionPort();
           nativeCalls++;
           return Effect.succeed({
             status: "unknown" as const,
@@ -1403,12 +1437,14 @@ const applicationFixture = (
       Layer.succeed(Native.NativeProcess, {
         ...(options.nativeTrusted ? { runTrusted: options.nativeTrusted } : {}),
         run: () => {
+          inspectionPort();
           nativeCalls++;
           return Effect.fail(Runner.error("NATIVE_UNAVAILABLE", "No native process allowed."));
         },
       }),
       Layer.succeed(Containers.DockerCommands, {
         run: (args, input, timeoutMs, signal) => {
+          inspectionPort();
           dockerCalls++;
           if (options.dockerCommands)
             return options.dockerCommands.run(args, input, timeoutMs, signal);
@@ -1428,6 +1464,7 @@ const applicationFixture = (
       Layer.succeed(Responses.ResponsesHttp, {
         post: (request) =>
           Effect.sync(() => {
+            inspectionPort();
             requests++;
             const history = Schema.decodeUnknownSync(Schema.Array(C.JsonObject))(
               request.body.input,
@@ -4046,6 +4083,258 @@ it.live.each([
         }
       } finally {
         yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live("capability inspection owner GET reads declarations without execution", () =>
+  Effect.gen(function* () {
+    const fixture = yield* applicationFixture({ inspectionOnly: true });
+    try {
+      const saved = yield* fixture.asOwner(
+        fixture.settings.saveConnection({
+          kind: "openai-responses",
+          label: "Inspection",
+          endpoint: "https://private-endpoint-canary.invalid/v1/responses",
+        }),
+      );
+      const before = fixture.counts();
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(
+            `/api/reviews/settings/connections/${saved.id}/capabilities?model=exact-inspection-model&role=discovery`,
+            fixture.issued.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(200);
+      const body = yield* Effect.promise(() => response.json());
+      expect(body).toMatchObject({
+        status: "unverified",
+        observed: [],
+        checkedAt: null,
+        recordIds: [],
+        records: [],
+      });
+      expect(JSON.stringify(body)).not.toContain("private-endpoint-canary");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const savedRecord = (yield* fixture.run(fixture.configuration.getConnection(saved.id)))!
+        .value;
+      const key = yield* CapabilityKey.deriveKey(
+        savedRecord,
+        "exact-inspection-model",
+        "discovery",
+      );
+      const capabilityStore = yield* fixture.run(CapabilityStore.ReviewCapabilityStore);
+      const synthetic = decodeCapabilityRecord({
+        id: "http-synthetic-pass",
+        key,
+        source: "synthetic",
+        outcome: "passed",
+        recordedAt: "2026-10-18T00:00:00.000Z",
+        advertised: CapabilityKey.declaration(savedRecord).advertised,
+        observed: CapabilityKey.declaration(savedRecord).advertised,
+        limitations: ["live-support-unverified"],
+        evidenceArtifactIds: [],
+      });
+      yield* fixture.run(capabilityStore.appendEvidence(synthetic));
+      const repeated = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(
+            `/api/reviews/settings/connections/${saved.id}/capabilities?model=exact-inspection-model&role=discovery`,
+            fixture.issued.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(yield* Effect.promise(() => repeated.json())).toMatchObject({
+        status: "unverified",
+        observed: [],
+        checkedAt: null,
+        records: [
+          {
+            id: synthetic.id,
+            source: "synthetic",
+            outcome: "passed",
+            recordedAt: synthetic.recordedAt,
+          },
+        ],
+      });
+      yield* fixture.asOwner(fixture.settings.retireConnection(saved.id));
+      const retained = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(
+            `/api/reviews/settings/connections/${saved.id}/capabilities?model=exact-inspection-model&role=discovery`,
+            fixture.issued.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(retained.status).toBe(200);
+      expect(yield* fixture.run(capabilityStore.listForKey(CapabilityKey.keyDigest(key)))).toEqual([
+        synthetic,
+      ]);
+      const missing = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(
+            "/api/reviews/settings/connections/missing-private-canary/capabilities?model=exact&role=discovery",
+            fixture.issued.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(missing.status).toBe(400);
+      const missingBody = yield* Effect.promise(() => missing.text());
+      expect(missingBody).toContain("CONNECTION_UNAVAILABLE");
+      expect(missingBody).not.toContain("missing-private-canary");
+      const native = decodeCapabilityNative({
+        id: "inspection-native",
+        identity: "native-revision",
+        label: "private-native-label-canary",
+        kind: "claude-native",
+        executable: "/private/native-path-canary",
+        home: "/private/native-home-canary",
+        runtimeVersion: "retained-version",
+        executableDigest: "a".repeat(64),
+      });
+      yield* fixture.run(fixture.configuration.putConnection(native));
+      const nativeResponse = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(
+            `/api/reviews/settings/connections/${native.id}/capabilities?model=exact-native-model&role=reporting`,
+            fixture.issued.token,
+          ),
+          fixture.context,
+        ),
+      );
+      expect(nativeResponse.status).toBe(200);
+      const nativeBody = decodeCapabilityInspection(
+        yield* Effect.promise(() => nativeResponse.json()),
+      );
+      expect(nativeBody).toMatchObject({
+        status: "unverified",
+        observed: [],
+        checkedAt: null,
+        records: [],
+      });
+      expect(nativeBody.advertised).toContain("native-dispatch-accounting-v1");
+      expect(nativeBody.limitations).toContain("native-runtime-disabled");
+      expect(JSON.stringify(nativeBody)).not.toMatch(
+        /private-native|native-path|native-home|runtimePolicyDigest|configurationIdentity/,
+      );
+      expect(fixture.counts()).toEqual(before);
+    } finally {
+      yield* Effect.promise(fixture.dispose);
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live(
+  "capability inspection rejects caller authority and review grants cannot administer settings",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* applicationFixture({ inspectionOnly: true });
+      try {
+        const saved = yield* fixture.asOwner(
+          fixture.settings.saveConnection({
+            kind: "openai-responses",
+            label: "Inspection",
+            endpoint: "https://private-endpoint-canary.invalid/responses",
+          }),
+        );
+        const url = `/api/reviews/settings/connections/${saved.id}/capabilities?model=exact&role=discovery`;
+        for (const suffix of [
+          "&keyDigest=private-query-canary",
+          "&source=live",
+          "&status=validated",
+          "&evidence=private-query-canary",
+          "&endpoint=private-query-canary",
+          "&model=other",
+          "&role=reporting",
+        ]) {
+          const response = yield* Effect.promise(() =>
+            fixture.routes.handler(get(url + suffix, fixture.issued.token), fixture.context),
+          );
+          expect(response.status).toBe(400);
+          expect(yield* Effect.promise(() => response.text())).not.toContain(
+            "private-query-canary",
+          );
+        }
+        for (const query of [
+          "role=discovery",
+          "model=exact",
+          "model=%20extra&role=discovery",
+          "model=exact&role=unknown",
+        ]) {
+          const response = yield* Effect.promise(() =>
+            fixture.routes.handler(
+              get(
+                `/api/reviews/settings/connections/${saved.id}/capabilities?${query}`,
+                fixture.issued.token,
+              ),
+              fixture.context,
+            ),
+          );
+          expect(response.status).toBe(400);
+        }
+        yield* fixture.run(
+          fixture.configuration.putRepository(
+            decodeCapabilityRepository({
+              id: "inspection-repo",
+              projectId: "project",
+              version: 1,
+              projectPath: fixture.root,
+              root: fixture.root,
+              untrackedPaths: [],
+              capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+            }),
+          ),
+        );
+        const authority = yield* fixture.run(Authority.ReviewAuthority);
+        const token = yield* fixture.asOwner(
+          authority.issueToken(
+            decodeCapabilityToken({
+              label: "Inspection restricted",
+              ttlMs: 60000,
+              grants: [{ repositoryId: "inspection-repo", operations: ["read", "evidence"] }],
+            }),
+          ),
+        );
+        const readSession = yield* fixture.run(
+          (yield* fixture.run(Auth.EnvironmentAuth)).issueSession({
+            subject: "owner",
+            scopes: ["access:read"],
+          }),
+        );
+        for (const tokenValue of [
+          token.token,
+          readSession.token,
+          "invalid-private-session-canary",
+        ]) {
+          const response = yield* Effect.promise(() =>
+            fixture.routes.handler(get(url, tokenValue), fixture.context),
+          );
+          expect([401, 403]).toContain(response.status);
+          expect(yield* Effect.promise(() => response.text())).not.toMatch(
+            /private-endpoint-canary|private-session-canary/,
+          );
+        }
+        const auth = yield* fixture.run(Auth.EnvironmentAuth);
+        yield* fixture.run(auth.revokeSession(fixture.issued.sessionId));
+        const revoked = yield* Effect.promise(() =>
+          fixture.routes.handler(get(url, fixture.issued.token), fixture.context),
+        );
+        expect(revoked.status).toBe(401);
+        expect(fixture.counts()).toEqual({
+          sourceReads: 0,
+          credentialAcquisitions: 0,
+          nativeCalls: 0,
+          dockerCalls: 0,
+          requests: 0,
+        });
+      } finally {
+        yield* Effect.promise(fixture.dispose);
       }
     }).pipe(Effect.scoped),
 );
