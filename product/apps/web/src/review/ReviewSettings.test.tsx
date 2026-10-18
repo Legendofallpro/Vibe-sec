@@ -84,7 +84,11 @@ const fixture = Effect.fn(function* () {
       else if (url.pathname.endsWith("/settings/status")) response = settings;
       else if (url.pathname.endsWith("/connections") || url.pathname.endsWith("/credential")) {
         const revision = url.pathname.endsWith("/credential");
+        const selected = revision
+          ? settings.connections[0]!
+          : decodeConnection((body as { connection: unknown }).connection);
         response = {
+          ...("dialect" in selected ? { dialect: selected.dialect } : {}),
           id: revision ? "connection-revised" : "connection-original",
           kind: revision
             ? settings.connections[0]!.kind
@@ -279,9 +283,20 @@ it.live(
     }).pipe(Effect.scoped),
 );
 
-it.live(
-  "Chat setup saves in the selected environment, clears secrets and serves every role selector",
-  () =>
+it.live.each([
+  {
+    selection: "chat-completions",
+    dialect: "openai-strict",
+    endpoint: "https://api.example.invalid/v1/chat/completions",
+  },
+  {
+    selection: "deepseek-nonthinking-json-v1",
+    dialect: "deepseek-nonthinking-json-v1",
+    endpoint: "https://api.deepseek.com/beta/chat/completions",
+  },
+])(
+  "$dialect Chat setup saves in the selected environment, clears secrets and serves every role selector",
+  ({ selection, dialect, endpoint }) =>
     Effect.gen(function* () {
       const transport = yield* fixture();
       yield* Effect.promise(async () => {
@@ -295,16 +310,24 @@ it.live(
           await waitForText(container, "Activate retained storage.");
           const connection = form(container, "Save review connection");
           const select = connection.querySelector("select")!;
-          expect(
-            Array.from(select.options).some((option) => option.value === "chat-completions"),
-          ).toBe(true);
+          expect(Array.from(select.options).some((option) => option.value === selection)).toBe(
+            true,
+          );
           await act(async () => {
-            select.value = "chat-completions";
+            select.value = selection;
             select.dispatchEvent(new Event("change", { bubbles: true }));
           });
-          expect(connection.textContent).toContain("Chat Completions HTTPS endpoint");
+          expect(connection.textContent).toContain(
+            dialect === "openai-strict"
+              ? "Chat Completions HTTPS endpoint"
+              : "DeepSeek JSON output",
+          );
           fill(connection, "label", "Chat provider");
-          fill(connection, "endpoint", "https://api.example.invalid/v1/chat/completions");
+          if (dialect === "openai-strict") fill(connection, "endpoint", endpoint);
+          else
+            expect((connection.elements.namedItem("endpoint") as HTMLInputElement).readOnly).toBe(
+              true,
+            );
           fill(connection, "secret", "messages-dom-canary");
           await submit(connection, transport.nextReload);
           expect(
@@ -312,20 +335,28 @@ it.live(
           ).toEqual({
             connection: {
               kind: "chat-completions",
-              dialect: "openai-strict",
+              dialect,
               label: "Chat provider",
-              endpoint: "https://api.example.invalid/v1/chat/completions",
+              endpoint,
             },
             secret: "messages-dom-canary",
           });
           expect((connection.elements.namedItem("secret") as HTMLInputElement).value).toBe("");
           expect(container.textContent).not.toContain("messages-dom-canary");
+          const savedRow = Array.from(container.querySelectorAll("li")).find((row) =>
+            row.textContent?.includes("connection-original"),
+          );
+          expect(savedRow?.textContent).toContain(dialect);
           const profile = form(container, "Save review profile");
           for (const role of ["discovery", "investigation", "challenge", "reporting"]) {
             const choices = profile.elements.namedItem(`${role}:connection`) as HTMLSelectElement;
             expect(
               Array.from(choices.options).some((option) => option.value === "connection-original"),
             ).toBe(true);
+            expect(
+              Array.from(choices.options).find((option) => option.value === "connection-original")
+                ?.textContent,
+            ).toContain(dialect);
           }
           expect(button(container, "Remove credential connection-original")).toBeDefined();
           expect(

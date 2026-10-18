@@ -206,3 +206,25 @@ describe("environment HTTP errors", () => {
     });
   });
 });
+
+// The default owner decoder must select the explicit dialect before legacy projection.
+it("DeepSeek owner payload retains its declaration and rejects excess input under default decoding", () => {
+  const connection = {
+    kind: "chat-completions",
+    dialect: "deepseek-nonthinking-json-v1",
+    label: "DeepSeek",
+    endpoint: "https://api.deepseek.com/beta/chat/completions",
+  };
+  expect(() => decodeSaveConnectionPayload({ connection })).not.toThrow();
+  expect(decodeSaveConnectionPayload({ connection })).toEqual({ connection });
+  for (const extra of [
+    { dialect: "future" },
+    { secret: "private" },
+    { thinking: { type: "enabled" } },
+    { endpoint: "https://api.deepseek.com/chat/completions" },
+    { nativeContract: "native-trusted-host-v1" },
+  ])
+    expect(() =>
+      decodeSaveConnectionPayload({ connection: { ...connection, ...extra } }),
+    ).toThrow();
+});

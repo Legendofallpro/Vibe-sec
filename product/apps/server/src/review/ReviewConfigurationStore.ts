@@ -61,7 +61,14 @@ export const ChatConnectionConfiguration = Schema.Struct({
   dialect: Schema.Literal("openai-strict"),
   endpoint: Schema.String.check(Schema.isMaxLength(2048)),
 });
+export const DeepSeekConnectionConfiguration = Schema.Struct({
+  ...connectionFields,
+  kind: Schema.Literal("chat-completions"),
+  dialect: Schema.Literal("deepseek-nonthinking-json-v1"),
+  endpoint: Schema.Literal("https://api.deepseek.com/beta/chat/completions"),
+});
 export const ConnectionConfiguration = Schema.Union([
+  DeepSeekConnectionConfiguration,
   NativeTrustedHostConnectionConfiguration,
   ChatConnectionConfiguration,
   ResponsesConnectionConfiguration,
