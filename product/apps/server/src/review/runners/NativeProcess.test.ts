@@ -480,7 +480,7 @@ describe("trusted native transport", () => {
         expectNoPrivateValue(outcome);
       }),
     );
-    it.effect("a later model substitution fails while an unsafe label only downgrades it", () =>
+    it.effect("a later model substitution or unsafe label fails closed", () =>
       Effect.gen(function* () {
         const substituted = yield* open();
         yield* activate(substituted.rig);
@@ -490,10 +490,12 @@ describe("trusted native transport", () => {
         const downgraded = yield* open();
         yield* activate(downgraded.rig);
         yield* downgraded.rig.emit({ type: "assistant", message: { model: ENDPOINT } });
-        yield* downgraded.rig.emit(resultEvent());
+        yield* downgraded.rig.sync;
+        expect((yield* downgraded.rig.request(toolCall("after-unsafe"))).status).toBe(403);
+        expect(downgraded.rig.invocations).toEqual([]);
         const outcome = yield* Fiber.join(downgraded.fiber);
-        // The accepted init stays a historical fact; the summary privately downgrades to unknown.
-        expect(outcome.failure).toBeNull();
+        // Accepted init remains historical; unsafe later identity immediately revokes admission.
+        expect(outcome.failure?.code).toBe("NATIVE_TRANSPORT");
         expect(outcome.actualModel).toBe("unknown");
         expect(outcome.native.actualModel).toBe("unknown");
         expect(terminalOf(downgraded.rig)?.reportedModelUnsafe).toBe(true);
@@ -504,6 +506,108 @@ describe("trusted native transport", () => {
       }),
     );
   });
+  it.effect.each([
+    ["snapshot_read", { snapshot: "task", path: "app.ts" }],
+    [
+      "check_request",
+      {
+        snapshot: "task",
+        source: { path: "check.test.ts", text: "test('empty', () => {});" },
+        variant: null,
+        assertionRequirementIds: [],
+        profile: "vitest",
+      },
+    ],
+    [
+      "finding_submit",
+      {
+        type: "production_defect",
+        claim: "claim",
+        conditions: "conditions",
+        expected: "expected",
+        path: "app.ts",
+        line: 1,
+        requirementIds: [],
+        sourceArtifactIds: ["source-1"],
+      },
+    ],
+  ] as const)(
+    "unsafe later identity seals valid %s before its operational effect",
+    ([name, args]) =>
+      Effect.gen(function* () {
+        const request = {
+          jsonrpc: "2.0",
+          id: "valid",
+          method: "tools/call",
+          params: { name, arguments: args },
+        };
+        const admitted = yield* open();
+        yield* activate(admitted.rig);
+        expect((yield* admitted.rig.request(request)).status).toBe(200);
+        expect(admitted.rig.invocations).toHaveLength(1);
+        yield* Fiber.interrupt(admitted.fiber);
+        const sealed = yield* open({ gateTerminal: true });
+        yield* activate(sealed.rig);
+        yield* sealed.rig.emit({ type: "assistant", message: { model: ENDPOINT } });
+        yield* sealed.rig.sync;
+        expect((yield* sealed.rig.request(request)).status).toBe(403);
+        expect(sealed.rig.invocations).toEqual([]);
+        yield* Deferred.await(sealed.rig.killAttempted);
+        yield* Deferred.await(sealed.rig.terminalReceived);
+        yield* Deferred.succeed(sealed.rig.allowTerminal, undefined);
+        const outcome = yield* Fiber.join(sealed.fiber);
+        expect(outcome.failure?.code).toBe("NATIVE_TRANSPORT");
+        expect(outcome.actualModel).toBe("unknown");
+        expect(outcome.native.localStop).toBe("confirmed-owned-resources");
+        expectNoPrivateValue(outcome);
+      }),
+  );
+  it.effect(
+    "unsafe later identity survives an interrupted caller before terminal persistence",
+    () =>
+      Effect.gen(function* () {
+        const { rig, fiber } = yield* open({ gateTerminal: true });
+        yield* activate(rig);
+        yield* rig.emit({ type: "assistant", message: { model: TOKEN } });
+        yield* rig.sync;
+        yield* Deferred.await(rig.terminalReceived);
+        yield* Fiber.interrupt(fiber);
+        yield* Deferred.succeed(rig.allowTerminal, undefined);
+        yield* Deferred.await(rig.ownedStopRecorded);
+        expect(terminalOf(rig)).toMatchObject({
+          terminal: "transport-error",
+          reportedModelUnsafe: true,
+        });
+        expect((yield* rig.request(toolCall("after-interruption"))).status).toBe(403);
+        expect(rig.invocations).toEqual([]);
+        expectNoPrivateValue(rig.recorded.filter((fact) => fact.phase !== "prepared"));
+      }),
+  );
+  it.effect.each(["cancel", "deadline", "stdout end"] as const)(
+    "unsafe later identity remains unknown without a runtime terminal after %s",
+    (ending) =>
+      Effect.gen(function* () {
+        const controller = new AbortController();
+        const { rig, fiber } = yield* open({ signal: controller.signal, gateTerminal: true });
+        yield* activate(rig);
+        yield* rig.emit({ type: "assistant", message: { model: TOKEN } });
+        yield* rig.sync;
+        yield* Deferred.await(rig.terminalReceived);
+        if (ending === "cancel") controller.abort();
+        else if (ending === "deadline") yield* TestClock.adjust("5 minutes");
+        else yield* rig.endStdout;
+        yield* Deferred.succeed(rig.allowTerminal, undefined);
+        const outcome = yield* Fiber.join(fiber);
+        expect(outcome.failure?.code).toBe("NATIVE_TRANSPORT");
+        expect(outcome.actualModel).toBe("unknown");
+        expect(outcome.native.actualModel).toBe("unknown");
+        expect(terminalOf(rig)).toMatchObject({
+          terminal: "transport-error",
+          reportedModelUnsafe: true,
+        });
+        expectNoPrivateValue(outcome);
+      }),
+  );
   describe("stdout framing and terminal parsing", () => {
     it.effect("accepts UTF-8 and JSON split across chunks", () =>
       Effect.gen(function* () {
@@ -1132,15 +1236,16 @@ describe("trusted native transport", () => {
           // A later frame's model label, a correlation ID and tool arguments.
           const active = yield* open();
           yield* activate(active.rig);
-          yield* active.rig.emit({ type: "assistant", message: { model: canary } });
           expect((yield* active.rig.request(toolCall(canary))).status).toBe(400);
           expect(
             (yield* active.rig.request(toolCall(1, "snapshot_read", { path: canary }))).status,
           ).toBe(400);
+          yield* active.rig.emit({ type: "assistant", message: { model: canary } });
+          yield* active.rig.sync;
+          expect((yield* active.rig.request(toolCall("valid-after-unsafe"))).status).toBe(403);
           expect(active.rig.invocations).toEqual([]);
-          yield* active.rig.emit(resultEvent());
           const outcome = yield* Fiber.join(active.fiber);
-          expect(outcome.failure).toBeNull();
+          expect(outcome.failure?.code).toBe("NATIVE_TRANSPORT");
           expect(outcome.actualModel).toBe("unknown");
           expectNoPrivateValue(outcome);
           expectNoPrivateValue(active.rig.recorded.filter((fact) => fact.phase !== "prepared"));

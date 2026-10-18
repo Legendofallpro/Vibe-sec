@@ -634,9 +634,12 @@ export const makeTrustedRun =
           const reported = Spec.reportedFrameModel(event);
           if (reported === undefined) return;
           const label = Spec.safeNativeLabel(reported, privateValues());
-          // An unsafe label only downgrades the summary; a different safe model is a substitution.
-          if (label === null) state.modelUnsafe = true;
-          else if (label !== state.model) return yield* nativeFailure();
+          // Unverifiable later identity ends admission immediately, even without a runtime result.
+          if (label === null) {
+            state.modelUnsafe = true;
+            return yield* fail(nativeFailure());
+          }
+          if (label !== state.model) return yield* nativeFailure();
           return;
         }
         state.terminalSeen = true;
@@ -768,6 +771,16 @@ export const makeTrustedRun =
         // The caller persists the disposal fact whenever it is still alive; this fiber persists it for an
         // interrupted caller, and appends the late acknowledgement after the fixed deadline passed.
         const owner = yield* Deferred.await(recording);
+        // An observed unsafe identity survives caller interruption; disposal has already started.
+        // Use the same monotonic/idempotent writer before the acknowledgement's disposed phase.
+        if (owner === "acknowledgement" && state.modelUnsafe && facts.actualModel !== "unknown")
+          yield* progress({
+            phase: "terminal",
+            terminal: "transport-error",
+            reportedModelUnsafe: true,
+          }).pipe(
+            Effect.catch(() => Effect.logError("A native identity downgrade was not persisted.")),
+          );
         if (owner === "acknowledgement" || state.deadlineExceeded)
           yield* control
             .record({

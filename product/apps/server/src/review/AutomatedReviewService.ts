@@ -669,6 +669,18 @@ const make = Effect.gen(function* () {
           stop: false,
         };
       }
+      if (trusted) {
+        const admission = yield* store.completeNativeTask(task, attempt.id, {
+          ...output,
+          artifact: validated.success,
+        });
+        return {
+          artifact: admission === "completed" ? validated.success : null,
+          failure: null,
+          deadline: Date.parse(intent.at) + task.remaining.taskMs,
+          stop: admission !== "completed",
+        };
+      }
       const outputId = artifactId(`role-output-${task.id}`);
       yield* store.putArtifact({
         id: outputId,
