@@ -38,6 +38,12 @@ const trustedNative = Configuration.NativeTrustedHostConnectionConfiguration;
 const messages = Configuration.MessagesConnectionConfiguration;
 export const TrustedReviewConnection = Schema.Union([
   Schema.Struct({
+    kind: Configuration.DeepSeekConnectionConfiguration.fields.kind,
+    dialect: Configuration.DeepSeekConnectionConfiguration.fields.dialect,
+    label: Configuration.DeepSeekConnectionConfiguration.fields.label,
+    endpoint: Configuration.DeepSeekConnectionConfiguration.fields.endpoint,
+  }),
+  Schema.Struct({
     kind: trustedNative.fields.kind,
     nativeContract: trustedNative.fields.nativeContract,
     providerInstanceId: trustedNative.fields.providerInstanceId,

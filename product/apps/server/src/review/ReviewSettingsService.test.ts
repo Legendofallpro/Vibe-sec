@@ -536,80 +536,105 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
       );
     }),
   );
-  it.effect("Chat credentials retain immutable revisions, retirement and public masking", () =>
-    Effect.gen(function* () {
-      const rig = yield* fixture;
-      yield* Effect.gen(function* () {
-        const settings = yield* Settings.ReviewSettingsService;
-        const store = yield* Configuration.ReviewConfigurationStore;
-        const input = {
-          kind: "chat-completions",
-          dialect: "openai-strict",
-          label: "Messages",
-          endpoint: "https://api.example.invalid/v1/chat/completions",
-        };
-        const ordinary = {
-          ...principal,
-          scopes: new Set<C.AuthEnvironmentScope>(["review:write"]),
-        };
-        expect(
-          (yield* Effect.flip(
-            settings
-              .saveConnection(input as Settings.TrustedReviewConnection, "messages-canary")
-              .pipe(Effect.provideService(C.EnvironmentAuthenticatedPrincipal, ordinary)),
-          )).code,
-        ).toBe("FORBIDDEN");
-        expect(rig.entries.size).toBe(0);
-        const saved = yield* Effect.result(
-          settings.saveConnection(input as Settings.TrustedReviewConnection, "messages-canary"),
-        );
-        expect(saved._tag).toBe("Success");
-        if (saved._tag !== "Success") return;
-        const original = saved.success;
-        expect(original.kind).toBe("chat-completions");
-        expect(original.availability.code).toBe("CREDENTIAL_NOT_CHECKED");
-        expect(JSON.stringify(original)).not.toMatch(/messages-canary|endpoint|api.example/);
-        const revised = yield* settings.putCredential(original.id, "revised-canary");
-        expect(revised.id).not.toBe(original.id);
-        expect(rig.entries.get(original.id)).toBe("messages-canary");
-        expect(rig.entries.get(revised.id)).toBe("revised-canary");
-        yield* settings.retireConnection(original.id);
-        expect((yield* store.getConnection(original.id))?.retired).toBe(true);
-        expect((yield* store.getConnection(original.id))?.value.kind).toBe("chat-completions");
-        yield* settings.removeCredential(revised.id);
-        expect(rig.entries.has(revised.id)).toBe(false);
-        expect(rig.entries.get(original.id)).toBe("messages-canary");
-        const unkeyed = yield* settings.saveConnection(input as Settings.TrustedReviewConnection);
-        expect(unkeyed.availability.code).toBe("CREDENTIAL_NOT_CHECKED");
-        for (const endpoint of [
-          "http://api.invalid/chat/completions",
-          "https://user:pass@api.invalid/chat/completions",
-          "https://api.invalid/responses",
-          "https://api.invalid/chat/completions?q=secret",
-          "https://api.invalid/chat/completions#part",
-        ]) {
+  it.effect.each([
+    { dialect: "openai-strict", endpoint: "https://api.example.invalid/v1/chat/completions" },
+    {
+      dialect: "deepseek-nonthinking-json-v1",
+      endpoint: "https://api.deepseek.com/beta/chat/completions",
+    },
+  ])(
+    "$dialect Chat credentials retain immutable revisions, retirement and public masking",
+    ({ dialect, endpoint }) =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const input = {
+            kind: "chat-completions",
+            dialect,
+            label: "Messages",
+            endpoint,
+          };
+          const ordinary = {
+            ...principal,
+            scopes: new Set<C.AuthEnvironmentScope>(["review:write"]),
+          };
           expect(
-            (yield* Effect.result(
-              settings.saveConnection({ ...input, endpoint } as Settings.TrustedReviewConnection),
-            ))._tag,
-          ).toBe("Failure");
-        }
-        const retained = (yield* store.listConnections()).length;
-        rig.failProvisioning();
-        const failed = yield* Effect.flip(
-          settings.putCredential(original.id, "failed-messages-secret"),
+            (yield* Effect.flip(
+              settings
+                .saveConnection(input as Settings.TrustedReviewConnection, "messages-canary")
+                .pipe(Effect.provideService(C.EnvironmentAuthenticatedPrincipal, ordinary)),
+            )).code,
+          ).toBe("FORBIDDEN");
+          expect(rig.entries.size).toBe(0);
+          const saved = yield* Effect.result(
+            settings.saveConnection(input as Settings.TrustedReviewConnection, "messages-canary"),
+          );
+          expect(saved._tag).toBe("Success");
+          if (saved._tag !== "Success") return;
+          const original = saved.success;
+          expect(original.kind).toBe("chat-completions");
+          expect(original.dialect).toBe(dialect);
+          expect((yield* store.getConnection(original.id))?.value).toMatchObject({
+            dialect,
+            endpoint,
+          });
+          expect(original.availability.code).toBe("CREDENTIAL_NOT_CHECKED");
+          expect(JSON.stringify(original)).not.toMatch(/messages-canary|endpoint|api.example/);
+          const revised = yield* settings.putCredential(original.id, "revised-canary");
+          expect(revised.id).not.toBe(original.id);
+          expect(rig.entries.get(original.id)).toBe("messages-canary");
+          expect(rig.entries.get(revised.id)).toBe("revised-canary");
+          expect((yield* store.getConnection(revised.id))?.value).toMatchObject({
+            dialect,
+            endpoint,
+          });
+          yield* settings.retireConnection(original.id);
+          expect((yield* store.getConnection(original.id))?.retired).toBe(true);
+          expect((yield* store.getConnection(original.id))?.value.kind).toBe("chat-completions");
+          yield* settings.removeCredential(revised.id);
+          expect(rig.entries.has(revised.id)).toBe(false);
+          expect(rig.entries.get(original.id)).toBe("messages-canary");
+          const unkeyed = yield* settings.saveConnection(input as Settings.TrustedReviewConnection);
+          expect(unkeyed.availability.code).toBe("CREDENTIAL_NOT_CHECKED");
+          for (const endpoint of [
+            "http://api.invalid/chat/completions",
+            "https://user:pass@api.invalid/chat/completions",
+            "https://api.invalid/responses",
+            "https://api.invalid/chat/completions?q=secret",
+            "https://api.invalid/chat/completions#part",
+            ...(dialect === "deepseek-nonthinking-json-v1"
+              ? [
+                  "https://api.deepseek.com/chat/completions",
+                  "https://API.DEEPSEEK.COM/beta/chat/completions",
+                  "https://api.deepseek.com:443/beta/chat/completions",
+                  "https://api.deepseek.com/beta/chat/completions/",
+                ]
+              : []),
+          ]) {
+            expect(
+              (yield* Effect.result(
+                settings.saveConnection({ ...input, endpoint } as Settings.TrustedReviewConnection),
+              ))._tag,
+            ).toBe("Failure");
+          }
+          const retained = (yield* store.listConnections()).length;
+          rig.failProvisioning();
+          const failed = yield* Effect.flip(
+            settings.putCredential(original.id, "failed-messages-secret"),
+          );
+          expect(failed.code).toBe("CREDENTIAL_UNAVAILABLE");
+          expect((yield* store.listConnections()).length).toBe(retained);
+          expect(rig.entries.get(original.id)).toBe("messages-canary");
+          expect(JSON.stringify([failed, yield* settings.status()])).not.toContain(
+            "failed-messages-secret",
+          );
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
         );
-        expect(failed.code).toBe("CREDENTIAL_UNAVAILABLE");
-        expect((yield* store.listConnections()).length).toBe(retained);
-        expect(rig.entries.get(original.id)).toBe("messages-canary");
-        expect(JSON.stringify([failed, yield* settings.status()])).not.toContain(
-          "failed-messages-secret",
-        );
-      }).pipe(
-        Effect.provide(rig.layer),
-        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
-      );
-    }),
+      }),
   );
   it.effect("legacy status retains capture facts while future source publication fails", () =>
     Effect.gen(function* () {

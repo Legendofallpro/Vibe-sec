@@ -3158,9 +3158,18 @@ it.live.each(chatMetadataCases)(
     }).pipe(Effect.scoped),
 );
 
-it.live(
-  "actual engine Chat preflight fallback and Responses followups share the durable automatic budget",
-  () =>
+it.live.each([
+  {
+    dialect: "openai-strict" as const,
+    endpoint: "https://api.example.invalid/v1/chat/completions",
+  },
+  {
+    dialect: "deepseek-nonthinking-json-v1" as const,
+    endpoint: "https://api.deepseek.com/beta/chat/completions" as const,
+  },
+])(
+  "actual engine $dialect Chat preflight fallback and Responses followups share the durable automatic budget",
+  ({ dialect, endpoint }) =>
     Effect.gen(function* () {
       let unavailable: C.ConnectionId | undefined;
       let chatPosts = 0;
@@ -3188,12 +3197,16 @@ it.live(
         );
         yield* fixture.asOwner(fixture.settings.activateSources());
         const chat = yield* fixture.asOwner(
-          fixture.settings.saveConnection({
-            kind: "chat-completions",
-            dialect: "openai-strict",
-            label: "Chat unavailable",
-            endpoint: "https://api.example.invalid/v1/chat/completions",
-          }),
+          fixture.settings.saveConnection(
+            dialect === "deepseek-nonthinking-json-v1"
+              ? {
+                  kind: "chat-completions",
+                  dialect,
+                  label: "Chat unavailable",
+                  endpoint: "https://api.deepseek.com/beta/chat/completions",
+                }
+              : { kind: "chat-completions", dialect, label: "Chat unavailable", endpoint },
+          ),
         );
         const fallback = yield* fixture.asOwner(
           fixture.settings.saveConnection({
@@ -3632,6 +3645,188 @@ it.live.each([false, true])(
             .connectionId,
         ).toBe(native.id);
         expect(fixture.counts().nativeCalls).toBe(0);
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "DeepSeek owner HTTP save profile and resolver keep the explicit dialect and original evidence authority",
+  () =>
+    Effect.gen(function* () {
+      const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
+      const fixture = yield* applicationFixture({
+        chatHttp: {
+          post: (request) =>
+            Effect.sync(() => {
+              requests.push(structuredClone(request));
+              const history = request.body.messages as C.JsonObject[];
+              const assigned = JSON.parse(String(history[1]!.content)) as {
+                role: C.ReviewRole;
+                paths: string[];
+              };
+              const toolTurn =
+                assigned.role === "discovery" && !history.some((entry) => entry.role === "tool");
+              const output =
+                assigned.role === "discovery"
+                  ? {
+                      role: "discovery",
+                      candidates: [],
+                      reviewedPaths: assigned.paths,
+                      unreviewedPaths: [],
+                    }
+                  : {
+                      role: "reporting",
+                      narrative: "Source review only.",
+                      findingIds: [],
+                      observationIds: [],
+                    };
+              const delta = toolTurn
+                ? {
+                    role: "assistant",
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: `call_${requests.length}`,
+                        type: "function",
+                        function: {
+                          name: "snapshot_read",
+                          arguments: '{"snapshot":"task","path":"app.ts"}',
+                        },
+                      },
+                    ],
+                  }
+                : { role: "assistant", content: JSON.stringify(output) };
+              const event = (value: C.JsonObject, finish: string | null) => ({
+                id: `deepseek_${requests.length}`,
+                object: "chat.completion.chunk",
+                choices: [{ index: 0, delta: value, finish_reason: finish }],
+              });
+              return Stream.fromIterable([
+                Buffer.from(
+                  `data: ${JSON.stringify(event(delta, null))}\n\ndata: ${JSON.stringify({ ...event({ role: null, content: "", reasoning_content: null }, toolTurn ? "tool_calls" : "stop"), usage: { prompt_tokens: 3, completion_tokens: 2, prompt_cache_hit_tokens: 1 } })}\n\ndata: [DONE]\n\n`,
+                ),
+              ]);
+            }),
+        },
+      });
+      try {
+        const saved = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/reviews/settings/connections",
+              {
+                connection: {
+                  kind: "chat-completions",
+                  dialect: "deepseek-nonthinking-json-v1",
+                  label: "DeepSeek owner",
+                  endpoint: "https://api.deepseek.com/beta/chat/completions",
+                },
+                secret: "deepseek-http-canary",
+              },
+              fixture.issued.token,
+            ),
+            fixture.context,
+          ),
+        );
+        expect(saved.status).toBe(200);
+        const connection = decodePublicConnection(yield* Effect.promise(() => saved.json()));
+        expect(connection.dialect).toBe("deepseek-nonthinking-json-v1");
+        expect(
+          (yield* fixture.run(fixture.configuration.getConnection(connection.id)))?.value,
+        ).toMatchObject({
+          dialect: "deepseek-nonthinking-json-v1",
+          endpoint: "https://api.deepseek.com/beta/chat/completions",
+        });
+        expect(JSON.stringify(connection)).not.toMatch(
+          /deepseek-http-canary|endpoint|api.deepseek/,
+        );
+        const send = (path: string, body: unknown) =>
+          Effect.promise(() =>
+            fixture.routes.handler(post(path, body, fixture.issued.token), fixture.context),
+          );
+        for (const extra of [
+          { thinking: { type: "enabled" } },
+          { dialect: "future" },
+          { endpoint: "https://api.deepseek.com/chat/completions" },
+        ]) {
+          const denied = yield* send("/api/reviews/settings/connections", {
+            connection: {
+              kind: "chat-completions",
+              dialect: "deepseek-nonthinking-json-v1",
+              label: "Denied",
+              endpoint: "https://api.deepseek.com/beta/chat/completions",
+              ...extra,
+            },
+          });
+          expect(denied.status).toBe(400);
+        }
+        expect(yield* fixture.run(fixture.configuration.listConnections())).toHaveLength(1);
+        const repository = yield* fixture.asOwner(
+          fixture.settings.registerRepository({
+            projectId: C.ProjectId.make("project"),
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        );
+        yield* fixture.asOwner(fixture.settings.activateSources());
+        yield* fixture.run(
+          fixture.configuration.replaceGrants(fixture.principal.sessionId, [
+            { repositoryId: repository.id, operations: ["create", "read", "evidence"] },
+          ]),
+        );
+        const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
+        const assigned = {
+          connectionId: connection.id,
+          model: "exact-deepseek-owner-model",
+          options: {},
+          fallback: null,
+        };
+        const profile = yield* send("/api/reviews/settings/profiles", {
+          id: "profile",
+          expectedVersion: 0,
+          executionId,
+          routes: {
+            discovery: assigned,
+            investigation: assigned,
+            challenge: assigned,
+            reporting: assigned,
+          },
+          limits,
+        });
+        expect(profile.status).toBe(200);
+        const retained = yield* fixture.run(
+          fixture.configuration.getProfile(C.ProfileId.make("profile"), 1),
+        );
+        for (const role of ["discovery", "investigation", "challenge", "reporting"] as const)
+          expect(retained?.value.profile.routes[role]).toEqual(assigned);
+        const created = yield* send("/api/v1/reviews", {
+          input: {
+            ...input,
+            repositoryId: repository.id,
+            input: { kind: "committed", baseRef: fixture.commit, headRef: fixture.commit },
+          },
+          idempotencyKey: "deepseek-http",
+        });
+        expect(created.status).toBe(200);
+        const job = decodeCreatedJob(yield* Effect.promise(() => created.json()));
+        yield* fixture.run(fixture.engine.drain());
+        expect((yield* fixture.run(fixture.reviews.get(job.id)))?.state).toBe("completed");
+        expect(requests).toHaveLength(3);
+        expect(
+          requests.every(
+            (request) =>
+              request.endpoint === "https://api.deepseek.com/beta/chat/completions" &&
+              request.body.model === "exact-deepseek-owner-model",
+          ),
+        ).toBe(true);
+        const events = yield* fixture.run(fixture.reviews.events(job.id));
+        expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(3);
+        expect(JSON.stringify(events)).not.toMatch(/deepseek-http-canary|api.deepseek/);
+        const completed = events.filter((event) => event.type === "task.completed");
+        expect(completed).toHaveLength(2);
+        for (const event of completed) expect(event.payload.actualModel).toBe("unknown");
       } finally {
         yield* Effect.promise(() => fixture.dispose());
       }

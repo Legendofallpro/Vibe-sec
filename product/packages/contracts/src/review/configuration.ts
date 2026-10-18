@@ -132,7 +132,7 @@ export const PublicReviewConnection = Schema.Struct({
     "anthropic-messages",
     "chat-completions",
   ]),
-  dialect: Schema.optionalKey(Schema.Literal("openai-strict")),
+  dialect: Schema.optionalKey(Schema.Literals(["openai-strict", "deepseek-nonthinking-json-v1"])),
   label: ReviewTokenInput.fields.label,
   retired: Schema.Boolean,
   availability: ReviewAvailability,

@@ -666,6 +666,12 @@ const trustedNativeReviewConnectionCommand = Schema.Struct({
   expectedRuntimeVersion: Review.NativeRuntimeVersion,
   label: ReviewConfiguration.ReviewTokenInput.fields.label,
 });
+const deepSeekReviewConnectionCommand = Schema.Struct({
+  kind: Schema.Literal("chat-completions"),
+  dialect: Schema.Literal("deepseek-nonthinking-json-v1"),
+  label: ReviewConfiguration.ReviewTokenInput.fields.label,
+  endpoint: Schema.Literal("https://api.deepseek.com/beta/chat/completions"),
+});
 const historicalReviewConnectionCommand = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("chat-completions"),
@@ -694,10 +700,14 @@ const historicalReviewConnectionCommand = Schema.Union([
 ]);
 const reviewConnectionCommandShape = Schema.Union([
   trustedNativeReviewConnectionCommand,
+  deepSeekReviewConnectionCommand,
   historicalReviewConnectionCommand,
 ]);
 const decodeTrustedNativeReviewConnectionCommand = SchemaParser.decodeUnknownEffect(
   trustedNativeReviewConnectionCommand,
+);
+const decodeDeepSeekReviewConnectionCommand = SchemaParser.decodeUnknownEffect(
+  deepSeekReviewConnectionCommand,
 );
 const decodeHistoricalReviewConnectionCommand = SchemaParser.decodeUnknownEffect(
   historicalReviewConnectionCommand,
@@ -713,7 +723,17 @@ export const ReviewConnectionCommand = Schema.Unknown.pipe(
               ...options,
               onExcessProperty: "error",
             })
-          : decodeHistoricalReviewConnectionCommand(input, options),
+          : typeof input === "object" &&
+              input !== null &&
+              "kind" in input &&
+              input.kind === "chat-completions" &&
+              "dialect" in input &&
+              input.dialect === "deepseek-nonthinking-json-v1"
+            ? decodeDeepSeekReviewConnectionCommand(input, {
+                ...options,
+                onExcessProperty: "error",
+              })
+            : decodeHistoricalReviewConnectionCommand(input, options),
       encode: (value) => Effect.succeed(value),
     }),
   ),

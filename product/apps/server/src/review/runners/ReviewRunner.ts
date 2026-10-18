@@ -68,7 +68,7 @@ export interface MessagesConnection {
 }
 export interface ChatConnection {
   readonly kind: "chat-completions";
-  readonly dialect: "openai-strict";
+  readonly dialect: "openai-strict" | "deepseek-nonthinking-json-v1";
   readonly id: C.ConnectionId;
   readonly identity: string;
   readonly endpoint: string;

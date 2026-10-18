@@ -79,7 +79,9 @@ export function ReviewSettings({
   const firstUseShown = useRef(false);
   const [showFirstUse, setShowFirstUse] = useState(false);
   const generation = useRef(0);
-  const [kind, setKind] = useState<C.ReviewConnectionCommand["kind"]>("openai-responses");
+  const [kind, setKind] = useState<
+    C.ReviewConnectionCommand["kind"] | "deepseek-nonthinking-json-v1"
+  >("openai-responses");
   const [editing, setEditing] = useState<C.PublicReviewSettings["profiles"][number] | null>(null);
   const [issued, setIssued] = useState<C.IssuedReviewToken | null>(null);
   const root = useRef<HTMLElement>(null);
@@ -178,7 +180,9 @@ export function ReviewSettings({
         ? "Trusted host v1"
         : native?.contract === "fixed-policy-v1"
           ? "Fixed policy v1 · unavailable"
-          : (connection?.kind ?? "original contract");
+          : connection?.dialect
+            ? `${connection.kind} · ${connection.dialect}`
+            : (connection?.kind ?? "original contract");
     const compatibility =
       native?.contract === "native-trusted-host-v1"
         ? (native.compatibility.find(
@@ -236,26 +240,33 @@ export function ReviewSettings({
             onSubmit={(event) =>
               submit(event, async (data, isCurrent) => {
                 const connection: C.ReviewConnectionCommand =
-                  kind === "chat-completions"
+                  kind === "deepseek-nonthinking-json-v1"
                     ? {
-                        kind,
-                        dialect: "openai-strict",
+                        kind: "chat-completions",
+                        dialect: "deepseek-nonthinking-json-v1",
                         label: value(data, "label"),
-                        endpoint: value(data, "endpoint"),
+                        endpoint: "https://api.deepseek.com/beta/chat/completions",
                       }
-                    : kind !== "claude-native"
-                      ? { kind, label: value(data, "label"), endpoint: value(data, "endpoint") }
-                      : {
+                    : kind === "chat-completions"
+                      ? {
                           kind,
+                          dialect: "openai-strict",
                           label: value(data, "label"),
-                          nativeContract: "native-trusted-host-v1",
-                          providerInstanceId: C.ProviderInstanceId.make(
-                            value(data, "providerInstanceId"),
-                          ),
-                          expectedRuntimeVersion: C.NativeRuntimeVersion.make(
-                            value(data, "expectedRuntimeVersion"),
-                          ),
-                        };
+                          endpoint: value(data, "endpoint"),
+                        }
+                      : kind !== "claude-native"
+                        ? { kind, label: value(data, "label"), endpoint: value(data, "endpoint") }
+                        : {
+                            kind,
+                            label: value(data, "label"),
+                            nativeContract: "native-trusted-host-v1",
+                            providerInstanceId: C.ProviderInstanceId.make(
+                              value(data, "providerInstanceId"),
+                            ),
+                            expectedRuntimeVersion: C.NativeRuntimeVersion.make(
+                              value(data, "expectedRuntimeVersion"),
+                            ),
+                          };
                 const secret = value(data, "secret");
                 const result = await client.saveConnection(
                   connection,
@@ -276,13 +287,15 @@ export function ReviewSettings({
                   onChange={(event) => {
                     const selected = event.target.value;
                     setKind(
-                      selected === "claude-native"
-                        ? "claude-native"
-                        : selected === "chat-completions"
-                          ? "chat-completions"
-                          : selected === "anthropic-messages"
-                            ? "anthropic-messages"
-                            : "openai-responses",
+                      selected === "deepseek-nonthinking-json-v1"
+                        ? "deepseek-nonthinking-json-v1"
+                        : selected === "claude-native"
+                          ? "claude-native"
+                          : selected === "chat-completions"
+                            ? "chat-completions"
+                            : selected === "anthropic-messages"
+                              ? "anthropic-messages"
+                              : "openai-responses",
                     );
                     setShowFirstUse(selected === "claude-native" && !firstUseShown.current);
                     if (selected === "claude-native") firstUseShown.current = true;
@@ -291,6 +304,9 @@ export function ReviewSettings({
                   <option value="openai-responses">Direct Responses</option>
                   <option value="chat-completions">
                     Chat Completions · openai-strict · unverified
+                  </option>
+                  <option value="deepseek-nonthinking-json-v1">
+                    DeepSeek · nonthinking JSON · unverified
                   </option>
                   <option value="anthropic-messages">Anthropic Messages · unverified</option>
                   <option value="claude-native">
@@ -305,13 +321,33 @@ export function ReviewSettings({
               {kind !== "claude-native" ? (
                 <>
                   <label>
-                    {kind === "chat-completions"
-                      ? "Chat Completions HTTPS endpoint"
-                      : kind === "anthropic-messages"
-                        ? "Messages HTTPS endpoint"
-                        : "Responses HTTPS endpoint"}
-                    <Input name="endpoint" type="url" required />
+                    {kind === "deepseek-nonthinking-json-v1"
+                      ? "DeepSeek fixed HTTPS endpoint"
+                      : kind === "chat-completions"
+                        ? "Chat Completions HTTPS endpoint"
+                        : kind === "anthropic-messages"
+                          ? "Messages HTTPS endpoint"
+                          : "Responses HTTPS endpoint"}
+                    <Input
+                      key={kind}
+                      name="endpoint"
+                      type="url"
+                      required
+                      readOnly={kind === "deepseek-nonthinking-json-v1"}
+                      defaultValue={
+                        kind === "deepseek-nonthinking-json-v1"
+                          ? "https://api.deepseek.com/beta/chat/completions"
+                          : ""
+                      }
+                    />
                   </label>
+                  {kind === "deepseek-nonthinking-json-v1" && (
+                    <p>
+                      DeepSeek JSON output uses the official beta endpoint with thinking disabled.
+                      Model compatibility is unverified; original local tool and evidence validation
+                      remains required.
+                    </p>
+                  )}
                   <label>
                     Provider API key
                     <Input nativeInput name="secret" type="password" autoComplete="off" />
@@ -366,6 +402,7 @@ export function ReviewSettings({
             {settings.connections.map((connection) => (
               <li key={connection.id}>
                 {connection.label} · {connection.id} · {connection.kind}
+                {connection.dialect && ` · ${connection.dialect}`}
                 <p>
                   {connection.availability.code}: {connection.availability.message}
                 </p>
@@ -599,7 +636,8 @@ export function ReviewSettings({
                         .map((connection) => (
                           <option key={connection.id} value={connection.id}>
                             {connection.label} · {connection.id} ·{" "}
-                            {connection.native?.contract ?? connection.kind} ·{" "}
+                            {connection.native?.contract ?? connection.kind}
+                            {connection.dialect && ` · ${connection.dialect}`} ·{" "}
                             {connection.availability.code}
                           </option>
                         ))}
