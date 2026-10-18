@@ -24,7 +24,19 @@ const limits: C.ReviewLimits = {
 };
 const value = (data: FormData, name: string) => String(data.get(name) ?? "");
 const roles = ["discovery", "investigation", "challenge", "reporting"] as const;
+const limitationText: Record<C.CapabilityLimitation, string> = {
+  "live-support-unverified": "Live support is unverified.",
+  "remote-stop-unknown": "Remote stopping is unknown.",
+  "provider-retention-unknown": "Provider retention is unknown.",
+  "billing-unknown": "Billing is unknown.",
+  "native-runtime-unverified": "Native runtime support is unverified.",
+  "native-internal-requests-unknown": "Native internal request counts are unknown.",
+  "native-runtime-disabled": "Native runtime execution is disabled.",
+  "capability-evidence-incomplete": "Retained capability evidence is incomplete.",
+};
 const operations = ["create", "read", "cancel", "evidence"] as const;
+const decodeInspectionQuery = Schema.decodeUnknownSync(C.CapabilityInspectionQuery);
+const decodeConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
 const decodeGrants = Schema.decodeUnknownSync(C.ReviewGrants);
 const decodeProfileEdit = Schema.decodeUnknownSync(C.ReviewProfileEdit);
 const decodeExecutionCommand = Schema.decodeUnknownSync(C.ReviewExecutionCommand);
@@ -85,9 +97,56 @@ export function ReviewSettings({
   const [routing, setRouting] = useState<"router-selected" | "only">("router-selected");
   const [editing, setEditing] = useState<C.PublicReviewSettings["profiles"][number] | null>(null);
   const [issued, setIssued] = useState<C.IssuedReviewToken | null>(null);
+  const capabilityGeneration = useRef(0);
+  const capabilityRequests = useRef<Partial<Record<C.ReviewRole, number>>>({});
+  const [inspections, setInspections] = useState<
+    Partial<
+      Record<
+        C.ReviewRole,
+        { pending?: boolean; result?: C.PublicCapabilityInspection; error?: string }
+      >
+    >
+  >({});
+  const invalidateCapabilities = () => {
+    capabilityGeneration.current++;
+    setInspections({});
+  };
+  const inspectCapabilities = async (form: HTMLFormElement, role: C.ReviewRole) => {
+    const current = capabilityGeneration.current;
+    const request = (capabilityRequests.current[role] ?? 0) + 1;
+    capabilityRequests.current[role] = request;
+    const data = new FormData(form);
+    const id = value(data, `${role}:connection`);
+    const model = value(data, `${role}:model`);
+    const isCurrent = () =>
+      current === capabilityGeneration.current &&
+      request === capabilityRequests.current[role] &&
+      form.isConnected &&
+      value(new FormData(form), `${role}:connection`) === id &&
+      value(new FormData(form), `${role}:model`) === model;
+    try {
+      decodeInspectionQuery({ model, role });
+      const connectionId = decodeConnectionId(id);
+      if (!id || client.environmentId !== environmentId) throw new Error("Unavailable selection");
+      setInspections((previous) => ({ ...previous, [role]: { pending: true } }));
+      const result = await client.capabilities(connectionId, model, role);
+      if (isCurrent()) setInspections((previous) => ({ ...previous, [role]: { result } }));
+    } catch {
+      if (isCurrent())
+        setInspections((previous) => ({
+          ...previous,
+          [role]: {
+            error:
+              "Capability inspection is unavailable. Select an exact connection and model with owner access.",
+          },
+        }));
+    }
+  };
   const root = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     generation.current++;
+    capabilityGeneration.current++;
+    setInspections({});
     setSettings(null);
     setProjects([]);
     setEditing(null);
@@ -101,6 +160,7 @@ export function ReviewSettings({
     firstUseShown.current = false;
     return () => {
       generation.current++;
+      capabilityGeneration.current++;
     };
   }, [client, environmentId]);
   const load = useCallback(
@@ -144,6 +204,7 @@ export function ReviewSettings({
     form?: HTMLFormElement,
   ) => {
     const current = generation.current;
+    invalidateCapabilities();
     setBusy(true);
     setError("");
     setNotice("");
@@ -611,6 +672,8 @@ export function ReviewSettings({
           <form
             key={editing ? `${editing.profile.id}:${editing.profile.version}` : "new-profile"}
             aria-label="Save review profile"
+            onInput={invalidateCapabilities}
+            onChange={invalidateCapabilities}
             onSubmit={(event) =>
               submit(event, async (data, isCurrent) => {
                 const routes = Object.fromEntries(
@@ -712,6 +775,49 @@ export function ReviewSettings({
                       required
                     />
                   </label>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={(event) => {
+                      const form = event.currentTarget.form;
+                      if (form) void inspectCapabilities(form, role);
+                    }}
+                  >
+                    Inspect capability {role}
+                  </Button>
+                  {inspections[role] && (
+                    <section aria-label={`${role} capability inspection`}>
+                      {inspections[role]?.pending && (
+                        <p>Inspecting retained capability declarations…</p>
+                      )}
+                      {inspections[role]?.error && <p role="alert">{inspections[role]?.error}</p>}
+                      {inspections[role]?.result &&
+                        (() => {
+                          const result = inspections[role]!.result!;
+                          return (
+                            <>
+                              <p>Capability status: {result.status}</p>
+                              <p>Implementation declarations: {result.advertised.join(", ")}</p>
+                              <p>Observed capabilities: {result.observed.join(", ") || "None"}</p>
+                              <p>Last validated check: {result.checkedAt ?? "None"}</p>
+                              <ul>
+                                {result.records.map((record) => (
+                                  <li key={record.id}>
+                                    {record.source} · {record.outcome} · {record.recordedAt}
+                                  </li>
+                                ))}
+                              </ul>
+                              <ul>
+                                {result.limitations.map((limitation) => (
+                                  <li key={limitation}>{limitationText[limitation]}</li>
+                                ))}
+                              </ul>
+                            </>
+                          );
+                        })()}
+                    </section>
+                  )}
                   {editing && (
                     <p>
                       Saved primary: {describeRoute(role, editing.profile.routes[role])}; fallback:{" "}
@@ -752,7 +858,14 @@ export function ReviewSettings({
               Save profile version
             </Button>
             {editing && (
-              <Button type="button" variant="outline" onClick={() => setEditing(null)}>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  invalidateCapabilities();
+                  setEditing(null);
+                }}
+              >
                 New profile
               </Button>
             )}
@@ -772,7 +885,14 @@ export function ReviewSettings({
                 ))}
                 {!record.retired && (
                   <>
-                    <Button variant="outline" disabled={busy} onClick={() => setEditing(record)}>
+                    <Button
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => {
+                        invalidateCapabilities();
+                        setEditing(record);
+                      }}
+                    >
                       Edit profile {record.profile.id}
                     </Button>
                     <Button

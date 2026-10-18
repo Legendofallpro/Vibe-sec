@@ -35,7 +35,10 @@ it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("058 upgrade", (it) =
       yield* sql`INSERT INTO review_snapshots (id, repository_id, body) VALUES ('snapshot', 'repo', '{"preserved":true}')`;
       yield* sql`INSERT INTO review_jobs (id, repository_id, snapshot_id, base_snapshot_id, state, body) VALUES ('job', 'repo', 'snapshot', 'snapshot', 'queued', '{"accepted":true}')`;
       yield* sql`INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at) VALUES ('session', 'owner', '["access:write"]', 'bearer-access-token', '2026-01-01', '2027-01-01')`;
-      expect(yield* Migrations.runMigrations()).toEqual([[58, "ReviewConfiguration"]]);
+      expect(yield* Migrations.runMigrations()).toEqual([
+        [58, "ReviewConfiguration"],
+        [59, "ReviewConnectionCapabilities"],
+      ]);
       expect(yield* sql`SELECT body FROM review_jobs WHERE id = 'job'`).toEqual([
         { body: '{"accepted":true}' },
       ]);

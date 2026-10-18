@@ -48,6 +48,12 @@ Document IDs and expectations must be nonempty and trimmed; duplicate JSON keys 
 
 If Create loses its acknowledgement, keep the page open and use **Retry original Create**. The page retains the exact prepared body and idempotency key; moved refs or edited mappings do not replace them during retry. Discarding that request explicitly lets you prepare a new submission. API callers must likewise keep the complete Create input and key unchanged until acknowledged.
 
+## Inspect current capability evidence
+
+In the selected environment's review Settings, choose an exact connection and model for a profile role and use **Inspect capability**. Inspection reads retained declarations and evidence without using credentials or running the provider. It shows implementation declarations separately from observed capabilities, along with each retained source, outcome, time and known limitations. Changing the selection clears the inspection; save a new profile version to use a revised connection.
+
+Documentation and synthetic development results do not validate live support. With no qualifying retained live evidence, the status remains unverified and no check time is shown. Live checks and live-evidence imports are unavailable here. Native execution remains disabled, and remote stopping, provider retention, billing and native internal request counts remain unknown as applicable. This is a current selection inspection; it does not attach capability evidence to historical review attempts or reports.
+
 ## Read progress, evidence and reports
 
 History opens recorded jobs. Reconnect progress resumes after the last delivered sequence and recovers missed events in order. Check the accepted routes/limits and the report's actual producing connection/model facts, unavailable checks, truncation, contrary results and missing planned work. Cancellation records its reason; remote stop can remain uncertain. Trusted native completion requires validated output and confirmed closure of the captured immediate process, endpoint, streams and owned tools. Remote computation, billing and detached descendants remain unknown. An unresolved owned stop retains an uncertain outcome and prevents replacement work. Later disposal is shown as a later fact and never rewrites the original uncertain attempt.

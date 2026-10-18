@@ -289,6 +289,9 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
         ),
       )
       .handle("settings", () => read(settings.status()))
+      .handle("connectionCapabilities", ({ params, query }) =>
+        read(settings.capabilities(connectionId(params.id), query.model, query.role)),
+      )
       .handle("saveConnection", ({ payload }) =>
         ownerWrite(settings.saveConnection(payload.connection, payload.secret)),
       )

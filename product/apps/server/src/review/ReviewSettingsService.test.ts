@@ -18,6 +18,10 @@ import * as Reviews from "./ReviewStore.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Credentials from "./CredentialStore.ts";
 import * as Settings from "./ReviewSettingsService.ts";
+import * as Capabilities from "./ReviewCapabilityService.ts";
+import * as CapabilityStore from "./ReviewCapabilityStore.ts";
+import * as CapabilityKey from "./ReviewCapabilityKey.ts";
+const decodeCapabilityRecord = Schema.decodeUnknownSync(C.CapabilityRecord);
 const decodeTrustedConnection = Schema.decodeUnknownSync(Settings.TrustedReviewConnection);
 
 const projectId = Schema.decodeUnknownSync(C.ProjectId)("project-one");
@@ -107,6 +111,8 @@ const makeFixture = Effect.fnUntraced(function* (platform: NodeJS.Platform = "da
     Layer.provideMerge(authLayer),
   );
   const layer = Settings.layer.pipe(
+    Layer.provideMerge(Capabilities.layer),
+    Layer.provideMerge(CapabilityStore.layer),
     Layer.provideMerge(Authority.layer),
     Layer.provideMerge(dependencies),
     Layer.provideMerge(access),
@@ -1320,6 +1326,107 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
           expect((yield* store.getProfile(edit.id, 1))?.value.profile.routes.discovery).toEqual(
             route,
           );
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+});
+
+it.layer(NodeServices.layer)("capability inspection saved revisions", (it) => {
+  it.effect(
+    "actual credential rotation and retirement invalidate every Chat dialect while retaining original evidence",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const configuration = yield* Configuration.ReviewConfigurationStore;
+          const store = yield* CapabilityStore.ReviewCapabilityStore;
+          for (const selection of [
+            {
+              kind: "chat-completions",
+              dialect: "openai-strict",
+              endpoint: "https://private-strict.invalid/chat/completions",
+              label: "Strict",
+            },
+            {
+              kind: "chat-completions",
+              dialect: "deepseek-nonthinking-json-v1",
+              endpoint: "https://api.deepseek.com/beta/chat/completions",
+              label: "DeepSeek",
+            },
+            {
+              kind: "chat-completions",
+              dialect: "openrouter-strict-v1",
+              endpoint: "https://openrouter.ai/api/v1/chat/completions",
+              routing: { selection: "only", providerSlug: "vendor/region" },
+              label: "Router",
+            },
+          ] as const) {
+            const original = yield* settings.saveConnection(
+              selection,
+              "original-private-key-canary",
+            );
+            const saved = (yield* configuration.getConnection(original.id))!.value;
+            const key = yield* CapabilityKey.deriveKey(saved, "exact-model", "discovery");
+            const row = decodeCapabilityRecord({
+              id: `evidence-${original.id}`,
+              key,
+              recordedAt: "2026-10-18T00:00:00.000Z",
+              source: "synthetic",
+              outcome: "passed",
+              advertised: CapabilityKey.declaration(saved).advertised,
+              observed: CapabilityKey.declaration(saved).advertised,
+              limitations: [],
+              evidenceArtifactIds: [],
+            });
+            yield* store.appendEvidence(row);
+            const before = rig.credentialAcquisitions();
+            const inspection = yield* settings.capabilities(
+              original.id,
+              "exact-model",
+              "discovery",
+            );
+            expect(inspection).toMatchObject({
+              status: "unverified",
+              observed: [],
+              checkedAt: null,
+              recordIds: [row.id],
+            });
+            expect(rig.credentialAcquisitions()).toBe(before);
+            const revised = yield* settings.putCredential(
+              original.id,
+              "revised-private-key-canary",
+            );
+            const revisedBefore = rig.credentialAcquisitions();
+            const successor = yield* settings.capabilities(revised.id, "exact-model", "discovery");
+            expect(successor.keyDigest).not.toBe(inspection.keyDigest);
+            expect(successor).toMatchObject({
+              status: "unverified",
+              observed: [],
+              checkedAt: null,
+              recordIds: [],
+            });
+            expect(
+              (yield* settings.capabilities(original.id, "other-model", "discovery")).recordIds,
+            ).toEqual([]);
+            expect(
+              (yield* settings.capabilities(original.id, "exact-model", "reporting")).recordIds,
+            ).toEqual([]);
+            yield* settings.retireConnection(original.id);
+            expect(yield* settings.capabilities(original.id, "exact-model", "discovery")).toEqual(
+              inspection,
+            );
+            expect(rig.credentialAcquisitions()).toBe(revisedBefore);
+            expect(
+              (yield* settings.status()).connections.some((value) => value.id === original.id),
+            ).toBe(false);
+            expect(JSON.stringify([inspection, successor])).not.toMatch(
+              /private-key-canary|private-strict|endpointDigest|configurationIdentity/,
+            );
+          }
         }).pipe(
           Effect.provide(rig.layer),
           Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),

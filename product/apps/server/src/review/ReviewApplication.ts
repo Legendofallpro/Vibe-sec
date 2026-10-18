@@ -4,6 +4,8 @@ import { ChildProcessSpawner } from "effect/unstable/process";
 import * as Engine from "./AutomatedReviewService.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as CapabilityStore from "./ReviewCapabilityStore.ts";
+import * as Capabilities from "./ReviewCapabilityService.ts";
 import * as Credentials from "./CredentialStore.ts";
 import * as Reader from "./ContainedSourceReader.ts";
 import * as Policy from "./EvidencePolicy.ts";
@@ -124,7 +126,14 @@ const authorityLayer = Authority.layer.pipe(
   Layer.provide(recoveredStoreLayer),
   Layer.provide(Configuration.layer),
 );
+const capabilityStoreLayer = CapabilityStore.layer.pipe(Layer.provide(Configuration.layer));
+const capabilityLayer = Capabilities.layer.pipe(
+  Layer.provide(capabilityStoreLayer),
+  Layer.provide(Configuration.layer),
+  Layer.provide(authorityLayer),
+);
 const settingsLayer = Settings.layer.pipe(
+  Layer.provide(capabilityLayer),
   Layer.provide(recoveredStoreLayer),
   Layer.provide(authorityLayer),
   Layer.provide(Configuration.layer),
@@ -190,6 +199,8 @@ export const layer = Layer.mergeAll(
     Layer.provide(recoveredStoreLayer),
   ),
   settingsLayer,
+  capabilityLayer,
+  capabilityStoreLayer,
   authorityLayer,
   Configuration.layer,
   recoveredStoreLayer,

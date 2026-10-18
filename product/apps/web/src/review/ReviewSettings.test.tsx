@@ -40,7 +40,13 @@ const availability = {
   message: "Source-only; executable checks unavailable.",
 };
 
-const fixture = Effect.fn(function* () {
+const fixture = Effect.fn(function* (
+  options: {
+    capabilities?: (url: URL) => Promise<Response>;
+    selected?: PreparedConnection;
+  } = {},
+) {
+  const selected = options.selected ?? prepared;
   let settings = decodeSettings({
     connections: [],
     profiles: [],
@@ -65,6 +71,26 @@ const fixture = Effect.fn(function* () {
           ? await request.json()
           : null;
       calls.push({ url, authorization: request.headers.get("authorization"), body });
+      if (url.pathname.endsWith("/capabilities")) {
+        if (options.capabilities) return options.capabilities(url);
+        return Response.json({
+          keyDigest: "a".repeat(64),
+          status: "unverified",
+          advertised: ["four-review-tools-v1", "local-schema-validation-v1"],
+          observed: [],
+          checkedAt: null,
+          recordIds: ["synthetic-record"],
+          limitations: ["live-support-unverified", "billing-unknown"],
+          records: [
+            {
+              id: "synthetic-record",
+              source: "synthetic",
+              outcome: "passed",
+              recordedAt: "2026-10-18T00:00:00.000Z",
+            },
+          ],
+        });
+      }
       let response: unknown = { ok: true };
       if (url.pathname === "/api/projects")
         response = {
@@ -192,7 +218,7 @@ const fixture = Effect.fn(function* () {
     }),
   );
   const run = yield* promiseRunner(context);
-  const client = new ReviewClient(environmentId, { prepared: () => prepared, run });
+  const client = new ReviewClient(selected.environmentId, { prepared: () => selected, run });
   let observeReload: ((response: Promise<C.PublicReviewSettings>) => void) | undefined;
   const settingsRequest = client.settings.bind(client);
   const reloadSpy = vi.spyOn(client, "settings").mockImplementation(() => {
@@ -203,6 +229,22 @@ const fixture = Effect.fn(function* () {
     return response;
   });
   yield* Effect.addFinalizer(() => Effect.sync(() => reloadSpy.mockRestore()));
+  let observeCapability: ((response: Promise<C.PublicCapabilityInspection>) => void) | undefined;
+  const capabilityRequest = client.capabilities.bind(client);
+  const capabilitySpy = vi.spyOn(client, "capabilities").mockImplementation((...args) => {
+    const response = capabilityRequest(...args);
+    const notify = observeCapability;
+    observeCapability = undefined;
+    notify?.(response);
+    return response;
+  });
+  yield* Effect.addFinalizer(() => Effect.sync(() => capabilitySpy.mockRestore()));
+  const nextCapability = () =>
+    new Promise<C.PublicCapabilityInspection>((resolve, reject) => {
+      observeCapability = (response) => {
+        void response.then(resolve, reject);
+      };
+    });
   const nextReload = () =>
     new Promise<C.PublicReviewSettings>((resolve) => {
       observeReload = resolve;
@@ -212,6 +254,7 @@ const fixture = Effect.fn(function* () {
     calls,
     profiles,
     nextReload,
+    nextCapability,
     synchronize: () => run.settle(),
     seed: (value: unknown) => {
       settings = decodeSettings(value);
@@ -876,6 +919,309 @@ it.live(
           expect(container.textContent).toContain("Selected Claude");
         } finally {
           spy.mockRestore();
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live("capability inspection is offered for the actual editable role selection", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture();
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+        );
+        await act(async () => transport.synchronize());
+        expect(button(container, "Inspect capability discovery")).toBeDefined();
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+const inspectionSetup = {
+  ...trustedSetup,
+  connections: ["connection-one", "connection-two"].map((id) => ({
+    id,
+    kind: "openai-responses",
+    label: id,
+    retired: false,
+    availability,
+  })),
+  profiles: [
+    {
+      profile: {
+        id: "inspection-profile",
+        version: 1,
+        routes: Object.fromEntries(
+          ["discovery", "investigation", "challenge", "reporting"].map((role) => [
+            role,
+            {
+              connectionId: "connection-one",
+              model: "saved-default-model",
+              options: {},
+              fallback: null,
+            },
+          ]),
+        ),
+        limits: {
+          jobMs: 900000,
+          taskMs: 300000,
+          preparationMs: 300000,
+          checkMs: 60000,
+          modelRequests: 24,
+          interventionsPerCandidate: 8,
+        },
+      },
+      executionId: "source-only-execution",
+      retired: false,
+    },
+  ],
+};
+it.live(
+  "capability inspection sends only an explicit exact editable selection through the selected client",
+  () =>
+    Effect.gen(function* () {
+      const transport = yield* fixture();
+      transport.seed(inspectionSetup);
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await act(async () => transport.synchronize());
+          const profile = form(container, "Save review profile");
+          expect(transport.calls.some((call) => call.url.pathname.endsWith("/capabilities"))).toBe(
+            false,
+          );
+          await act(async () => button(container, "Inspect capability discovery").click());
+          expect(transport.calls.some((call) => call.url.pathname.endsWith("/capabilities"))).toBe(
+            false,
+          );
+          const model = "vendor/model +&?= ü";
+          fill(profile, "discovery:connection", "connection-two");
+          fill(profile, "discovery:model", model);
+          const inspected = transport.nextCapability();
+          await act(async () => {
+            button(container, "Inspect capability discovery").click();
+            await inspected;
+          });
+          expect(container.textContent).toContain("Capability status: unverified");
+          expect(container.textContent).toContain("synthetic · passed · 2026-10-18T00:00:00.000Z");
+          expect(container.textContent).toContain("Live support is unverified.");
+          expect(container.textContent).toContain("Last validated check: None");
+          const request = transport.calls.find((call) =>
+            call.url.pathname.endsWith("/capabilities"),
+          )!;
+          expect(request.url.origin).toBe(prepared.httpBaseUrl);
+          expect(request.url.pathname).toBe(
+            "/api/reviews/settings/connections/connection-two/capabilities",
+          );
+          expect(request.url.searchParams.get("model")).toBe(model);
+          expect(request.url.searchParams.get("role")).toBe("discovery");
+          expect([...request.url.searchParams.keys()].sort()).toEqual(["model", "role"]);
+          expect(request.authorization).toBe("Bearer disposable-selected-session");
+          expect(request.body).toBeNull();
+          expect(container.textContent).not.toContain("Capability status: validated");
+          await act(async () => {
+            fill(profile, "discovery:model", "changed-model");
+            (profile.elements.namedItem("discovery:model") as HTMLInputElement).dispatchEvent(
+              new Event("input", { bubbles: true }),
+            );
+          });
+          expect(container.textContent).not.toContain("Capability status:");
+          expect(
+            transport.calls.filter((call) => call.url.pathname.endsWith("/capabilities")),
+          ).toHaveLength(1);
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live.each(["model", "connection", "environment", "client", "edit", "save"] as const)(
+  "capability inspection ignores delayed %s responses after selection changes",
+  (change) =>
+    Effect.gen(function* () {
+      let release!: (response: Response) => void;
+      const response = new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+      let started!: () => void;
+      const requestStarted = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const first = yield* fixture({
+        capabilities: () => {
+          started();
+          return response;
+        },
+      });
+      first.seed(inspectionSetup);
+      const otherId = C.EnvironmentId.make("environment-c");
+      const selected: PreparedConnection = {
+        ...prepared,
+        environmentId: otherId,
+        httpBaseUrl: "https://environment-c.example.invalid",
+        socketUrl: "wss://environment-c.example.invalid/ws",
+        target: new BearerConnectionTarget({
+          environmentId: otherId,
+          label: "Other environment",
+          connectionId: "connection-c",
+        }),
+      };
+      const second = yield* fixture({ selected: change === "environment" ? selected : prepared });
+      second.seed(inspectionSetup);
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={first.client} />),
+          );
+          await act(async () => first.synchronize());
+          const profile = form(container, "Save review profile");
+          fill(profile, "discovery:connection", "connection-one");
+          fill(profile, "discovery:model", "old-exact-model");
+          await act(async () => button(container, "Inspect capability discovery").click());
+          await requestStarted;
+          if (change === "environment" || change === "client") {
+            await act(async () =>
+              root.render(
+                <ReviewSettings
+                  environmentId={change === "environment" ? otherId : environmentId}
+                  client={second.client}
+                />,
+              ),
+            );
+            await act(async () => second.synchronize());
+          } else if (change === "edit") {
+            await act(async () => button(container, "Edit profile inspection-profile").click());
+            expect(
+              (
+                form(container, "Save review profile").elements.namedItem(
+                  "discovery:model",
+                ) as HTMLInputElement
+              ).value,
+            ).toBe("saved-default-model");
+          } else if (change === "save") {
+            fill(profile, "profileId", "saved-during-inspection");
+            fill(profile, "executionId", "source-only-execution");
+            for (const role of ["investigation", "challenge", "reporting"]) {
+              fill(profile, `${role}:connection`, "connection-one");
+              fill(profile, `${role}:model`, "exact");
+            }
+            await submit(profile, first.nextReload);
+          } else {
+            const field = change === "model" ? "discovery:model" : "discovery:connection";
+            await act(async () => {
+              fill(profile, field, change === "model" ? "new-exact-model" : "connection-two");
+              (
+                profile.elements.namedItem(field) as HTMLInputElement | HTMLSelectElement
+              ).dispatchEvent(new Event("change", { bubbles: true }));
+            });
+          }
+          await act(async () => {
+            release(
+              Response.json({
+                keyDigest: "b".repeat(64),
+                status: "unsupported",
+                advertised: [],
+                observed: [],
+                checkedAt: null,
+                recordIds: ["stale-record"],
+                limitations: [],
+                records: [
+                  {
+                    id: "stale-record",
+                    source: "synthetic",
+                    outcome: "unsupported",
+                    recordedAt: "2026-10-18T00:00:00.000Z",
+                  },
+                ],
+              }),
+            );
+            await response;
+            await first.synchronize();
+          });
+          expect(container.textContent).not.toContain("Capability status: unsupported");
+          expect(container.textContent).not.toContain("stale-record");
+          expect(second.calls.some((call) => call.url.pathname.endsWith("/capabilities"))).toBe(
+            false,
+          );
+          if (change === "model")
+            expect((profile.elements.namedItem("discovery:model") as HTMLInputElement).value).toBe(
+              "new-exact-model",
+            );
+          if (change === "connection")
+            expect(
+              (profile.elements.namedItem("discovery:connection") as HTMLSelectElement).value,
+            ).toBe("connection-two");
+        } finally {
+          release(Response.json({}));
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live.each([200, 500])(
+  "capability client and attached GUI mask malformed and failed responses (%s)",
+  (status) =>
+    Effect.gen(function* () {
+      const transport = yield* fixture({
+        capabilities: async () =>
+          Response.json(
+            {
+              endpoint: "https://private-error-endpoint-canary.invalid",
+              secret: "private-error-secret-canary",
+            },
+            { status },
+          ),
+      });
+      transport.seed(inspectionSetup);
+      yield* Effect.promise(async () => {
+        await expect(
+          transport.client.capabilities(
+            C.ConnectionId.make("connection-one"),
+            "exact",
+            "reporting",
+          ),
+        ).rejects.toThrow("The selected environment could not complete the review request");
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await act(async () => transport.synchronize());
+          const profile = form(container, "Save review profile");
+          fill(profile, "discovery:connection", "connection-one");
+          fill(profile, "discovery:model", "exact");
+          const failed = transport.nextCapability().catch(() => undefined);
+          await act(async () => {
+            button(container, "Inspect capability discovery").click();
+            await failed;
+          });
+          expect(container.textContent).toContain("Capability inspection is unavailable.");
+          expect(container.textContent).not.toMatch(/private-error|Capability status:/);
+        } finally {
           await act(async () => root.unmount());
           container.remove();
         }

@@ -10,6 +10,7 @@ import type * as Credentials from "./CredentialStore.ts";
 import * as Snapshots from "./SnapshotService.ts";
 import * as Evidence from "./EvidencePolicy.ts";
 import * as Authority from "./ReviewAuthority.ts";
+import * as Capabilities from "./ReviewCapabilityService.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Instances from "../provider/Services/ProviderInstanceRegistry.ts";
@@ -95,6 +96,15 @@ export class ReviewSettingsService extends Context.Service<
   {
     readonly status: () => Effect.Effect<
       C.PublicReviewSettings,
+      C.ReviewError,
+      C.EnvironmentAuthenticatedPrincipal
+    >;
+    readonly capabilities: (
+      connectionId: C.ConnectionId,
+      model: string,
+      role: C.ReviewRole,
+    ) => Effect.Effect<
+      C.PublicCapabilityInspection,
       C.ReviewError,
       C.EnvironmentAuthenticatedPrincipal
     >;
@@ -276,6 +286,7 @@ const make = Effect.gen(function* () {
   const store = yield* Configuration.ReviewConfigurationStore;
   const reviews = yield* Reviews.ReviewStore;
   const authority = yield* Authority.ReviewAuthority;
+  const capabilities = yield* Capabilities.ReviewCapabilityService;
   const projects = yield* ActiveProjects;
   const credentialAccess = yield* CredentialAccess;
   const config = yield* ServerConfig.ServerConfig;
@@ -836,6 +847,8 @@ const make = Effect.gen(function* () {
     authority.owner().pipe(Effect.flatMap(() => effect));
   return ReviewSettingsService.of({
     status,
+    capabilities: (id, model, role) =>
+      authority.owner().pipe(Effect.flatMap(() => capabilities.inspect(id, model, role))),
     saveConnection,
     putCredential,
     removeCredential,

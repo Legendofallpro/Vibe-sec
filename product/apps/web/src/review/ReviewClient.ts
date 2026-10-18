@@ -171,6 +171,14 @@ export class ReviewClient {
       client.settings({ headers }),
     );
   }
+  capabilities(id: C.ConnectionId, model: string, role: C.ReviewRole) {
+    return this.request(
+      "GET",
+      `/api/reviews/settings/connections/${encodeURIComponent(id)}/capabilities`,
+      (client, headers) =>
+        client.connectionCapabilities({ headers, params: { id }, query: { model, role } }),
+    );
+  }
   saveConnection(connection: C.ReviewConnectionCommand, secret?: string) {
     return this.request("POST", "/api/reviews/settings/connections", (client, headers) =>
       client.saveConnection({

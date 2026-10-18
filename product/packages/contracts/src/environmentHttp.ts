@@ -1,3 +1,4 @@
+import * as Capabilities from "./review/capabilities.ts";
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -954,6 +955,18 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
       ...reviewEndpointOptions,
       success: ReviewConfiguration.PublicReviewSettings,
     }),
+  )
+  .add(
+    HttpApiEndpoint.get(
+      "connectionCapabilities",
+      "/api/reviews/settings/connections/:id/capabilities",
+      {
+        ...reviewEndpointOptions,
+        params: identityParams,
+        query: Capabilities.CapabilityInspectionQuery,
+        success: Capabilities.PublicCapabilityInspection,
+      },
+    ),
   )
   .add(
     HttpApiEndpoint.post("saveConnection", "/api/reviews/settings/connections", {
