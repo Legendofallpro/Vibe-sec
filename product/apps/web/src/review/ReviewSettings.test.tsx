@@ -55,6 +55,7 @@ const fixture = Effect.fn(function* () {
   });
   const calls: { url: URL; authorization: string | null; body: unknown }[] = [];
   const profiles: C.SavedReviewProfile[] = [];
+  const retiredConnections: C.PublicReviewConnection[] = [];
   const context = yield* Layer.build(
     remoteHttpClientLayer(async (input, init) => {
       const request = new Request(input, init);
@@ -81,8 +82,38 @@ const fixture = Effect.fn(function* () {
           ],
           updatedAt: "2026-10-14T00:00:00Z",
         };
-      else if (url.pathname.endsWith("/settings/status")) response = settings;
-      else if (url.pathname.endsWith("/connections") || url.pathname.endsWith("/credential")) {
+      else if (url.pathname.endsWith("/settings/status")) {
+        const referenced = new Set(
+          settings.profiles.flatMap((record) =>
+            Object.values(record.profile.routes).flatMap((route) => [
+              route.connectionId,
+              ...(route.fallback ? [route.fallback.connectionId] : []),
+            ]),
+          ),
+        );
+        response = {
+          ...settings,
+          retainedConnections: retiredConnections
+            .filter((connection) => referenced.has(connection.id))
+            .map((connection) => ({
+              id: connection.id,
+              kind: connection.kind,
+              ...(connection.dialect ? { dialect: connection.dialect } : {}),
+              ...(connection.routing ? { routing: connection.routing } : {}),
+            })),
+        };
+      } else if (
+        url.pathname.includes("/settings/connections/") &&
+        url.pathname.endsWith("/retire")
+      ) {
+        const id = url.pathname.split("/").at(-2);
+        const original = settings.connections.find((connection) => connection.id === id);
+        if (original) retiredConnections.push(original);
+        settings = decodeSettings({
+          ...settings,
+          connections: settings.connections.filter((connection) => connection.id !== id),
+        });
+      } else if (url.pathname.endsWith("/connections") || url.pathname.endsWith("/credential")) {
         const revision = url.pathname.endsWith("/credential");
         const selected = revision
           ? settings.connections[0]!
@@ -413,8 +444,45 @@ it.live.each([
             );
             expect(savedProfile?.textContent).toContain(`requested ${requested}`);
             expect(savedProfile?.textContent).toContain("vendor/owner-model");
-          }
-          expect(button(container, "Remove credential connection-original")).toBeDefined();
+            const credential = form(container, "Revise provider credential");
+            fill(credential, "connectionId", "connection-original");
+            fill(credential, "secret", "revised-dom-private-canary");
+            await submit(credential, transport.nextReload);
+            const reloaded = transport.nextReload();
+            await act(async () => {
+              button(container, "Retire connection connection-original").click();
+              await reloaded;
+            });
+            const retained = Array.from(container.querySelectorAll("li")).find((row) =>
+              row.textContent?.includes("router-profile"),
+            );
+            expect(retained?.textContent).toContain("openrouter-strict-v1");
+            expect(retained?.textContent).toContain(`requested ${requested}`);
+            expect(retained?.textContent).toContain("retired/unavailable");
+            for (const role of ["discovery", "investigation", "challenge", "reporting"]) {
+              const choices = profile.elements.namedItem(`${role}:connection`) as HTMLSelectElement;
+              expect(
+                Array.from(choices.options).some(
+                  (option) => option.value === "connection-original",
+                ),
+              ).toBe(false);
+              expect(
+                Array.from(choices.options).some((option) => option.value === "connection-revised"),
+              ).toBe(true);
+            }
+            expect(button(container, "Remove credential connection-original")).toBeUndefined();
+            expect(container.textContent).not.toContain("revised-dom-private-canary");
+            await act(async () => button(container, "Edit profile router-profile").click());
+            const edited = form(container, "Save review profile");
+            for (const role of ["discovery", "investigation", "challenge", "reporting"])
+              fill(edited, `${role}:connection`, "connection-revised");
+            await submit(edited, transport.nextReload);
+            const successor = Array.from(container.querySelectorAll("li")).find((row) =>
+              row.textContent?.includes("router-profile"),
+            );
+            expect(successor?.textContent).not.toContain("connection-original");
+            expect(successor?.textContent).not.toContain("retired/unavailable");
+          } else expect(button(container, "Remove credential connection-original")).toBeDefined();
           expect(
             transport.calls.every(
               (call) =>

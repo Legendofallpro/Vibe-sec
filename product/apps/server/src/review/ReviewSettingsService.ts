@@ -686,7 +686,28 @@ const make = Effect.gen(function* () {
       (yield* store.listRepositories()).filter((record) => !record.retired),
       publicRepository,
     );
-    const connections = (yield* store.listConnections()).filter((record) => !record.retired);
+    const profiles = (yield* store.listProfiles())
+      .filter((record) => !record.retired)
+      .map((record) => ({ ...record.value, retired: false }));
+    const connectionRecords = yield* store.listConnections();
+    const connections = connectionRecords.filter((record) => !record.retired);
+    const referencedConnectionIds = new Set<C.ConnectionId>();
+    for (const { profile } of profiles) {
+      for (const route of Object.values(profile.routes)) {
+        referencedConnectionIds.add(route.connectionId);
+        if (route.fallback) referencedConnectionIds.add(route.fallback.connectionId);
+      }
+    }
+    const retainedConnections = connectionRecords
+      .filter((record) => record.retired && referencedConnectionIds.has(record.value.id))
+      .map(({ value }) => ({
+        id: value.id,
+        kind: value.kind,
+        ...(value.kind === "chat-completions" ? { dialect: value.dialect } : {}),
+        ...(value.kind === "chat-completions" && value.dialect === "openrouter-strict-v1"
+          ? { routing: value.routing }
+          : {}),
+      }));
     const compatibility = yield* reviews.listNativeCompatibility(
       connections
         .filter(
@@ -763,10 +784,9 @@ const make = Effect.gen(function* () {
       );
     return yield* strict(C.PublicReviewSettings, {
       connections: publicConnections,
+      retainedConnections,
       repositories,
-      profiles: (yield* store.listProfiles())
-        .filter((record) => !record.retired)
-        .map((record) => ({ ...record.value, retired: false })),
+      profiles,
       sources: (yield* store.listSources())
         .filter((record) => !record.retired)
         .map((record) => ({ ...record.value, retired: false })),

@@ -176,22 +176,24 @@ export function ReviewSettings({
     route: SavedRoute | NonNullable<SavedRoute["fallback"]>,
   ) => {
     const connection = settings?.connections.find((item) => item.id === route.connectionId);
+    const retained = settings?.retainedConnections?.find((item) => item.id === route.connectionId);
+    const description = connection ?? retained;
     const native = connection?.native;
     const mode =
       route.nativeContract === "native-trusted-host-v1"
         ? "Trusted host v1"
         : native?.contract === "fixed-policy-v1"
           ? "Fixed policy v1 · unavailable"
-          : connection?.dialect
-            ? `${connection.kind} · ${connection.dialect}${connection.routing ? ` · requested ${connection.routing.selection === "only" ? connection.routing.providerSlug : "router-selected"}` : ""}`
-            : (connection?.kind ?? "original contract");
+          : description?.dialect
+            ? `${description.kind} · ${description.dialect}${description.routing ? ` · requested ${description.routing.selection === "only" ? description.routing.providerSlug : "router-selected"}` : ""}`
+            : (description?.kind ?? "original contract");
     const compatibility =
       native?.contract === "native-trusted-host-v1"
         ? (native.compatibility.find(
             (item) => item.role === role && item.requestedModel === route.model,
           )?.state ?? "unverified")
         : (connection?.availability.code ?? "unavailable");
-    return `${route.connectionId} · ${route.model} · ${mode} · compatibility: ${compatibility}`;
+    return `${route.connectionId} · ${route.model} · ${mode}${!connection && retained ? " · retired/unavailable" : ""} · compatibility: ${compatibility}`;
   };
   const retire = (operation: () => Promise<unknown>) =>
     void save(async () => {

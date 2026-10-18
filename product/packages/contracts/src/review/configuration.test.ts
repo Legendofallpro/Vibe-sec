@@ -23,6 +23,9 @@ const profile = {
 };
 const decode = (value: unknown) =>
   Schema.decodeUnknownSync(Configuration.SavedReviewProfile, { onExcessProperty: "error" })(value);
+const decodePublicSettings = Schema.decodeUnknownSync(Configuration.PublicReviewSettings, {
+  onExcessProperty: "error",
+});
 const decodeConnection = Schema.decodeUnknownSync(Configuration.PublicReviewConnection, {
   onExcessProperty: "error",
 });
@@ -237,4 +240,37 @@ it("OpenRouter public settings retain exact requested routing and exclude privat
   expect(() =>
     decodeConnection({ ...input, endpoint: "https://openrouter.ai/api/v1/chat/completions" }),
   ).toThrow();
+});
+
+it("retained connection settings preserve only a separate minimal read-only reference", () => {
+  const original = {
+    id: "retired-original",
+    kind: "chat-completions",
+    dialect: "openrouter-strict-v1",
+    routing: { selection: "only", providerSlug: "Original/region-1" },
+  };
+  const settings = {
+    connections: [],
+    retainedConnections: [original],
+    profiles: [],
+    repositories: [],
+    sources: [],
+    execution: [],
+    storage: { status: "limited", code: "SOURCE_NOT_ACTIVATED", message: "Unavailable" },
+  };
+  expect(decodePublicSettings(settings)).toEqual(settings);
+  const { retainedConnections: _optional, ...oldSettings } = settings;
+  expect(decodePublicSettings(oldSettings)).toEqual(oldSettings);
+  for (const extra of [
+    { label: "private-label" },
+    { endpoint: "https://private.invalid" },
+    { credential: "private-key" },
+    { availability: {} },
+    { native: {} },
+    { compatibility: [] },
+    { reportedProvider: "actual" },
+  ])
+    expect(() =>
+      decodePublicSettings({ ...settings, retainedConnections: [{ ...original, ...extra }] }),
+    ).toThrow();
 });

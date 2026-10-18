@@ -157,6 +157,14 @@ export const PublicReviewConnection = Schema.Struct({
   native: Schema.optionalKey(publicNativeConnection),
 });
 export type PublicReviewConnection = typeof PublicReviewConnection.Type;
+/** Read-only original references; retirement never makes them selectable again. */
+export const PublicRetainedReviewConnection = Schema.Struct({
+  id: PublicReviewConnection.fields.id,
+  kind: PublicReviewConnection.fields.kind,
+  dialect: PublicReviewConnection.fields.dialect,
+  routing: Schema.optionalKey(OpenRouterRouting),
+});
+export type PublicRetainedReviewConnection = typeof PublicRetainedReviewConnection.Type;
 export const PublicReviewRepository = Schema.Struct({
   id: ReviewConfigurationId,
   projectId: ProjectId,
@@ -181,6 +189,7 @@ export const PublicReviewSource = Schema.Struct({
 });
 export const PublicReviewSettings = Schema.Struct({
   connections: Schema.Array(PublicReviewConnection),
+  retainedConnections: Schema.optionalKey(Schema.Array(PublicRetainedReviewConnection)),
   repositories: Schema.Array(PublicReviewRepository),
   profiles: Schema.Array(PublicReviewProfile),
   sources: Schema.Array(PublicReviewSource),

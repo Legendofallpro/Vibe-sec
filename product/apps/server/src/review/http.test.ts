@@ -3912,7 +3912,69 @@ it.live.each([
           const revised = yield* fixture.asOwner(
             fixture.settings.putCredential(connection.id, "revised-http-private-canary"),
           );
+          const fallbackConnection = yield* fixture.asOwner(
+            fixture.settings.saveConnection({
+              kind: "chat-completions",
+              dialect: "openrouter-strict-v1",
+              label: "retained-http-private-label",
+              endpoint,
+              routing: { selection: "router-selected" },
+            }),
+          );
+          const referenced = {
+            ...assigned,
+            fallback: {
+              connectionId: fallbackConnection.id,
+              model: "vendor/fallback",
+              options: {},
+            },
+          };
+          yield* fixture.asOwner(
+            fixture.settings.saveProfile({
+              id: C.ProfileId.make("profile"),
+              expectedVersion: 1,
+              executionId,
+              limits,
+              routes: {
+                discovery: referenced,
+                investigation: referenced,
+                challenge: referenced,
+                reporting: referenced,
+              },
+            }),
+          );
           yield* fixture.asOwner(fixture.settings.retireConnection(connection.id));
+          yield* fixture.asOwner(fixture.settings.retireConnection(fallbackConnection.id));
+          const retainedResponse = yield* Effect.promise(() =>
+            fixture.routes.handler(
+              get("/api/reviews/settings/status", fixture.issued.token),
+              fixture.context,
+            ),
+          );
+          expect(retainedResponse.status).toBe(200);
+          const retainedStatus = decodeNativeStatus(
+            yield* Effect.promise(() => retainedResponse.json()),
+          );
+          expect(retainedStatus).toMatchObject({
+            retainedConnections: expect.arrayContaining([
+              { id: connection.id, kind: "chat-completions", dialect, routing },
+              {
+                id: fallbackConnection.id,
+                kind: "chat-completions",
+                dialect,
+                routing: { selection: "router-selected" },
+              },
+            ]),
+          });
+          expect(retainedStatus.retainedConnections).toHaveLength(2);
+          expect(
+            retainedStatus.connections.some(
+              (item) => item.id === connection.id || item.id === fallbackConnection.id,
+            ),
+          ).toBe(false);
+          expect(JSON.stringify(retainedStatus.retainedConnections)).not.toMatch(
+            /label|endpoint|native|availability|deepseek-http-canary|retained-http-private-label|openrouter.ai/,
+          );
           expect(
             (yield* fixture.run(fixture.configuration.getConnection(connection.id)))?.value,
           ).toMatchObject({ routing });
@@ -3923,7 +3985,7 @@ it.live.each([
           yield* fixture.asOwner(
             fixture.settings.saveProfile({
               id: C.ProfileId.make("profile"),
-              expectedVersion: 1,
+              expectedVersion: 2,
               executionId,
               limits,
               routes: {
@@ -3934,14 +3996,22 @@ it.live.each([
               },
             }),
           );
-          const status = yield* fixture.asOwner(fixture.settings.status());
+          const successorResponse = yield* Effect.promise(() =>
+            fixture.routes.handler(
+              get("/api/reviews/settings/status", fixture.issued.token),
+              fixture.context,
+            ),
+          );
+          expect(successorResponse.status).toBe(200);
+          const status = decodeNativeStatus(yield* Effect.promise(() => successorResponse.json()));
+          expect(status.retainedConnections).toEqual([]);
           expect(status.connections.some((item) => item.id === connection.id)).toBe(false);
           expect(status.connections.find((item) => item.id === revised.id)).toMatchObject({
             retired: false,
             dialect,
             routing,
           });
-          const publicValues: unknown[] = [status, events];
+          const publicValues: unknown[] = [retainedStatus, status, events];
           for (const suffix of [
             "",
             "/events/replay?afterSequence=0",
