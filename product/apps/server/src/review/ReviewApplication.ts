@@ -126,7 +126,10 @@ const authorityLayer = Authority.layer.pipe(
   Layer.provide(recoveredStoreLayer),
   Layer.provide(Configuration.layer),
 );
-const capabilityStoreLayer = CapabilityStore.layer.pipe(Layer.provide(Configuration.layer));
+const capabilityStoreLayer = CapabilityStore.layer.pipe(
+  Layer.provide(Configuration.layer),
+  Layer.provide(recoveredStoreLayer),
+);
 const capabilityLayer = Capabilities.layer.pipe(
   Layer.provide(capabilityStoreLayer),
   Layer.provide(Configuration.layer),
@@ -174,6 +177,7 @@ const factoryLayer = executionFactoryLayer.pipe(
   Layer.provide(recoveredStoreLayer),
 );
 const resolverLayer = Resolver.layer.pipe(
+  Layer.provide(capabilityStoreLayer),
   Layer.provide(settingsLayer),
   Layer.provide(Configuration.layer),
   Layer.provide(recoveredStoreLayer),
@@ -181,6 +185,12 @@ const resolverLayer = Resolver.layer.pipe(
   Layer.provide(Containers.capacityLayer),
 );
 const enginePortsLayer = Layer.mergeAll(
+  Layer.effect(
+    Engine.CapabilityBindings,
+    Effect.map(Capabilities.ReviewCapabilityService, (capabilities) =>
+      Engine.CapabilityBindings.of({ bind: capabilities.bindTask }),
+    ),
+  ).pipe(Layer.provide(capabilityLayer)),
   Resolver.profilesLayer.pipe(Layer.provide(Configuration.layer)),
   Resolver.runnerDispatchLayer.pipe(Layer.provide(resolverLayer)),
   Resolver.executionSelectionLayer.pipe(Layer.provide(resolverLayer)),
@@ -195,7 +205,7 @@ export const layer = Layer.mergeAll(
     Layer.provide(Configuration.layer),
     Layer.provide(enginePortsLayer),
     Layer.provide(Policy.layer.pipe(Layer.provide(Policy.requirementVerificationLayer))),
-    Layer.provide(Reports.layer),
+    Layer.provide(Reports.layer.pipe(Layer.provide(capabilityStoreLayer))),
     Layer.provide(recoveredStoreLayer),
   ),
   settingsLayer,

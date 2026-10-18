@@ -468,6 +468,19 @@ const parse = <S extends Schema.Top & { readonly DecodingServices: never }>(
     catch: () => error("persistence", "Invalid persisted review record."),
   }).pipe(Effect.flatMap((value) => decode(schema, value)));
 
+/** A server-owned absolute cutoff may tighten, but never extend, the original duration. */
+export const taskDeadline = (
+  task: C.RoleTask,
+  dispatch: C.ReviewEvent,
+  maximumTaskMs: number,
+): number => {
+  const relative = Date.parse(dispatch.at) + Math.min(task.remaining.taskMs, maximumTaskMs);
+  if (!("deadline" in dispatch.payload)) return relative;
+  const bound = dispatch.payload.deadline;
+  return typeof bound === "number" && Number.isSafeInteger(bound) && bound > 0
+    ? Math.min(relative, bound)
+    : Number.NaN;
+};
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   // SQLite ignores this pragma inside a transaction. Configure it on acquisition.
@@ -622,7 +635,7 @@ const make = Effect.gen(function* () {
     }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'task.dispatch' AND json_extract(body, '$.payload.taskId') = ${task.id}`;
     if (taskIntent[0]) {
       const started = yield* parse(C.ReviewEvent, taskIntent[0].body);
-      const deadline = Date.parse(started.at) + Math.min(task.remaining.taskMs, limits.taskMs);
+      const deadline = taskDeadline(task, started, limits.taskMs);
       if (!Number.isFinite(deadline) || Date.now() >= deadline)
         return yield* error("TIME_LIMIT", "The registered task deadline is exhausted.");
     }

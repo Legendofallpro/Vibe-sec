@@ -1,8 +1,12 @@
+import * as CapabilityStore from "./ReviewCapabilityStore.ts";
+import * as Capabilities from "./ReviewCapabilityService.ts";
+import * as Authority from "./ReviewAuthority.ts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -121,10 +125,20 @@ const setup = Effect.fnUntraced(function* (
       ],
     }),
   );
+  const capabilityStore = yield* Effect.promise(() =>
+    rig.run(
+      CapabilityStore.ReviewCapabilityStore.pipe(
+        Effect.provide(CapabilityStore.layer),
+        Effect.provide(Configuration.layer),
+      ),
+    ),
+  );
   let captures = 0;
   let calls = 0;
   const external = Layer.mergeAll(
     Layer.succeed(Store.ReviewStore, rig.store),
+    Layer.succeed(CapabilityStore.ReviewCapabilityStore, capabilityStore),
+    Layer.succeed(Engine.CapabilityBindings, { bind: () => Effect.void }),
     Layer.succeed(Engine.Profiles, { resolve: () => Effect.succeed(profile) }),
     Layer.succeed(Snapshots.SnapshotService, {
       capture: (repositoryId) => {
@@ -370,6 +384,9 @@ const setup = Effect.fnUntraced(function* (
 const nativeSetup = Effect.fnUntraced(function* (
   options: {
     manual?: boolean;
+    onJobRead?: () => Effect.Effect<void>;
+    failCapabilityInsert?: boolean;
+    afterCapabilityBind?: (task: C.RoleTask) => Effect.Effect<void>;
     io?: NativeRig.RigOptions;
     initialization?: Record<string, unknown>;
     fallback?: boolean;
@@ -391,6 +408,17 @@ const nativeSetup = Effect.fnUntraced(function* (
   const sql = Context.get(database, SqlClient.SqlClient);
   // Gate the real transaction after all completion writes, before SQLite commits/releases its permit.
   const completionSql = new Proxy(sql, {
+    apply: (target, receiver, args) => {
+      const strings = args[0] as TemplateStringsArray;
+      if (
+        options.failCapabilityInsert &&
+        strings[0]?.startsWith("INSERT INTO review_attempt_capabilities")
+      )
+        return Effect.fail(
+          Runner.error("SYNTHETIC_PERSISTENCE", "Synthetic capability insert refused."),
+        );
+      return Reflect.apply(target, receiver, args);
+    },
     get: (target, property, receiver) =>
       property === "withTransaction"
         ? <A, E, R>(work: Effect.Effect<A, E, R>) =>
@@ -444,6 +472,7 @@ const nativeSetup = Effect.fnUntraced(function* (
   let validationGated = false;
   const store: Store.ReviewStore["Service"] = {
     ...actualStore,
+    get: (id) => (options.onJobRead?.() ?? Effect.void).pipe(Effect.andThen(actualStore.get(id))),
     getSnapshot: (id) =>
       Effect.suspend(() => {
         if (resultDelivered && !validationGated && options.onFinalValidation) {
@@ -467,6 +496,12 @@ const nativeSetup = Effect.fnUntraced(function* (
           ),
         ),
   };
+  const capabilityStore = yield* CapabilityStore.ReviewCapabilityStore.pipe(
+    Effect.provide(CapabilityStore.layer),
+    Effect.provideService(Configuration.ReviewConfigurationStore, configuration),
+    Effect.provideService(Store.ReviewStore, store),
+    Effect.provideService(SqlClient.SqlClient, completionSql),
+  );
   const fallbackBinding = {
     ...NativeRig.binding,
     id: decodeConnectionId("native-fallback"),
@@ -514,6 +549,8 @@ const nativeSetup = Effect.fnUntraced(function* (
   };
   const external = Layer.mergeAll(
     Layer.succeed(Store.ReviewStore, store),
+    Layer.succeed(CapabilityStore.ReviewCapabilityStore, capabilityStore),
+    Layer.succeed(SqlClient.SqlClient, completionSql),
     Layer.succeed(Configuration.ReviewConfigurationStore, configuration),
     Layer.mock(Settings.ReviewSettingsService)({
       resolveNativeBinding: () =>
@@ -539,6 +576,27 @@ const nativeSetup = Effect.fnUntraced(function* (
       run: () => Effect.die("Unexpected strict process"),
       runTrusted: (binding, task, tools, signal, control) =>
         Effect.gen(function* () {
+          const attempts = (yield* store.listAttempts(task.reviewId)).filter(
+            (attempt) => attempt.taskId === task.id,
+          );
+          expect(attempts).toHaveLength(1);
+          const capabilityBinding = yield* capabilityStore.getAttemptBinding(attempts[0]!.id);
+          expect(capabilityBinding).toMatchObject({
+            taskId: task.id,
+            reviewId: task.reviewId,
+            key: {
+              connectionId: task.route.connectionId,
+              model: task.route.model,
+              role: task.role,
+            },
+            inspection: { status: "unverified", checkedAt: null, recordIds: [] },
+          });
+          expect(
+            (yield* store.events(task.reviewId)).filter(
+              (event) =>
+                event.type === "model.request-reserved" && event.payload.taskId === task.id,
+            ),
+          ).toEqual([]);
           const rig = yield* NativeRig.makeRig(options.io);
           sessions.push({ task, rig });
           yield* Deferred.succeed(sessionStarted(task.reviewId), rig);
@@ -671,6 +729,7 @@ const nativeSetup = Effect.fnUntraced(function* (
     }),
   );
   const resolver = Resolver.layer.pipe(
+    Layer.provideMerge(CapabilityStore.layer),
     Layer.provideMerge(external),
     Layer.provideMerge(Containers.capacityLayer),
   );
@@ -693,11 +752,34 @@ const nativeSetup = Effect.fnUntraced(function* (
     }),
   );
   const ports = Layer.mergeAll(Resolver.profilesLayer, dispatchLayer).pipe(Layer.provide(resolver));
+  const bindingLayer = Layer.effect(
+    Engine.CapabilityBindings,
+    Effect.map(Capabilities.ReviewCapabilityService, (service) =>
+      Engine.CapabilityBindings.of({
+        bind: (task, attemptId) =>
+          service
+            .bindTask(task, attemptId)
+            .pipe(Effect.andThen(options.afterCapabilityBind?.(task) ?? Effect.void)),
+      }),
+    ),
+  ).pipe(
+    Layer.provide(
+      Capabilities.layer.pipe(
+        Layer.provide(
+          Layer.mock(Authority.ReviewAuthority)({
+            owner: () => Effect.die("Internal binding does not need owner authority"),
+          }),
+        ),
+      ),
+    ),
+  );
   const engineLayer = Engine.layer.pipe(
+    Layer.provideMerge(bindingLayer),
     Layer.provideMerge(Reports.layer),
     Layer.provideMerge(Policy.layer),
     Layer.provideMerge(Policy.requirementVerificationLayer),
     Layer.provideMerge(ports),
+    Layer.provideMerge(CapabilityStore.layer),
     Layer.provideMerge(external),
   );
   const engineScope = yield* Scope.fork(scope);
@@ -718,6 +800,8 @@ const nativeSetup = Effect.fnUntraced(function* (
   return {
     service,
     store,
+    capabilityStore,
+    configuration,
     input,
     sessions,
     entered,
@@ -810,6 +894,18 @@ describe("automated review engine", () => {
         const initial = tasks.find((task) => task.id === dispatches[0]!.payload.taskId)!;
         const repair = tasks.find((task) => task.id === dispatches[1]!.payload.taskId)!;
         expect(repair.remaining.taskMs).toBeLessThanOrEqual(initial.remaining.taskMs);
+        for (const attempt of yield* test.store.listAttempts(job.id)) {
+          const original = tasks.find((task) => task.id === attempt.taskId)!;
+          expect(yield* test.capabilityStore.getAttemptBinding(attempt.id)).toMatchObject({
+            taskId: original.id,
+            requestDigest: attempt.requestDigest,
+            key: {
+              connectionId: original.route.connectionId,
+              model: original.route.model,
+              role: original.role,
+            },
+          });
+        }
         expect(
           (yield* test.store.listAttempts(job.id)).filter((attempt) => attempt.state === "failed"),
         ).toHaveLength(2);
@@ -849,6 +945,19 @@ describe("automated review engine", () => {
       expect(test.sessions[0]!.rig.log).not.toContain("allocate");
       expect(test.sessions[1]!.task.route.connectionId).toBe("native-fallback");
       expect(test.sessions[1]!.task.route.nativeContract).toBe("native-trusted-host-v1");
+      const tasks = yield* test.store.listTasks(job.id);
+      for (const attempt of yield* test.store.listAttempts(job.id)) {
+        const original = tasks.find((task) => task.id === attempt.taskId)!;
+        expect(yield* test.capabilityStore.getAttemptBinding(attempt.id)).toMatchObject({
+          taskId: original.id,
+          key: {
+            connectionId: original.route.connectionId,
+            model: original.route.model,
+            role: original.role,
+          },
+          inspection: { status: "unverified", checkedAt: null },
+        });
+      }
       expect((yield* test.service.inspect(job.id, principal)).state).toBe("completed");
       yield* test.dispose();
     }),
@@ -1177,7 +1286,12 @@ describe("automated review engine", () => {
       const release = yield* Deferred.make<void>();
       const cancelStarted = yield* Deferred.make<void>();
       const cancelFinished = yield* Deferred.make<void>();
+      let awaitingCancellation = false;
       const test = yield* nativeSetup({
+        onJobRead: () =>
+          awaitingCancellation
+            ? Deferred.succeed(cancelStarted, undefined).pipe(Effect.asVoid)
+            : Effect.void,
         onCompletionCommit: () =>
           Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
       });
@@ -1188,11 +1302,11 @@ describe("automated review engine", () => {
           "native-commit-before-cancel",
         );
         yield* Deferred.await(entered);
+        awaitingCancellation = true;
         const cancellation = yield* Effect.forkChild(
-          Deferred.succeed(cancelStarted, undefined).pipe(
-            Effect.andThen(test.service.cancel(job.id, principal, "owner requested stop")),
-            Effect.tap(() => Deferred.succeed(cancelFinished, undefined)),
-          ),
+          test.service
+            .cancel(job.id, principal, "owner requested stop")
+            .pipe(Effect.tap(() => Deferred.succeed(cancelFinished, undefined))),
         );
         yield* Deferred.await(cancelStarted);
         expect(yield* Deferred.isDone(cancelFinished)).toBe(false);
@@ -1209,6 +1323,18 @@ describe("automated review engine", () => {
           attempts
             .filter((attempt) => attempt.taskId !== task.id)
             .every((attempt) => attempt.state !== "completed" && attempt.native === undefined),
+          JSON.stringify({
+            attempts: attempts.map(({ taskId, state, native }) => ({
+              taskId,
+              state,
+              native: native !== undefined,
+            })),
+            events: (yield* test.store.events(job.id)).map(({ sequence, type, payload }) => ({
+              sequence,
+              type,
+              taskId: payload.taskId,
+            })),
+          }),
         ).toBe(true);
         expect(
           yield* test.store.getArtifact(decodeArtifactId(`role-output-${task.id}`)),
@@ -1216,9 +1342,15 @@ describe("automated review engine", () => {
         const events = yield* test.store.events(job.id);
         const completed = events.filter((event) => event.type === "task.completed");
         expect(completed).toHaveLength(1);
-        expect(completed[0]!.sequence).toBeLessThan(
-          events.find((event) => event.type === "review.cancel-requested")!.sequence,
-        );
+        const cancelled = events.find((event) => event.type === "review.cancel-requested");
+        expect(
+          cancelled,
+          JSON.stringify({
+            events: events.map(({ sequence, type }) => ({ sequence, type })),
+            job: yield* test.store.get(job.id),
+          }),
+        ).toBeDefined();
+        expect(completed[0]!.sequence).toBeLessThan(cancelled!.sequence);
         const replay = yield* Stream.runCollect(test.service.events(job.id, principal, 0));
         expect(replay.filter((event) => event.type === "task.completed")).toHaveLength(1);
         expect((yield* test.service.inspect(job.id, principal)).state).toBe("cancelled");
@@ -2202,3 +2334,289 @@ describe("automated review engine", () => {
     }).pipe(Effect.scoped),
   );
 });
+
+it.effect.each(["cancel", "deadline"] as const)(
+  "persisted capability binding paused before dispatch lets %s win with zero effects",
+  (cause) =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<C.RoleTask>();
+      const release = yield* Deferred.make<void>();
+      let now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        const test = yield* nativeSetup({
+          afterCapabilityBind: (task) =>
+            Deferred.succeed(entered, task).pipe(Effect.andThen(Deferred.await(release))),
+        });
+        const job = yield* test.service.create(test.input, principal, `bind-${cause}`);
+        const task = yield* Deferred.await(entered);
+        expect(
+          yield* test.capabilityStore.getAttemptBinding(`model-attempt-${task.id}`),
+        ).toMatchObject({ taskId: task.id, inspection: { status: "unverified", checkedAt: null } });
+        if (cause === "cancel")
+          yield* test.service.cancel(job.id, principal, "cancel at binding milestone");
+        else now = Date.parse((yield* test.store.events(job.id))[0]!.at) + 900001;
+        yield* Deferred.succeed(release, undefined);
+        yield* test.service.drain();
+        const events = yield* test.store.events(job.id);
+        expect(
+          events.filter((event) =>
+            ["task.dispatch", "model.request-reserved", "check.requested"].includes(event.type),
+          ),
+        ).toEqual([]);
+        expect(
+          (yield* test.store.listDispatches(job.id)).filter(
+            (dispatch) =>
+              events.find((event) => event.sequence === dispatch.sequence)?.type ===
+              "task.dispatch",
+          ),
+        ).toEqual([]);
+        expect(test.sessions).toEqual([]);
+        expect((yield* test.store.listAttempts(job.id))[0]?.state).toBe("planned");
+        expect((yield* test.service.inspect(job.id, principal)).state).toBe(
+          cause === "cancel" ? "cancelled" : "partial",
+        );
+        yield* test.dispose();
+      } finally {
+        clock.mockRestore();
+      }
+    }),
+);
+it.effect("actual capability insertion failure prevents intent reservation runner and checks", () =>
+  Effect.gen(function* () {
+    const test = yield* nativeSetup({ failCapabilityInsert: true });
+    const job = yield* test.service.create(test.input, principal, "bind-storage-failure");
+    yield* test.service.drain();
+    const events = yield* test.store.events(job.id);
+    expect(
+      events.filter((event) =>
+        ["task.dispatch", "model.request-reserved", "check.requested"].includes(event.type),
+      ),
+    ).toEqual([]);
+    expect(test.sessions).toEqual([]);
+    const attempts = yield* test.store.listAttempts(job.id);
+    expect(attempts.length).toBeGreaterThan(0);
+    for (const attempt of attempts) {
+      expect(attempt.state).toBe("planned");
+      expect(yield* test.capabilityStore.getAttemptBinding(attempt.id)).toBeNull();
+    }
+    expect((yield* test.service.inspect(job.id, principal)).state).toBe("partial");
+    yield* test.dispose();
+  }),
+);
+
+it.effect("held non-expired repair binding retains the original absolute deadline", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let discoveryBindings = 0;
+    let discoverySessions = 0;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = Date.now();
+    try {
+      const test = yield* nativeSetup({
+        afterCapabilityBind: (task) =>
+          task.role === "discovery" && ++discoveryBindings === 2
+            ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+            : Effect.void,
+        onSession: (rig, task) =>
+          rig
+            .emit(
+              NativeRig.resultEvent({
+                result: JSON.stringify(
+                  task.role === "discovery" && ++discoverySessions === 1
+                    ? {
+                        role: "reporting",
+                        narrative: "wrong role",
+                        findingIds: [],
+                        observationIds: [],
+                      }
+                    : task.role === "discovery"
+                      ? {
+                          role: "discovery",
+                          candidates: [],
+                          reviewedPaths: ["app.ts"],
+                          unreviewedPaths: [],
+                        }
+                      : {
+                          role: "reporting",
+                          narrative: "recorded",
+                          findingIds: [],
+                          observationIds: [],
+                        },
+                ),
+              }),
+            )
+            .pipe(Effect.asVoid),
+      });
+      const job = yield* test.service.create(test.input, principal, "held-repair-binding");
+      yield* Deferred.await(entered);
+      const first = (yield* test.store.events(job.id)).find(
+        (event) => event.type === "task.dispatch",
+      )!;
+      const initial = (yield* test.store.listTasks(job.id)).find(
+        (task) => task.id === first.payload.taskId,
+      )!;
+      vi.setSystemTime(now + 60000);
+      yield* Deferred.succeed(release, undefined);
+      yield* test.service.drain();
+      const repair = (yield* test.store.events(job.id)).find(
+        (event) => event.type === "task.dispatch" && event.payload.purpose === "repair",
+      )!;
+      expect(Date.parse(repair.at)).toBe(now + 60000);
+      expect(repair.payload.deadline).toBe(Date.parse(first.at) + initial.remaining.taskMs);
+      expect(repair.payload.deadline).toBeGreaterThan(Date.parse(repair.at));
+      yield* test.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  }),
+);
+
+it.effect(
+  "held repair stops at its inherited cutoff before the saved duration and retains owned settlement",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const repairStarted = yield* Deferred.make<void>();
+      let discoveryBindings = 0;
+      let discoverySessions = 0;
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const now = Date.now();
+      try {
+        const test = yield* nativeSetup({
+          afterCapabilityBind: (task) =>
+            task.role === "discovery" && ++discoveryBindings === 2
+              ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+              : Effect.void,
+          onSession: (rig, task) =>
+            task.role === "discovery" && ++discoverySessions === 1
+              ? rig
+                  .emit(
+                    NativeRig.resultEvent({
+                      result: JSON.stringify({
+                        role: "reporting",
+                        narrative: "wrong role",
+                        findingIds: [],
+                        observationIds: [],
+                      }),
+                    }),
+                  )
+                  .pipe(Effect.asVoid)
+              : Deferred.succeed(repairStarted, undefined).pipe(Effect.asVoid),
+        });
+        const job = yield* test.service.create(test.input, principal, "held-repair-cutoff");
+        yield* Deferred.await(entered);
+        vi.setSystemTime(now + 60000);
+        yield* Deferred.succeed(release, undefined);
+        yield* Deferred.await(repairStarted);
+        expect(test.sessions[1]!.task.remaining.taskMs).toBe(300000);
+        yield* TestClock.adjust("4 minutes");
+        yield* test.service.drain();
+        const events = yield* test.store.events(job.id);
+        expect(
+          events
+            .filter((event) => event.type === "task.dispatch")
+            .map((event) => event.payload.purpose),
+        ).toEqual(["initial", "repair"]);
+        expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(2);
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "task.limited",
+            payload: expect.objectContaining({ code: "DISPATCHED_TIME_LIMIT" }),
+          }),
+        );
+        expect(
+          (yield* test.store.listAttempts(job.id)).find(
+            (attempt) => attempt.taskId === test.sessions[1]!.task.id,
+          ),
+        ).toMatchObject({
+          state: "cancelled",
+          remoteStop: "unknown",
+          native: { localStop: "confirmed-owned-resources", childExited: true, toolsSettled: true },
+        });
+        expect((yield* test.service.inspect(job.id, principal)).state).toBe("partial");
+        yield* test.dispose();
+      } finally {
+        vi.useRealTimers();
+      }
+    }),
+);
+
+it.effect(
+  "invalid unauthorized and foreign cancellation cannot stop an active original attempt",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const test = yield* nativeSetup({
+        afterCapabilityBind: () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      });
+      try {
+        const job = yield* test.service.create(test.input, principal, "cancel-authority-negatives");
+        yield* Deferred.await(entered);
+        const before = yield* test.store.events(job.id);
+        const requests: ReadonlyArray<{
+          id: C.ReviewId;
+          principal: C.ReviewPrincipal;
+          reason: string;
+          code: string;
+        }> = [
+          {
+            id: job.id,
+            principal: { ...principal, scopes: ["read"] },
+            reason: "stop",
+            code: "FORBIDDEN",
+          },
+          {
+            id: job.id,
+            principal: { ...principal, repositories: ["foreign"] },
+            reason: "stop",
+            code: "FORBIDDEN",
+          },
+          { id: job.id, principal, reason: "   ", code: "INVALID_INPUT" },
+          { id: job.id, principal, reason: "x".repeat(8193), code: "INVALID_INPUT" },
+          { id: "" as C.ReviewId, principal, reason: "stop", code: "INVALID_INPUT" },
+          { id: job.id, principal: { ...principal, id: "" }, reason: "stop", code: "FORBIDDEN" },
+          {
+            id: job.id,
+            principal: { ...principal, scopes: "cancel" } as unknown as C.ReviewPrincipal,
+            reason: "stop",
+            code: "INVALID_INPUT",
+          },
+          { id: C.ReviewId.make("foreign-review"), principal, reason: "stop", code: "NOT_FOUND" },
+        ];
+        for (const request of requests) {
+          expect(
+            (yield* Effect.flip(test.service.cancel(request.id, request.principal, request.reason)))
+              .code,
+          ).toBe(request.code);
+          expect((yield* test.store.get(job.id))?.cancellationReason).toBeNull();
+          expect(yield* test.store.events(job.id)).toEqual(before);
+        }
+        yield* Deferred.succeed(release, undefined);
+        yield* test.service.drain();
+        expect(test.sessions.map(({ task }) => task.role)).toEqual(["discovery", "reporting"]);
+        expect((yield* test.service.inspect(job.id, principal)).state).toBe("completed");
+        expect(
+          (yield* test.store.events(job.id)).filter(
+            (event) => event.type === "model.request-reserved",
+          ),
+        ).toHaveLength(2);
+        const completedEvents = yield* test.store.events(job.id);
+        const reportId = decodeArtifactId(`review-report-${job.id}`);
+        const originalReport = yield* test.store.getArtifact(reportId);
+        expect(originalReport).not.toBeNull();
+        expect((yield* test.service.cancel(job.id, principal, "already completed")).state).toBe(
+          "completed",
+        );
+        expect(yield* test.store.events(job.id)).toEqual(completedEvents);
+        expect(yield* test.store.getArtifact(reportId)).toEqual(originalReport);
+      } finally {
+        yield* Deferred.succeed(release, undefined);
+        yield* test.dispose();
+      }
+    }),
+);

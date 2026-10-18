@@ -1,3 +1,5 @@
+import * as CapabilityStore from "./ReviewCapabilityStore.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as NodeCrypto from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -640,7 +642,13 @@ describe("evidence meanings", () => {
             Effect.gen(function* () {
               const renderer = yield* Reports.ReportRenderer;
               return yield* renderer.render(test.job, format);
-            }).pipe(Effect.provide(Reports.layer)),
+            }).pipe(
+              Effect.provide(
+                Reports.layer.pipe(
+                  Layer.provide(CapabilityStore.layer.pipe(Layer.provide(Configuration.layer))),
+                ),
+              ),
+            ),
           );
         expect(
           JSON.parse((await render("json")).content).findings[0].semanticAssessment.controls
@@ -698,7 +706,13 @@ describe("evidence meanings", () => {
         Effect.gen(function* () {
           const renderer = yield* Reports.ReportRenderer;
           return yield* renderer.render(test.job, "markdown");
-        }).pipe(Effect.provide(Reports.layer)),
+        }).pipe(
+          Effect.provide(
+            Reports.layer.pipe(
+              Layer.provide(CapabilityStore.layer.pipe(Layer.provide(Configuration.layer))),
+            ),
+          ),
+        ),
       );
       expect(markdown.content).toContain("Cannot find fixture module");
       expect(markdown.content).toContain("Runtime failed before the test body");

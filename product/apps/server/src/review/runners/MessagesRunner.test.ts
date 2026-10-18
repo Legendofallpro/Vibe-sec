@@ -1,3 +1,4 @@
+import * as CapabilityStore from "../ReviewCapabilityStore.ts";
 import { expect, it, vi } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
 import { Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect";
@@ -200,7 +201,11 @@ const fixture = (options: Options = {}) => {
         }),
     }),
   );
-  const layer = Resolver.layer.pipe(Layer.provideMerge(dependencies), Layer.provideMerge(external));
+  const layer = Resolver.layer.pipe(
+    Layer.provideMerge(CapabilityStore.layer),
+    Layer.provideMerge(dependencies),
+    Layer.provideMerge(external),
+  );
   const use = <A, E, R>(
     work: (rig: {
       readonly store: Reviews.ReviewStore["Service"];

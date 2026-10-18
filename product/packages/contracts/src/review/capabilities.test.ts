@@ -134,3 +134,65 @@ describe("capability contracts", () => {
     ).toThrow();
   });
 });
+
+it("closes attempt bindings and preserves all 512 provenance summaries beyond evidence-row limits", () => {
+  const inspection = {
+    keyDigest: "a".repeat(64),
+    status: "unverified",
+    advertised: [],
+    observed: [],
+    checkedAt: null,
+    recordIds: ["record"],
+    limitations: [],
+    records: [{ id: "record", source: "synthetic", outcome: "passed", recordedAt: row.recordedAt }],
+  };
+  const binding = {
+    attemptId: "attempt",
+    taskId: "task",
+    reviewId: "review",
+    requestDigest: "c".repeat(64),
+    key,
+    keyDigest: inspection.keyDigest,
+    recordedAt: row.recordedAt,
+    inspection,
+  };
+  const decodeBinding = Schema.decodeUnknownSync(C.AttemptCapabilityBinding);
+  expect(decodeBinding(binding)).toEqual(binding);
+  for (const invalid of [
+    { ...binding, secret: "private-canary" },
+    { ...binding, attemptId: "unsafe/id" },
+    { ...binding, taskId: "x".repeat(513) },
+    { ...binding, reviewId: "unsafe/review" },
+    { ...binding, requestDigest: "A".repeat(64) },
+    { ...binding, key: { ...key, private: "canary" } },
+    { ...binding, recordedAt: "2026-02-30T00:00:00.000Z" },
+    { ...binding, keyDigest: "d".repeat(64) },
+    { ...binding, inspection: { ...inspection, recordIds: [] } },
+    { ...binding, inspection: { ...inspection, recordIds: ["other"] } },
+    {
+      ...binding,
+      inspection: {
+        ...inspection,
+        recordIds: ["record", "record"],
+        records: [...inspection.records, ...inspection.records],
+      },
+    },
+    {
+      ...binding,
+      inspection: { ...inspection, records: [{ ...inspection.records[0], extra: "canary" }] },
+    },
+    { ...binding, attemptId: "x".repeat(1048576) },
+  ])
+    expect(() => decodeBinding(invalid)).toThrow();
+  const recordIds = Array.from({ length: 512 }, (_, i) => `${i}`.padEnd(512, "x"));
+  const full = {
+    ...binding,
+    inspection: {
+      ...inspection,
+      recordIds,
+      records: recordIds.map((id) => ({ ...inspection.records[0], id })),
+    },
+  };
+  expect(new TextEncoder().encode(JSON.stringify(full)).byteLength).toBeGreaterThan(65536);
+  expect(decodeBinding(full).inspection.recordIds).toEqual(recordIds);
+});

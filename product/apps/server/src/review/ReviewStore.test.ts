@@ -397,95 +397,101 @@ describe("durable review acceptance", () => {
       await rig.dispose();
     }
   });
-  it.each(["job", "task"])("check_intent_rejects_an_expired_%s_deadline", async (deadline) => {
-    const rig = await registered();
-    try {
-      const job = await rig.accept(rig.job(), "owner", `expired-check-${deadline}`, "digest");
-      const candidate = Schema.decodeUnknownSync(Contracts.Candidate)({
-        id: "expired-check-finding",
-        type: "production_defect",
-        claim: "Null",
-        conditions: "Empty",
-        expected: "Array",
-        path: "app.ts",
-        line: 1,
-        requirementIds: [],
-        sourceArtifactIds: [],
-      });
-      await rig.run(rig.store.putCandidate(job.id, candidate));
-      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
-        id: "expired-check-task",
-        reviewId: job.id,
-        role: "investigation",
-        snapshotId: job.snapshotId,
-        route: job.profile.routes.investigation,
-        remaining: job.profile.limits,
-        contextArtifactIds: [],
-      });
-      await rig.run(rig.store.putTask(task));
-      await rig.run(Tools.bindTaskFocus(rig.store, task, [candidate.id]));
-      const sourceId = Schema.decodeUnknownSync(Contracts.ArtifactId)("expired-check-source");
-      await rig.run(
-        rig.store.putArtifact({
-          id: sourceId,
+  it.each(["job", "task", "absolute task"])(
+    "check_intent_rejects_an_expired_%s_deadline",
+    async (deadline) => {
+      const rig = await registered();
+      try {
+        const job = await rig.accept(rig.job(), "owner", `expired-check-${deadline}`, "digest");
+        const candidate = Schema.decodeUnknownSync(Contracts.Candidate)({
+          id: "expired-check-finding",
+          type: "production_defect",
+          claim: "Null",
+          conditions: "Empty",
+          expected: "Array",
+          path: "app.ts",
+          line: 1,
+          requirementIds: [],
+          sourceArtifactIds: [],
+        });
+        await rig.run(rig.store.putCandidate(job.id, candidate));
+        const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+          id: "expired-check-task",
           reviewId: job.id,
+          role: "investigation",
           snapshotId: job.snapshotId,
-          kind: "check-source",
-          content: { path: "check.test.ts", text: "test" },
-          digest: "fixture",
-        }),
-      );
-      const request = Schema.decodeUnknownSync(Contracts.CheckRequest)({
-        taskId: task.id,
-        snapshotId: job.snapshotId,
-        checkId: "expired",
-        sourceArtifactId: sourceId,
-        variantArtifactId: null,
-        assertionRequirementIds: [],
-        profile: "vitest",
-        targetId: null,
-      });
-      await rig.run(
-        rig.store.putArtifact({
-          id: Schema.decodeUnknownSync(Contracts.ArtifactId)("check-request-expired"),
-          reviewId: job.id,
-          snapshotId: job.snapshotId,
-          kind: "check-request",
-          content: Schema.decodeUnknownSync(Contracts.JsonObject)(request),
-          digest: "fixture",
-        }),
-      );
-      if (deadline === "task")
+          route: job.profile.routes.investigation,
+          remaining: job.profile.limits,
+          contextArtifactIds: [],
+        });
+        await rig.run(rig.store.putTask(task));
+        await rig.run(Tools.bindTaskFocus(rig.store, task, [candidate.id]));
+        const sourceId = Schema.decodeUnknownSync(Contracts.ArtifactId)("expired-check-source");
         await rig.run(
-          rig.store.appendNext(job.id, {
-            type: "task.dispatch",
-            handler: "dispatch",
-            at: "1999-01-01T00:00:00Z",
-            payload: { taskId: task.id },
+          rig.store.putArtifact({
+            id: sourceId,
+            reviewId: job.id,
+            snapshotId: job.snapshotId,
+            kind: "check-source",
+            content: { path: "check.test.ts", text: "test" },
+            digest: "fixture",
           }),
         );
-      else
+        const request = Schema.decodeUnknownSync(Contracts.CheckRequest)({
+          taskId: task.id,
+          snapshotId: job.snapshotId,
+          checkId: "expired",
+          sourceArtifactId: sourceId,
+          variantArtifactId: null,
+          assertionRequirementIds: [],
+          profile: "vitest",
+          targetId: null,
+        });
         await rig.run(
-          Effect.gen(function* () {
-            const sql = yield* SqlClient.SqlClient;
-            const rows = yield* sql<{
-              body: string;
-            }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND sequence = 1`;
-            const event = JSON.parse(rows[0]!.body);
-            event.at = "1999-01-01T00:00:00Z";
-            yield* sql`UPDATE review_events SET body = ${JSON.stringify(event)} WHERE review_id = ${job.id} AND sequence = 1`;
+          rig.store.putArtifact({
+            id: Schema.decodeUnknownSync(Contracts.ArtifactId)("check-request-expired"),
+            reviewId: job.id,
+            snapshotId: job.snapshotId,
+            kind: "check-request",
+            content: Schema.decodeUnknownSync(Contracts.JsonObject)(request),
+            digest: "fixture",
           }),
         );
-      const result = await rig.run(Effect.result(rig.store.registerCheckIntent(task, request)));
-      expect(result._tag).toBe("Failure");
-      if (result._tag === "Failure") expect(result.failure.code).toBe("TIME_LIMIT");
-      expect(
-        (await rig.events(job.id)).filter((event) => event.type === "check.requested"),
-      ).toHaveLength(0);
-    } finally {
-      await rig.dispose();
-    }
-  });
+        if (deadline === "task" || deadline === "absolute task")
+          await rig.run(
+            rig.store.appendNext(job.id, {
+              type: "task.dispatch",
+              handler: "dispatch",
+              at: deadline === "task" ? "1999-01-01T00:00:00Z" : new Date().toISOString(),
+              payload: {
+                taskId: task.id,
+                ...(deadline === "absolute task" ? { deadline: Date.now() - 1 } : {}),
+              },
+            }),
+          );
+        else
+          await rig.run(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              const rows = yield* sql<{
+                body: string;
+              }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND sequence = 1`;
+              const event = JSON.parse(rows[0]!.body);
+              event.at = "1999-01-01T00:00:00Z";
+              yield* sql`UPDATE review_events SET body = ${JSON.stringify(event)} WHERE review_id = ${job.id} AND sequence = 1`;
+            }),
+          );
+        const result = await rig.run(Effect.result(rig.store.registerCheckIntent(task, request)));
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure") expect(result.failure.code).toBe("TIME_LIMIT");
+        expect(
+          (await rig.events(job.id)).filter((event) => event.type === "check.requested"),
+        ).toHaveLength(0);
+      } finally {
+        await rig.dispose();
+      }
+    },
+  );
   it("atomic_backend_events_and_reservations_keep_concurrent_progress", async () => {
     const rig = await registered();
     try {
@@ -910,6 +916,8 @@ describe("durable review acceptance", () => {
       expect(migrations).toEqual([
         [57, "ReviewFoundation"],
         [58, "ReviewConfiguration"],
+        [59, "ReviewConnectionCapabilities"],
+        [60, "ReviewAttemptCapabilities"],
       ]);
       expect(yield* sql`SELECT * FROM auth_pairing_links WHERE id = 'legacy-link'`).toEqual(before);
       expect(yield* sql`PRAGMA foreign_key_check`).toEqual([]);
@@ -1812,3 +1820,80 @@ describe("retained native compatibility", () => {
     }
   });
 });
+
+it("native atomic completion and request accounting honor a tighter original dispatch deadline", async () => {
+  const f = await nativeCompletionFixture();
+  try {
+    await f.rig.run(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const rows = yield* sql<{
+          sequence: number;
+          body: string;
+        }>`SELECT sequence, body FROM review_events WHERE review_id = ${f.job.id} AND json_extract(body, '$.type') = 'task.dispatch'`;
+        const event = JSON.parse(rows[0]!.body);
+        yield* sql`UPDATE review_events SET body = ${JSON.stringify({ ...event, payload: { ...event.payload, deadline: Date.now() - 1 } })} WHERE review_id = ${f.job.id} AND sequence = ${rows[0]!.sequence}`;
+      }),
+    );
+    const before = (await f.rig.events(f.job.id)).filter(
+      (event) => event.type === "model.request-reserved",
+    ).length;
+    expect(await f.rig.run(f.rig.store.completeNativeTask(f.task, f.attempt.id, f.output))).toBe(
+      "expired",
+    );
+    expect(await f.rig.run(f.rig.store.getArtifact(f.outputId))).toBeNull();
+    expect((await f.rig.events(f.job.id)).some((event) => event.type === "task.completed")).toBe(
+      false,
+    );
+    expect(
+      (await f.rig.run(Effect.flip(f.rig.store.reserveRequest(f.task, "native-dispatch")))).code,
+    ).toBe("TIME_LIMIT");
+    expect(
+      (await f.rig.events(f.job.id)).filter((event) => event.type === "model.request-reserved"),
+    ).toHaveLength(before);
+  } finally {
+    await f.rig.dispose();
+  }
+});
+
+it.each(["legacy", "malformed", "looser"] as const)(
+  "native completion preserves %s dispatch deadline authority",
+  async (kind) => {
+    const f = await nativeCompletionFixture();
+    try {
+      if (kind !== "legacy")
+        await f.rig.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{
+              sequence: number;
+              body: string;
+            }>`SELECT sequence, body FROM review_events WHERE review_id = ${f.job.id} AND json_extract(body, '$.type') = 'task.dispatch'`;
+            const event = JSON.parse(rows[0]!.body);
+            yield* sql`UPDATE review_events SET body = ${JSON.stringify({ ...event, at: kind === "looser" ? new Date(Date.now() - f.task.remaining.taskMs - 1).toISOString() : event.at, payload: { ...event.payload, deadline: kind === "malformed" ? "private-invalid-deadline-canary" : Date.now() + 60000 } })} WHERE review_id = ${f.job.id} AND sequence = ${rows[0]!.sequence}`;
+          }),
+        );
+      const before = (await f.rig.events(f.job.id)).filter(
+        (event) => event.type === "model.request-reserved",
+      ).length;
+      if (kind !== "legacy") {
+        const failure = await f.rig.run(
+          Effect.flip(f.rig.store.reserveRequest(f.task, "native-dispatch")),
+        );
+        expect(failure.code).toBe("TIME_LIMIT");
+        expect(JSON.stringify(failure)).not.toContain("private-invalid-deadline-canary");
+      }
+      expect(await f.rig.run(f.rig.store.completeNativeTask(f.task, f.attempt.id, f.output))).toBe(
+        kind === "legacy" ? "completed" : "expired",
+      );
+      expect(
+        (await f.rig.events(f.job.id)).filter((event) => event.type === "model.request-reserved"),
+      ).toHaveLength(before);
+      expect(await f.rig.run(f.rig.store.getArtifact(f.outputId))).toEqual(
+        kind === "legacy" ? expect.anything() : null,
+      );
+    } finally {
+      await f.rig.dispose();
+    }
+  },
+);

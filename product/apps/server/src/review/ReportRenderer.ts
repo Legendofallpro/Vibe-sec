@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Store from "./ReviewStore.ts";
+import * as Capabilities from "./ReviewCapabilityStore.ts";
 import * as Evidence from "./ManagedEvidence.ts";
 import * as Result from "./worker/VitestResult.ts";
 import * as Policy from "./EvidencePolicy.ts";
@@ -122,6 +123,7 @@ const error = (code: string, message: string) =>
   new C.ReviewError({ code, message, field: null, retry: "none" });
 const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
+  const capabilities = yield* Capabilities.ReviewCapabilityStore;
   const render = Effect.fn("ReportRenderer.render")(function* (
     requested: C.ReviewJob,
     format: "json" | "markdown",
@@ -143,6 +145,42 @@ const make = Effect.gen(function* () {
     const events = yield* store.events(job.id);
     const tasks = yield* store.listTasks(job.id);
     const attempts = yield* store.listAttempts(job.id);
+    const capabilityAttempts = yield* Effect.forEach(attempts, (attempt) =>
+      Effect.gen(function* () {
+        const task = tasks.find((task) => task.id === attempt.taskId);
+        if (!task)
+          return yield* error("CAPABILITY_STORAGE", "Retained capability evidence is unavailable.");
+        const binding = yield* capabilities.getAttemptBinding(attempt.id);
+        const inspection = binding?.inspection;
+        return {
+          attemptId: attempt.id,
+          taskId: task.id,
+          role: task.role,
+          state: attempt.state,
+          recordedAt: binding?.recordedAt ?? null,
+          inspection: inspection
+            ? {
+                keyDigest: inspection.keyDigest,
+                status: inspection.status,
+                advertised: inspection.advertised,
+                observed: inspection.observed,
+                checkedAt: inspection.checkedAt,
+                recordIds: inspection.recordIds,
+                limitations: inspection.limitations,
+                records: inspection.records.map(({ id, source, outcome, recordedAt }) => ({
+                  id,
+                  source,
+                  outcome,
+                  recordedAt,
+                })),
+              }
+            : null,
+          evidence: inspection
+            ? "original planned snapshot; capture time does not prove live support"
+            : "unverified: capability evidence not recorded",
+        };
+      }),
+    );
     const candidates = yield* store.listCandidates(job.id);
     const decisions = yield* store.listDecisions(job.id);
     const limitations = [
@@ -344,6 +382,7 @@ const make = Effect.gen(function* () {
             nativeFacts: native ? "recorded" : "original contract / native facts not recorded",
           };
         }),
+        capabilityAttempts,
         nativeAttempts: attempts.flatMap((attempt) => {
           const task = tasks.find((task) => task.id === attempt.taskId);
           if (!task || task.route.nativeContract !== "native-trusted-host-v1") return [];
@@ -493,6 +532,18 @@ const make = Effect.gen(function* () {
         writeRecord("Complete submitted text", requirement.text);
         if (binding) writeRecord("Recorded publication binding and history limits", binding);
         else lines.push("No verified historical publication binding is recorded.", "");
+      }
+      lines.push(
+        "## Attempt capability history",
+        "Capture time records planning, not a completed request or live support check.",
+        "",
+      );
+      for (const attempt of json.capabilityAttempts as C.JsonObject[]) {
+        lines.push(
+          `${prose(attempt.role)}: attempt ${prose(attempt.attemptId)}; state ${prose(attempt.state)}; ${prose(attempt.evidence)}.`,
+          "",
+        );
+        writeRecord("Original attempt capability snapshot", attempt);
       }
       lines.push("## Findings");
       const publicFindings = json.findings as C.JsonObject[];

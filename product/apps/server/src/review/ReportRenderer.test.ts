@@ -1,15 +1,24 @@
+import * as Capabilities from "../../../../packages/contracts/src/review/capabilities.ts";
+import * as Key from "./ReviewCapabilityKey.ts";
+import * as Projection from "./ReviewCapabilityProjection.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as C from "@t3tools/contracts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Store from "./ReviewStore.ts";
+import * as CapabilityStore from "./ReviewCapabilityStore.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as Layer from "effect/Layer";
 import * as Tools from "./runners/ReviewTools.ts";
 import * as NodeCrypto from "node:crypto";
 import * as Result from "./worker/VitestResult.ts";
 import * as Reports from "./ReportRenderer.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 
+const reportLayer = Reports.layer.pipe(
+  Layer.provide(CapabilityStore.layer.pipe(Layer.provide(Configuration.layer))),
+);
 const decodeNativeReportJob = Schema.decodeUnknownSync(C.ReviewJob);
 const decodeNativeReportTask = Schema.decodeUnknownSync(C.RoleTask);
 const decodeReportNativeProgress = Schema.decodeUnknownSync(Store.NativeProgress);
@@ -46,6 +55,15 @@ describe("recorded review reports", () => {
       });
       await rig.run(rig.store.putTask(task));
       await rig.run(
+        rig.store.putAttempt({
+          id: "legacy-capability-attempt",
+          taskId: task.id,
+          state: "planned",
+          remoteStop: "unknown",
+          requestDigest: Result.digest(Result.canonicalJson(task)),
+        }),
+      );
+      await rig.run(
         rig.store.appendNext(job.id, {
           type: "task.limited",
           handler: "information",
@@ -66,7 +84,7 @@ describe("recorded review reports", () => {
         Effect.gen(function* () {
           const renderer = yield* Reports.ReportRenderer;
           return yield* renderer.render(job, "json");
-        }).pipe(Effect.provide(Reports.layer)),
+        }).pipe(Effect.provide(reportLayer)),
       );
       const report = JSON.parse(artifact.content);
       expect(report.actualRoutes).toContainEqual(
@@ -76,6 +94,17 @@ describe("recorded review reports", () => {
           remoteStop: "unknown",
         }),
       );
+      expect(report.capabilityAttempts).toEqual([
+        {
+          attemptId: "legacy-capability-attempt",
+          taskId: task.id,
+          role: "discovery",
+          state: "planned",
+          recordedAt: null,
+          inspection: null,
+          evidence: "unverified: capability evidence not recorded",
+        },
+      ]);
       expect(report.requirements[0].expectation).toBe(rawExpectation);
       expect(artifact.content).not.toContain("sk-private-token-value");
       expect(artifact.content).not.toContain("/fixture/snapshot");
@@ -83,8 +112,10 @@ describe("recorded review reports", () => {
         Effect.gen(function* () {
           const renderer = yield* Reports.ReportRenderer;
           return yield* renderer.render(job, "markdown");
-        }).pipe(Effect.provide(Reports.layer)),
+        }).pipe(Effect.provide(reportLayer)),
       );
+      expect(markdown.content).toContain("## Attempt capability history");
+      expect(markdown.content).toContain("unverified: capability evidence not recorded");
       expect(markdown.content).toContain("observed-model");
       expect(markdown.content).toContain("stop unknown");
       expect(markdown.content).toContain(rawExpectation);
@@ -125,7 +156,7 @@ describe("recorded review reports", () => {
         Effect.gen(function* () {
           const renderer = yield* Reports.ReportRenderer;
           return yield* renderer.render(job, "json");
-        }).pipe(Effect.provide(Reports.layer)),
+        }).pipe(Effect.provide(reportLayer)),
       );
       expect(JSON.parse(artifact.content).limits).toMatchObject({
         jobMs: 90000,
@@ -138,7 +169,7 @@ describe("recorded review reports", () => {
         Effect.gen(function* () {
           const renderer = yield* Reports.ReportRenderer;
           return yield* renderer.render(job, "markdown");
-        }).pipe(Effect.provide(Reports.layer)),
+        }).pipe(Effect.provide(reportLayer)),
       );
       expect(markdown.content).toContain("Job time limit: 90000 ms");
       expect(markdown.content).toContain("Model request limit: 6");
@@ -239,7 +270,7 @@ describe("recorded review reports", () => {
         rig.run(
           Effect.gen(function* () {
             return yield* (yield* Reports.ReportRenderer).render(job, format);
-          }).pipe(Effect.provide(Reports.layer)),
+          }).pipe(Effect.provide(reportLayer)),
         );
       const json = JSON.parse((await render("json")).content);
       const markdown = (await render("markdown")).content;
@@ -295,7 +326,7 @@ describe("recorded review reports", () => {
       const markdown = await rig.run(
         Effect.gen(function* () {
           return yield* (yield* Reports.ReportRenderer).render(job, "markdown");
-        }).pipe(Effect.provide(Reports.layer)),
+        }).pipe(Effect.provide(reportLayer)),
       );
       expect(markdown.content).not.toContain(
         "Expectation (literal submitted expectation): Expected array\n# Forged heading",
@@ -317,7 +348,7 @@ describe("recorded review reports", () => {
           Effect.gen(function* () {
             const renderer = yield* Reports.ReportRenderer;
             return yield* renderer.render(job, format);
-          }).pipe(Effect.provide(Reports.layer)),
+          }).pipe(Effect.provide(reportLayer)),
         );
       const json = await render("json");
       expect(JSON.parse(json.content)).toMatchObject({ findings: [], safetyCertified: false });
@@ -449,7 +480,7 @@ it("native reports whitelist original attempt facts and distinguish late owned s
         Effect.gen(function* () {
           const renderer = yield* Reports.ReportRenderer;
           return yield* renderer.render(job, format);
-        }).pipe(Effect.provide(Reports.layer)),
+        }).pipe(Effect.provide(reportLayer)),
       );
     const json = await render("json");
     const report = JSON.parse(json.content);
@@ -490,6 +521,179 @@ it("native reports whitelist original attempt facts and distinguish late owned s
     expect(
       (await rig.run(rig.store.listAttempts(job.id)))[0]?.nativePrivate?.resolvedExecutable,
     ).toBe("/private/resolved-canary");
+  } finally {
+    await rig.dispose();
+  }
+});
+
+const decodeHistoryConnection = Schema.decodeUnknownSync(
+  Configuration.ResponsesConnectionConfiguration,
+);
+const decodeHistoryExecution = Schema.decodeUnknownSync(Configuration.ExecutionConfiguration);
+const decodeHistoryProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
+const decodeHistoryTask = Schema.decodeUnknownSync(C.RoleTask);
+const decodeHistoryRecord = Schema.decodeUnknownSync(Capabilities.CapabilityRecord);
+const decodeHistoryBinding = Schema.decodeUnknownSync(Capabilities.AttemptCapabilityBinding);
+it("historical snapshots survive later evidence rotation retirement and adapter changes without exposing private bindings", async () => {
+  const rig = await makeReviewRig();
+  try {
+    const connection = decodeHistoryConnection({
+      id: "connection",
+      identity: "private-identity-canary",
+      label: "Private label canary",
+      kind: "openai-responses",
+      endpoint: "https://private-endpoint-canary.invalid/responses",
+    });
+    const history = await rig.run(
+      Effect.gen(function* () {
+        const configuration = yield* Configuration.ReviewConfigurationStore;
+        const capabilities = yield* CapabilityStore.ReviewCapabilityStore;
+        yield* configuration.putConnection(connection);
+        yield* configuration.putExecution(
+          decodeHistoryExecution({
+            id: "execution",
+            runtime: null,
+            preparation: { registry: "https://registry.npmjs.org/", commands: [] },
+            scripts: false,
+          }),
+        );
+        const job = rig.job();
+        yield* configuration.appendProfile(
+          {
+            profile: decodeHistoryProfile(job.profile),
+            executionId: "execution",
+          },
+          0,
+        );
+        yield* rig.store.putSnapshot(rig.snapshot());
+        yield* rig.store.accept(job, "owner", "history", "digest");
+        const task = decodeHistoryTask({
+          id: "history-task",
+          reviewId: job.id,
+          snapshotId: job.snapshotId,
+          role: "discovery",
+          route: job.profile.routes.discovery,
+          remaining: job.profile.limits,
+          contextArtifactIds: [],
+        });
+        yield* rig.store.putTask(task);
+        const attempt: Store.StoredAttempt = {
+          id: "history-attempt",
+          taskId: task.id,
+          state: "planned",
+          remoteStop: "confirmed",
+          requestDigest: Result.digest(Result.canonicalJson(task)),
+        };
+        yield* rig.store.putAttempt(attempt);
+        const key = yield* Key.deriveKey(connection, task.route.model, task.role);
+        const record = decodeHistoryRecord({
+          id: "original-synthetic",
+          key,
+          recordedAt: "2026-10-18T00:00:00.000Z",
+          source: "synthetic",
+          outcome: "passed",
+          advertised: Key.declaration(connection).advertised,
+          observed: Key.declaration(connection).advertised,
+          limitations: [],
+          evidenceArtifactIds: [],
+        });
+        yield* capabilities.appendEvidence(record);
+        const binding = decodeHistoryBinding({
+          attemptId: attempt.id,
+          taskId: task.id,
+          reviewId: job.id,
+          requestDigest: attempt.requestDigest,
+          key,
+          keyDigest: Key.keyDigest(key),
+          recordedAt: "2026-10-18T00:01:00.000Z",
+          inspection: Projection.project(key, Key.declaration(connection), [record]),
+        });
+        yield* capabilities.bindAttempt(binding);
+        yield* rig.store.putAttempt({ ...attempt, state: "completed" });
+        const renderer = yield* Reports.ReportRenderer;
+        const original = yield* renderer.render(job, "json");
+        const artifact: Store.StoredArtifact = {
+          id: C.ArtifactId.make("saved-report"),
+          reviewId: job.id,
+          snapshotId: job.snapshotId,
+          kind: "review-report",
+          content: { format: "json", content: original.content },
+          digest: Result.digest(
+            Result.canonicalJson({ format: "json", content: original.content }),
+          ),
+        };
+        yield* rig.store.putArtifact(artifact);
+        yield* capabilities.appendEvidence({
+          ...record,
+          id: "later-synthetic",
+          outcome: "failed",
+          recordedAt: "2026-10-18T00:02:00.000Z",
+        });
+        yield* configuration.putConnection({
+          ...connection,
+          id: C.ConnectionId.make("rotated"),
+          identity: "rotated",
+          endpoint: "https://rotated-private-canary.invalid/responses",
+        });
+        yield* configuration.retireConnection(connection.id);
+        yield* configuration.retireProfile(job.profile.id);
+        const after = yield* renderer.render(job, "json");
+        expect(JSON.parse(after.content).capabilityAttempts).toEqual(
+          JSON.parse(original.content).capabilityAttempts,
+        );
+        expect((yield* rig.store.getArtifact(artifact.id))?.content).toEqual(artifact.content);
+        // A raw retained fixture models a different producing implementation, not live qualification.
+        const historicalAttempt = {
+          ...attempt,
+          id: "historical-adapter-attempt",
+          state: "failed" as const,
+        };
+        yield* rig.store.putAttempt(historicalAttempt);
+        const originalKey = { ...key, adapterVersion: "retained-older-adapter-v0" };
+        const originalInspection = { ...binding.inspection, keyDigest: Key.keyDigest(originalKey) };
+        const historical = {
+          ...binding,
+          attemptId: historicalAttempt.id,
+          key: originalKey,
+          keyDigest: originalInspection.keyDigest,
+          inspection: originalInspection,
+        };
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO review_attempt_capabilities VALUES (${historical.attemptId}, ${historical.taskId}, ${historical.reviewId}, ${historical.keyDigest}, ${Result.canonicalJson(historical)})`;
+        return {
+          json: yield* renderer.render(job, "json"),
+          markdown: yield* renderer.render(job, "markdown"),
+          binding,
+          historical,
+        };
+      }).pipe(
+        Effect.provide(Reports.layer),
+        Effect.provide(CapabilityStore.layer),
+        Effect.provide(Configuration.layer),
+      ),
+    );
+    const report = JSON.parse(history.json.content);
+    expect(report.capabilityAttempts).toHaveLength(2);
+    expect(
+      report.capabilityAttempts.find(
+        (item: { attemptId: string }) => item.attemptId === "history-attempt",
+      ),
+    ).toMatchObject({
+      state: "completed",
+      recordedAt: history.binding.recordedAt,
+      inspection: history.binding.inspection,
+    });
+    expect(
+      report.capabilityAttempts.find(
+        (item: { attemptId: string }) => item.attemptId === "historical-adapter-attempt",
+      ),
+    ).toMatchObject({ state: "failed", inspection: history.historical.inspection });
+    expect(history.markdown.content).toContain("original-synthetic");
+    expect(history.markdown.content).not.toContain("later-synthetic");
+    for (const exported of [history.json, history.markdown])
+      expect(exported.content).not.toMatch(
+        /private-identity-canary|private-endpoint-canary|Private label canary|rotated-private-canary|configurationIdentity|endpointDigest|optionsDigest|requestDigest|adapterVersion/,
+      );
   } finally {
     await rig.dispose();
   }

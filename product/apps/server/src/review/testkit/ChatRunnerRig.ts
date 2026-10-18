@@ -1,3 +1,4 @@
+import * as CapabilityStore from "../ReviewCapabilityStore.ts";
 import * as C from "@t3tools/contracts";
 import { Effect, Layer, Schema, Stream } from "effect";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
@@ -212,7 +213,11 @@ export const fixture = (options: Options = {}) => {
         }),
     }),
   );
-  const layer = Resolver.layer.pipe(Layer.provideMerge(dependencies), Layer.provideMerge(external));
+  const layer = Resolver.layer.pipe(
+    Layer.provideMerge(CapabilityStore.layer),
+    Layer.provideMerge(dependencies),
+    Layer.provideMerge(external),
+  );
   const producingRoute = {
     ...job.profile.routes.discovery,
     model:

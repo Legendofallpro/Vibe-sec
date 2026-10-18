@@ -3,13 +3,16 @@ import {
   ReviewError,
   type ConnectionId,
   type ReviewRole,
+  type RoleTask,
 } from "../../../../packages/contracts/src/review/contracts.ts";
 import type { EnvironmentAuthenticatedPrincipal } from "../../../../packages/contracts/src/environmentHttp.ts";
-import { Context, Effect, Layer, Schema } from "effect";
+import { Context, DateTime, Effect, Layer, Schema } from "effect";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Key from "./ReviewCapabilityKey.ts";
 import * as Store from "./ReviewCapabilityStore.ts";
+import * as Projection from "./ReviewCapabilityProjection.ts";
+import * as Result from "./worker/VitestResult.ts";
 
 const decodeInspection = Schema.decodeUnknownEffect(C.PublicCapabilityInspection);
 const error = (code: string) =>
@@ -19,67 +22,11 @@ const error = (code: string) =>
     field: null,
     retry: "none",
   });
-/** Retained live-shaped rows are producer claims; this read never executes or creates one. */
-export const project = (
-  key: C.CapabilityKey,
-  declared: ReturnType<typeof Key.declaration>,
-  records: ReadonlyArray<C.CapabilityRecord>,
-): C.PublicCapabilityInspection => {
-  const ordered = [...records].sort((a, b) =>
-    a.recordedAt < b.recordedAt
-      ? -1
-      : a.recordedAt > b.recordedAt
-        ? 1
-        : a.id < b.id
-          ? -1
-          : a.id > b.id
-            ? 1
-            : 0,
-  );
-  const live = ordered.findLast((record) => record.source === "live");
-  const complete =
-    live?.outcome === "passed" &&
-    live.evidenceArtifactIds.length > 0 &&
-    declared.advertised.every((name) => live.observed.includes(name));
-  const status =
-    live?.outcome === "passed"
-      ? complete
-        ? "validated"
-        : "unverified"
-      : live?.outcome === "failed"
-        ? "failed"
-        : live?.outcome === "unsupported"
-          ? "unsupported"
-          : "unverified";
-  return {
-    keyDigest: Key.keyDigest(key),
-    status,
-    advertised: C.CapabilityName.literals.filter(
-      (name) =>
-        declared.advertised.includes(name) ||
-        ordered.some((record) => record.advertised.includes(name)),
-    ),
-    observed:
-      live && (complete || status === "failed" || status === "unsupported") ? live.observed : [],
-    checkedAt: complete && live ? live.recordedAt : null,
-    recordIds: ordered.map((record) => record.id),
-    limitations: C.CapabilityLimitation.literals.filter(
-      (name) =>
-        declared.limitations.includes(name) ||
-        ordered.some((record) => record.limitations.includes(name)) ||
-        (name === "capability-evidence-incomplete" && live?.outcome === "passed" && !complete),
-    ),
-    records: ordered.map(({ id, source, outcome, recordedAt }) => ({
-      id,
-      source,
-      outcome,
-      recordedAt,
-    })),
-  };
-};
+export { project } from "./ReviewCapabilityProjection.ts";
 export class ReviewCapabilityService extends Context.Service<
   ReviewCapabilityService,
   {
+    readonly bindTask: (task: RoleTask, attemptId: string) => Effect.Effect<void, ReviewError>;
     readonly inspectSaved: (
       connectionId: ConnectionId,
       model: string,
@@ -100,7 +47,7 @@ const make = Effect.gen(function* () {
   const configuration = yield* Configuration.ReviewConfigurationStore;
   const store = yield* Store.ReviewCapabilityStore;
   const authority = yield* Authority.ReviewAuthority;
-  const inspectSaved = Effect.fn("ReviewCapabilityService.inspectSaved")(function* (
+  const savedSelection = Effect.fnUntraced(function* (
     connectionId: ConnectionId,
     model: string,
     role: ReviewRole,
@@ -110,9 +57,37 @@ const make = Effect.gen(function* () {
     const key = yield* Key.deriveKey(saved.value, model, role);
     const records = yield* store.listForKey(Key.keyDigest(key));
     if (records.length > 512) return yield* error("CAPABILITY_LIMIT");
-    return yield* decodeInspection(project(key, Key.declaration(saved.value), records)).pipe(
-      Effect.mapError(() => error("CAPABILITY_INVALID")),
+    const inspection = yield* decodeInspection(
+      Projection.project(key, Key.declaration(saved.value), records),
+    ).pipe(Effect.mapError(() => error("CAPABILITY_INVALID")));
+    return { key, inspection };
+  });
+  const inspectSaved = Effect.fn("ReviewCapabilityService.inspectSaved")(function* (
+    connectionId: ConnectionId,
+    model: string,
+    role: ReviewRole,
+  ) {
+    return (yield* savedSelection(connectionId, model, role)).inspection;
+  });
+  const bindTask = Effect.fn("ReviewCapabilityService.bindTask")(function* (
+    task: RoleTask,
+    attemptId: string,
+  ) {
+    const { key, inspection } = yield* savedSelection(
+      task.route.connectionId,
+      task.route.model,
+      task.role,
     );
+    yield* store.bindAttempt({
+      attemptId,
+      taskId: task.id,
+      reviewId: task.reviewId,
+      requestDigest: Result.digest(Result.canonicalJson(task)),
+      key,
+      keyDigest: Key.keyDigest(key),
+      recordedAt: DateTime.formatIso(yield* DateTime.now),
+      inspection,
+    });
   });
   const inspect = Effect.fn("ReviewCapabilityService.inspect")(function* (
     id: ConnectionId,
@@ -122,6 +97,6 @@ const make = Effect.gen(function* () {
     yield* authority.owner();
     return yield* inspectSaved(id, model, role);
   });
-  return ReviewCapabilityService.of({ inspectSaved, inspect });
+  return ReviewCapabilityService.of({ bindTask, inspectSaved, inspect });
 });
 export const layer = Layer.effect(ReviewCapabilityService, make);
