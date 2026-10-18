@@ -1252,3 +1252,20 @@ it.effect(
     );
   },
 );
+
+it.effect.each(["openai-strict", "deepseek-nonthinking-json-v1"] as const)(
+  "%s still rejects OpenRouter's repeated one-choice accounting terminal before tool effects",
+  (dialect) => {
+    const events = toolRound();
+    const terminal = chunk({}, "tool_calls");
+    events.splice(2, 1, terminal, { ...terminal, usage: { total_tokens: 1 } });
+    const rig = fixture({ dialect, rounds: [events] });
+    return rig.use(({ run }) =>
+      Effect.gen(function* () {
+        expect((yield* Effect.flip(run())).code).toBe("DISPATCHED_PROTOCOL_INVALID");
+        expect(rig.toolCalls()).toBe(0);
+        expect(rig.requests).toHaveLength(1);
+      }),
+    );
+  },
+);

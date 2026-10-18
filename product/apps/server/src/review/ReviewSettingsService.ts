@@ -38,6 +38,13 @@ const trustedNative = Configuration.NativeTrustedHostConnectionConfiguration;
 const messages = Configuration.MessagesConnectionConfiguration;
 export const TrustedReviewConnection = Schema.Union([
   Schema.Struct({
+    kind: Configuration.OpenRouterConnectionConfiguration.fields.kind,
+    dialect: Configuration.OpenRouterConnectionConfiguration.fields.dialect,
+    label: Configuration.OpenRouterConnectionConfiguration.fields.label,
+    endpoint: Configuration.OpenRouterConnectionConfiguration.fields.endpoint,
+    routing: Configuration.OpenRouterConnectionConfiguration.fields.routing,
+  }),
+  Schema.Struct({
     kind: Configuration.DeepSeekConnectionConfiguration.fields.kind,
     dialect: Configuration.DeepSeekConnectionConfiguration.fields.dialect,
     label: Configuration.DeepSeekConnectionConfiguration.fields.label,
@@ -195,6 +202,9 @@ const publicConnection = (
   id: record.value.id,
   kind: record.value.kind,
   ...(record.value.kind === "chat-completions" ? { dialect: record.value.dialect } : {}),
+  ...(record.value.kind === "chat-completions" && record.value.dialect === "openrouter-strict-v1"
+    ? { routing: record.value.routing }
+    : {}),
   label: record.value.label,
   retired: record.retired,
   availability: record.retired

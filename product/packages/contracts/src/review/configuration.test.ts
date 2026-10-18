@@ -222,3 +222,19 @@ describe("saved review configuration", () => {
     ).toThrow();
   });
 });
+
+it("OpenRouter public settings retain exact requested routing and exclude private endpoint", () => {
+  const input = {
+    id: "router",
+    kind: "chat-completions",
+    dialect: "openrouter-strict-v1",
+    routing: { selection: "only", providerSlug: "Provider/region-1" },
+    label: "Router",
+    retired: false,
+    availability: { status: "limited", code: "CREDENTIAL_NOT_CHECKED", message: "Unverified" },
+  };
+  expect(decodeConnection(input)).toEqual(input);
+  expect(() =>
+    decodeConnection({ ...input, endpoint: "https://openrouter.ai/api/v1/chat/completions" }),
+  ).toThrow();
+});

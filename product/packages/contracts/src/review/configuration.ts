@@ -111,6 +111,21 @@ export const ReviewAvailability = Schema.Struct({
   message: Schema.String,
 });
 export type ReviewAvailability = typeof ReviewAvailability.Type;
+/** Owner-requested service routing, distinct from any reported serving provider. */
+export const OpenRouterRouting = Schema.Union([
+  Schema.Struct({ selection: Schema.Literal("router-selected") }),
+  Schema.Struct({
+    selection: Schema.Literal("only"),
+    providerSlug: Schema.String.check(
+      Schema.isMaxLength(256),
+      Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_./-]*$/),
+      Schema.makeFilter((value) =>
+        value.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
+      ),
+    ),
+  }),
+]);
+export type OpenRouterRouting = typeof OpenRouterRouting.Type;
 const publicNativeConnection = Schema.Union([
   Schema.Struct({ contract: Schema.Literal("fixed-policy-v1") }),
   Schema.Struct({
@@ -132,7 +147,10 @@ export const PublicReviewConnection = Schema.Struct({
     "anthropic-messages",
     "chat-completions",
   ]),
-  dialect: Schema.optionalKey(Schema.Literals(["openai-strict", "deepseek-nonthinking-json-v1"])),
+  dialect: Schema.optionalKey(
+    Schema.Literals(["openai-strict", "deepseek-nonthinking-json-v1", "openrouter-strict-v1"]),
+  ),
+  routing: Schema.optionalKey(OpenRouterRouting),
   label: ReviewTokenInput.fields.label,
   retired: Schema.Boolean,
   availability: ReviewAvailability,

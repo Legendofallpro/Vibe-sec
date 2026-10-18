@@ -67,7 +67,15 @@ export const DeepSeekConnectionConfiguration = Schema.Struct({
   dialect: Schema.Literal("deepseek-nonthinking-json-v1"),
   endpoint: Schema.Literal("https://api.deepseek.com/beta/chat/completions"),
 });
+export const OpenRouterConnectionConfiguration = Schema.Struct({
+  ...connectionFields,
+  kind: Schema.Literal("chat-completions"),
+  dialect: Schema.Literal("openrouter-strict-v1"),
+  endpoint: Schema.Literal("https://openrouter.ai/api/v1/chat/completions"),
+  routing: C.OpenRouterRouting,
+});
 export const ConnectionConfiguration = Schema.Union([
+  OpenRouterConnectionConfiguration,
   DeepSeekConnectionConfiguration,
   NativeTrustedHostConnectionConfiguration,
   ChatConnectionConfiguration,

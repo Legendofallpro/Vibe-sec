@@ -228,3 +228,71 @@ it("DeepSeek owner payload retains its declaration and rejects excess input unde
       decodeSaveConnectionPayload({ connection: { ...connection, ...extra } }),
     ).toThrow();
 });
+
+it("OpenRouter owner payload preserves requested routing through default decoding", () => {
+  for (const routing of [
+    { selection: "router-selected" },
+    { selection: "only", providerSlug: "Provider/region-1" },
+  ]) {
+    const connection = {
+      kind: "chat-completions",
+      dialect: "openrouter-strict-v1",
+      label: "OpenRouter",
+      endpoint: "https://openrouter.ai/api/v1/chat/completions",
+      routing,
+    };
+    expect(decodeSaveConnectionPayload({ connection })).toEqual({ connection });
+    for (const extra of [
+      { n: 1 },
+      { provider: {} },
+      { allow_fallbacks: true },
+      { tools: [] },
+      { routing: { ...routing, allow_fallbacks: true } },
+    ])
+      expect(() =>
+        decodeSaveConnectionPayload({ connection: { ...connection, ...extra } }),
+      ).toThrow();
+  }
+});
+
+it.each([
+  undefined,
+  null,
+  {},
+  { selection: "only" },
+  { selection: "router-selected", providerSlug: "x" },
+  { selection: "only", providerSlug: "a//b" },
+  { selection: "only", providerSlug: "a/../b" },
+  { selection: "only", providerSlug: "https://provider" },
+  { selection: "only", providerSlug: "a:b" },
+  { selection: "only", providerSlug: "/a" },
+  { selection: "only", providerSlug: "a/" },
+  { selection: "only", providerSlug: "a b" },
+  { selection: "only", providerSlug: "a".repeat(257) },
+])("OpenRouter default owner decoder rejects malformed routing %j", (routing) => {
+  expect(() =>
+    decodeSaveConnectionPayload({
+      connection: {
+        kind: "chat-completions",
+        dialect: "openrouter-strict-v1",
+        label: "Router",
+        endpoint: "https://openrouter.ai/api/v1/chat/completions",
+        routing,
+      },
+    }),
+  ).toThrow();
+});
+
+it("DeepSeek rejects a requested OpenRouter routing field without downgrading", () => {
+  expect(() =>
+    decodeSaveConnectionPayload({
+      connection: {
+        kind: "chat-completions",
+        dialect: "deepseek-nonthinking-json-v1",
+        label: "DeepSeek",
+        endpoint: "https://api.deepseek.com/beta/chat/completions",
+        routing: { selection: "router-selected" },
+      },
+    }),
+  ).toThrow();
+});

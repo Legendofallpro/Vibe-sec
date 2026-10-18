@@ -66,13 +66,22 @@ export interface MessagesConnection {
   readonly identity: string;
   readonly endpoint: string;
 }
-export interface ChatConnection {
-  readonly kind: "chat-completions";
-  readonly dialect: "openai-strict" | "deepseek-nonthinking-json-v1";
-  readonly id: C.ConnectionId;
-  readonly identity: string;
-  readonly endpoint: string;
-}
+export type ChatConnection =
+  | {
+      readonly kind: "chat-completions";
+      readonly dialect: "openai-strict" | "deepseek-nonthinking-json-v1";
+      readonly id: C.ConnectionId;
+      readonly identity: string;
+      readonly endpoint: string;
+    }
+  | {
+      readonly kind: "chat-completions";
+      readonly dialect: "openrouter-strict-v1";
+      readonly id: C.ConnectionId;
+      readonly identity: string;
+      readonly endpoint: string;
+      readonly routing: C.OpenRouterRouting;
+    };
 export class Connections extends Context.Service<
   Connections,
   {

@@ -542,6 +542,7 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
       dialect: "deepseek-nonthinking-json-v1",
       endpoint: "https://api.deepseek.com/beta/chat/completions",
     },
+    { dialect: "openrouter-strict-v1", endpoint: "https://openrouter.ai/api/v1/chat/completions" },
   ])(
     "$dialect Chat credentials retain immutable revisions, retirement and public masking",
     ({ dialect, endpoint }) =>
@@ -553,6 +554,9 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
           const input = {
             kind: "chat-completions",
             dialect,
+            ...(dialect === "openrouter-strict-v1"
+              ? { routing: { selection: "only", providerSlug: "Provider/region-1" } }
+              : {}),
             label: "Messages",
             endpoint,
           };
@@ -576,6 +580,11 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
           const original = saved.success;
           expect(original.kind).toBe("chat-completions");
           expect(original.dialect).toBe(dialect);
+          if (dialect === "openrouter-strict-v1")
+            expect(original.routing).toEqual({
+              selection: "only",
+              providerSlug: "Provider/region-1",
+            });
           expect((yield* store.getConnection(original.id))?.value).toMatchObject({
             dialect,
             endpoint,
@@ -590,6 +599,12 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
             dialect,
             endpoint,
           });
+          if (dialect === "openrouter-strict-v1") {
+            expect(revised.routing).toEqual(original.routing);
+            expect((yield* store.getConnection(revised.id))?.value).toMatchObject({
+              routing: original.routing,
+            });
+          }
           yield* settings.retireConnection(original.id);
           expect((yield* store.getConnection(original.id))?.retired).toBe(true);
           expect((yield* store.getConnection(original.id))?.value.kind).toBe("chat-completions");

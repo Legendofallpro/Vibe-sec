@@ -80,8 +80,9 @@ export function ReviewSettings({
   const [showFirstUse, setShowFirstUse] = useState(false);
   const generation = useRef(0);
   const [kind, setKind] = useState<
-    C.ReviewConnectionCommand["kind"] | "deepseek-nonthinking-json-v1"
+    C.ReviewConnectionCommand["kind"] | "deepseek-nonthinking-json-v1" | "openrouter-strict-v1"
   >("openai-responses");
+  const [routing, setRouting] = useState<"router-selected" | "only">("router-selected");
   const [editing, setEditing] = useState<C.PublicReviewSettings["profiles"][number] | null>(null);
   const [issued, setIssued] = useState<C.IssuedReviewToken | null>(null);
   const root = useRef<HTMLElement>(null);
@@ -95,6 +96,7 @@ export function ReviewSettings({
     setNotice("");
     setBusy(false);
     setKind("openai-responses");
+    setRouting("router-selected");
     setShowFirstUse(false);
     firstUseShown.current = false;
     return () => {
@@ -181,7 +183,7 @@ export function ReviewSettings({
         : native?.contract === "fixed-policy-v1"
           ? "Fixed policy v1 · unavailable"
           : connection?.dialect
-            ? `${connection.kind} · ${connection.dialect}`
+            ? `${connection.kind} · ${connection.dialect}${connection.routing ? ` · requested ${connection.routing.selection === "only" ? connection.routing.providerSlug : "router-selected"}` : ""}`
             : (connection?.kind ?? "original contract");
     const compatibility =
       native?.contract === "native-trusted-host-v1"
@@ -240,39 +242,53 @@ export function ReviewSettings({
             onSubmit={(event) =>
               submit(event, async (data, isCurrent) => {
                 const connection: C.ReviewConnectionCommand =
-                  kind === "deepseek-nonthinking-json-v1"
+                  kind === "openrouter-strict-v1"
                     ? {
                         kind: "chat-completions",
-                        dialect: "deepseek-nonthinking-json-v1",
+                        dialect: "openrouter-strict-v1",
                         label: value(data, "label"),
-                        endpoint: "https://api.deepseek.com/beta/chat/completions",
+                        endpoint: "https://openrouter.ai/api/v1/chat/completions",
+                        routing:
+                          routing === "only"
+                            ? { selection: "only", providerSlug: value(data, "providerSlug") }
+                            : { selection: "router-selected" },
                       }
-                    : kind === "chat-completions"
+                    : kind === "deepseek-nonthinking-json-v1"
                       ? {
-                          kind,
-                          dialect: "openai-strict",
+                          kind: "chat-completions",
+                          dialect: "deepseek-nonthinking-json-v1",
                           label: value(data, "label"),
-                          endpoint: value(data, "endpoint"),
+                          endpoint: "https://api.deepseek.com/beta/chat/completions",
                         }
-                      : kind !== "claude-native"
-                        ? { kind, label: value(data, "label"), endpoint: value(data, "endpoint") }
-                        : {
+                      : kind === "chat-completions"
+                        ? {
                             kind,
+                            dialect: "openai-strict",
                             label: value(data, "label"),
-                            nativeContract: "native-trusted-host-v1",
-                            providerInstanceId: C.ProviderInstanceId.make(
-                              value(data, "providerInstanceId"),
-                            ),
-                            expectedRuntimeVersion: C.NativeRuntimeVersion.make(
-                              value(data, "expectedRuntimeVersion"),
-                            ),
-                          };
+                            endpoint: value(data, "endpoint"),
+                          }
+                        : kind !== "claude-native"
+                          ? { kind, label: value(data, "label"), endpoint: value(data, "endpoint") }
+                          : {
+                              kind,
+                              label: value(data, "label"),
+                              nativeContract: "native-trusted-host-v1",
+                              providerInstanceId: C.ProviderInstanceId.make(
+                                value(data, "providerInstanceId"),
+                              ),
+                              expectedRuntimeVersion: C.NativeRuntimeVersion.make(
+                                value(data, "expectedRuntimeVersion"),
+                              ),
+                            };
                 const secret = value(data, "secret");
                 const result = await client.saveConnection(
                   connection,
                   kind !== "claude-native" && secret ? secret : undefined,
                 );
-                if (isCurrent()) setKind("openai-responses");
+                if (isCurrent()) {
+                  setKind("openai-responses");
+                  setRouting("router-selected");
+                }
                 return `Saved new connection ${result.id}. Select this ID in a new profile version.`;
               })
             }
@@ -287,15 +303,17 @@ export function ReviewSettings({
                   onChange={(event) => {
                     const selected = event.target.value;
                     setKind(
-                      selected === "deepseek-nonthinking-json-v1"
-                        ? "deepseek-nonthinking-json-v1"
-                        : selected === "claude-native"
-                          ? "claude-native"
-                          : selected === "chat-completions"
-                            ? "chat-completions"
-                            : selected === "anthropic-messages"
-                              ? "anthropic-messages"
-                              : "openai-responses",
+                      selected === "openrouter-strict-v1"
+                        ? "openrouter-strict-v1"
+                        : selected === "deepseek-nonthinking-json-v1"
+                          ? "deepseek-nonthinking-json-v1"
+                          : selected === "claude-native"
+                            ? "claude-native"
+                            : selected === "chat-completions"
+                              ? "chat-completions"
+                              : selected === "anthropic-messages"
+                                ? "anthropic-messages"
+                                : "openai-responses",
                     );
                     setShowFirstUse(selected === "claude-native" && !firstUseShown.current);
                     if (selected === "claude-native") firstUseShown.current = true;
@@ -307,6 +325,9 @@ export function ReviewSettings({
                   </option>
                   <option value="deepseek-nonthinking-json-v1">
                     DeepSeek · nonthinking JSON · unverified
+                  </option>
+                  <option value="openrouter-strict-v1">
+                    OpenRouter · strict routed Chat · unverified
                   </option>
                   <option value="anthropic-messages">Anthropic Messages · unverified</option>
                   <option value="claude-native">
@@ -321,26 +342,60 @@ export function ReviewSettings({
               {kind !== "claude-native" ? (
                 <>
                   <label>
-                    {kind === "deepseek-nonthinking-json-v1"
-                      ? "DeepSeek fixed HTTPS endpoint"
-                      : kind === "chat-completions"
-                        ? "Chat Completions HTTPS endpoint"
-                        : kind === "anthropic-messages"
-                          ? "Messages HTTPS endpoint"
-                          : "Responses HTTPS endpoint"}
+                    {kind === "openrouter-strict-v1"
+                      ? "OpenRouter fixed HTTPS endpoint"
+                      : kind === "deepseek-nonthinking-json-v1"
+                        ? "DeepSeek fixed HTTPS endpoint"
+                        : kind === "chat-completions"
+                          ? "Chat Completions HTTPS endpoint"
+                          : kind === "anthropic-messages"
+                            ? "Messages HTTPS endpoint"
+                            : "Responses HTTPS endpoint"}
                     <Input
                       key={kind}
                       name="endpoint"
                       type="url"
                       required
-                      readOnly={kind === "deepseek-nonthinking-json-v1"}
+                      readOnly={
+                        kind === "deepseek-nonthinking-json-v1" || kind === "openrouter-strict-v1"
+                      }
                       defaultValue={
-                        kind === "deepseek-nonthinking-json-v1"
-                          ? "https://api.deepseek.com/beta/chat/completions"
-                          : ""
+                        kind === "openrouter-strict-v1"
+                          ? "https://openrouter.ai/api/v1/chat/completions"
+                          : kind === "deepseek-nonthinking-json-v1"
+                            ? "https://api.deepseek.com/beta/chat/completions"
+                            : ""
                       }
                     />
                   </label>
+                  {kind === "openrouter-strict-v1" && (
+                    <>
+                      <p>
+                        OpenRouter strict routed Chat requires a supported literal namespace/model.
+                        Presets, router models and variants are unsupported. Compatibility is
+                        unverified; requested routing does not prove the serving provider.
+                      </p>
+                      <label>
+                        Requested routing
+                        <select
+                          name="routing"
+                          value={routing}
+                          onChange={(event) =>
+                            setRouting(event.target.value === "only" ? "only" : "router-selected")
+                          }
+                        >
+                          <option value="router-selected">Router selected service</option>
+                          <option value="only">One requested provider slug</option>
+                        </select>
+                      </label>
+                      {routing === "only" && (
+                        <label>
+                          Requested provider slug
+                          <Input name="providerSlug" required maxLength={256} />
+                        </label>
+                      )}
+                    </>
+                  )}
                   {kind === "deepseek-nonthinking-json-v1" && (
                     <p>
                       DeepSeek JSON output uses the official beta endpoint with thinking disabled.
@@ -403,6 +458,8 @@ export function ReviewSettings({
               <li key={connection.id}>
                 {connection.label} · {connection.id} · {connection.kind}
                 {connection.dialect && ` · ${connection.dialect}`}
+                {connection.routing &&
+                  ` · requested ${connection.routing.selection === "only" ? connection.routing.providerSlug : "router-selected"}`}
                 <p>
                   {connection.availability.code}: {connection.availability.message}
                 </p>
@@ -637,8 +694,10 @@ export function ReviewSettings({
                           <option key={connection.id} value={connection.id}>
                             {connection.label} · {connection.id} ·{" "}
                             {connection.native?.contract ?? connection.kind}
-                            {connection.dialect && ` · ${connection.dialect}`} ·{" "}
-                            {connection.availability.code}
+                            {connection.dialect && ` · ${connection.dialect}`}
+                            {connection.routing &&
+                              ` · requested ${connection.routing.selection === "only" ? connection.routing.providerSlug : "router-selected"}`}{" "}
+                            · {connection.availability.code}
                           </option>
                         ))}
                     </select>
