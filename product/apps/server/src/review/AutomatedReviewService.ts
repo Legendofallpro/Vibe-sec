@@ -721,6 +721,22 @@ const make = Effect.gen(function* () {
       const validated = yield* Tools.validateFocusedArtifact(store, task, output.artifact).pipe(
         Effect.result,
       );
+      // Final validation yields to storage. An accepted parent stop remains distinct from expiry.
+      if (!trusted && (signal.aborted || deadlineExpired || Date.now() >= deadline)) {
+        yield* store.putAttempt({ ...attempt, state: "cancelled", remoteStop: output.remoteStop });
+        yield* record(job, "task.limited", {
+          taskId: task.id,
+          role,
+          code: signal.aborted ? "CANCELLED" : "TIME_LIMIT",
+          requestedConnectionId: task.route.connectionId,
+          requestedModel: task.route.model,
+          actualConnectionId: output.actualConnectionId,
+          actualModel: output.actualModel,
+          usage: output.usage,
+          remoteStop: output.remoteStop,
+        });
+        return { artifact: null, failure: null, deadline, stop: true };
+      }
       if (validated._tag === "Failure") {
         yield* store.putAttempt({ ...attempt, state: "failed", remoteStop: output.remoteStop });
         yield* record(job, "task.limited", {
@@ -752,33 +768,15 @@ const make = Effect.gen(function* () {
           stop: admission !== "completed",
         };
       }
-      const outputId = artifactId(`role-output-${task.id}`);
-      yield* store.putArtifact({
-        id: outputId,
-        reviewId: job.id,
-        snapshotId: job.snapshotId,
-        kind: "role-artifact",
-        content: Schema.decodeUnknownSync(C.JsonObject)(validated.success),
-        digest: Result.digest(Result.canonicalJson(validated.success)),
-      });
-      yield* store.putAttempt({ ...attempt, state: "completed", remoteStop: output.remoteStop });
-      yield* record(job, "task.completed", {
-        taskId: task.id,
-        role,
-        artifactId: outputId,
-        ...(native === undefined ? {} : { native }),
-        requestedConnectionId: task.route.connectionId,
-        requestedModel: task.route.model,
-        actualConnectionId: output.actualConnectionId,
-        actualModel: output.actualModel,
-        usage: output.usage,
-        remoteStop: output.remoteStop,
+      const admission = yield* store.completeDirectTask(task, attempt.id, {
+        ...output,
+        artifact: validated.success,
       });
       return {
-        artifact: validated.success,
+        artifact: admission === "completed" ? validated.success : null,
         failure: null,
         deadline,
-        stop: false,
+        stop: admission !== "completed",
       };
     }).pipe(
       Effect.catch((failure) => {
@@ -1425,14 +1423,20 @@ const make = Effect.gen(function* () {
     // Previously saved reports and completed attempts keep their original facts.
     // Authorized cancellation stops new effects while its durable state/event writes wait.
     running?.controller.abort();
-    const cancelled = yield* store.updateJob(job.id, {
+    yield* store.updateJob(job.id, {
       state: running ? "cancelling" : "cancelled",
       cancellationReason: reason,
     });
     yield* record(job, "review.cancel-requested", { reason });
+    // Finish may have read the pre-cancellation state while this durable write waited.
+    // The captured owner remains authoritative for its finished/acknowledged resources.
+    if (running?.pipelineFinished && running.pendingOwned.size === 0) {
+      yield* store.updateJob(job.id, { state: "cancelled" });
+      if (active.get(job.id) === running) yield* finish(job);
+    }
     waiting.delete(job.id);
     yield* pump();
-    return yield* publicJob(cancelled);
+    return yield* publicJob((yield* store.get(job.id))!);
   });
   const dispatchPending = Effect.fn("AutomatedReviewService.dispatchPending")(function* () {
     let cursor: string | null = null;

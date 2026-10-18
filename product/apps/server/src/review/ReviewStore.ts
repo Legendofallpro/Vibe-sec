@@ -381,6 +381,12 @@ export class ReviewStore extends Context.Service<
     readonly putTask: (task: C.RoleTask) => Effect.Effect<void, C.ReviewError>;
     readonly listTasks: (id: C.ReviewId) => Effect.Effect<ReadonlyArray<C.RoleTask>, C.ReviewError>;
     readonly putAttempt: (attempt: StoredAttempt) => Effect.Effect<void, C.ReviewError>;
+    /** Atomically accept a standard result against current admission and original deadlines. */
+    readonly completeDirectTask: (
+      task: C.RoleTask,
+      attemptId: string,
+      output: C.RunnerResult,
+    ) => Effect.Effect<"completed" | "cancelled" | "expired", C.ReviewError>;
     /** Atomically accept an owned trusted result against current admission and original deadlines. */
     readonly completeNativeTask: (
       task: C.RoleTask,
@@ -947,6 +953,120 @@ const make = Effect.gen(function* () {
       return yield* error("conflict", "Attempt identity or uncertain outcome cannot be replaced.");
     yield* sql`INSERT INTO review_attempts (id, task_id, state, remote_stop, body) VALUES (${merged.id}, ${merged.taskId}, ${merged.state}, ${merged.remoteStop}, ${canonical(merged)}) ON CONFLICT(id) DO UPDATE SET state = excluded.state, remote_stop = excluded.remote_stop, body = excluded.body`;
   }, transaction);
+  const completeDirectTask = Effect.fn("ReviewStore.completeDirectTask")(function* (
+    input: C.RoleTask,
+    attemptId: string,
+    result: C.RunnerResult,
+  ) {
+    const task = yield* decode(C.RoleTask, input);
+    const output = yield* decode(C.RunnerResult, result);
+    const saved = yield* read("review_tasks", task.id, C.RoleTask);
+    const attempt = yield* read("review_attempts", attemptId, StoredAttempt);
+    const job = yield* requireJob(task.reviewId);
+    const route = job.profile.routes[task.role];
+    if (
+      !saved ||
+      canonical(saved) !== canonical(task) ||
+      task.snapshotId !== job.snapshotId ||
+      !attempt ||
+      attempt.state !== "running" ||
+      attempt.taskId !== task.id ||
+      attempt.requestDigest !== Result.digest(Result.canonicalJson(saved)) ||
+      task.route.nativeContract === "native-trusted-host-v1" ||
+      (canonical(task.route) !== canonical(route) &&
+        canonical(task.route) !==
+          canonical(route.fallback ? { ...route.fallback, fallback: null } : null)) ||
+      output.status !== "completed" ||
+      output.artifact === null ||
+      output.artifact.role !== task.role ||
+      output.actualConnectionId !== task.route.connectionId ||
+      output.remoteStop !== "confirmed" ||
+      output.native !== undefined
+    )
+      return yield* error("ownership", "The direct completion is not the original running result.");
+    const dispatches = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'task.dispatch' AND json_extract(body, '$.payload.taskId') = ${task.id}`;
+    const dispatch =
+      dispatches.length === 1 ? yield* parse(C.ReviewEvent, dispatches[0]!.body) : null;
+    const acceptedRows = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND sequence = 1`;
+    const accepted = acceptedRows[0] ? yield* parse(C.ReviewEvent, acceptedRows[0].body) : null;
+    if (
+      !dispatch ||
+      dispatch.payload.attemptId !== attempt.id ||
+      dispatch.payload.handler !== "dispatch" ||
+      !Number.isFinite(Date.parse(dispatch.at)) ||
+      !accepted ||
+      accepted.type !== "review.accepted" ||
+      !Number.isFinite(Date.parse(accepted.at))
+    )
+      return yield* error("ownership", "The direct completion has no original accepted dispatch.");
+    // Acquire the SQL transaction before checking authority: validation and writes can queue.
+    let admission: "completed" | "cancelled" | "expired" = "completed";
+    if (job.cancellationReason !== null || job.state === "cancelling" || job.state === "cancelled")
+      admission = "cancelled";
+    else {
+      if (job.state !== "running")
+        return yield* error("TASK_DENIED", "The review no longer admits direct completion.");
+      const deadline = yield* requireTaskDeadline(job, saved).pipe(
+        Effect.mapError(mapError),
+        Effect.result,
+      );
+      if (deadline._tag === "Failure") {
+        if (deadline.failure.code !== "TIME_LIMIT") return yield* deadline.failure;
+        admission = "expired";
+      }
+    }
+    const metadata = {
+      requestedConnectionId: task.route.connectionId,
+      requestedModel: task.route.model,
+      actualConnectionId: output.actualConnectionId,
+      actualModel: output.actualModel,
+      usage: output.usage,
+      remoteStop: output.remoteStop,
+    };
+    if (admission !== "completed") {
+      yield* sql`UPDATE review_attempts SET state = 'cancelled', remote_stop = ${output.remoteStop}, body = ${canonical({ ...attempt, state: "cancelled", remoteStop: output.remoteStop })} WHERE id = ${attempt.id}`;
+      yield* appendNextRaw(job.id, {
+        type: "task.limited",
+        handler: "information",
+        at: new Date().toISOString(),
+        payload: {
+          taskId: task.id,
+          role: task.role,
+          code: admission === "cancelled" ? "CANCELLED" : "TIME_LIMIT",
+          ...metadata,
+        },
+      });
+      return admission;
+    }
+    const artifact = yield* decode(StoredArtifact, {
+      id: `role-output-${task.id}`,
+      reviewId: job.id,
+      snapshotId: task.snapshotId,
+      kind: "role-artifact",
+      content: output.artifact,
+      digest: Result.digest(Result.canonicalJson(output.artifact)),
+    });
+    yield* allowedSnapshot(job, artifact.snapshotId);
+    yield* immutable(
+      "review_artifacts",
+      "id",
+      artifact.id,
+      canonical(artifact),
+      sql`INSERT INTO review_artifacts (id, review_id, snapshot_id, body) VALUES (${artifact.id}, ${artifact.reviewId}, ${artifact.snapshotId}, ${canonical(artifact)})`,
+    );
+    yield* sql`UPDATE review_attempts SET state = 'completed', remote_stop = ${output.remoteStop}, body = ${canonical({ ...attempt, state: "completed", remoteStop: output.remoteStop })} WHERE id = ${attempt.id}`;
+    yield* appendNextRaw(job.id, {
+      type: "task.completed",
+      handler: "information",
+      at: new Date().toISOString(),
+      payload: { taskId: task.id, role: task.role, artifactId: artifact.id, ...metadata },
+    });
+    return admission;
+  }, transaction);
   const completeNativeTask = Effect.fn("ReviewStore.completeNativeTask")(function* (
     input: C.RoleTask,
     attemptId: string,
@@ -1506,6 +1626,7 @@ const make = Effect.gen(function* () {
     putTask,
     putAttempt,
     recordNativeProgress,
+    completeDirectTask,
     completeNativeTask,
     putCandidate,
     putObservation,

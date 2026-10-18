@@ -72,12 +72,15 @@ const setup = Effect.fnUntraced(function* (
     behavior?:
       | "normal"
       | "repair"
+      | "repair-once"
       | "uncertain"
       | "foreign"
       | "check"
       | "completed-unknown"
       | "unreviewed"
       | "forged-native";
+    onFinalValidation?: (task: C.RoleTask) => Effect.Effect<void>;
+    onDirectAdmission?: () => Effect.Effect<void>;
     onDiscovery?: (task: C.RoleTask) => Effect.Effect<void, C.ReviewError>;
     worker?: Worker.ManagedWorker["Service"];
     submitDuring?: C.ReviewRole;
@@ -133,10 +136,27 @@ const setup = Effect.fnUntraced(function* (
       ),
     ),
   );
+  let returnedTask: C.RoleTask | null = null;
+  const store: Store.ReviewStore["Service"] = {
+    ...rig.store,
+    completeDirectTask: (task, attemptId, output) =>
+      (options.onDirectAdmission?.() ?? Effect.void).pipe(
+        Effect.andThen(rig.store.completeDirectTask(task, attemptId, output)),
+      ),
+    getSnapshot: (id) =>
+      Effect.gen(function* () {
+        if (returnedTask && options.onFinalValidation) {
+          const task = returnedTask;
+          returnedTask = null;
+          yield* options.onFinalValidation(task);
+        }
+        return yield* rig.store.getSnapshot(id);
+      }),
+  };
   let captures = 0;
   let calls = 0;
   const external = Layer.mergeAll(
-    Layer.succeed(Store.ReviewStore, rig.store),
+    Layer.succeed(Store.ReviewStore, store),
     Layer.succeed(CapabilityStore.ReviewCapabilityStore, capabilityStore),
     Layer.succeed(Engine.CapabilityBindings, { bind: () => Effect.void }),
     Layer.succeed(Engine.Profiles, { resolve: () => Effect.succeed(profile) }),
@@ -205,7 +225,8 @@ const setup = Effect.fnUntraced(function* (
         Effect.gen(function* () {
           calls++;
           const budget = yield* Runner.RequestBudget;
-          const rounds = options.behavior === "repair" && calls === 1 ? 23 : 1;
+          const rounds =
+            ["repair", "repair-once"].includes(options.behavior ?? "") && calls === 1 ? 23 : 1;
           for (let index = 0; index < rounds; index++)
             yield* budget.reserve(task, "responses-request");
           const response = yield* tools.invoke(
@@ -329,11 +350,12 @@ const setup = Effect.fnUntraced(function* (
               };
               break;
           }
-          if (options.behavior === "repair")
+          if (options.behavior === "repair" || (options.behavior === "repair-once" && calls === 1))
             return yield* Runner.error(
               "DISPATCHED_INVALID_OUTPUT",
               "The final JSON was malformed.",
             );
+          returnedTask = task;
           return {
             status: "completed" as const,
             artifact,
@@ -385,6 +407,8 @@ const nativeSetup = Effect.fnUntraced(function* (
   options: {
     manual?: boolean;
     onJobRead?: () => Effect.Effect<void>;
+    onCancellationWrite?: () => Effect.Effect<void>;
+    beforeReport?: () => Effect.Effect<void>;
     failCapabilityInsert?: boolean;
     afterCapabilityBind?: (task: C.RoleTask) => Effect.Effect<void>;
     io?: NativeRig.RigOptions;
@@ -473,6 +497,16 @@ const nativeSetup = Effect.fnUntraced(function* (
   const store: Store.ReviewStore["Service"] = {
     ...actualStore,
     get: (id) => (options.onJobRead?.() ?? Effect.void).pipe(Effect.andThen(actualStore.get(id))),
+    updateJob: (id, changes) =>
+      (changes.cancellationReason !== undefined
+        ? (options.onCancellationWrite?.() ?? Effect.void)
+        : Effect.void
+      ).pipe(Effect.andThen(actualStore.updateJob(id, changes))),
+    putArtifact: (artifact) =>
+      (artifact.kind === "review-report"
+        ? (options.beforeReport?.() ?? Effect.void)
+        : Effect.void
+      ).pipe(Effect.andThen(actualStore.putArtifact(artifact))),
     getSnapshot: (id) =>
       Effect.suspend(() => {
         if (resultDelivered && !validationGated && options.onFinalValidation) {
@@ -2614,6 +2648,295 @@ it.effect(
         );
         expect(yield* test.store.events(job.id)).toEqual(completedEvents);
         expect(yield* test.store.getArtifact(reportId)).toEqual(originalReport);
+      } finally {
+        yield* Deferred.succeed(release, undefined);
+        yield* test.dispose();
+      }
+    }),
+);
+
+it.effect.each(["initial", "repair"] as const)(
+  "fix1 direct %s cannot complete after final validation crosses its original cutoff",
+  (purpose) =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<C.RoleTask>();
+      const release = yield* Deferred.make<void>();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const test = yield* setup({
+        ...(purpose === "repair" ? { behavior: "repair-once" as const } : {}),
+        onFinalValidation: (task) =>
+          task.role === "discovery"
+            ? Deferred.succeed(entered, task).pipe(Effect.andThen(Deferred.await(release)))
+            : Effect.void,
+      });
+      try {
+        const job = yield* test.run(
+          test.service.create(test.input, principal, `fix1-late-${purpose}`),
+        );
+        const task = yield* Deferred.await(entered);
+        const intent = (yield* test.run(test.rig.store.events(job.id))).find(
+          (event) => event.type === "task.dispatch" && event.payload.taskId === task.id,
+        )!;
+        expect(intent.payload.purpose).toBe(purpose);
+        const deadline = intent.payload.deadline as number;
+        expect(Date.now()).toBeLessThan(deadline);
+        vi.setSystemTime(deadline + 1);
+        yield* TestClock.adjust(task.remaining.taskMs + 1);
+        yield* Deferred.succeed(release, undefined);
+        yield* test.run(test.service.drain());
+        expect(
+          yield* test.run(test.rig.store.getArtifact(decodeArtifactId(`role-output-${task.id}`))),
+        ).toBeNull();
+        expect(
+          (yield* test.run(test.rig.store.listAttempts(job.id))).find(
+            (attempt) => attempt.taskId === task.id,
+          )?.state,
+        ).not.toBe("completed");
+        const events = yield* test.run(test.rig.store.events(job.id));
+        expect(
+          events.filter(
+            (event) => event.type === "task.completed" && event.payload.taskId === task.id,
+          ),
+        ).toEqual([]);
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "task.limited",
+            payload: expect.objectContaining({ taskId: task.id, code: "TIME_LIMIT" }),
+          }),
+        );
+        expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(
+          purpose === "repair" ? 24 : 1,
+        );
+      } finally {
+        yield* Deferred.succeed(release, undefined);
+        yield* test.dispose();
+        vi.useRealTimers();
+      }
+    }),
+);
+it.effect("fix1 cancellation write reconciles an owner that finishes while the write is held", () =>
+  Effect.gen(function* () {
+    const completed = yield* Deferred.make<void>();
+    const commit = yield* Deferred.make<void>();
+    const writeEntered = yield* Deferred.make<void>();
+    const writeRelease = yield* Deferred.make<void>();
+    const test = yield* nativeSetup({
+      onCompletionCommit: () =>
+        Deferred.succeed(completed, undefined).pipe(Effect.andThen(Deferred.await(commit))),
+      onCancellationWrite: () =>
+        Deferred.succeed(writeEntered, undefined).pipe(
+          Effect.andThen(Deferred.await(writeRelease)),
+        ),
+      beforeReport: () => Deferred.await(writeEntered),
+    });
+    try {
+      const job = yield* test.service.create(test.input, principal, "fix1-cancel-write-finish");
+      yield* Deferred.await(completed);
+      const cancelling = yield* Effect.forkChild(
+        test.service.cancel(job.id, principal, "stop at finalization handoff"),
+      );
+      yield* Deferred.succeed(commit, undefined);
+      yield* Deferred.await(writeEntered);
+      // drain observes actual pipeline finalization and release of its active slot.
+      yield* test.service.drain();
+      const originalEvents = yield* test.store.events(job.id);
+      const originalAttempts = yield* test.store.listAttempts(job.id);
+      const originalReport = yield* test.store.getArtifact(
+        decodeArtifactId(`review-report-${job.id}`),
+      );
+      expect(originalReport).not.toBeNull();
+      expect(originalAttempts.filter((attempt) => attempt.state === "completed")).toHaveLength(1);
+      expect(
+        originalAttempts.find((attempt) => attempt.taskId === test.sessions[0]!.task.id)?.state,
+      ).toBe("completed");
+      expect(yield* Deferred.isDone(test.sessions[0]!.rig.stopped)).toBe(true);
+      yield* Deferred.succeed(writeRelease, undefined);
+      const result = yield* Fiber.join(cancelling);
+      expect(result.state).toBe("cancelled");
+      expect((yield* test.store.get(job.id))?.state).toBe("cancelled");
+      expect(yield* test.store.listAttempts(job.id)).toEqual(originalAttempts);
+      expect(yield* test.store.getArtifact(decodeArtifactId(`review-report-${job.id}`))).toEqual(
+        originalReport,
+      );
+      const events = yield* test.store.events(job.id);
+      expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(1);
+      expect(events.filter((event) => event.type === "review.cancel-requested")).toHaveLength(1);
+      expect(events.filter((event) => event.type !== "review.cancel-requested")).toEqual(
+        originalEvents,
+      );
+      expect(test.sessions).toHaveLength(1);
+      yield* test.service.drain();
+    } finally {
+      yield* Deferred.succeed(commit, undefined);
+      yield* Deferred.succeed(writeRelease, undefined);
+      yield* test.dispose();
+    }
+  }),
+);
+
+it.effect("fix1 direct admission queued behind SQLite cannot cross its original cutoff", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const locked = yield* Deferred.make<void>();
+    const unlock = yield* Deferred.make<void>();
+    const admission = yield* Deferred.make<void>();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const test = yield* setup({
+      onDirectAdmission: () =>
+        Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(admission))),
+    });
+    try {
+      const job = yield* test.run(test.service.create(test.input, principal, "fix1-queued-direct"));
+      yield* Deferred.await(entered);
+      const task = (yield* test.run(test.rig.store.listTasks(job.id)))[0]!;
+      const intent = (yield* test.run(test.rig.store.events(job.id))).find(
+        (event) => event.type === "task.dispatch" && event.payload.taskId === task.id,
+      )!;
+      const deadline = intent.payload.deadline as number;
+      expect(Date.now()).toBeLessThan(deadline);
+      const holder = yield* Effect.forkChild(
+        Effect.promise(() =>
+          test.rig.run(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql.withTransaction(
+                Deferred.succeed(locked, undefined).pipe(Effect.andThen(Deferred.await(unlock))),
+              );
+            }),
+          ),
+        ),
+      );
+      yield* Deferred.await(locked);
+      // Permit direct persistence to run while another real SQLite transaction owns the connection.
+      yield* Deferred.succeed(admission, undefined);
+      vi.setSystemTime(deadline + 1);
+      yield* Deferred.succeed(unlock, undefined);
+      yield* Fiber.join(holder);
+      yield* test.run(test.service.drain());
+      expect(
+        yield* test.run(test.rig.store.getArtifact(decodeArtifactId(`role-output-${task.id}`))),
+      ).toBeNull();
+      expect(
+        (yield* test.run(test.rig.store.listAttempts(job.id))).find(
+          (attempt) => attempt.taskId === task.id,
+        )?.state,
+      ).toBe("cancelled");
+      const events = yield* test.run(test.rig.store.events(job.id));
+      expect(
+        events.filter(
+          (event) => event.type === "task.completed" && event.payload.taskId === task.id,
+        ),
+      ).toEqual([]);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "task.limited",
+          payload: expect.objectContaining({
+            taskId: task.id,
+            code: "TIME_LIMIT",
+            actualModel: "observed-model",
+            remoteStop: "confirmed",
+          }),
+        }),
+      );
+      expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(1);
+    } finally {
+      yield* Deferred.succeed(admission, undefined);
+      yield* Deferred.succeed(unlock, undefined);
+      yield* test.dispose();
+      vi.useRealTimers();
+    }
+  }),
+);
+
+it.effect.each(["initial", "repair"] as const)(
+  "fix1 direct %s released before cutoff retains its original completion",
+  (purpose) =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<C.RoleTask>();
+      const release = yield* Deferred.make<void>();
+      const test = yield* setup({
+        ...(purpose === "repair" ? { behavior: "repair-once" as const } : {}),
+        onFinalValidation: (task) =>
+          task.role === "discovery"
+            ? Deferred.succeed(entered, task).pipe(Effect.andThen(Deferred.await(release)))
+            : Effect.void,
+      });
+      try {
+        const job = yield* test.run(
+          test.service.create(test.input, principal, `fix1-on-time-${purpose}`),
+        );
+        const task = yield* Deferred.await(entered);
+        yield* Deferred.succeed(release, undefined);
+        yield* test.run(test.service.drain());
+        expect(
+          yield* test.run(test.rig.store.getArtifact(decodeArtifactId(`role-output-${task.id}`))),
+        ).toMatchObject({ content: { role: task.role } });
+        expect(
+          (yield* test.run(test.rig.store.listAttempts(job.id))).find(
+            (attempt) => attempt.taskId === task.id,
+          ),
+        ).toMatchObject({ state: "completed", remoteStop: "confirmed" });
+        const events = yield* test.run(test.rig.store.events(job.id));
+        const completed = events.filter(
+          (event) => event.type === "task.completed" && event.payload.taskId === task.id,
+        );
+        expect(completed).toHaveLength(1);
+        expect(completed[0]?.payload).toMatchObject({
+          requestedConnectionId: task.route.connectionId,
+          requestedModel: task.route.model,
+          actualConnectionId: task.route.connectionId,
+          actualModel: "observed-model",
+          usage: { controllableRequests: 1 },
+          remoteStop: "confirmed",
+        });
+        expect(
+          events.filter(
+            (event) => event.type === "task.limited" && event.payload.taskId === task.id,
+          ),
+        ).toEqual([]);
+      } finally {
+        yield* Deferred.succeed(release, undefined);
+        yield* test.dispose();
+      }
+    }),
+);
+it.effect(
+  "fix1 parent cancellation during final validation retains cancellation and producing facts",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<C.RoleTask>();
+      const release = yield* Deferred.make<void>();
+      const test = yield* setup({
+        onFinalValidation: (task) =>
+          Deferred.succeed(entered, task).pipe(Effect.andThen(Deferred.await(release))),
+      });
+      try {
+        const job = yield* test.run(
+          test.service.create(test.input, principal, "fix1-validation-parent-stop"),
+        );
+        const task = yield* Deferred.await(entered);
+        yield* test.run(test.service.cancel(job.id, principal, "stop during validation"));
+        yield* Deferred.succeed(release, undefined);
+        yield* test.run(test.service.drain());
+        expect((yield* test.run(test.service.inspect(job.id, principal))).state).toBe("cancelled");
+        expect(
+          yield* test.run(test.rig.store.getArtifact(decodeArtifactId(`role-output-${task.id}`))),
+        ).toBeNull();
+        const events = yield* test.run(test.rig.store.events(job.id));
+        expect(events.filter((event) => event.type === "task.completed")).toEqual([]);
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "task.limited",
+            payload: expect.objectContaining({
+              taskId: task.id,
+              code: "CANCELLED",
+              actualModel: "observed-model",
+              usage: { controllableRequests: 1 },
+              remoteStop: "confirmed",
+            }),
+          }),
+        );
+        expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(1);
       } finally {
         yield* Deferred.succeed(release, undefined);
         yield* test.dispose();
