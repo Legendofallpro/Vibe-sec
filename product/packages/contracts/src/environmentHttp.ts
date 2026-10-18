@@ -672,6 +672,13 @@ const deepSeekReviewConnectionCommand = Schema.Struct({
   label: ReviewConfiguration.ReviewTokenInput.fields.label,
   endpoint: Schema.Literal("https://api.deepseek.com/beta/chat/completions"),
 });
+const openRouterReviewConnectionCommand = Schema.Struct({
+  kind: Schema.Literal("chat-completions"),
+  dialect: Schema.Literal("openrouter-strict-v1"),
+  label: ReviewConfiguration.ReviewTokenInput.fields.label,
+  endpoint: Schema.Literal("https://openrouter.ai/api/v1/chat/completions"),
+  routing: ReviewConfiguration.OpenRouterRouting,
+});
 const historicalReviewConnectionCommand = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("chat-completions"),
@@ -701,10 +708,14 @@ const historicalReviewConnectionCommand = Schema.Union([
 const reviewConnectionCommandShape = Schema.Union([
   trustedNativeReviewConnectionCommand,
   deepSeekReviewConnectionCommand,
+  openRouterReviewConnectionCommand,
   historicalReviewConnectionCommand,
 ]);
 const decodeTrustedNativeReviewConnectionCommand = SchemaParser.decodeUnknownEffect(
   trustedNativeReviewConnectionCommand,
+);
+const decodeOpenRouterReviewConnectionCommand = SchemaParser.decodeUnknownEffect(
+  openRouterReviewConnectionCommand,
 );
 const decodeDeepSeekReviewConnectionCommand = SchemaParser.decodeUnknownEffect(
   deepSeekReviewConnectionCommand,
@@ -728,12 +739,22 @@ export const ReviewConnectionCommand = Schema.Unknown.pipe(
               "kind" in input &&
               input.kind === "chat-completions" &&
               "dialect" in input &&
-              input.dialect === "deepseek-nonthinking-json-v1"
-            ? decodeDeepSeekReviewConnectionCommand(input, {
+              input.dialect === "openrouter-strict-v1"
+            ? decodeOpenRouterReviewConnectionCommand(input, {
                 ...options,
                 onExcessProperty: "error",
               })
-            : decodeHistoricalReviewConnectionCommand(input, options),
+            : typeof input === "object" &&
+                input !== null &&
+                "kind" in input &&
+                input.kind === "chat-completions" &&
+                "dialect" in input &&
+                input.dialect === "deepseek-nonthinking-json-v1"
+              ? decodeDeepSeekReviewConnectionCommand(input, {
+                  ...options,
+                  onExcessProperty: "error",
+                })
+              : decodeHistoricalReviewConnectionCommand(input, options),
       encode: (value) => Effect.succeed(value),
     }),
   ),

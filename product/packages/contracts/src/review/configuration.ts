@@ -111,6 +111,21 @@ export const ReviewAvailability = Schema.Struct({
   message: Schema.String,
 });
 export type ReviewAvailability = typeof ReviewAvailability.Type;
+/** Owner-requested service routing, distinct from any reported serving provider. */
+export const OpenRouterRouting = Schema.Union([
+  Schema.Struct({ selection: Schema.Literal("router-selected") }),
+  Schema.Struct({
+    selection: Schema.Literal("only"),
+    providerSlug: Schema.String.check(
+      Schema.isMaxLength(256),
+      Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_./-]*$/),
+      Schema.makeFilter((value) =>
+        value.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
+      ),
+    ),
+  }),
+]);
+export type OpenRouterRouting = typeof OpenRouterRouting.Type;
 const publicNativeConnection = Schema.Union([
   Schema.Struct({ contract: Schema.Literal("fixed-policy-v1") }),
   Schema.Struct({
@@ -132,13 +147,24 @@ export const PublicReviewConnection = Schema.Struct({
     "anthropic-messages",
     "chat-completions",
   ]),
-  dialect: Schema.optionalKey(Schema.Literals(["openai-strict", "deepseek-nonthinking-json-v1"])),
+  dialect: Schema.optionalKey(
+    Schema.Literals(["openai-strict", "deepseek-nonthinking-json-v1", "openrouter-strict-v1"]),
+  ),
+  routing: Schema.optionalKey(OpenRouterRouting),
   label: ReviewTokenInput.fields.label,
   retired: Schema.Boolean,
   availability: ReviewAvailability,
   native: Schema.optionalKey(publicNativeConnection),
 });
 export type PublicReviewConnection = typeof PublicReviewConnection.Type;
+/** Read-only original references; retirement never makes them selectable again. */
+export const PublicRetainedReviewConnection = Schema.Struct({
+  id: PublicReviewConnection.fields.id,
+  kind: PublicReviewConnection.fields.kind,
+  dialect: PublicReviewConnection.fields.dialect,
+  routing: Schema.optionalKey(OpenRouterRouting),
+});
+export type PublicRetainedReviewConnection = typeof PublicRetainedReviewConnection.Type;
 export const PublicReviewRepository = Schema.Struct({
   id: ReviewConfigurationId,
   projectId: ProjectId,
@@ -163,6 +189,7 @@ export const PublicReviewSource = Schema.Struct({
 });
 export const PublicReviewSettings = Schema.Struct({
   connections: Schema.Array(PublicReviewConnection),
+  retainedConnections: Schema.optionalKey(Schema.Array(PublicRetainedReviewConnection)),
   repositories: Schema.Array(PublicReviewRepository),
   profiles: Schema.Array(PublicReviewProfile),
   sources: Schema.Array(PublicReviewSource),

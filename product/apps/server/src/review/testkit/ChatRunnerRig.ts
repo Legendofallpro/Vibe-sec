@@ -136,7 +136,9 @@ export const job = Schema.decodeUnknownSync(C.ReviewJob)({
   cancellationReason: null,
 });
 interface Options {
-  readonly dialect?: "openai-strict" | "deepseek-nonthinking-json-v1";
+  readonly dialect?: "openai-strict" | "deepseek-nonthinking-json-v1" | "openrouter-strict-v1";
+  readonly routing?: C.OpenRouterRouting;
+  readonly model?: string;
   readonly role?: C.ReviewRole;
   readonly routeOptions?: C.JsonObject;
   readonly rounds?: ReadonlyArray<unknown[]>;
@@ -211,6 +213,26 @@ export const fixture = (options: Options = {}) => {
     }),
   );
   const layer = Resolver.layer.pipe(Layer.provideMerge(dependencies), Layer.provideMerge(external));
+  const producingRoute = {
+    ...job.profile.routes.discovery,
+    model:
+      options.model ??
+      (options.dialect === "openrouter-strict-v1"
+        ? "vendor/owner-model"
+        : job.profile.routes.discovery.model),
+  };
+  const producingJob = {
+    ...job,
+    profile: {
+      ...job.profile,
+      routes: {
+        discovery: producingRoute,
+        investigation: producingRoute,
+        challenge: producingRoute,
+        reporting: producingRoute,
+      },
+    },
+  };
   const use = <A, E, R>(
     work: (rig: {
       readonly store: Reviews.ReviewStore["Service"];
@@ -228,11 +250,16 @@ export const fixture = (options: Options = {}) => {
         decodeConnection({
           ...connection,
           dialect: options.dialect ?? connection.dialect,
+          ...(options.dialect === "openrouter-strict-v1"
+            ? { routing: options.routing ?? { selection: "router-selected" } }
+            : {}),
           endpoint:
             options.endpoint ??
-            (options.dialect === "deepseek-nonthinking-json-v1"
-              ? "https://api.deepseek.com/beta/chat/completions"
-              : connection.endpoint),
+            (options.dialect === "openrouter-strict-v1"
+              ? "https://openrouter.ai/api/v1/chat/completions"
+              : options.dialect === "deepseek-nonthinking-json-v1"
+                ? "https://api.deepseek.com/beta/chat/completions"
+                : connection.endpoint),
         }),
       );
       yield* config.putExecution(
@@ -243,10 +270,10 @@ export const fixture = (options: Options = {}) => {
           scripts: false,
         }),
       );
-      yield* config.appendProfile({ profile: job.profile, executionId: "source-only" }, 0);
+      yield* config.appendProfile({ profile: producingJob.profile, executionId: "source-only" }, 0);
       yield* store.putSnapshot(
         decodeSnapshot({
-          id: job.snapshotId,
+          id: producingJob.snapshotId,
           repositoryId: "repo",
           baseCommit: "base",
           headCommit: "head",
@@ -258,9 +285,9 @@ export const fixture = (options: Options = {}) => {
       );
       yield* store.accept(
         {
-          ...job,
+          ...producingJob,
           input: {
-            ...job.input,
+            ...producingJob.input,
             requirements:
               options.requirement === undefined
                 ? []
@@ -281,10 +308,10 @@ export const fixture = (options: Options = {}) => {
       );
       const task = decodeTask({
         id: "chat-task",
-        reviewId: job.id,
+        reviewId: producingJob.id,
         role: options.role ?? "discovery",
-        snapshotId: job.snapshotId,
-        route: { ...job.profile.routes.discovery, options: options.routeOptions ?? {} },
+        snapshotId: producingJob.snapshotId,
+        route: { ...producingJob.profile.routes.discovery, options: options.routeOptions ?? {} },
         remaining: {
           ...limits,
           taskMs: options.taskMs ?? limits.taskMs,
@@ -292,13 +319,13 @@ export const fixture = (options: Options = {}) => {
         },
         contextArtifactIds: [],
       });
-      if (options.finding) yield* store.putCandidate(job.id, options.finding);
+      if (options.finding) yield* store.putCandidate(producingJob.id, options.finding);
       yield* store.putTask(task);
       yield* Tools.bindTaskFocus(store, task, options.finding ? [options.finding.id] : []);
       const source = {
         id: decodeArtifactId("source-fixture"),
         reviewId: null,
-        snapshotId: job.snapshotId,
+        snapshotId: producingJob.snapshotId,
         kind: "source",
         content: { path: "app.ts", text: "Source 🦊 is inert" },
         digest: "fixture",

@@ -2557,6 +2557,7 @@ it.live.each([false, true])(
 const decodeNativeStatus = Schema.decodeUnknownSync(C.PublicReviewSettings);
 const decodeHttpNativeProgress = Schema.decodeUnknownSync(Store.NativeProgress);
 const decodeNativeIssuedToken = Schema.decodeUnknownSync(C.IssuedReviewToken);
+const decodeReviewExport = Schema.decodeUnknownSync(C.ReviewExport);
 const decodePublicConnection = Schema.decodeUnknownSync(C.PublicReviewConnection);
 const decodeCreatedJob = Schema.decodeUnknownSync(C.ReviewJob);
 const messagesMetadataCases = [
@@ -3651,9 +3652,24 @@ it.live.each([false, true])(
     }).pipe(Effect.scoped),
 );
 
-it.live(
-  "DeepSeek owner HTTP save profile and resolver keep the explicit dialect and original evidence authority",
-  () =>
+it.live.each([
+  {
+    name: "DeepSeek",
+    dialect: "deepseek-nonthinking-json-v1" as const,
+    endpoint: "https://api.deepseek.com/beta/chat/completions" as const,
+    model: "exact-deepseek-owner-model",
+    routing: undefined,
+  },
+  {
+    name: "OpenRouter",
+    dialect: "openrouter-strict-v1" as const,
+    endpoint: "https://openrouter.ai/api/v1/chat/completions" as const,
+    model: "vendor/owner-model",
+    routing: { selection: "only" as const, providerSlug: "Provider/region-1" },
+  },
+])(
+  "$name owner HTTP save profile and resolver keep the explicit dialect and original evidence authority",
+  ({ dialect, endpoint, model, routing }) =>
     Effect.gen(function* () {
       const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
       const fixture = yield* applicationFixture({
@@ -3701,11 +3717,48 @@ it.live(
               const event = (value: C.JsonObject, finish: string | null) => ({
                 id: `deepseek_${requests.length}`,
                 object: "chat.completion.chunk",
-                choices: [{ index: 0, delta: value, finish_reason: finish }],
+                ...(routing
+                  ? {
+                      provider: toolTurn ? request.key : "Actual Provider/region-2",
+                      model: toolTurn ? endpoint : "vendor/reported-model",
+                    }
+                  : {}),
+                choices: [
+                  {
+                    index: 0,
+                    delta: value,
+                    finish_reason: finish,
+                    ...(routing
+                      ? {
+                          native_finish_reason:
+                            finish === null ? null : toolTurn ? request.key : "end_turn",
+                        }
+                      : {}),
+                  },
+                ],
               });
+              const finish = toolTurn ? "tool_calls" : "stop";
+              const terminal = event(
+                routing ? {} : { role: null, content: "", reasoning_content: null },
+                finish,
+              );
+              const accounting = {
+                ...terminal,
+                usage: {
+                  prompt_tokens: 3,
+                  completion_tokens: 2,
+                  ...(routing
+                    ? { cost: 999, private: "discarded-usage-canary" }
+                    : { prompt_cache_hit_tokens: 1 }),
+                },
+              };
+              const frames = routing
+                ? [event(delta, null), terminal, accounting]
+                : [event(delta, null), accounting];
               return Stream.fromIterable([
                 Buffer.from(
-                  `data: ${JSON.stringify(event(delta, null))}\n\ndata: ${JSON.stringify({ ...event({ role: null, content: "", reasoning_content: null }, toolTurn ? "tool_calls" : "stop"), usage: { prompt_tokens: 3, completion_tokens: 2, prompt_cache_hit_tokens: 1 } })}\n\ndata: [DONE]\n\n`,
+                  frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") +
+                    "data: [DONE]\n\n",
                 ),
               ]);
             }),
@@ -3719,9 +3772,10 @@ it.live(
               {
                 connection: {
                   kind: "chat-completions",
-                  dialect: "deepseek-nonthinking-json-v1",
-                  label: "DeepSeek owner",
-                  endpoint: "https://api.deepseek.com/beta/chat/completions",
+                  dialect,
+                  ...(routing ? { routing } : {}),
+                  label: "Selected owner",
+                  endpoint,
                 },
                 secret: "deepseek-http-canary",
               },
@@ -3732,12 +3786,13 @@ it.live(
         );
         expect(saved.status).toBe(200);
         const connection = decodePublicConnection(yield* Effect.promise(() => saved.json()));
-        expect(connection.dialect).toBe("deepseek-nonthinking-json-v1");
+        expect(connection.dialect).toBe(dialect);
+        if (routing) expect(connection.routing).toEqual(routing);
         expect(
           (yield* fixture.run(fixture.configuration.getConnection(connection.id)))?.value,
         ).toMatchObject({
-          dialect: "deepseek-nonthinking-json-v1",
-          endpoint: "https://api.deepseek.com/beta/chat/completions",
+          dialect,
+          endpoint,
         });
         expect(JSON.stringify(connection)).not.toMatch(
           /deepseek-http-canary|endpoint|api.deepseek/,
@@ -3754,9 +3809,10 @@ it.live(
           const denied = yield* send("/api/reviews/settings/connections", {
             connection: {
               kind: "chat-completions",
-              dialect: "deepseek-nonthinking-json-v1",
+              dialect,
+              ...(routing ? { routing } : {}),
               label: "Denied",
-              endpoint: "https://api.deepseek.com/beta/chat/completions",
+              endpoint,
               ...extra,
             },
           });
@@ -3779,7 +3835,7 @@ it.live(
         const executionId = yield* fixture.asOwner(fixture.settings.saveExecution({}));
         const assigned = {
           connectionId: connection.id,
-          model: "exact-deepseek-owner-model",
+          model,
           options: {},
           fallback: null,
         };
@@ -3816,9 +3872,7 @@ it.live(
         expect(requests).toHaveLength(3);
         expect(
           requests.every(
-            (request) =>
-              request.endpoint === "https://api.deepseek.com/beta/chat/completions" &&
-              request.body.model === "exact-deepseek-owner-model",
+            (request) => request.endpoint === endpoint && request.body.model === model,
           ),
         ).toBe(true);
         const events = yield* fixture.run(fixture.reviews.events(job.id));
@@ -3826,7 +3880,170 @@ it.live(
         expect(JSON.stringify(events)).not.toMatch(/deepseek-http-canary|api.deepseek/);
         const completed = events.filter((event) => event.type === "task.completed");
         expect(completed).toHaveLength(2);
-        for (const event of completed) expect(event.payload.actualModel).toBe("unknown");
+        for (const event of completed)
+          expect(event.payload.actualModel).toBe(routing ? "vendor/reported-model" : "unknown");
+        if (routing) {
+          for (const event of completed)
+            expect(event.payload.usage).toMatchObject({
+              requestedRouting: routing,
+              providerMessages: expect.arrayContaining([
+                expect.objectContaining({
+                  reportedProvider: "Actual Provider/region-2",
+                  reportedModel: "vendor/reported-model",
+                  nativeFinishReason: "end_turn",
+                  usage: { prompt_tokens: 3, completion_tokens: 2 },
+                }),
+              ]),
+            });
+          expect(completed[0]?.payload.usage).toMatchObject({
+            providerMessages: [
+              {
+                reportedProvider: "unknown",
+                reportedModel: "unknown",
+                nativeFinishReason: "unknown",
+              },
+              {
+                reportedProvider: "Actual Provider/region-2",
+                reportedModel: "vendor/reported-model",
+                nativeFinishReason: "end_turn",
+              },
+            ],
+          });
+          const revised = yield* fixture.asOwner(
+            fixture.settings.putCredential(connection.id, "revised-http-private-canary"),
+          );
+          const fallbackConnection = yield* fixture.asOwner(
+            fixture.settings.saveConnection({
+              kind: "chat-completions",
+              dialect: "openrouter-strict-v1",
+              label: "retained-http-private-label",
+              endpoint,
+              routing: { selection: "router-selected" },
+            }),
+          );
+          const referenced = {
+            ...assigned,
+            fallback: {
+              connectionId: fallbackConnection.id,
+              model: "vendor/fallback",
+              options: {},
+            },
+          };
+          yield* fixture.asOwner(
+            fixture.settings.saveProfile({
+              id: C.ProfileId.make("profile"),
+              expectedVersion: 1,
+              executionId,
+              limits,
+              routes: {
+                discovery: referenced,
+                investigation: referenced,
+                challenge: referenced,
+                reporting: referenced,
+              },
+            }),
+          );
+          yield* fixture.asOwner(fixture.settings.retireConnection(connection.id));
+          yield* fixture.asOwner(fixture.settings.retireConnection(fallbackConnection.id));
+          const retainedResponse = yield* Effect.promise(() =>
+            fixture.routes.handler(
+              get("/api/reviews/settings/status", fixture.issued.token),
+              fixture.context,
+            ),
+          );
+          expect(retainedResponse.status).toBe(200);
+          const retainedStatus = decodeNativeStatus(
+            yield* Effect.promise(() => retainedResponse.json()),
+          );
+          expect(retainedStatus).toMatchObject({
+            retainedConnections: expect.arrayContaining([
+              { id: connection.id, kind: "chat-completions", dialect, routing },
+              {
+                id: fallbackConnection.id,
+                kind: "chat-completions",
+                dialect,
+                routing: { selection: "router-selected" },
+              },
+            ]),
+          });
+          expect(retainedStatus.retainedConnections).toHaveLength(2);
+          expect(
+            retainedStatus.connections.some(
+              (item) => item.id === connection.id || item.id === fallbackConnection.id,
+            ),
+          ).toBe(false);
+          expect(JSON.stringify(retainedStatus.retainedConnections)).not.toMatch(
+            /label|endpoint|native|availability|deepseek-http-canary|retained-http-private-label|openrouter.ai/,
+          );
+          expect(
+            (yield* fixture.run(fixture.configuration.getConnection(connection.id)))?.value,
+          ).toMatchObject({ routing });
+          expect(
+            (yield* fixture.run(fixture.configuration.getConnection(revised.id)))?.value,
+          ).toMatchObject({ routing });
+          const successor = { ...assigned, connectionId: revised.id, model: "other/model" };
+          yield* fixture.asOwner(
+            fixture.settings.saveProfile({
+              id: C.ProfileId.make("profile"),
+              expectedVersion: 2,
+              executionId,
+              limits,
+              routes: {
+                discovery: successor,
+                investigation: successor,
+                challenge: successor,
+                reporting: successor,
+              },
+            }),
+          );
+          const successorResponse = yield* Effect.promise(() =>
+            fixture.routes.handler(
+              get("/api/reviews/settings/status", fixture.issued.token),
+              fixture.context,
+            ),
+          );
+          expect(successorResponse.status).toBe(200);
+          const status = decodeNativeStatus(yield* Effect.promise(() => successorResponse.json()));
+          expect(status.retainedConnections).toEqual([]);
+          expect(status.connections.some((item) => item.id === connection.id)).toBe(false);
+          expect(status.connections.find((item) => item.id === revised.id)).toMatchObject({
+            retired: false,
+            dialect,
+            routing,
+          });
+          const publicValues: unknown[] = [retainedStatus, status, events];
+          for (const suffix of [
+            "",
+            "/events/replay?afterSequence=0",
+            "/export?format=json",
+            "/export?format=markdown",
+          ]) {
+            const response = yield* Effect.promise(() =>
+              fixture.routes.handler(
+                get(`/api/v1/reviews/${job.id}${suffix}`, fixture.issued.token),
+                fixture.context,
+              ),
+            );
+            expect(response.status).toBe(200);
+            const text = yield* Effect.promise(() => response.text());
+            publicValues.push(text);
+            if (suffix.includes("export")) {
+              const exported = decodeReviewExport(JSON.parse(text));
+              expect(exported.content).toContain("Provider/region-1");
+              expect(exported.content).toContain("Actual Provider/region-2");
+              expect(exported.content).toContain("vendor/reported-model");
+              expect(exported.content).toContain("end_turn");
+              expect(exported.content).not.toContain("other/model");
+            }
+          }
+          expect(JSON.stringify(publicValues)).not.toMatch(
+            /deepseek-http-canary|synthetic-provider-secret|revised-http-private-canary|openrouter.ai|discarded-usage-canary|cost/,
+          );
+          expect(JSON.stringify(publicValues)).not.toContain(requests[0]!.key);
+          expect(
+            (yield* fixture.run(fixture.reviews.get(job.id)))?.profile.routes.discovery,
+          ).toEqual(assigned);
+        }
       } finally {
         yield* Effect.promise(() => fixture.dispose());
       }

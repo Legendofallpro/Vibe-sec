@@ -542,6 +542,7 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
       dialect: "deepseek-nonthinking-json-v1",
       endpoint: "https://api.deepseek.com/beta/chat/completions",
     },
+    { dialect: "openrouter-strict-v1", endpoint: "https://openrouter.ai/api/v1/chat/completions" },
   ])(
     "$dialect Chat credentials retain immutable revisions, retirement and public masking",
     ({ dialect, endpoint }) =>
@@ -553,6 +554,9 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
           const input = {
             kind: "chat-completions",
             dialect,
+            ...(dialect === "openrouter-strict-v1"
+              ? { routing: { selection: "only", providerSlug: "Provider/region-1" } }
+              : {}),
             label: "Messages",
             endpoint,
           };
@@ -576,6 +580,11 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
           const original = saved.success;
           expect(original.kind).toBe("chat-completions");
           expect(original.dialect).toBe(dialect);
+          if (dialect === "openrouter-strict-v1")
+            expect(original.routing).toEqual({
+              selection: "only",
+              providerSlug: "Provider/region-1",
+            });
           expect((yield* store.getConnection(original.id))?.value).toMatchObject({
             dialect,
             endpoint,
@@ -590,6 +599,12 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
             dialect,
             endpoint,
           });
+          if (dialect === "openrouter-strict-v1") {
+            expect(revised.routing).toEqual(original.routing);
+            expect((yield* store.getConnection(revised.id))?.value).toMatchObject({
+              routing: original.routing,
+            });
+          }
           yield* settings.retireConnection(original.id);
           expect((yield* store.getConnection(original.id))?.retired).toBe(true);
           expect((yield* store.getConnection(original.id))?.value.kind).toBe("chat-completions");
@@ -1201,6 +1216,110 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
               settings.registerRepository({ projectId, untrackedPaths: [], capture }),
             )).code,
           ).toBe("PROJECT_UNAVAILABLE");
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect(
+    "retained connections preserve exact retired primary and fallback metadata only while referenced",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const base = {
+            kind: "chat-completions",
+            dialect: "openrouter-strict-v1",
+            endpoint: "https://openrouter.ai/api/v1/chat/completions",
+            label: "retained-private-label-canary",
+          } as const;
+          const original = yield* settings.saveConnection(
+            { ...base, routing: { selection: "only", providerSlug: "Original/region-1" } },
+            "retained-key-canary",
+          );
+          const fallback = yield* settings.saveConnection({
+            ...base,
+            routing: { selection: "router-selected" },
+          });
+          const unrelated = yield* settings.saveConnection(direct);
+          const active = yield* settings.saveConnection({
+            ...base,
+            routing: { selection: "only", providerSlug: "New/region-2" },
+          });
+          const executionId = yield* settings.saveExecution({});
+          const route = {
+            connectionId: original.id,
+            model: "vendor/original",
+            options: {},
+            fallback: { connectionId: fallback.id, model: "vendor/fallback", options: {} },
+          };
+          const edit = {
+            id: C.ProfileId.make("retained-profile"),
+            expectedVersion: 0,
+            executionId,
+            routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+            limits: {
+              jobMs: 90000,
+              taskMs: 90000,
+              checkMs: 60000,
+              preparationMs: 90000,
+              modelRequests: 6,
+              interventionsPerCandidate: 8,
+            },
+          };
+          yield* settings.saveProfile(edit);
+          yield* settings.putCredential(original.id, "retained-revised-key-canary");
+          for (const id of [original.id, fallback.id, unrelated.id])
+            yield* settings.retireConnection(id);
+          const acquisitions = rig.credentialAcquisitions();
+          const status = yield* settings.status();
+          expect(status).toMatchObject({
+            retainedConnections: expect.arrayContaining([
+              {
+                id: original.id,
+                kind: "chat-completions",
+                dialect: "openrouter-strict-v1",
+                routing: { selection: "only", providerSlug: "Original/region-1" },
+              },
+              {
+                id: fallback.id,
+                kind: "chat-completions",
+                dialect: "openrouter-strict-v1",
+                routing: { selection: "router-selected" },
+              },
+            ]),
+          });
+          expect(status.retainedConnections).toHaveLength(2);
+          expect(
+            status.connections.some(
+              (connection) =>
+                connection.id === original.id ||
+                connection.id === fallback.id ||
+                connection.id === unrelated.id,
+            ),
+          ).toBe(false);
+          expect(JSON.stringify(status.retainedConnections)).not.toMatch(
+            /label|endpoint|availability|native|retained-key-canary|retained-revised-key-canary|New\/region-2|openrouter.ai/,
+          );
+          expect(rig.credentialAcquisitions()).toBe(acquisitions);
+          const successor = { ...route, connectionId: active.id, fallback: null };
+          yield* settings.saveProfile({
+            ...edit,
+            expectedVersion: 1,
+            routes: {
+              discovery: successor,
+              investigation: successor,
+              challenge: successor,
+              reporting: successor,
+            },
+          });
+          expect((yield* settings.status()).retainedConnections).toEqual([]);
+          expect((yield* store.getProfile(edit.id, 1))?.value.profile.routes.discovery).toEqual(
+            route,
+          );
         }).pipe(
           Effect.provide(rig.layer),
           Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),

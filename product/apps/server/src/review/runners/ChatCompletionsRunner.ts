@@ -58,6 +58,14 @@ const choiceSchema = Schema.Struct({
   finish_reason: Schema.NullOr(Schema.String),
   logprobs: Schema.optionalKey(Schema.Null),
 });
+const openRouterChunkSchema = Schema.Struct({
+  ...chunkSchema.fields,
+  provider: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+const openRouterChoiceSchema = Schema.Struct({
+  ...choiceSchema.fields,
+  native_finish_reason: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
 const deltaSchema = Schema.Struct({
   role: Schema.optionalKey(Schema.Literal("assistant")),
   content: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -117,16 +125,56 @@ const usageSnapshot = (value: C.JsonObject | null | undefined, deepSeek = false)
   }
   return usage;
 };
+/** Reported labels are observations only; unsafe values never inherit requested identities. */
+const safeReportedLabel = (value: string | null | undefined, key: string, endpoint: string) =>
+  typeof value === "string" &&
+  value.length <= 256 &&
+  /^[A-Za-z0-9][A-Za-z0-9 _./-]*$/.test(value) &&
+  value.trim() === value &&
+  value.split("/").every((part) => part !== "" && part !== "." && part !== "..") &&
+  !(key.length > 0 && value.includes(key)) &&
+  !value.includes(endpoint)
+    ? value
+    : "unknown";
+/** Only an actual approved counter can license the selected dialect's accounting frame. */
+const validAccountingUsage = (value: C.JsonObject | null | undefined) => {
+  if (value === null || value === undefined) return false;
+  for (const name of ["prompt_tokens", "completion_tokens", "total_tokens"]) {
+    if (
+      name in value &&
+      (typeof value[name] !== "number" || !Number.isSafeInteger(value[name]) || value[name] < 0)
+    )
+      return false;
+  }
+  for (const [name, field] of [
+    ["prompt_tokens_details", "cached_tokens"],
+    ["completion_tokens_details", "reasoning_tokens"],
+  ] as const) {
+    if (!(name in value)) continue;
+    const details = value[name];
+    if (typeof details !== "object" || details === null || Array.isArray(details)) return false;
+    const counters = details as C.JsonObject;
+    if (
+      field in counters &&
+      (typeof counters[field] !== "number" ||
+        !Number.isSafeInteger(counters[field]) ||
+        counters[field] < 0)
+    )
+      return false;
+  }
+  return Object.keys(usageSnapshot(value)).length > 0;
+};
 const conversationLimit = (history: ReadonlyArray<C.JsonObject>) =>
   Buffer.byteLength(JSON.stringify(history)) > 4 * 1024 * 1024
     ? Effect.fail(Runner.error("OUTPUT_LIMIT", "Task conversation exceeded its limit."))
     : Effect.void;
-const endpointUrl = (endpoint: string, deepSeek: boolean) =>
+const endpointUrl = (endpoint: string, deepSeek: boolean, openRouter: boolean) =>
   Effect.try({
     try: () => {
       const url = new URL(endpoint);
       if (
         (deepSeek && endpoint !== "https://api.deepseek.com/beta/chat/completions") ||
+        (openRouter && endpoint !== "https://openrouter.ai/api/v1/chat/completions") ||
         url.protocol !== "https:" ||
         url.username ||
         url.password ||
@@ -161,16 +209,32 @@ const make = Effect.gen(function* () {
         const configured = yield* connections.resolve(task.route.connectionId);
         if (
           configured.kind !== "chat-completions" ||
-          !["openai-strict", "deepseek-nonthinking-json-v1"].includes(configured.dialect) ||
+          !["openai-strict", "deepseek-nonthinking-json-v1", "openrouter-strict-v1"].includes(
+            configured.dialect,
+          ) ||
           configured.id !== task.route.connectionId
         )
           return yield* Runner.error(
             "CONNECTION_UNAVAILABLE",
             "The selected connection is not a declared strict Chat connection.",
           );
-        const connection = Object.freeze({ ...configured });
+        const connection =
+          configured.dialect === "openrouter-strict-v1"
+            ? Object.freeze({ ...configured, routing: Object.freeze({ ...configured.routing }) })
+            : Object.freeze({ ...configured });
+        const openRouter = connection.dialect === "openrouter-strict-v1";
+        if (
+          openRouter &&
+          (task.route.model.length > 512 ||
+            !/^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(task.route.model) ||
+            task.route.model.split("/")[0]!.toLowerCase() === "openrouter")
+        )
+          return yield* Runner.error(
+            "MODEL_UNSUPPORTED",
+            "OpenRouter requires one literal namespace/model identifier without presets or variants.",
+          );
         const deepSeek = connection.dialect === "deepseek-nonthinking-json-v1";
-        const endpoint = yield* endpointUrl(connection.endpoint, deepSeek);
+        const endpoint = yield* endpointUrl(connection.endpoint, deepSeek, openRouter);
         const projections = yield* Effect.try({
           try: () =>
             deepSeek
@@ -262,7 +326,19 @@ const make = Effect.gen(function* () {
             tool_choice: "auto",
             ...(deepSeek
               ? { thinking: { type: "disabled" }, max_tokens: 4096 }
-              : { n: 1, parallel_tool_calls: false, max_completion_tokens: 4096, store: false }),
+              : openRouter
+                ? {
+                    parallel_tool_calls: false,
+                    max_completion_tokens: 4096,
+                    provider: {
+                      require_parameters: true,
+                      allow_fallbacks: false,
+                      ...(connection.routing.selection === "only"
+                        ? { only: [connection.routing.providerSlug] }
+                        : {}),
+                    },
+                  }
+                : { n: 1, parallel_tool_calls: false, max_completion_tokens: 4096, store: false }),
             tools: Tools.toolDefinitions.map((tool, index) => ({
               type: "function",
               function: {
@@ -295,6 +371,7 @@ const make = Effect.gen(function* () {
           progress.usage = {
             controllableRequests: requestCount,
             connectionIdentity: connection.identity,
+            ...(openRouter ? { requestedRouting: connection.routing } : {}),
             providerMessages,
           };
           const stream = yield* http
@@ -312,12 +389,14 @@ const make = Effect.gen(function* () {
           let id: string | undefined;
           let model: string | undefined;
           let finish: string | undefined;
+          let reportedProvider: string | null | undefined;
+          let nativeFinishReason: string | null | undefined;
           let done = false;
           let usageEnvelope = false;
           let refused = false;
           let text = "";
           let call: { id: string; name: string; arguments: string } | undefined;
-          let metadata: { completionId: string; usage: C.JsonObject } | undefined;
+          let metadata: Record<string, C.JsonObject[string]> | undefined;
           const processFrame = Effect.fnUntraced(function* (frame: string) {
             const data: string[] = [];
             for (const line of frame.split(/\r?\n/)) {
@@ -340,7 +419,7 @@ const make = Effect.gen(function* () {
               yield* Runner.parseJson(payload).pipe(Effect.mapError(invalid)),
             );
             if (value.error !== undefined) return yield* transportError();
-            const event = yield* protocol(chunkSchema, value);
+            const event = yield* protocol(openRouter ? openRouterChunkSchema : chunkSchema, value);
             if (!safeIdentifier(event.id, key) || (id !== undefined && id !== event.id))
               return yield* invalid();
             if (id === undefined) {
@@ -348,21 +427,50 @@ const make = Effect.gen(function* () {
               id = event.id;
               completionIds.add(id);
               yield* Runner.assertNoPrivateValue(id, key, connection.endpoint);
-              metadata = { completionId: id, usage: {} };
+              metadata = {
+                completionId: id,
+                usage: {},
+                ...(openRouter
+                  ? {
+                      reportedProvider: "unknown",
+                      reportedModel: "unknown",
+                      nativeFinishReason: "unknown",
+                    }
+                  : {}),
+              };
               providerMessages.push(metadata);
               progress.actualModel = "unknown";
             }
             if (event.model !== undefined) {
               if (model !== undefined && model !== event.model) return yield* invalid();
               model = event.model;
-              progress.actualModel = safeIdentifier(model, key) ? model : "unknown";
+              progress.actualModel = openRouter
+                ? safeReportedLabel(model, key, connection.endpoint)
+                : safeIdentifier(model, key)
+                  ? model
+                  : "unknown";
+              if (openRouter && metadata) metadata.reportedModel = progress.actualModel;
               yield* Runner.assertNoPrivateValue(progress.actualModel, key, connection.endpoint);
+            }
+            if (openRouter && "provider" in event && event.provider !== undefined) {
+              if (reportedProvider !== undefined && reportedProvider !== event.provider)
+                return yield* invalid();
+              if (typeof event.provider !== "string" && event.provider !== null)
+                return yield* invalid();
+              reportedProvider = event.provider;
+              if (metadata)
+                metadata.reportedProvider = safeReportedLabel(
+                  reportedProvider,
+                  key,
+                  connection.endpoint,
+                );
             }
             if (event.usage !== undefined && event.usage !== null && metadata)
               metadata.usage = usageSnapshot(event.usage, deepSeek);
             if (event.choices.length === 0) {
               if (
                 deepSeek ||
+                openRouter ||
                 finish === undefined ||
                 usageEnvelope ||
                 event.usage === undefined ||
@@ -372,9 +480,28 @@ const make = Effect.gen(function* () {
               usageEnvelope = true;
               return;
             }
-            if (finish !== undefined || usageEnvelope || event.choices.length !== 1)
-              return yield* invalid();
-            const choice = yield* protocol(choiceSchema, event.choices[0]);
+            if (usageEnvelope || event.choices.length !== 1) return yield* invalid();
+            if (openRouter && "error" in event.choices[0]!) return yield* transportError();
+            const choice = yield* protocol(
+              openRouter ? openRouterChoiceSchema : choiceSchema,
+              event.choices[0],
+            );
+            if (openRouter && choice.finish_reason === "error") return yield* transportError();
+            if (finish !== undefined) {
+              if (
+                !openRouter ||
+                choice.finish_reason !== finish ||
+                !(finish === "stop" || finish === "tool_calls") ||
+                !("native_finish_reason" in choice
+                  ? choice.native_finish_reason === nativeFinishReason
+                  : nativeFinishReason === undefined) ||
+                Object.keys(choice.delta).length !== 0 ||
+                !validAccountingUsage(event.usage)
+              )
+                return yield* invalid();
+              usageEnvelope = true;
+              return;
+            }
             const delta = yield* protocol(
               deepSeek ? deepSeekDeltaSchema : deltaSchema,
               choice.delta,
@@ -422,6 +549,30 @@ const make = Effect.gen(function* () {
                   return yield* invalid();
                 call.arguments += part.function.arguments;
               }
+            }
+            if (
+              openRouter &&
+              "native_finish_reason" in choice &&
+              choice.native_finish_reason !== undefined &&
+              !(choice.finish_reason === null && choice.native_finish_reason === null)
+            ) {
+              if (
+                nativeFinishReason !== undefined &&
+                nativeFinishReason !== choice.native_finish_reason
+              )
+                return yield* invalid();
+              if (
+                typeof choice.native_finish_reason !== "string" &&
+                choice.native_finish_reason !== null
+              )
+                return yield* invalid();
+              nativeFinishReason = choice.native_finish_reason;
+              if (metadata)
+                metadata.nativeFinishReason = safeReportedLabel(
+                  nativeFinishReason,
+                  key,
+                  connection.endpoint,
+                );
             }
             if (choice.finish_reason !== null) finish = choice.finish_reason;
           });

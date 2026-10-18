@@ -8,6 +8,10 @@ import * as Migrations from "../persistence/Migrations.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Reviews from "./ReviewStore.ts";
 const decodeAttempt = Schema.decodeUnknownSync(Reviews.StoredAttempt);
+const decodeOpenRouterConnection = Schema.decodeUnknownSync(
+  Configuration.OpenRouterConnectionConfiguration,
+  { onExcessProperty: "error" },
+);
 const encodeNativePrivate = Schema.encodeSync(Reviews.NativePrivateFacts);
 
 const direct = Schema.decodeUnknownSync(Configuration.ResponsesConnectionConfiguration)({
@@ -578,4 +582,48 @@ it.effect("retired strict Chat records reopen with exact immutable producing val
       filename,
     );
   }),
+);
+
+it.effect(
+  "OpenRouter immutable routing reopens after retirement without changing old records",
+  () =>
+    Effect.gen(function* () {
+      const directory = yield* Effect.acquireRelease(
+        Effect.promise(() => NodeFSP.mkdtemp("/private/tmp/openrouter-config-")),
+        (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
+      );
+      const filename = `${directory}/configuration.sqlite`;
+      const connection = decodeOpenRouterConnection({
+        id: "router",
+        identity: "router-original",
+        label: "Router",
+        kind: "chat-completions",
+        dialect: "openrouter-strict-v1",
+        endpoint: "https://openrouter.ai/api/v1/chat/completions",
+        routing: { selection: "only", providerSlug: "Provider/region-1" },
+      });
+      yield* database(
+        Effect.gen(function* () {
+          const store = yield* Configuration.ReviewConfigurationStore;
+          yield* store.putConnection(connection);
+          yield* store.retireConnection(connection.id);
+          expect(
+            (yield* Effect.result(
+              store.putConnection({ ...connection, routing: { selection: "router-selected" } }),
+            ))._tag,
+          ).toBe("Failure");
+        }),
+        filename,
+      );
+      yield* database(
+        Effect.gen(function* () {
+          const store = yield* Configuration.ReviewConfigurationStore;
+          expect(yield* store.getConnection(connection.id)).toEqual({
+            value: connection,
+            retired: true,
+          });
+        }),
+        filename,
+      );
+    }),
 );

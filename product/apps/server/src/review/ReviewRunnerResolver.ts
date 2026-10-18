@@ -99,7 +99,14 @@ const make = Effect.gen(function* () {
   });
   const resolveConnection = Effect.fn("ReviewRunnerResolver.resolveConnection")(function* (
     id: C.ConnectionId,
-  ) {
+  ): Effect.fn.Return<
+    | Runner.NativeConnection
+    | Runner.NativeTrustedHostConnection
+    | Runner.ResponsesConnection
+    | Runner.MessagesConnection
+    | Runner.ChatConnection,
+    C.ReviewError
+  > {
     const record = yield* configuration.getConnection(id);
     if (!record)
       return yield* Runner.error(
@@ -108,6 +115,15 @@ const make = Effect.gen(function* () {
       );
     const value = record.value;
     // Historical resolution deliberately ignores retirement; identities and producing values never change.
+    if (value.kind === "chat-completions" && value.dialect === "openrouter-strict-v1")
+      return {
+        kind: value.kind,
+        dialect: value.dialect,
+        id: value.id,
+        identity: value.identity,
+        endpoint: value.endpoint,
+        routing: value.routing,
+      };
     if (value.kind === "chat-completions")
       return {
         kind: value.kind,

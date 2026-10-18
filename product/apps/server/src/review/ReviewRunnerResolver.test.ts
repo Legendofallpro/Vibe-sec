@@ -1059,9 +1059,18 @@ it.effect(
   },
 );
 
-it.effect(
-  "mixed Chat, Messages and Responses routes share real reservations including a configured fallback",
-  () => {
+it.effect.each(["openai-strict", "openrouter-strict-v1"] as const)(
+  "mixed %s Chat, Messages and Responses routes share real reservations including a configured fallback",
+  (dialect) => {
+    const selectedChat =
+      dialect === "openrouter-strict-v1"
+        ? {
+            ...chatConnection,
+            dialect,
+            endpoint: "https://openrouter.ai/api/v1/chat/completions" as const,
+            routing: { selection: "only" as const, providerSlug: "Provider/region-1" },
+          }
+        : chatConnection;
     const investigation = {
       role: "investigation",
       findingId: finding.id,
@@ -1075,14 +1084,14 @@ it.effect(
     return Effect.gen(function* () {
       const { configuration, reviews } = yield* seed;
       const resolver = yield* Resolver.ReviewRunnerResolver;
-      yield* configuration.putConnection(chatConnection);
+      yield* configuration.putConnection(selectedChat);
       yield* configuration.putConnection(messagesConnection);
       rig.keys.set(chatConnection.id, "chat-selected-key");
       rig.keys.set(messagesConnection.id, "messages-selected-key");
       const selected = {
         ...route,
         connectionId: chatConnection.id,
-        model: "exact-chat",
+        model: dialect === "openrouter-strict-v1" ? "vendor/exact-chat" : "exact-chat",
         fallback: { connectionId: connection.id, model: "responses-fallback", options: {} },
       };
       const messageRoute = {
