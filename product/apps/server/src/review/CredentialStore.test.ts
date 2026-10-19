@@ -89,3 +89,45 @@ describe("review credentials", () => {
     }),
   );
 });
+
+it.effect("resolve_exact_distinguishes_absence_from_failure", () =>
+  Effect.gen(function* () {
+    for (const scenario of [
+      "present",
+      "absent",
+      "throw",
+      "entry-failure",
+      "malformed",
+      "platform",
+    ] as const) {
+      const port = Layer.succeed(Credentials.Keyring, {
+        platform: scenario === "platform" ? "linux" : "darwin",
+        entry: () => {
+          if (scenario === "entry-failure") throw new Error("private-canary");
+          return {
+            setPassword: async () => {},
+            deleteCredential: async () => false,
+            getPassword: async () => {
+              if (scenario === "throw") throw new Error("private-canary");
+              if (scenario === "absent") return undefined;
+              return scenario === "malformed" ? "bad\0credential" : "synthetic-key";
+            },
+          };
+        },
+      });
+      yield* Effect.gen(function* () {
+        const store = yield* Credentials.CredentialStore;
+        const result = yield* store.resolveExact(id);
+        expect(result).toEqual(
+          scenario === "present"
+            ? { state: "present", value: "synthetic-key" }
+            : scenario === "absent"
+              ? { state: "absent" }
+              : { state: "unavailable" },
+        );
+        if (scenario !== "present")
+          expect((yield* Effect.flip(store.resolve(id))).code).toBe("CREDENTIAL_UNAVAILABLE");
+      }).pipe(Effect.provide(Credentials.layer.pipe(Layer.provide(port))));
+    }
+  }),
+);

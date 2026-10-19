@@ -198,6 +198,14 @@ export const fixture = (options: Options = {}) => {
           return {
             put: () => Effect.void,
             remove: () => Effect.void,
+            resolveExact: () => {
+              credentialCalls++;
+              return Effect.succeed(
+                options.key === null
+                  ? { state: "absent" as const }
+                  : { state: "present" as const, value: options.key ?? "synthetic-chat-key" },
+              );
+            },
             resolve: () => {
               credentialCalls++;
               return options.key === null

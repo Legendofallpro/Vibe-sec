@@ -187,6 +187,14 @@ const fixture = (options: Options = {}) => {
         Effect.succeed({
           put: () => Effect.void,
           remove: () => Effect.void,
+          resolveExact: () => {
+            credentialCalls++;
+            return Effect.succeed(
+              options.key === null
+                ? { state: "absent" as const }
+                : { state: "present" as const, value: options.key ?? "messages-key-canary" },
+            );
+          },
           resolve: () => {
             credentialCalls++;
             return options.key === null

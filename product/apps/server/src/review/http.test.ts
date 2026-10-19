@@ -252,6 +252,8 @@ const setup = (
           Effect.succeed({
             put: () => Effect.void,
             resolve: () => Effect.succeed("synthetic-direct-secret"),
+            resolveExact: () =>
+              Effect.succeed({ state: "present", value: "synthetic-direct-secret" }),
             remove: () => Effect.void,
           }),
       }),
@@ -1461,6 +1463,13 @@ const applicationFixture = (
           return Effect.succeed({
             put: () => Effect.void,
             remove: () => Effect.void,
+            resolveExact: (id) =>
+              (options.credentialResolve ?? (() => Effect.succeed("synthetic-provider-secret")))(
+                id,
+              ).pipe(
+                Effect.map((value) => ({ state: "present" as const, value })),
+                Effect.catch(() => Effect.succeed({ state: "unavailable" as const })),
+              ),
             resolve:
               options.credentialResolve ?? (() => Effect.succeed("synthetic-provider-secret")),
           });

@@ -1239,3 +1239,50 @@ it.effect("nullable_preparation_global_material_preserves_original_task_ownershi
     }),
   ),
 );
+
+it.effect("prepared_protocol_exit_10_is_accepted", () =>
+  database(
+    Effect.gen(function* () {
+      const { preparation } = yield* seed;
+      const result = yield* Effect.result(
+        preparation.commit(
+          { ...observation, process: { ...observation.process, exitCode: 10 } },
+          view,
+        ),
+      );
+      expect(result._tag).toBe("Success");
+    }),
+  ),
+);
+it.effect("prepared_protocol_exit_1_is_refused", () =>
+  database(
+    Effect.gen(function* () {
+      const { preparation } = yield* seed;
+      const result = yield* Effect.result(
+        preparation.commit(
+          { ...observation, process: { ...observation.process, exitCode: 1 } },
+          view,
+        ),
+      );
+      expect(result._tag).toBe("Failure");
+      const withheld = {
+        ...observation,
+        state: "withheld" as const,
+        viewDigest: null,
+        reasons: ["invalid-report" as const],
+        process: { ...observation.process, exitCode: 1 },
+      };
+      const retained = yield* preparation.commit(withheld, {
+        ...view,
+        state: "withheld",
+        viewDigest: null,
+        text: null,
+        reasons: ["invalid-report"],
+      });
+      expect(retained.state).toBe("withheld");
+      expect(
+        (yield* preparation.get(job.id, retained.observationId)).observation.process.exitCode,
+      ).toBe(1);
+    }),
+  ),
+);

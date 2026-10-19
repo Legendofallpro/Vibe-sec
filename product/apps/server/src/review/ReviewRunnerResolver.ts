@@ -262,6 +262,12 @@ const make = Effect.gen(function* () {
                         Effect.flatMap(credentialAccess.get(), (credentials) =>
                           credentials.resolve(id),
                         ),
+                      resolveExact: (id) =>
+                        Effect.flatMap(credentialAccess.get(), (credentials) =>
+                          credentials.resolveExact(id),
+                        ).pipe(
+                          Effect.catch(() => Effect.succeed({ state: "unavailable" as const })),
+                        ),
                       remove: (id) =>
                         Effect.flatMap(credentialAccess.get(), (credentials) =>
                           credentials.remove(id),
