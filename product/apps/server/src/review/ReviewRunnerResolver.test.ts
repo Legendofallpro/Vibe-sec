@@ -1,3 +1,8 @@
+import * as SecretPreparation from "./input/SecretPreparation.ts";
+import * as Source from "./SourceAccess.ts";
+import * as PreparationRig from "./testkit/PreparationRig.ts";
+import * as PreparationConfiguration from "./input/PreparationConfiguration.ts";
+import * as Input from "./input/ModelInput.ts";
 import * as CapabilityKey from "./ReviewCapabilityKey.ts";
 import * as Projection from "./ReviewCapabilityProjection.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -20,6 +25,7 @@ import * as Tools from "./runners/ReviewTools.ts";
 import * as Containers from "./worker/ContainerController.ts";
 import * as Spec from "./runners/NativeLaunchSpec.ts";
 import * as Result from "./worker/VitestResult.ts";
+const decodePreparedSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot);
 const decodePreparedExecution = Schema.decodeUnknownSync(
   Configuration.ReviewExecutionConfigurationV2,
 );
@@ -103,6 +109,7 @@ const fixture = (
   chatArtifacts: ReadonlyArray<C.JsonObject> = [],
   withNativeSettings = true,
   runTrusted?: NonNullable<Native.NativeProcess["Service"]["runTrusted"]>,
+  realPreparation = false,
 ) => {
   const keys = new Map<string, string>([[connection.id, "fixture-key"]]);
   const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
@@ -297,6 +304,23 @@ const fixture = (
     }),
   );
   const layer = Resolver.layer.pipe(
+    Layer.provide(
+      realPreparation ? PreparationRig.sessionLayer(new Map()) : PreparationRig.legacyFactoryLayer,
+    ),
+    Layer.provide(
+      realPreparation
+        ? Layer.succeed(PreparationConfiguration.PreparationConfiguration, {
+            resolve: (execution) =>
+              execution.secretPreparation.mode === "trusted-static-host-v1"
+                ? Effect.succeed(PreparationRig.qualified(execution))
+                : Effect.flatMap(
+                    PreparationConfiguration.PreparationConfiguration,
+                    (configuration) => configuration.resolve(execution),
+                  ).pipe(Effect.provide(PreparationConfiguration.layer)),
+            declarations: () => Effect.succeed([]),
+          })
+        : PreparationConfiguration.layer,
+    ),
     Layer.provideMerge(CapabilityStore.layer),
     Layer.provideMerge(
       Layer.mergeAll(Configuration.layer, Reviews.layer).pipe(
@@ -357,7 +381,7 @@ const budgetFor = (reviews: Reviews.ReviewStore["Service"]): Runner.RequestBudge
   reserve: (task, kind) => reviews.reserveRequest(task, kind).pipe(Effect.asVoid),
 });
 
-it.effect("unwired_prepared_selection_never_dispatches_raw", () => {
+it.effect("prepared_direct_dispatch_is_blocked_until_finalizers", () => {
   const rig = fixture();
   return Effect.gen(function* () {
     const { configuration, reviews } = yield* seed;
@@ -387,13 +411,22 @@ it.effect("unwired_prepared_selection_never_dispatches_raw", () => {
       profile: preparedProfile,
     });
     yield* reviews.accept(preparedJob, "session", "prepared-key", "digest");
-    expect((yield* Effect.flip(resolver.select(preparedJob, null))).code).toBe(
-      "SECRET_PREPARATION_UNAVAILABLE",
-    );
-    expect((yield* Effect.flip(resolver.select(preparedJob, v2.id))).code).toBe(
-      "SECRET_PREPARATION_UNAVAILABLE",
-    );
-    expect(rig.builds).toHaveLength(0);
+    const selected = yield* resolver.select(preparedJob, null);
+    expect(selected.secretPreparation.mode).toBe("closed-model-text-v1");
+    expect(yield* resolver.select(preparedJob, v2.id)).toBe(selected);
+    const preparedTask = taskFor(preparedJob);
+    yield* registerTask(reviews, preparedTask);
+    expect(
+      (yield* Effect.flip(
+        resolver
+          .run(preparedTask, tools, new AbortController().signal, {
+            ...PreparationRig.legacyInput,
+            mode: "closed-model-text-v1",
+          })
+          .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
+      )).code,
+    ).toBe("SECRET_PREPARATION_UNAVAILABLE");
+    expect(rig.builds).toHaveLength(1);
     expect(rig.requests).toHaveLength(0);
     expect(rig.messagesRequests).toHaveLength(0);
     expect(rig.chatRequests).toHaveLength(0);
@@ -404,7 +437,7 @@ it.effect("unwired_prepared_selection_never_dispatches_raw", () => {
       ),
     ).toEqual([]);
     expect((yield* resolver.select(job, null)).identity).toBe(execution.id);
-    expect(rig.builds).toHaveLength(1);
+    expect(rig.builds).toHaveLength(2);
   }).pipe(Effect.provide(rig.layer));
 });
 
@@ -462,7 +495,7 @@ it.effect.each([true, false])(
       expect(yield* resolver.resolveConnection(trusted.id)).toEqual(trusted);
       const result = yield* Effect.flip(
         resolver
-          .run(task, tools, new AbortController().signal)
+          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
       );
       expect(result.code).toBe(
@@ -479,7 +512,11 @@ it.effect.each([true, false])(
         ),
       ).toEqual([]);
       const strict = yield* Runner.ReviewRunner.pipe(
-        Effect.provide(Native.layer),
+        Effect.provide(
+          Native.layer.pipe(
+            Layer.provide(Layer.succeed(Input.ModelInput, PreparationRig.legacyInput)),
+          ),
+        ),
         Effect.provideService(Runner.Connections, { resolve: () => Effect.succeed(trusted) }),
         Effect.provideService(Runner.RequestBudget, budgetFor(reviews)),
       );
@@ -694,7 +731,7 @@ it.effect(
       yield* registerTask(reviews, task);
       expect(
         (yield* resolver
-          .run(task, tools, new AbortController().signal)
+          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)))).status,
       ).toBe("completed");
       expect(rig.builds).toEqual([]);
@@ -721,7 +758,12 @@ it.effect(
         const missing = yield* Resolver.ReviewRunnerResolver;
         return yield* Effect.flip(missing.select(job, null));
       }).pipe(
-        Effect.provide(Layer.fresh(Resolver.layer)),
+        Effect.provide(
+          Layer.fresh(Resolver.layer).pipe(
+            Layer.provide(PreparationRig.legacyFactoryLayer),
+            Layer.provide(PreparationConfiguration.layer),
+          ),
+        ),
         Effect.provideService(Configuration.ReviewConfigurationStore, {
           ...configuration,
           getExecution: () => Effect.succeed(null),
@@ -742,7 +784,7 @@ it.effect(
       const task = taskFor(job);
       yield* registerTask(reviews, task);
       const result = yield* resolver
-        .run(task, tools, new AbortController().signal)
+        .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
         .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
       expect(result.actualConnectionId).toBe(connection.id);
       expect(result.actualModel).toBe("provider-reported-model");
@@ -777,7 +819,7 @@ it.effect("an unavailable old credential never substitutes a newly configured co
     yield* registerTask(reviews, task);
     const failed = yield* Effect.flip(
       resolver
-        .run(task, tools, new AbortController().signal)
+        .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
         .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
     );
     expect(failed.code).toBe("CREDENTIAL_UNAVAILABLE");
@@ -813,7 +855,7 @@ it.effect(
       yield* registerTask(reviews, task);
       const failed = yield* Effect.flip(
         resolver
-          .run(task, tools, new AbortController().signal)
+          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
       );
       expect(failed.code).toBe("NATIVE_POLICY_UNVERIFIED");
@@ -838,7 +880,7 @@ it.effect("persisted task overrides still cannot select a route outside the save
     expect(
       (yield* Effect.flip(
         resolver
-          .run(forged, tools, new AbortController().signal)
+          .run(forged, tools, new AbortController().signal, PreparationRig.legacyInput)
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
       )).code,
     ).toBe("PROFILE_UNAVAILABLE");
@@ -944,7 +986,7 @@ it.effect(
           ["investigation", "challenge"].includes(role) ? [finding.id] : [],
         );
         const result = yield* resolver
-          .run(task, tools, new AbortController().signal)
+          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
         expect(result).toMatchObject({
           status: "completed",
@@ -990,7 +1032,7 @@ it.effect(
       yield* registerTask(reviews, task);
       const run = (task: C.RoleTask) =>
         resolver
-          .run(task, tools, new AbortController().signal)
+          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
       expect((yield* run(task)).actualConnectionId).toBe(messagesConnection.id);
       const fallback = decodeTask({
@@ -1107,7 +1149,7 @@ it.effect(
           ["investigation", "challenge"].includes(role) ? [finding.id] : [],
         );
         const result = yield* resolver
-          .run(task, tools, new AbortController().signal)
+          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
         expect(result).toMatchObject({
           status: "completed",
@@ -1188,7 +1230,7 @@ it.effect.each(["openai-strict", "openrouter-strict-v1"] as const)(
       yield* registerTask(reviews, initial);
       const run = (task: C.RoleTask) =>
         resolver
-          .run(task, tools, new AbortController().signal)
+          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
       expect((yield* run(initial)).actualConnectionId).toBe(chatConnection.id);
       const fallback = decodeTask({
@@ -1438,7 +1480,7 @@ it.effect(
       };
       const fiber = yield* Effect.forkChild(
         resolver
-          .run(task, grantingTools, new AbortController().signal, owned)
+          .run(task, grantingTools, new AbortController().signal, PreparationRig.legacyInput, owned)
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
       );
       // The real resolver must reach the captured spawn; an early end is a failed assertion.
@@ -1573,7 +1615,7 @@ it.effect(
       const resolver = yield* Resolver.ReviewRunnerResolver;
       const run = (owned?: Runner.OwnedResourceSink) =>
         resolver
-          .run(task, tools, new AbortController().signal, owned)
+          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput, owned)
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
       expect((yield* Effect.flip(run())).code).toBe("NATIVE_UNAVAILABLE");
       yield* reviews.putAttempt({
@@ -1595,7 +1637,7 @@ it.effect(
           const resolver = yield* Resolver.ReviewRunnerResolver;
           const failure = yield* Effect.flip(
             resolver
-              .run(task, tools, new AbortController().signal, sink)
+              .run(task, tools, new AbortController().signal, PreparationRig.legacyInput, sink)
               .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
           );
           // The production list is empty: unavailable before reservation, preparation or allocation.
@@ -1655,7 +1697,7 @@ it.effect.each(["exact", "legacy", "noncanonical-mismatch", "ambiguous"] as cons
       }
       const resolver = yield* Resolver.ReviewRunnerResolver;
       const result = yield* resolver
-        .run(task, tools, new AbortController().signal)
+        .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
         .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)), Effect.result);
       if (kind === "noncanonical-mismatch" || kind === "ambiguous") {
         expect(result._tag).toBe("Failure");
@@ -1685,3 +1727,162 @@ it.effect.each(["exact", "legacy", "noncanonical-mismatch", "ambiguous"] as cons
     }).pipe(Effect.provide(rig.layer));
   },
 );
+
+const seedPrepared = Effect.fnUntraced(function* (
+  mode: "host" | "managed" = "host",
+  containers = false,
+) {
+  const { configuration, reviews } = yield* seed;
+  const producing = decodePreparedExecution({
+    ...PreparationRig.execution,
+    id: "prepared-selection",
+    runtime: containers ? runtime : null,
+    secretPreparation:
+      mode === "host"
+        ? PreparationRig.execution.secretPreparation
+        : {
+            mode: "managed-container-v1",
+            diagnosticExecutionId: "synthetic-managed-execution",
+            rulesId: "synthetic-rules",
+            modelInputPolicy: "closed-model-text-v1",
+          },
+  });
+  yield* configuration.putExecution(producing);
+  const preparedProfile = { ...profile, version: 2 };
+  yield* configuration.appendProfile({ profile: preparedProfile, executionId: producing.id }, 1);
+  const snapshotId = C.SnapshotId.make("prepared-selection-snapshot");
+  const text = "export const source = true;";
+  yield* reviews.putSnapshot(
+    decodePreparedSnapshot({
+      id: snapshotId,
+      repositoryId: "repo",
+      root: "/fixture",
+      baseCommit: "base",
+      headCommit: "head",
+      files: [{ path: "app.ts", digest: Result.digest(text), mode: 33188, kind: "file" }],
+      requirementsDigest: "requirements",
+      configDigest: "configuration",
+    }),
+  );
+  const selectedJob = {
+    ...job,
+    id: C.ReviewId.make("prepared-selection-job"),
+    profile: preparedProfile,
+    input: { ...job.input, profileVersion: 2 },
+    snapshotId,
+    baseSnapshotId: snapshotId,
+  };
+  yield* reviews.accept(selectedJob, "session", "prepared-selection-key", "digest");
+  return { configuration, reviews, producing, job: selectedJob, text };
+});
+it.effect("container_null_host_selection_uses_source_and_no_container_lease", () => {
+  const rig = fixture([], [], true, undefined, true);
+  return Effect.gen(function* () {
+    const seeded = yield* seedPrepared();
+    const resolver = yield* Resolver.ReviewRunnerResolver;
+    const selected = yield* resolver.select(seeded.job, null);
+    expect(rig.builds).toEqual([]);
+    const task = taskFor(seeded.job);
+    yield* registerTask(seeded.reviews, task);
+    yield* seeded.reviews.updateJob(seeded.job.id, { state: "running" });
+    yield* seeded.reviews.putAttempt({
+      id: "prepared-attempt",
+      taskId: task.id,
+      state: "running",
+      requestDigest: Result.digest(Result.canonicalJson(task)),
+      remoteStop: "unknown",
+    });
+    yield* seeded.reviews.appendNext(seeded.job.id, {
+      type: "task.dispatch",
+      handler: "dispatch",
+      intentId: `task:${task.id}`,
+      at: new Date(0).toISOString(),
+      payload: { taskId: task.id, role: task.role, attemptId: "prepared-attempt", deadline: 60000 },
+    });
+    const source: Source.SourceAccess["Service"] = {
+      read: (snapshotId, path) =>
+        Effect.gen(function* () {
+          const content = { path, text: seeded.text };
+          const artifact = {
+            id: C.ArtifactId.make("prepared-selection-source"),
+            reviewId: null,
+            snapshotId,
+            kind: "source",
+            content,
+            digest: Result.digest(JSON.stringify(content)),
+          };
+          yield* seeded.reviews.putArtifact(artifact);
+          return artifact;
+        }),
+      search: () => Effect.die("No search requested"),
+    };
+    const input = yield* Input.ModelInput.pipe(
+      Effect.provide(
+        Input.layer(task, {
+          taskId: task.id,
+          window: {
+            taskId: task.id,
+            taskDeadline: 60000,
+            jobDeadline: 90000,
+            preparationDeadline: 10000,
+          },
+          signal: new AbortController().signal,
+          inputOwned: { retainUntil: () => Effect.void },
+        }),
+      ),
+      Effect.provideService(Source.SourceAccess, source),
+      Effect.provideService(SecretPreparation.SecretPreparation, selected.secretPreparation),
+    );
+    yield* input.preflight(task);
+    const view = yield* input.source(task, task.snapshotId, "app.ts");
+    expect(JSON.stringify(view)).toContain(seeded.text);
+    expect(rig.builds).toEqual([]);
+    expect(rig.requests).toEqual([]);
+    yield* selected.secretPreparation.close();
+  }).pipe(Effect.provide(rig.layer));
+});
+it.effect("managed_selection_never_uses_host", () => {
+  const rig = fixture([], [], true, undefined, true);
+  return Effect.gen(function* () {
+    const seeded = yield* seedPrepared("managed");
+    const resolver = yield* Resolver.ReviewRunnerResolver;
+    const selected = yield* resolver.select(seeded.job, null);
+    expect(selected.secretPreparation.mode).toBe("closed-model-text-v1");
+    expect((yield* selected.secretPreparation.summary()).mode).toBe("managed-container-v1");
+    expect(rig.builds).toEqual([]);
+    expect(rig.requests).toEqual([]);
+    expect(rig.credentialAcquisitions()).toBe(0);
+    yield* selected.secretPreparation.close();
+  }).pipe(Effect.provide(rig.layer));
+});
+it.effect("review_scope_isolation_and_worker_reacquisition", () => {
+  const rig = fixture([], [], true, undefined, true);
+  return Effect.gen(function* () {
+    const seeded = yield* seedPrepared("host", true);
+    const resolver = yield* Resolver.ReviewRunnerResolver;
+    const first = yield* resolver.select(seeded.job, null);
+    const other = { ...seeded.job, id: C.ReviewId.make("prepared-selection-other") };
+    yield* seeded.reviews.accept(other, "session", "prepared-selection-other-key", "digest");
+    const second = yield* resolver.select(other, null);
+    expect(second.secretPreparation).not.toBe(first.secretPreparation);
+    expect(second.worker).toBe(first.worker);
+    expect((yield* second.secretPreparation.summary()).observationIds).toEqual([]);
+    yield* first.secretPreparation.close();
+    const reopened = yield* resolver.select(seeded.job, first.identity);
+    expect(reopened.secretPreparation).not.toBe(first.secretPreparation);
+    expect(reopened.worker).toBe(first.worker);
+    yield* first.secretPreparation.close();
+    expect(yield* resolver.select(seeded.job, first.identity)).toBe(reopened);
+    const changedInput = {
+      ...seeded.job,
+      input: { ...seeded.job.input, mode: "detailed" as const },
+    };
+    expect((yield* Effect.flip(resolver.select(changedInput, first.identity))).code).toBe(
+      "EXECUTION_CONFIGURATION_UNAVAILABLE",
+    );
+    expect(yield* resolver.select(seeded.job, first.identity)).toBe(reopened);
+    expect(rig.builds).toHaveLength(1);
+    yield* reopened.secretPreparation.close();
+    yield* second.secretPreparation.close();
+  }).pipe(Effect.provide(rig.layer));
+});

@@ -1,3 +1,7 @@
+import * as PreparationConfiguration from "./input/PreparationConfiguration.ts";
+import * as ScannerProcess from "./input/ScannerProcess.ts";
+import * as SecretPreparationStore from "./input/SecretPreparationStore.ts";
+import * as PreparationRig from "./testkit/PreparationRig.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -62,6 +66,7 @@ const decodeSavedHttpProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
 const decodeFixtureHttpConnection = Schema.decodeUnknownSync(
   Configuration.ResponsesConnectionConfiguration,
 );
+const decodePreparedScopePrincipal = Schema.decodeUnknownSync(C.ReviewPrincipal);
 const decodeFixtureHttpExecution = Schema.decodeUnknownSync(Configuration.ExecutionConfiguration);
 const decodeCapabilityRecord = Schema.decodeUnknownSync(C.CapabilityRecord);
 const decodeCapabilityInspection = Schema.decodeUnknownSync(C.PublicCapabilityInspection);
@@ -221,6 +226,7 @@ const setup = (
       Layer.succeed(Engine.ExecutionSelection, {
         select: () =>
           Effect.succeed({
+            secretPreparation: PreparationRig.legacySession,
             identity: "frozen-source-only",
             worker: {
               run: () =>
@@ -1313,6 +1319,7 @@ it.live("source_read_denies_before_capture_and_foreign_artifacts_deny_even_when_
 const applicationFixture = (
   options: {
     nativeSelection?: boolean;
+    preparedScopeLoss?: boolean;
     inspectionOnly?: boolean;
     nativeTrusted?: NonNullable<Native.NativeProcess["Service"]["runTrusted"]>;
     crash?: "acceptance" | "start";
@@ -1340,6 +1347,11 @@ const applicationFixture = (
     git("config", "user.name", "Disposable fixture");
     git("config", "user.email", "fixture@example.invalid");
     NodeFS.writeFileSync(NodePath.join(root, "app.ts"), "export const empty = () => null;\n");
+    if (options.preparedScopeLoss)
+      NodeFS.writeFileSync(
+        NodePath.join(root, "private-scope-canary.ts"),
+        "export const hidden = true;\n",
+      );
     if (options.rawDocument)
       NodeFS.writeFileSync(NodePath.join(root, "spec.json"), options.rawDocument);
     if (options.workerFiles) {
@@ -1411,6 +1423,7 @@ const applicationFixture = (
         yield* runBase(reviews.updateJob(original.id, { state: "running" }));
       }
     }
+    let preparationCalls = 0;
     let sourceReads = 0;
     let credentialAcquisitions = 0;
     let nativeCalls = 0;
@@ -1428,6 +1441,37 @@ const applicationFixture = (
     };
     let applicationCapabilities: CapabilityStore.ReviewCapabilityStore["Service"] | undefined;
     const boundaryLayer = Layer.mergeAll(
+      options.preparedScopeLoss
+        ? Layer.mergeAll(
+            Layer.succeed(PreparationConfiguration.PreparationConfiguration, {
+              resolve: (execution) => Effect.succeed(PreparationRig.qualified(execution)),
+              declarations: () => Effect.succeed([]),
+            }),
+            Layer.succeed(ScannerProcess.ScannerProcessIO, {
+              acquire: (invocation) =>
+                Effect.sync(() => {
+                  preparationCalls++;
+                  return {
+                    writeInput: () => Effect.void,
+                    closeInput: () => Effect.void,
+                    stdout: Stream.make(
+                      Buffer.from(
+                        Buffer.from(invocation.input)
+                          .toString("utf8")
+                          .includes("private-scope-canary")
+                          ? "{}"
+                          : "[]",
+                      ),
+                    ),
+                    stderr: Stream.empty,
+                    terminate: () => Effect.void,
+                    kill: () => Effect.void,
+                    closed: Effect.succeed({ exitCode: 0 }),
+                  };
+                }),
+            }),
+          )
+        : Layer.empty,
       options.inspectionOnly
         ? Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
             spawn: () => Effect.die("Inspection cannot spawn"),
@@ -1740,7 +1784,14 @@ const applicationFixture = (
       removeNativeSelection: () => {
         selectedNative = false;
       },
-      counts: () => ({ sourceReads, credentialAcquisitions, nativeCalls, dockerCalls, requests }),
+      counts: () => ({
+        sourceReads,
+        credentialAcquisitions,
+        nativeCalls,
+        dockerCalls,
+        requests,
+        preparationCalls,
+      }),
       dispose: async () => {
         await routes.dispose();
 
@@ -4434,4 +4485,183 @@ it.live(
         yield* Effect.promise(fixture.dispose);
       }
     }).pipe(Effect.scoped),
+);
+
+it.live("backend_preparation_loss_overrules_model_complete_scope_in_application", () =>
+  Effect.gen(function* () {
+    let nativeCalls = 0;
+    const viewed: C.JsonObject[] = [];
+    const fixture = yield* applicationFixture({
+      nativeSelection: true,
+      preparedScopeLoss: true,
+      nativeTrusted: (binding, task, tools, _signal, control) =>
+        Effect.gen(function* () {
+          yield* control.preflight();
+          const context = yield* tools.invoke(
+            "snapshot.search",
+            { snapshot: "task", query: "__review_context__" },
+            task,
+          );
+          viewed.push(context);
+          let native = yield* Store.initialNativeFacts(binding, task.id, control.attemptId);
+          const record = (progress: Store.NativeProgress) =>
+            Effect.gen(function* () {
+              yield* control.record(progress);
+              native = yield* Store.applyNativeProgress(native, progress);
+            });
+          yield* control.owned.retainUntil(task.id, Effect.void);
+          yield* record(
+            decodeHttpNativeProgress({
+              phase: "prepared",
+              descriptorId: "synthetic-http-descriptor",
+              compatibilityEvidenceId: "synthetic-http-evidence",
+              measuredExecutableDigest: binding.executableDigest,
+              checkedAt: new Date().toISOString(),
+              private: {
+                schemaVersion: 1,
+                configuredExecutable: binding.executable,
+                resolvedExecutable: binding.executable,
+                device: "1",
+                inode: "2",
+                sizeBytes: 40,
+                mtimeMs: 10,
+              },
+            }),
+          );
+          yield* record({
+            phase: "spawn-attempted",
+            reservationSequence: yield* control.reserve(),
+          });
+          nativeCalls++;
+          yield* record(
+            decodeHttpNativeProgress({
+              phase: "initialized",
+              initialization: "accepted",
+              observedRuntimeVersion: "2.1.295",
+              actualModel: "synthetic-prepared-native",
+              cwdMatched: true,
+              inventoryMatched: true,
+              mcpSource: "dynamic",
+            }),
+          );
+          yield* record({ phase: "terminal", terminal: "normal", reportedModelUnsafe: false });
+          yield* record({
+            phase: "disposed",
+            childExited: true,
+            endpointClosed: true,
+            toolsSettled: true,
+            streamsClosed: true,
+            disposalDeadlineExceeded: false,
+          });
+          return {
+            artifact:
+              task.role === "discovery"
+                ? {
+                    role: "discovery",
+                    candidates: [],
+                    reviewedPaths: ["app.ts", "private-scope-canary.ts"],
+                    unreviewedPaths: [],
+                  }
+                : {
+                    role: "reporting",
+                    narrative: "Synthetic complete-scope claim.",
+                    findingIds: [],
+                    observationIds: [],
+                  },
+            actualModel: native.actualModel ?? "unknown",
+            usage: {},
+            native,
+            failure: null,
+          };
+        }),
+    });
+    try {
+      const native = yield* fixture.asOwner(
+        fixture.settings.saveConnection({
+          kind: "claude-native",
+          nativeContract: "native-trusted-host-v1",
+          providerInstanceId: C.ProviderInstanceId.make("claude-work"),
+          expectedRuntimeVersion: C.NativeRuntimeVersion.make("2.1.295"),
+          label: "Synthetic prepared native",
+        }),
+      );
+      const repository = yield* fixture.asOwner(
+        fixture.settings.registerRepository({
+          projectId: C.ProjectId.make("project"),
+          untrackedPaths: [],
+          capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+        }),
+      );
+      yield* fixture.asOwner(fixture.settings.activateSources());
+      const execution = {
+        ...PreparationRig.execution,
+        id: C.ReviewConfigurationId.make("prepared-http-execution"),
+      };
+      yield* fixture.run(fixture.configuration.putExecution(execution));
+      const route = {
+        connectionId: native.id,
+        nativeContract: "native-trusted-host-v1" as const,
+        model: "owner-model",
+        options: {},
+        fallback: null,
+      };
+      yield* fixture.asOwner(
+        fixture.settings.saveProfile({
+          id: C.ProfileId.make("profile"),
+          expectedVersion: 0,
+          executionId: execution.id,
+          limits,
+          routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+        }),
+      );
+      const principal = decodePreparedScopePrincipal({
+        id: "synthetic-owner",
+        repositories: [repository.id],
+        scopes: ["create", "read", "evidence"],
+      });
+      const submitted = {
+        ...input,
+        repositoryId: repository.id,
+        input: { kind: "committed" as const, baseRef: fixture.commit, headRef: fixture.commit },
+        nativeContractIntent: "native-trusted-host-v1" as const,
+      };
+      const accepted = yield* fixture.run(
+        fixture.engine.create(submitted, principal, "prepared-http-scope"),
+      );
+      yield* fixture.run(fixture.engine.drain());
+      const final = yield* fixture.run(fixture.reviews.get(accepted.id));
+      expect(final?.state).toBe("partial");
+      const preparation = yield* fixture.run(
+        SecretPreparationStore.SecretPreparationStore.pipe(
+          Effect.provide(SecretPreparationStore.layer),
+        ),
+      );
+      const summary = yield* fixture.run(preparation.summary(accepted.id));
+      expect(summary.state).toBe("partial");
+      expect(summary.withheldUnits).toBeGreaterThan(0);
+      const events = yield* fixture.run(fixture.reviews.events(accepted.id));
+      const losses = events.filter(
+        (event) =>
+          event.type === "review.limited" && event.payload.code === "PREPARATION_SCOPE_WITHHELD",
+      );
+      expect(losses.length).toBeGreaterThan(0);
+      expect(JSON.stringify(losses)).not.toContain("private-scope-canary");
+      const report = yield* fixture.run(
+        fixture.reviews.getArtifact(C.ArtifactId.make(`review-report-${accepted.id}`)),
+      );
+      expect(JSON.stringify(report?.content)).toContain("PREPARATION_SCOPE_WITHHELD");
+      expect(JSON.stringify(report?.content)).toContain(String(summary.observationIds[0]));
+      expect(JSON.stringify(viewed)).not.toContain("private-scope-canary");
+      expect(
+        events.filter((event) => event.type === "task.limited").map((event) => event.payload),
+      ).toEqual([]);
+      expect(nativeCalls).toBe(2);
+      expect(fixture.counts().preparationCalls).toBeGreaterThan(0);
+      expect(fixture.counts().credentialAcquisitions).toBe(0);
+      expect(fixture.counts().dockerCalls).toBe(0);
+      expect(fixture.counts().requests).toBe(0);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
 );

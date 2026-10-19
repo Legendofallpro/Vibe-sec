@@ -2388,3 +2388,53 @@ it.effect("final_body_and_admission_are_checked_after_awaited_credential_refresh
       );
   }),
 );
+
+it.effect("preparation_transient_uses_current_task_capture_and_bounded_existing_entry", () =>
+  database(
+    Effect.gen(function* () {
+      yield* seed;
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* Effect.flatMap(Session.SecretPreparationFactory, (factory) =>
+            factory.open(job, qualified),
+          );
+          const transient = yield* Session.materialFromString(
+            job.id,
+            { kind: "task-text", taskId: task.id, field: "search.query" },
+            raw,
+          );
+          const prepared = yield* session.prepare(
+            transient,
+            defaultWindow,
+            new AbortController().signal,
+            sink,
+          );
+          expect((yield* session.readView(prepared)).text).toBe(raw);
+          const foreign = yield* Session.materialFromString(
+            job.id,
+            { kind: "task-text", taskId: decodeTaskId("foreign"), field: "search.query" },
+            raw,
+          );
+          expect(
+            (yield* session
+              .prepare(foreign, defaultWindow, new AbortController().signal, sink)
+              .pipe(Effect.result))._tag,
+          ).toBe("Failure");
+          const arbitrary = yield* Session.materialFromString(
+            job.id,
+            { kind: "task-text", taskId: task.id, field: "provider.messages[0].text" },
+            raw,
+          );
+          expect(
+            (yield* session
+              .prepare(arbitrary, defaultWindow, new AbortController().signal, sink)
+              .pipe(Effect.result))._tag,
+          ).toBe("Failure");
+          yield* session.close();
+          expect((yield* session.readView(prepared).pipe(Effect.result))._tag).toBe("Failure");
+        }),
+        { acquire: () => Effect.succeed(childFor(Buffer.from("[]"), 0)) },
+      );
+    }),
+  ),
+);

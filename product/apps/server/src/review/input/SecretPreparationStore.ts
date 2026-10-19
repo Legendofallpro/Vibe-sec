@@ -1,6 +1,6 @@
 import * as NodeCrypto from "node:crypto";
 import * as C from "@t3tools/contracts";
-import { Context, Effect, Layer, Schema } from "effect";
+import { Clock, Context, Effect, Layer, Schema } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Configuration from "../ReviewConfigurationStore.ts";
 import * as Reviews from "../ReviewStore.ts";
@@ -45,12 +45,27 @@ export const preparationDigests = (execution: Configuration.ReviewExecutionConfi
   policyDigest: hash(canonical(execution.secretPreparation)),
 });
 
+/** Only fields emitted by the closed transient projector, never user-supplied locator keys. */
+export const transientField = (field: string): boolean =>
+  field === "search.query" ||
+  /^(?:candidate\.(?:[0-9]|[1-5][0-9]|6[0-3])|result\.candidate)\.(?:claim|conditions|expected|path|requirementIds\.(?:[0-9]|[1-5][0-9]|6[0-3]))$/.test(
+    field,
+  ) ||
+  /^result\.check-request\.(?:profile|targetId|assertionRequirementIds\.(?:[0-9]|[1-5][0-9]|6[0-3]))$/.test(
+    field,
+  );
 export class SecretPreparationStore extends Context.Service<
   SecretPreparationStore,
   {
     readonly commit: (
       observation: C.SecretPreparationObservationV1,
       view: C.SecretPreparationViewV1 | null,
+    ) => Effect.Effect<C.PreparedMaterial, C.ReviewError>;
+    /** Trusted transient producer: exact originals are validated here and never persisted. */
+    readonly commitTransient: (
+      observation: C.SecretPreparationObservationV1,
+      view: C.SecretPreparationViewV1 | null,
+      bytes: Uint8Array,
     ) => Effect.Effect<C.PreparedMaterial, C.ReviewError>;
     readonly get: (
       reviewId: C.ReviewId,
@@ -172,7 +187,17 @@ const make = Effect.gen(function* () {
     task: C.RoleTask | null,
   ) {
     const origin = observation.origin;
-    if (origin.kind === "task-text") return yield* error();
+    if (origin.kind === "task-text") {
+      if (
+        !task ||
+        origin.taskId !== task.id ||
+        observation.taskId !== task.id ||
+        !transientField(origin.field)
+      )
+        return yield* error();
+      // Historical immutable metadata has no replayable original text. Only insert validation receives it.
+      return { bytes: null, text: null, unsupported: false };
+    }
     if (origin.kind === "requirement") {
       const requirement = job.input.requirements[origin.requirementIndex];
       if (!requirement) return yield* error();
@@ -307,6 +332,7 @@ const make = Effect.gen(function* () {
   const validate = Effect.fnUntraced(function* (
     observation: C.SecretPreparationObservationV1,
     view: C.SecretPreparationViewV1 | null,
+    captured?: Uint8Array,
   ) {
     const { job, execution } = yield* producing(observation.reviewId);
     if (
@@ -325,15 +351,76 @@ const make = Effect.gen(function* () {
           null);
     if (observation.taskId !== null && (!task || task.snapshotId !== job.snapshotId))
       return yield* error();
-    const original = yield* originBytes(observation, job, task);
+    const history = yield* originBytes(observation, job, task);
+    if (captured !== undefined) {
+      if (
+        observation.origin.kind !== "task-text" ||
+        !task ||
+        !(captured instanceof Uint8Array) ||
+        !Buffer.from(captured).equals(Buffer.from(Buffer.from(captured).toString("utf8"))) ||
+        captured.includes(0)
+      )
+        return yield* error();
+      const events = yield* reviews.events(job.id);
+      const dispatches = events.filter(
+        (event) => event.type === "task.dispatch" && event.payload.taskId === task.id,
+      );
+      const dispatch = dispatches.length === 1 ? dispatches[0] : undefined;
+      const accepted = events.find(
+        (event) => event.type === "review.accepted" && event.sequence === 1,
+      );
+      const attempt = (yield* reviews.listAttempts(job.id)).find(
+        (entry) => entry.id === dispatch?.payload.attemptId,
+      );
+      const limits = Reviews.effectiveLimits(job);
+      const originalTaskDeadline = dispatch
+        ? Reviews.taskDeadline(task, dispatch, limits.taskMs)
+        : NaN;
+      const originalJobDeadline = accepted ? Date.parse(accepted.at) + limits.jobMs : NaN;
+      const route = job.profile.routes[task.role];
+      if (
+        !Number.isSafeInteger(originalTaskDeadline) ||
+        !Number.isSafeInteger(originalJobDeadline) ||
+        (!same(task.route, route) &&
+          !same(task.route, route.fallback ? { ...route.fallback, fallback: null } : null)) ||
+        dispatch?.payload.handler !== "dispatch" ||
+        dispatch.payload.intentId !== `task:${task.id}` ||
+        dispatch.payload.role !== task.role ||
+        job.state !== "running" ||
+        job.cancellationReason !== null ||
+        !dispatch ||
+        !accepted ||
+        !attempt ||
+        attempt.taskId !== task.id ||
+        !["planned", "running"].includes(attempt.state) ||
+        attempt.requestDigest !== hash(canonical(task)) ||
+        (yield* Clock.currentTimeMillis) >= Math.min(originalTaskDeadline, originalJobDeadline) ||
+        events.some(
+          (event) =>
+            ["task.completed", "task.failed", "task.cancelled"].includes(event.type) &&
+            event.payload.taskId === task.id,
+        )
+      )
+        return yield* error();
+    }
+    const original =
+      captured === undefined
+        ? history
+        : {
+            bytes: Buffer.from(captured),
+            text: Buffer.from(captured).toString("utf8"),
+            unsupported: false,
+          };
     if (
-      hash(original.bytes) !== observation.rawDigest ||
-      original.bytes.length !== observation.originalBytes ||
+      (original.bytes !== null &&
+        (hash(original.bytes) !== observation.rawDigest ||
+          original.bytes.length !== observation.originalBytes)) ||
       observation.materialId !==
         `preparation-material-${hash(canonical({ reviewId: job.id, origin: observation.origin, rawDigest: observation.rawDigest }))}`
     )
       return yield* error();
     if (
+      original.bytes !== null &&
       original.text !== null &&
       original.bytes.toString("utf8") !== original.text &&
       !(
@@ -347,10 +434,13 @@ const make = Effect.gen(function* () {
     for (const span of observation.spans) {
       if (
         span.startByte < end ||
-        span.endByte > original.bytes.length ||
-        (span.startByte < original.bytes.length &&
+        span.endByte > observation.originalBytes ||
+        (original.bytes !== null &&
+          span.startByte < original.bytes.length &&
           (original.bytes[span.startByte]! & 0xc0) === 0x80) ||
-        (span.endByte < original.bytes.length && (original.bytes[span.endByte]! & 0xc0) === 0x80)
+        (original.bytes !== null &&
+          span.endByte < original.bytes.length &&
+          (original.bytes[span.endByte]! & 0xc0) === 0x80)
       )
         return yield* error();
       end = span.endByte;
@@ -390,12 +480,13 @@ const make = Effect.gen(function* () {
     if (observation.scannerInputDigest !== null) {
       if (
         original.unsupported ||
-        hash(
-          mask(
-            original.bytes,
-            observation.spans.filter((span) => span.reason === "known-credential"),
-          ),
-        ) !== observation.scannerInputDigest
+        (original.bytes !== null &&
+          hash(
+            mask(
+              original.bytes,
+              observation.spans.filter((span) => span.reason === "known-credential"),
+            ),
+          ) !== observation.scannerInputDigest)
       )
         return yield* error();
     } else if (
@@ -423,11 +514,12 @@ const make = Effect.gen(function* () {
     if (observation.state === "prepared") {
       if (
         original.unsupported ||
-        original.bytes.length > 65536 ||
-        original.bytes
-          .toString("utf8")
-          .split(/\r?\n/)
-          .some((line) => Buffer.byteLength(line) > 32768) ||
+        observation.originalBytes > 65536 ||
+        (original.bytes !== null &&
+          original.bytes
+            .toString("utf8")
+            .split(/\r?\n/)
+            .some((line) => Buffer.byteLength(line) > 32768)) ||
         observation.scannerInputDigest === null ||
         observation.process.termination !== "closed" ||
         ![0, 10].includes(observation.process.exitCode ?? -1) ||
@@ -457,7 +549,8 @@ const make = Effect.gen(function* () {
         observation.mapping !== "all_exact_match_occurrences" ||
         !view ||
         view.text === null ||
-        view.text !== mask(original.bytes, observation.spans).toString("utf8") ||
+        (original.bytes !== null &&
+          view.text !== mask(original.bytes, observation.spans).toString("utf8")) ||
         hash(view.text) !== observation.viewDigest
       )
         return yield* error();
@@ -577,12 +670,15 @@ const make = Effect.gen(function* () {
   const commit = Effect.fn("SecretPreparationStore.commit")(function* (
     input: C.SecretPreparationObservationV1,
     inputView: C.SecretPreparationViewV1 | null,
+    captured?: Uint8Array,
   ) {
     const observation = yield* decode(C.SecretPreparationObservationV1, input);
     const view = inputView === null ? null : yield* decode(C.SecretPreparationViewV1, inputView);
+    if (observation.origin.kind === "task-text" && captured === undefined) return yield* error();
+    const bytes = captured?.slice();
     return yield* transaction(
       Effect.gen(function* () {
-        const job = yield* validate(observation, view);
+        const job = yield* validate(observation, view, bytes);
         const old = yield* reviews.getArtifact(observationArtifactId(observation.id));
         if (old) {
           const existing = yield* get(observation.reviewId, observation.id);
@@ -630,7 +726,7 @@ const make = Effect.gen(function* () {
     );
   }, Effect.mapError(mapError));
   const summary = Effect.fn("SecretPreparationStore.summary")(function* (reviewId: C.ReviewId) {
-    const { execution } = yield* producing(reviewId);
+    const { job, execution } = yield* producing(reviewId);
     if (!("schemaVersion" in execution))
       return yield* decode(C.SecretPreparationSummaryV1, {
         schemaVersion: 1,
@@ -646,7 +742,28 @@ const make = Effect.gen(function* () {
       });
     const latest = new Map((yield* list(reviewId)).map((entry) => [entry.materialId, entry]));
     const observations = [...latest.values()];
-    const preparedUnits = observations.filter((entry) => entry.state === "prepared").length;
+    const unavailableStructure = new Set<C.ObservationId>();
+    for (const entry of observations) {
+      if (
+        entry.state !== "prepared" ||
+        !(
+          (entry.origin.kind === "source" && entry.origin.field === "path") ||
+          (entry.origin.kind === "requirement" && entry.origin.field === "id")
+        )
+      )
+        continue;
+      const task =
+        entry.taskId === null
+          ? null
+          : ((yield* reviews.listTasks(job.id)).find((task) => task.id === entry.taskId) ?? null);
+      const original = yield* originBytes(entry, job, task);
+      const retained = yield* get(reviewId, entry.id);
+      if (retained.view?.text !== original.text) unavailableStructure.add(entry.id);
+    }
+    // Counts describe effective model scope; successful masking records keep their original identity.
+    const preparedUnits = observations.filter(
+      (entry) => entry.state === "prepared" && !unavailableStructure.has(entry.id),
+    ).length;
     const withheldUnits = observations.length - preparedUnits;
     return yield* decode(C.SecretPreparationSummaryV1, {
       schemaVersion: 1,
@@ -658,7 +775,12 @@ const make = Effect.gen(function* () {
       observationIds: observations.map((entry) => entry.id),
       preparedUnits,
       withheldUnits,
-      limitations: [...new Set(observations.flatMap((entry) => entry.limitations))],
+      limitations: [
+        ...new Set([
+          ...observations.flatMap((entry) => entry.limitations),
+          ...(unavailableStructure.size ? ["scope-withheld"] : []),
+        ]),
+      ],
     });
   }, Effect.mapError(mapError));
   const recordProviderBody = Effect.fn("SecretPreparationStore.recordProviderBody")(function* (
@@ -793,6 +915,13 @@ const make = Effect.gen(function* () {
       }),
     );
   }, Effect.mapError(mapError));
-  return SecretPreparationStore.of({ commit, get, list, summary, recordProviderBody });
+  return SecretPreparationStore.of({
+    commit: (observation, view) => commit(observation, view),
+    commitTransient: (observation, view, bytes) => commit(observation, view, bytes),
+    get,
+    list,
+    summary,
+    recordProviderBody,
+  });
 });
 export const layer = Layer.effect(SecretPreparationStore, make);

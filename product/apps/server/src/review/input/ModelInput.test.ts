@@ -1,0 +1,964 @@
+import * as NodeCrypto from "node:crypto";
+import { expect, it } from "@effect/vitest";
+import * as C from "@t3tools/contracts";
+import * as Sqlite from "@t3tools/shared/nodeSqliteClient";
+import { Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect";
+import { TestClock } from "effect/testing";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Migrations from "../../persistence/Migrations.ts";
+import * as Configuration from "../ReviewConfigurationStore.ts";
+import * as Reviews from "../ReviewStore.ts";
+import * as Preparation from "./SecretPreparationStore.ts";
+
+const decodeSavedProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
+const decodeTaskId = Schema.decodeUnknownSync(C.TaskId);
+const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
+const decodeSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot);
+const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+// Independent fixture encoding: expected JSON bytes are sorted here, never by production helpers.
+const canonical = (value: unknown): string =>
+  JSON.stringify(value, (_key, item: unknown) =>
+    item !== null && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b, "en")))
+      : item,
+  );
+const raw = "alpha 秘密\r\nomega";
+const execution = Schema.decodeUnknownSync(Configuration.ReviewExecutionConfigurationV2)({
+  id: "prepared-execution",
+  runtime: null,
+  preparation: { registry: "", commands: [] },
+  scripts: false,
+  schemaVersion: 2,
+  secretPreparation: {
+    mode: "trusted-static-host-v1",
+    installationId: "synthetic-installation",
+    rulesId: "synthetic-rules",
+    modelInputPolicy: "closed-model-text-v1",
+    trustAcknowledgement: {
+      contractId: "trusted-host-secret-preparation-v1",
+      contractDigest: "a".repeat(64),
+    },
+  },
+});
+const connection = Schema.decodeUnknownSync(Configuration.ResponsesConnectionConfiguration)({
+  id: "connection",
+  identity: "connection",
+  label: "Fixture",
+  kind: "openai-responses",
+  endpoint: "https://example.invalid/responses",
+});
+const route = { connectionId: connection.id, model: "fixture-model", options: {}, fallback: null };
+const profile = decodeSavedProfile({
+  id: "profile",
+  version: 1,
+  routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+  limits: {
+    jobMs: 90000,
+    taskMs: 60000,
+    checkMs: 60000,
+    preparationMs: 60000,
+    modelRequests: 6,
+    interventionsPerCandidate: 8,
+  },
+});
+const job = Schema.decodeUnknownSync(C.ReviewJob)({
+  id: "review",
+  state: "queued",
+  input: {
+    repositoryId: "repo",
+    mode: "automatic",
+    input: { kind: "saved", baseRef: "base" },
+    profileId: profile.id,
+    profileVersion: 1,
+    requirements: [{ id: "req", source: "owner", revision: "1", text: raw, digest: hash(raw) }],
+    exclusions: [],
+    limits: null,
+    targetProfileId: null,
+  },
+  snapshotId: "snapshot",
+  baseSnapshotId: "snapshot",
+  profile,
+  cancellationReason: null,
+});
+const task = Schema.decodeUnknownSync(C.RoleTask)({
+  id: "task",
+  reviewId: job.id,
+  snapshotId: job.snapshotId,
+  role: "discovery",
+  route,
+  remaining: profile.limits,
+  contextArtifactIds: ["source"],
+});
+const database = <A, E>(
+  effect: Effect.Effect<
+    A,
+    E,
+    | Preparation.SecretPreparationStore
+    | Configuration.ReviewConfigurationStore
+    | Reviews.ReviewStore
+    | SqlClient.SqlClient
+  >,
+  filename = ":memory:",
+) =>
+  Effect.gen(function* () {
+    yield* Migrations.runMigrations();
+    return yield* effect;
+  }).pipe(
+    Effect.provide(
+      Preparation.layer.pipe(
+        Layer.provideMerge(Layer.mergeAll(Configuration.layer, Reviews.layer)),
+        Layer.provideMerge(Sqlite.layer({ filename })),
+      ),
+    ),
+  );
+const seedFor = (
+  text = raw,
+  mode: "automatic" | "detailed" = "automatic",
+  requirements?: C.ReviewJob["input"]["requirements"],
+  producingProfile: C.SavedReviewProfile = profile,
+  unsupported = false,
+  selectedConnection: Configuration.ConnectionConfiguration = connection,
+  inherited = false,
+  filename = "file.ts",
+  grantedEvidence = false,
+) =>
+  Effect.gen(function* () {
+    const fixtureProfile =
+      mode === "detailed"
+        ? {
+            ...producingProfile,
+            limits: {
+              ...producingProfile.limits,
+              jobMs: 900000,
+              taskMs: 300000,
+              preparationMs: 300000,
+              modelRequests: 24,
+            },
+          }
+        : producingProfile;
+    const activeJob = {
+      ...job,
+      profile: fixtureProfile,
+      input: {
+        ...job.input,
+        mode,
+        profileId: fixtureProfile.id,
+        profileVersion: fixtureProfile.version,
+        requirements: requirements ?? [{ ...job.input.requirements[0]!, text, digest: hash(text) }],
+      },
+    };
+    const activeTask = {
+      ...task,
+      route: fixtureProfile.routes.discovery,
+      remaining: fixtureProfile.limits,
+      contextArtifactIds: [
+        ...task.contextArtifactIds,
+        ...(inherited ? [decodeArtifactId("inherited-role")] : []),
+        ...(grantedEvidence
+          ? [
+              decodeArtifactId("check-request-projected"),
+              decodeArtifactId("check-result-projected"),
+            ]
+          : []),
+      ],
+    };
+    const configuration = yield* Configuration.ReviewConfigurationStore;
+    const reviews = yield* Reviews.ReviewStore;
+    yield* configuration.putConnection(selectedConnection);
+    yield* configuration.putExecution(execution);
+    yield* configuration.appendProfile({ profile: fixtureProfile, executionId: execution.id }, 0);
+    yield* reviews.putSnapshot(
+      decodeSnapshot({
+        id: job.snapshotId,
+        repositoryId: "repo",
+        root: "/fixture",
+        baseCommit: "base",
+        headCommit: null,
+        files: [{ path: filename, digest: hash(raw), mode: 420, kind: "file" }],
+        requirementsDigest: "requirements",
+        configDigest: "configuration",
+      }),
+    );
+    yield* reviews.putArtifact({
+      id: decodeArtifactId("source"),
+      reviewId: null,
+      snapshotId: job.snapshotId,
+      kind: "source",
+      content: unsupported
+        ? { path: filename, encoding: "base64", data: Buffer.from(raw).toString("base64") }
+        : { path: filename, text: raw },
+      digest: hash(
+        JSON.stringify(
+          unsupported
+            ? { path: filename, encoding: "base64", data: Buffer.from(raw).toString("base64") }
+            : { path: filename, text: raw },
+        ),
+      ),
+    });
+    yield* reviews.accept(activeJob, "principal", "key", "original-receipt-digest");
+    const events = yield* reviews.events(job.id);
+    const sql = yield* SqlClient.SqlClient;
+    for (const event of events)
+      yield* sql`UPDATE review_events SET body = ${JSON.stringify({ ...event, at: new Date(0).toISOString() })} WHERE review_id = ${job.id} AND sequence = ${event.sequence}`;
+    yield* reviews.updateJob(job.id, { state: "running" });
+    yield* reviews.appendNext(job.id, {
+      type: "task.dispatch",
+      handler: "dispatch",
+      intentId: `task:${task.id}`,
+      at: new Date(0).toISOString(),
+      payload: {
+        taskId: task.id,
+        role: task.role,
+        attemptId: "attempt",
+        deadline: fixtureProfile.limits.taskMs,
+      },
+    });
+    if (inherited)
+      yield* reviews.putArtifact({
+        id: decodeArtifactId("inherited-role"),
+        reviewId: job.id,
+        snapshotId: job.snapshotId,
+        kind: "role-artifact",
+        content: { role: "reporting", narrative: raw, findingIds: [], observationIds: [] },
+        digest: hash(
+          canonical({ role: "reporting", narrative: raw, findingIds: [], observationIds: [] }),
+        ),
+      });
+    yield* reviews.putTask(activeTask);
+    yield* reviews.putAttempt({
+      id: "attempt",
+      taskId: task.id,
+      state: "planned",
+      requestDigest: hash(canonical(activeTask)),
+      remoteStop: "unknown",
+    });
+    return {
+      job: activeJob,
+      task: activeTask,
+      preparation: yield* Preparation.SecretPreparationStore,
+      reviews,
+      configuration,
+      sql: yield* SqlClient.SqlClient,
+    };
+  });
+
+import * as Rig from "../testkit/PreparationRig.ts";
+import * as NativeRig from "../testkit/NativeProcessRig.ts";
+import * as Native from "../runners/ClaudeReviewRunner.ts";
+import * as NativeSpec from "../runners/NativeLaunchSpec.ts";
+import * as Session from "./SecretPreparation.ts";
+import * as Input from "./ModelInput.ts";
+import * as Source from "../SourceAccess.ts";
+import * as Tools from "../runners/ReviewTools.ts";
+import * as Runner from "../runners/ReviewRunner.ts";
+import * as Results from "../worker/VitestResult.ts";
+import * as Focus from "../TaskFocus.ts";
+import type * as Scanner from "./ScannerProcess.ts";
+const decodeNativeConnection = Schema.decodeUnknownSync(
+  Configuration.NativeConnectionConfiguration,
+);
+const decodeProjectedRequest = Schema.decodeUnknownSync(C.CheckRequest);
+const decodeProjectedObservation = Schema.decodeUnknownSync(C.CheckObservation);
+const fixture = Effect.fnUntraced(function* (
+  options: {
+    unsupported?: boolean;
+    empty?: boolean;
+    requirement?: string;
+    onRead?: () => Effect.Effect<void>;
+    native?: "strict" | "trusted";
+    inherited?: boolean;
+    filename?: string;
+    grantedEvidence?: boolean;
+    scannerIO?: Scanner.ScannerProcessIO["Service"];
+  } = {},
+) {
+  const nativeConnection: Configuration.ConnectionConfiguration =
+    options.native === "trusted"
+      ? { ...NativeRig.binding, label: "Synthetic" }
+      : decodeNativeConnection({
+          id: NativeRig.binding.id,
+          identity: NativeRig.binding.identity,
+          label: "Synthetic",
+          kind: "claude-native",
+          executable: "/fixture/claude",
+          home: "/fixture/HOME",
+          runtimeVersion: "fixture",
+          executableDigest: NativeRig.DIGEST,
+        });
+  const nativeRoute = {
+    ...NativeRig.task.route,
+    ...(options.native === "strict" ? { nativeContract: undefined } : {}),
+  };
+  if (options.native === "strict") delete nativeRoute.nativeContract;
+  const selectedProfile = options.native
+    ? decodeSavedProfile({
+        ...profile,
+        routes: {
+          discovery: nativeRoute,
+          investigation: nativeRoute,
+          challenge: nativeRoute,
+          reporting: nativeRoute,
+        },
+      })
+    : profile;
+  const seeded = yield* seedFor(
+    options.requirement ?? (options.empty ? "" : raw),
+    "automatic",
+    undefined,
+    selectedProfile,
+    options.unsupported ?? false,
+    options.native ? nativeConnection : connection,
+    options.inherited ?? false,
+    options.filename ?? "file.ts",
+    options.grantedEvidence ?? false,
+  );
+  const { reviews } = seeded;
+  const bound = seeded.task;
+  const source: Source.SourceAccess["Service"] = {
+    read: (id, path) =>
+      Effect.gen(function* () {
+        yield* options.onRead?.() ?? Effect.void;
+        const content = options.unsupported
+          ? { path, encoding: "base64", data: Buffer.from(raw).toString("base64") }
+          : { path, text: raw };
+        const artifact = {
+          id: decodeArtifactId("source"),
+          reviewId: null,
+          snapshotId: id,
+          kind: "source",
+          content,
+          digest: hash(JSON.stringify(content)),
+        };
+        yield* reviews.putArtifact(artifact);
+        return artifact;
+      }),
+    search: (id, query) =>
+      Effect.gen(function* () {
+        const content = {
+          query,
+          matches: raw.includes(query)
+            ? [{ path: options.filename ?? "file.ts", line: 1, text: raw.split(/\r?\n/)[0]! }]
+            : [],
+        };
+        const artifact = {
+          id: decodeArtifactId(`search-${hash(query)}`),
+          reviewId: null,
+          snapshotId: id,
+          kind: "source",
+          content,
+          digest: hash(JSON.stringify(content)),
+        };
+        yield* reviews.putArtifact(artifact);
+        return artifact;
+      }),
+  };
+  const session = yield* Effect.flatMap(Session.SecretPreparationFactory, (factory) =>
+    factory.open(seeded.job, Rig.qualified(execution)),
+  ).pipe(
+    Effect.provide(
+      Rig.sessionLayer(
+        new Map([[connection.id, "秘密"]]),
+        options.scannerIO ??
+          (options.native
+            ? {
+                acquire: (invocation) =>
+                  Effect.sync(() => {
+                    const found = Buffer.from(invocation.input).toString("utf8").includes("秘密");
+                    return {
+                      writeInput: () => Effect.void,
+                      closeInput: () => Effect.void,
+                      stdout: Stream.make(
+                        Buffer.from(
+                          found
+                            ? JSON.stringify([
+                                { RuleID: "fixture-rule", Match: "秘密", Secret: "秘密" },
+                              ])
+                            : "[]",
+                        ),
+                      ),
+                      stderr: Stream.empty,
+                      terminate: () => Effect.void,
+                      kill: () => Effect.void,
+                      closed: Effect.succeed({ exitCode: found ? 10 : 0 }),
+                    };
+                  }),
+              }
+            : undefined),
+      ),
+    ),
+  );
+  const controller = new AbortController();
+  const input = yield* Input.ModelInput.pipe(
+    Effect.provide(
+      Input.layer(bound, {
+        taskId: bound.id,
+        window: {
+          taskId: bound.id,
+          taskDeadline: 60000,
+          jobDeadline: 90000,
+          preparationDeadline: 10000,
+        },
+        signal: controller.signal,
+        inputOwned: { retainUntil: () => Effect.void },
+      }),
+    ),
+    Effect.provideService(Session.SecretPreparation, session),
+    Effect.provideService(Source.SourceAccess, source),
+  );
+  let checks = 0;
+  const tools = yield* Tools.ReviewTools.pipe(
+    Effect.provide(Tools.layer),
+    Effect.provideService(Input.ModelInput, input),
+    Effect.provideService(Tools.CheckDispatch, {
+      dispatch: () =>
+        Effect.sync(() => {
+          checks++;
+        }),
+    }),
+  );
+  return {
+    ...seeded,
+    source,
+    session,
+    input,
+    tools,
+    controller,
+    checks: () => checks,
+    nativeConnection,
+  };
+});
+it.effect("prepared_context_read_search_and_artifacts_preserve_raw_authority", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture({ inherited: true });
+      const task = test.task;
+      yield* test.input.preflight(task);
+      const read = yield* test.tools.invoke(
+        "snapshot.read",
+        { snapshot: "task", path: "file.ts" },
+        task,
+      );
+      const search = yield* test.tools.invoke(
+        "snapshot.search",
+        { snapshot: "task", query: "秘密" },
+        task,
+      );
+      for (const value of [
+        read,
+        search,
+        yield* test.input.context(task),
+        yield* test.input.projectArtifact(task, decodeArtifactId("inherited-role")),
+      ])
+        expect(JSON.stringify(value)).not.toContain("秘密");
+      expect((yield* test.reviews.getArtifact(decodeArtifactId("source")))?.content.text).toBe(raw);
+      expect((yield* test.reviews.get(job.id))?.input.requirements[0]?.text).toBe(raw);
+      expect(
+        (yield* test.reviews.events(job.id)).some((event) => event.type === "task.source-granted"),
+      ).toBe(true);
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("prepared_output_known_job_key_is_refused_before_retention", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture();
+      yield* test.input.context(task);
+      for (const value of [
+        "秘密",
+        Buffer.from("秘密").toString("base64"),
+        Buffer.from("秘密").toString("base64url"),
+      ]) {
+        expect(
+          (yield* Effect.flip(
+            test.tools.invoke(
+              "finding.submit",
+              {
+                type: "production_defect",
+                claim: value,
+                conditions: "empty",
+                expected: "array",
+                path: "file.ts",
+                line: 1,
+                requirementIds: [],
+                sourceArtifactIds: ["source"],
+              },
+              task,
+            ),
+          )).code,
+        ).toBe("PRIVATE_VALUE_REFLECTION");
+        expect(
+          (yield* Effect.flip(
+            test.tools.invoke(
+              "check.request",
+              {
+                snapshot: "task",
+                source: { path: "check.test.ts", text: value },
+                variant: null,
+                assertionRequirementIds: [],
+                profile: "vitest",
+              },
+              task,
+            ),
+          )).code,
+        ).toBe("PRIVATE_VALUE_REFLECTION");
+        expect(
+          (yield* Effect.flip(
+            test.input.assertSafeOutput(task, "role-artifact", { narrative: value }),
+          )).code,
+        ).toBe("PRIVATE_VALUE_REFLECTION");
+      }
+      expect(yield* test.reviews.listCandidates(job.id)).toEqual([]);
+      expect(test.checks()).toBe(0);
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("focus_projection_preserves_original_grant_denials", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture();
+      expect(
+        (yield* Effect.flip(test.input.context({ ...task, id: decodeTaskId("foreign") }))).code,
+      ).toBe("TOOL_DENIED");
+      expect(
+        (yield* Effect.flip(test.input.projectArtifact(task, decodeArtifactId("ungranted")))).code,
+      ).toBe("TOOL_DENIED");
+      test.controller.abort();
+      expect((yield* Effect.flip(test.input.context(task))).code).toBe("TOOL_DENIED");
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("manifest_only_context_reserves_nothing", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture({ unsupported: true, empty: true });
+      expect((yield* Effect.flip(test.input.preflight(task))).code).toBe(
+        "SECRET_PREPARATION_BLOCKED",
+      );
+      expect(
+        (yield* test.reviews.events(job.id)).some(
+          (event) => event.type === "model.request-reserved",
+        ),
+      ).toBe(false);
+      expect((yield* test.session.summary()).withheldUnits).toBeGreaterThan(0);
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("late_prepared_results_cannot_complete_task", () =>
+  database(
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const test = yield* fixture({
+        onRead: () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      });
+      const pending = yield* Effect.forkChild(
+        test.input.source(task, task.snapshotId, "file.ts").pipe(Effect.result),
+      );
+      yield* Deferred.await(entered);
+      test.controller.abort();
+      yield* Deferred.succeed(release, undefined);
+      expect((yield* Fiber.join(pending))._tag).toBe("Failure");
+      expect(
+        (yield* test.reviews.events(job.id)).filter(
+          (event) => event.type === "task.source-granted",
+        ),
+      ).toEqual([]);
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("withheld_requirement_cannot_authorize_placeholder_assertion", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture({ requirement: "x".repeat(32769) });
+      expect(JSON.stringify(yield* test.input.context(task))).toContain('"text":null');
+      expect((yield* Effect.flip(test.input.requireRequirements(task, ["req"]))).code).toBe(
+        "SECRET_PREPARATION_BLOCKED",
+      );
+      expect(
+        (yield* Effect.flip(
+          test.tools.invoke(
+            "check.request",
+            {
+              snapshot: "task",
+              source: { path: "check.test.ts", text: "test('x',()=>{});" },
+              variant: null,
+              assertionRequirementIds: ["req"],
+              profile: "vitest",
+            },
+            task,
+          ),
+        )).code,
+      ).toBe("SECRET_PREPARATION_BLOCKED");
+      expect(test.checks()).toBe(0);
+      expect(yield* test.reviews.listObservations(job.id)).toEqual([]);
+      expect((yield* test.reviews.get(job.id))?.input.requirements[0]?.text).toBe(
+        "x".repeat(32769),
+      );
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("held_preparation_observes_original_deadline_and_closure", () =>
+  database(
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const close = yield* Deferred.make<void>();
+      const test = yield* fixture({
+        onRead: () =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(close))),
+      });
+      const pending = yield* Effect.forkChild(
+        test.input.source(task, task.snapshotId, "file.ts").pipe(Effect.result),
+      );
+      yield* Deferred.await(entered);
+      yield* TestClock.adjust(60000);
+      yield* Deferred.succeed(close, undefined);
+      expect((yield* Fiber.join(pending))._tag).toBe("Failure");
+      expect(
+        (yield* test.reviews.events(job.id)).some((event) => event.type === "task.source-granted"),
+      ).toBe(false);
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect.each(["strict", "trusted"] as const)(
+  "both_native_readers_project_context_read_search_and_artifacts %s",
+  (kind) =>
+    database(
+      Effect.gen(function* () {
+        const test = yield* fixture({ native: kind, inherited: true });
+        const task = test.task;
+        const values: C.JsonObject[] = [];
+        const readAll = Effect.gen(function* () {
+          for (const [name, args] of [
+            ["snapshot.read", { snapshot: "task", path: "file.ts" }],
+            ["snapshot.search", { snapshot: "task", query: "秘密" }],
+          ] as const)
+            values.push(yield* test.tools.invoke(name, args, task));
+          values.push(yield* test.input.projectArtifact(task, decodeArtifactId("inherited-role")));
+        });
+        if (kind === "strict") {
+          const runner = yield* Runner.ReviewRunner.pipe(
+            Effect.provide(Native.layer),
+            Effect.provideService(Input.ModelInput, test.input),
+            Effect.provideService(Runner.Connections, {
+              resolve: () => Effect.succeed(test.nativeConnection as Runner.NativeConnection),
+            }),
+            Effect.provideService(Runner.RequestBudget, { reserve: () => Effect.void }),
+            Effect.provideService(Native.NativePolicy, {
+              inspect: (connection) =>
+                Effect.succeed({
+                  status: "eligible",
+                  connectionIdentity: connection.identity,
+                  executableDigest: connection.executableDigest,
+                  runtimeVersion: connection.runtimeVersion,
+                  policyFingerprint: "synthetic",
+                  builderVersion: "review-native-v1",
+                  invariant: "verified-absent-policy",
+                }),
+            }),
+            Effect.provideService(Native.NativeProcess, {
+              run: () =>
+                readAll.pipe(
+                  Effect.as({
+                    artifact: {
+                      role: "discovery",
+                      candidates: [],
+                      reviewedPaths: ["file.ts"],
+                      unreviewedPaths: [],
+                    },
+                    actualModel: "synthetic",
+                    usage: {},
+                  }),
+                ),
+            }),
+          );
+          expect((yield* runner.run(task, test.tools, test.controller.signal)).status).toBe(
+            "completed",
+          );
+        } else {
+          const rig = yield* NativeRig.makeRig();
+          const run = yield* Effect.forkChild(
+            Native.makeTrustedRun(rig.io, [NativeRig.descriptor])(
+              NativeRig.binding,
+              task,
+              test.tools,
+              test.controller.signal,
+              { ...rig.control, preflight: () => test.input.preflight(task) },
+            ),
+          );
+          yield* Deferred.await(rig.spawned);
+          yield* rig.request(NativeRig.initializeBody);
+          yield* rig.emit(NativeRig.initEvent());
+          yield* Deferred.await(rig.initRecorded);
+          yield* readAll;
+          yield* rig.emit(
+            NativeRig.resultEvent({
+              result: JSON.stringify({
+                role: "discovery",
+                candidates: [],
+                reviewedPaths: ["file.ts"],
+                unreviewedPaths: [],
+              }),
+            }),
+          );
+          expect((yield* Fiber.join(run)).failure).toBeNull();
+        }
+        expect(values.length).toBe(3);
+        expect(JSON.stringify(values)).not.toContain("秘密");
+        expect(NativeSpec.supportedRuntimeDescriptors).toEqual([]);
+        expect((yield* test.reviews.getArtifact(decodeArtifactId("source")))?.content.text).toBe(
+          raw,
+        );
+        yield* test.session.close();
+      }),
+    ),
+);
+
+it.effect("prepared_masked_read_and_search_paths_are_opaque", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture({ filename: "秘密.ts" });
+      const read = yield* test.input.source(test.task, test.task.snapshotId, "秘密.ts");
+      const search = yield* test.input.search(test.task, test.task.snapshotId, "alpha");
+      expect(JSON.stringify(read)).not.toContain("秘密");
+      expect(JSON.stringify(read)).not.toContain("alpha");
+      expect(JSON.stringify(search)).not.toContain("秘密");
+      expect((search.content as C.JsonObject).matches).toEqual([]);
+      expect((yield* test.session.summary()).state).toBe("partial");
+      expect((yield* test.reviews.getArtifact(decodeArtifactId("source")))?.content.text).toBe(raw);
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("prepared_preflight_rechecks_current_useful_artifacts", () =>
+  database(
+    Effect.gen(function* () {
+      let withhold = false;
+      const test = yield* fixture({
+        unsupported: true,
+        empty: true,
+        inherited: true,
+        scannerIO: {
+          acquire: () =>
+            Effect.succeed({
+              writeInput: () => Effect.void,
+              closeInput: () => Effect.void,
+              stdout: Stream.make(Buffer.from(withhold ? "{}" : "[]")),
+              stderr: Stream.empty,
+              terminate: () => Effect.void,
+              kill: () => Effect.void,
+              closed: Effect.succeed({ exitCode: 0 }),
+            }),
+        },
+      });
+      yield* test.input.preflight(test.task);
+      withhold = true;
+      expect((yield* Effect.flip(test.input.preflight(test.task))).code).toBe(
+        "SECRET_PREPARATION_BLOCKED",
+      );
+      expect(
+        (yield* test.reviews.events(job.id)).some(
+          (event) => event.type === "model.request-reserved",
+        ),
+      ).toBe(false);
+      yield* test.session.close();
+    }),
+  ),
+);
+const registerProjectedCheck = Effect.fnUntraced(function* (
+  test: { reviews: Reviews.ReviewStore["Service"] },
+  producer: C.RoleTask,
+) {
+  const request = decodeProjectedRequest({
+    taskId: producer.id,
+    snapshotId: job.snapshotId,
+    checkId: "projected",
+    sourceArtifactId: "projected-source",
+    variantArtifactId: "projected-variant",
+    assertionRequirementIds: ["req"],
+    profile: "vitest",
+    targetId: null,
+  });
+  const descriptors = [];
+  for (const [id, kind, path] of [
+    [request.sourceArtifactId, "check-source", "witness.test.ts"],
+    [request.variantArtifactId!, "check-variant", "variant.test.ts"],
+  ] as const) {
+    const content = { path, text: raw };
+    const digest = hash(JSON.stringify(content));
+    yield* test.reviews.putArtifact({
+      id,
+      reviewId: job.id,
+      snapshotId: job.snapshotId,
+      kind,
+      content,
+      digest,
+    });
+    descriptors.push({
+      artifactId: id,
+      path,
+      digest,
+      contentDigest: hash(raw),
+      replacedDigest: null,
+    });
+  }
+  yield* test.reviews.putArtifact({
+    id: decodeArtifactId("check-request-projected"),
+    reviewId: job.id,
+    snapshotId: job.snapshotId,
+    kind: "check-request",
+    content: Runner.json(request),
+    digest: hash(JSON.stringify(request)),
+  });
+  const snapshot = yield* test.reviews.getSnapshot(job.snapshotId);
+  const stdout = `/fixture/private-output 秘密`;
+  const result = Results.decodeArtifact({
+    version: 2,
+    reviewId: job.id,
+    taskId: producer.id,
+    snapshotId: job.snapshotId,
+    request,
+    snapshotDigest: hash(Results.canonicalJson(snapshot!.files)),
+    source: descriptors[0],
+    variant: descriptors[1],
+    environment: null,
+    environmentDigest: Results.environmentDigest(null),
+    preparationPlan: null,
+    preparation: null,
+    check: {
+      phase: "check",
+      handle: "private-container-handle",
+      termination: "interrupted",
+      exitCode: null,
+      command: ["node", "/opt/review/run.mjs", "check"],
+      stdout: { text: stdout, bytes: Buffer.byteLength(stdout), truncated: false },
+      stderr: { text: "", bytes: 0, truncated: false },
+      result: null,
+      environment: null,
+      integrity: null,
+      stopped: true,
+    },
+    outcome: "interrupted",
+    evidence: "inconclusive",
+    tests: Results.emptyDetails(),
+    limits: ["Incomplete controlled execution."],
+    startedAt: "start",
+    finishedAt: "finish",
+  });
+  yield* test.reviews.putArtifact({
+    id: decodeArtifactId("check-result-projected"),
+    reviewId: job.id,
+    snapshotId: job.snapshotId,
+    kind: "check-result",
+    content: Runner.json(result),
+    digest: Results.artifactDigest(result),
+  });
+  yield* test.reviews.putObservation(
+    job.id,
+    decodeProjectedObservation({
+      id: "observation-projected",
+      request,
+      outcome: "interrupted",
+      exitCode: null,
+      resultArtifactId: "check-result-projected",
+      environmentDigest: Results.environmentDigest(null),
+      truncated: false,
+    }),
+  );
+  return result;
+});
+it.effect("prepared_check_views_keep_host_root_and_handle_privacy", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture();
+      const rawResult = yield* registerProjectedCheck(test, test.task);
+      const view = yield* test.input.projectArtifact(
+        test.task,
+        decodeArtifactId("check-result-projected"),
+      );
+      const context = yield* test.input.context(test.task);
+      for (const projected of [view, context]) {
+        expect(JSON.stringify(projected)).not.toContain("秘密");
+        expect(JSON.stringify(projected)).not.toContain("/fixture");
+        expect(JSON.stringify(projected)).not.toContain("private-container-handle");
+      }
+      expect(JSON.stringify(view)).toContain("[snapshot]");
+      expect(
+        (yield* test.reviews.getArtifact(decodeArtifactId("check-result-projected")))?.content,
+      ).toEqual(rawResult);
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("prepared_focus_projection_denies_unrelated_granted_observations", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture();
+      const producer = {
+        ...test.task,
+        id: decodeTaskId("other-producer"),
+        role: "investigation" as const,
+        contextArtifactIds: [],
+      };
+      yield* test.reviews.putTask(producer);
+      yield* registerProjectedCheck(test, producer);
+      yield* Focus.bindTaskFocus(test.reviews, test.task, []);
+      expect((yield* test.input.context(test.task)).observations).toEqual([]);
+      const receiver = {
+        ...test.task,
+        id: decodeTaskId("receiver"),
+        contextArtifactIds: [
+          decodeArtifactId("check-request-projected"),
+          decodeArtifactId("check-result-projected"),
+        ],
+      };
+      yield* test.reviews.putTask(receiver);
+      yield* Focus.bindTaskFocus(test.reviews, receiver, []);
+      yield* test.reviews.putAttempt({
+        id: "receiver-attempt",
+        taskId: receiver.id,
+        state: "running",
+        requestDigest: hash(Results.canonicalJson(receiver)),
+        remoteStop: "unknown",
+      });
+      yield* test.reviews.appendNext(job.id, {
+        type: "task.dispatch",
+        handler: "dispatch",
+        intentId: `task:${receiver.id}`,
+        at: new Date(0).toISOString(),
+        payload: {
+          taskId: receiver.id,
+          role: receiver.role,
+          attemptId: "receiver-attempt",
+          deadline: 60000,
+        },
+      });
+      const input = yield* Input.ModelInput.pipe(
+        Effect.provide(
+          Input.layer(receiver, {
+            taskId: receiver.id,
+            window: {
+              taskId: receiver.id,
+              taskDeadline: 60000,
+              jobDeadline: 90000,
+              preparationDeadline: 10000,
+            },
+            signal: new AbortController().signal,
+            inputOwned: { retainUntil: () => Effect.void },
+          }),
+        ),
+        Effect.provideService(Session.SecretPreparation, test.session),
+        Effect.provideService(Source.SourceAccess, test.source),
+      );
+      expect((yield* Effect.flip(input.context(receiver))).code).toBe("TOOL_DENIED");
+      yield* test.session.close();
+    }),
+  ),
+);

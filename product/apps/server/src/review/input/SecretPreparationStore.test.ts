@@ -10,6 +10,7 @@ import * as Configuration from "../ReviewConfigurationStore.ts";
 import * as Reviews from "../ReviewStore.ts";
 import * as Preparation from "./SecretPreparationStore.ts";
 
+const decodeConfigurationId = Schema.decodeUnknownSync(C.ReviewConfigurationId);
 const decodeTaskId = Schema.decodeUnknownSync(C.TaskId);
 const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
 const decodeObservationId = Schema.decodeUnknownSync(C.ObservationId);
@@ -1285,4 +1286,192 @@ it.effect("prepared_protocol_exit_1_is_refused", () =>
       ).toBe(1);
     }),
   ),
+);
+
+const transientRecord = () => {
+  const origin = decodeOrigin({ kind: "task-text", taskId: task.id, field: "search.query" });
+  const record = {
+    ...observation,
+    origin,
+    materialId: decodeConfigurationId(
+      `preparation-material-${hash(canonical({ reviewId: job.id, origin, rawDigest: hash(raw) }))}`,
+    ),
+  };
+  return { record, filteredView: { ...view, origin } };
+};
+const activateTransient = Effect.gen(function* () {
+  const seeded = yield* seed;
+  yield* seeded.reviews.updateJob(job.id, { state: "running" });
+  yield* seeded.reviews.appendNext(job.id, {
+    type: "task.dispatch",
+    handler: "dispatch",
+    intentId: `task:${task.id}`,
+    at: new Date(0).toISOString(),
+    payload: { taskId: task.id, role: task.role, attemptId: "attempt", deadline: 60000 },
+  });
+  return seeded;
+});
+it.effect("preparation_transient_exact_insert_validation_and_historical_non_replay", () =>
+  Effect.gen(function* () {
+    const directory = yield* Effect.promise(() =>
+      NodeFSP.mkdtemp("/private/tmp/secret-preparation-task-3-transient-"),
+    );
+    const filename = `${directory}/records.sqlite`;
+    const { record, filteredView } = transientRecord();
+    yield* database(
+      Effect.gen(function* () {
+        const { preparation, reviews, sql } = yield* activateTransient;
+        const original = yield* originalRows;
+        expect((yield* Effect.flip(preparation.commit(record, filteredView))).code).toBe(
+          "PREPARATION_INVALID",
+        );
+        for (const bytes of [Buffer.from(raw + "x"), Buffer.from([0xff]), Buffer.from("wrong")])
+          expect(
+            (yield* Effect.flip(preparation.commitTransient(record, filteredView, bytes))).code,
+          ).toBe("PREPARATION_INVALID");
+        for (const changed of [
+          { ...record, spans: [{ ...record.spans[0]!, startByte: 7 }] },
+          {
+            ...record,
+            origin: decodeOrigin({ kind: "task-text", taskId: "foreign", field: "search.query" }),
+          },
+          {
+            ...record,
+            origin: decodeOrigin({
+              kind: "task-text",
+              taskId: task.id,
+              field: "provider.arbitrary",
+            }),
+          },
+        ])
+          expect(
+            (yield* Effect.flip(
+              preparation.commitTransient(
+                changed,
+                { ...filteredView, origin: changed.origin },
+                Buffer.from(raw),
+              ),
+            )).code,
+          ).toBe("PREPARATION_INVALID");
+        expect(
+          (yield* Effect.flip(
+            preparation.commitTransient(record, { ...filteredView, text: raw }, Buffer.from(raw)),
+          )).code,
+        ).toBe("PREPARATION_INVALID");
+        yield* sql`CREATE TRIGGER fail_transient_event BEFORE INSERT ON review_events WHEN json_extract(NEW.body, '$.type') = 'secret-preparation.observed' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END`;
+        expect(
+          (yield* Effect.flip(preparation.commitTransient(record, filteredView, Buffer.from(raw))))
+            .code,
+        ).toBe("PREPARATION_STORAGE");
+        expect(yield* reviews.getArtifact(record.viewArtifactId!)).toBeNull();
+        yield* sql`DROP TRIGGER fail_transient_event`;
+        yield* preparation.commitTransient(record, filteredView, Buffer.from(raw));
+        expect(yield* originalRows).toEqual(original);
+        yield* reviews.updateJob(job.id, { state: "partial" });
+      }),
+      filename,
+    );
+    yield* database(
+      Effect.gen(function* () {
+        const preparation = yield* Preparation.SecretPreparationStore;
+        expect(yield* preparation.get(job.id, record.id)).toEqual({
+          observation: record,
+          view: filteredView,
+        });
+        expect(yield* preparation.list(job.id)).toEqual([record]);
+      }),
+      filename,
+    );
+  }),
+);
+
+it.effect("preparation_summary_counts_masked_structure_as_withheld_scope_after_reopen", () =>
+  Effect.gen(function* () {
+    const directory = yield* Effect.promise(() =>
+      NodeFSP.mkdtemp("/private/tmp/secret-preparation-task-3-scope-"),
+    );
+    const filename = `${directory}/records.sqlite`;
+    const build = (
+      origin: C.PreparationOriginV1,
+      text: string,
+      filtered: string,
+      id: string,
+      spans: ReadonlyArray<C.SecretSpan>,
+    ) => {
+      const rawDigest = hash(text);
+      const entry = {
+        ...observation,
+        id: decodeObservationId(id),
+        origin,
+        materialId: decodeConfigurationId(
+          `preparation-material-${hash(canonical({ reviewId: job.id, origin, rawDigest }))}`,
+        ),
+        rawDigest,
+        originalBytes: Buffer.byteLength(text),
+        scannerInputDigest: rawDigest,
+        viewArtifactId: decodeArtifactId(`secret-preparation-view-${id}`),
+        viewDigest: hash(filtered),
+        spans,
+      };
+      return {
+        entry,
+        projection: {
+          ...view,
+          observationId: entry.id,
+          origin,
+          rawDigest,
+          scannerInputDigest: rawDigest,
+          viewDigest: hash(filtered),
+          text: filtered,
+        },
+      };
+    };
+    const path = decodeOrigin({
+      kind: "source",
+      snapshotId: job.snapshotId,
+      artifactId: null,
+      fileDigest: hash(raw),
+      field: "path",
+    });
+    const positive = build(path, "file.ts", "file.ts", "structure-positive", []);
+    const maskedPath = build(path, "file.ts", "****.ts", "structure-path", [
+      { startByte: 0, endByte: 4, reason: "scanner-match", ruleId: "fixture-rule" },
+    ]);
+    const maskedId = build(
+      decodeOrigin({ kind: "requirement", requirementIndex: 0, field: "id" }),
+      "req",
+      "***",
+      "structure-requirement",
+      [{ startByte: 0, endByte: 3, reason: "scanner-match", ruleId: "fixture-rule" }],
+    );
+    yield* database(
+      Effect.gen(function* () {
+        const { preparation } = yield* seed;
+        yield* preparation.commit(observation, view);
+        expect((yield* preparation.summary(job.id)).state).toBe("prepared");
+        yield* preparation.commit(positive.entry, positive.projection);
+        expect((yield* preparation.summary(job.id)).preparedUnits).toBe(2);
+        yield* preparation.commit(maskedPath.entry, maskedPath.projection);
+        yield* preparation.commit(maskedId.entry, maskedId.projection);
+        const summary = yield* preparation.summary(job.id);
+        expect(summary).toMatchObject({ state: "partial", preparedUnits: 1, withheldUnits: 2 });
+        expect(summary.limitations).toContain("scope-withheld");
+        expect((yield* preparation.get(job.id, maskedPath.entry.id)).observation.state).toBe(
+          "prepared",
+        );
+      }),
+      filename,
+    );
+    yield* database(
+      Effect.gen(function* () {
+        const preparation = yield* Preparation.SecretPreparationStore;
+        expect(yield* preparation.summary(job.id)).toMatchObject({
+          state: "partial",
+          preparedUnits: 1,
+          withheldUnits: 2,
+        });
+      }),
+      filename,
+    );
+  }),
 );

@@ -1,3 +1,4 @@
+import * as PreparationRig from "../testkit/PreparationRig.ts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -1199,6 +1200,7 @@ it("the_real_tool_producer_denies_ungranted_reusable_check_text", async () => {
       Layer.provide(NodeServices.layer),
     );
     const toolsLayer = Tools.layer.pipe(
+      Layer.provide(PreparationRig.legacyInputLayer),
       Layer.provide(sourceLayer),
       Layer.provide(
         Layer.succeed(Tools.CheckDispatch, {
@@ -1725,25 +1727,49 @@ it.skipIf(!liveImage)(
   60000,
 );
 
-it.skipIf(!liveImage)("real_prepared_dependency_links_cannot_redirect_into_writable_work", async () => {
-  const f = await liveFixture("import {test, expect} from 'vitest'; test('not reached', () => expect(1).toBe(1));", undefined, {
-    preparationSettings: { registry: "https://registry.npmjs.org/", commands: [["node", "--input-type=module", "-e", `
+it.skipIf(!liveImage)(
+  "real_prepared_dependency_links_cannot_redirect_into_writable_work",
+  async () => {
+    const f = await liveFixture(
+      "import {test, expect} from 'vitest'; test('not reached', () => expect(1).toBe(1));",
+      undefined,
+      {
+        preparationSettings: {
+          registry: "https://registry.npmjs.org/",
+          commands: [
+            [
+              "node",
+              "--input-type=module",
+              "-e",
+              `
       import { mkdir, writeFile, symlink } from 'node:fs/promises';
       await mkdir('/output/work/dependency', { recursive: true });
       await writeFile('/output/work/dependency/package.json', '{}');
       await symlink('/output/work/dependency', '/job/node_modules/redirected');
       console.log('WRITABLE_DEPENDENCY_REDIRECT_CREATED');
-    `]] },
-  });
-  try {
-    const observation = await f.run();
-    const result = await f.result(observation);
-    await recordProof({ probe: "prepared-dependency-link", observation, result });
-    expect(result).toMatchObject({ evidence: "inconclusive", check: null, tests: { executed: 0 } });
-    expect(result.preparation!.stdout.text).toContain("WRITABLE_DEPENDENCY_REDIRECT_CREATED");
-    expect(result.tests.setupErrors.join(" ")).toContain("outside the read-only job");
-  } finally { await f.dispose(); }
-}, 60000);
+    `,
+            ],
+          ],
+        },
+      },
+    );
+    try {
+      const observation = await f.run();
+      const result = await f.result(observation);
+      await recordProof({ probe: "prepared-dependency-link", observation, result });
+      expect(result).toMatchObject({
+        evidence: "inconclusive",
+        check: null,
+        tests: { executed: 0 },
+      });
+      expect(result.preparation!.stdout.text).toContain("WRITABLE_DEPENDENCY_REDIRECT_CREATED");
+      expect(result.tests.setupErrors.join(" ")).toContain("outside the read-only job");
+    } finally {
+      await f.dispose();
+    }
+  },
+  60000,
+);
 
 it.skipIf(!liveImage)(
   "real_project_stylesheet_and_config_code_cannot_execute_in_the_reporter_coordinator",

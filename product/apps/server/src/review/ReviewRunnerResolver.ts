@@ -14,6 +14,9 @@ import * as Messages from "./runners/AnthropicMessagesRunner.ts";
 import * as Chat from "./runners/ChatCompletionsRunner.ts";
 import * as Native from "./runners/ClaudeReviewRunner.ts";
 import type * as Worker from "./worker/ManagedWorker.ts";
+import * as Input from "./input/ModelInput.ts";
+import * as Preparation from "./input/SecretPreparation.ts";
+import * as PreparationConfiguration from "./input/PreparationConfiguration.ts";
 import * as Containers from "./worker/ContainerController.ts";
 
 /** The application factory freezes these values and uses this one shared capacity for every graph. */
@@ -49,6 +52,7 @@ export class ReviewRunnerResolver extends Context.Service<
       task: C.RoleTask,
       tools: Runner.ReviewToolPorts,
       signal: AbortSignal,
+      input: Input.ModelInput["Service"],
       owned?: Runner.OwnedResourceSink,
     ) => Effect.Effect<C.RunnerResult, C.ReviewError, Runner.RequestBudget>;
     readonly select: (
@@ -85,7 +89,19 @@ const make = Effect.gen(function* () {
   const factory = yield* ExecutionFactory;
   const capacity = yield* Containers.ExecutionCapacity;
   const selection = yield* Semaphore.make(1);
-  const selected = new Map<string, Engine.FrozenExecution>();
+  const preparationConfiguration = yield* PreparationConfiguration.PreparationConfiguration;
+  const preparationFactory = yield* Preparation.SecretPreparationFactory;
+  const selected = new Map<
+    string,
+    {
+      readonly identity: string;
+      readonly worker: Worker.ManagedWorker["Service"];
+      readonly configuration:
+        | PreparationConfiguration.LegacyPreparationConfiguration
+        | PreparationConfiguration.FrozenPreparationConfiguration;
+    }
+  >();
+  const sessions = new Map<C.ReviewId, Engine.FrozenExecution>();
   const resolveProfile = Effect.fn("ReviewRunnerResolver.resolveProfile")(function* (
     id: C.ProfileId,
     version: number,
@@ -153,11 +169,22 @@ const make = Effect.gen(function* () {
     input: C.RoleTask,
     tools: Runner.ReviewToolPorts,
     signal: AbortSignal,
+    modelInput: Input.ModelInput["Service"],
     owned?: Runner.OwnedResourceSink,
   ) {
     const task = yield* Runner.decode(C.RoleTask, input);
     const job = yield* Runner.authorize(reviews, task);
     const saved = yield* producingProfile(job);
+    const producingExecution = yield* configuration.getExecution(saved.executionId);
+    if (
+      !producingExecution ||
+      modelInput.mode !==
+        ("schemaVersion" in producingExecution.value ? "closed-model-text-v1" : "legacy-unprepared")
+    )
+      return yield* Runner.error(
+        "SECRET_PREPARATION_UNAVAILABLE",
+        "The original task input policy is unavailable.",
+      );
     const route = saved.profile.routes[task.role];
     const fallback = route.fallback ? { ...route.fallback, fallback: null } : null;
     if (
@@ -205,11 +232,17 @@ const make = Effect.gen(function* () {
         "The original attempt capability selection does not match this implementation.",
       );
     const connection = yield* resolveConnection(task.route.connectionId);
+    if (modelInput.mode === "closed-model-text-v1" && connection.kind !== "claude-native")
+      return yield* Runner.error(
+        "SECRET_PREPARATION_UNAVAILABLE",
+        "Prepared direct dispatch awaits the required provider finalizers.",
+      );
     const budget = yield* Runner.RequestBudget;
     const common = Layer.mergeAll(
       Layer.succeed(Runner.Connections, connections),
       Layer.succeed(Runner.RequestBudget, budget),
       Layer.succeed(Reviews.ReviewStore, reviews),
+      Layer.succeed(Input.ModelInput, modelInput),
     );
     if (connection.kind === "claude-native" && "nativeContract" in connection) {
       if (Option.isNone(settings))
@@ -304,13 +337,45 @@ const make = Effect.gen(function* () {
         }
         const record = yield* configuration.getExecution(saved.executionId);
         if (!record || record.value.id !== saved.executionId) return yield* executionUnavailable();
-        if ("schemaVersion" in record.value)
-          return yield* Runner.error(
-            "SECRET_PREPARATION_UNAVAILABLE",
-            "The selected secret preparation producer is unavailable.",
-          );
+        const existing = sessions.get(job.id);
+        if (existing) {
+          const accepted = yield* reviews.get(job.id);
+          if (
+            existing.identity !== saved.executionId ||
+            !accepted ||
+            !NodeUtil.isDeepStrictEqual(accepted.input, job.input) ||
+            !NodeUtil.isDeepStrictEqual(accepted.profile, job.profile) ||
+            accepted.snapshotId !== job.snapshotId ||
+            accepted.baseSnapshotId !== job.baseSnapshotId
+          )
+            return yield* executionUnavailable();
+          return existing;
+        }
         const old = selected.get(saved.executionId);
-        if (old) return old;
+        if (old) {
+          const opened = yield* preparationFactory.open(job, old.configuration);
+          if (opened.mode !== old.configuration.kind) {
+            yield* opened.close();
+            return yield* executionUnavailable();
+          }
+          const frozen: Engine.FrozenExecution = {
+            identity: old.identity,
+            worker: old.worker,
+            secretPreparation: Preparation.SecretPreparation.of({
+              ...opened,
+              close: () =>
+                opened.close().pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      if (sessions.get(job.id) === frozen) sessions.delete(job.id);
+                    }),
+                  ),
+                ),
+            }),
+          };
+          sessions.set(job.id, frozen);
+          return frozen;
+        }
         const producing = freeze(record.value);
         const worker =
           producing.runtime === null
@@ -326,8 +391,37 @@ const make = Effect.gen(function* () {
             : yield* factory
                 .build(freeze({ ...producing, runtime: producing.runtime }), capacity)
                 .pipe(Effect.mapError(executionUnavailable));
-        const frozen = Object.freeze({ identity: producing.id, worker: Object.freeze(worker) });
-        selected.set(producing.id, frozen);
+        const preparation =
+          "schemaVersion" in producing
+            ? yield* preparationConfiguration.resolve(producing)
+            : { kind: "legacy-unprepared" as const, executionId: producing.id };
+        const immutable = Object.freeze({
+          identity: producing.id,
+          worker: Object.freeze(worker),
+          configuration: preparation,
+        });
+        selected.set(producing.id, immutable);
+        const opened = yield* preparationFactory.open(job, preparation);
+        if (opened.mode !== preparation.kind) {
+          yield* opened.close();
+          return yield* executionUnavailable();
+        }
+        const frozen: Engine.FrozenExecution = {
+          identity: immutable.identity,
+          worker: immutable.worker,
+          secretPreparation: Preparation.SecretPreparation.of({
+            ...opened,
+            close: () =>
+              opened.close().pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    if (sessions.get(job.id) === frozen) sessions.delete(job.id);
+                  }),
+                ),
+              ),
+          }),
+        };
+        sessions.set(job.id, frozen);
         return frozen;
       }),
     );

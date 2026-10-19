@@ -1,3 +1,5 @@
+import * as Input from "../input/ModelInput.ts";
+import * as PreparationRig from "../testkit/PreparationRig.ts";
 import * as NodeDiagnosticsChannel from "node:diagnostics_channel";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
@@ -111,6 +113,7 @@ describe("review engine boundary", () => {
         ]),
       );
       const layer = Tools.layer.pipe(
+        Layer.provide(PreparationRig.legacyInputLayer),
         Layer.provide(
           Layer.mergeAll(
             Layer.succeed(Source.SourceAccess, {
@@ -162,6 +165,7 @@ describe("review engine boundary", () => {
     let dispatches = 0;
     try {
       const layer = Tools.layer.pipe(
+        Layer.provide(PreparationRig.legacyInputLayer),
         Layer.provide(
           Layer.mergeAll(
             Layer.succeed(Source.SourceAccess, {
@@ -225,6 +229,7 @@ describe("review engine boundary", () => {
       await rig.run(rig.store.putTask(focusedTask));
       await rig.run(Tools.bindTaskFocus(rig.store, focusedTask, [candidates[0]!.id]));
       const layer = Tools.layer.pipe(
+        Layer.provide(PreparationRig.legacyInputLayer),
         Layer.provide(
           Layer.succeed(Source.SourceAccess, {
             read: () => Effect.succeed(source),
@@ -267,6 +272,7 @@ describe("review engine boundary", () => {
     const reads: string[] = [];
     try {
       const layer = Tools.layer.pipe(
+        Layer.provide(PreparationRig.legacyInputLayer),
         Layer.provide(
           Layer.succeed(Source.SourceAccess, {
             read: (_id, path) => {
@@ -309,6 +315,7 @@ describe("review engine boundary", () => {
     const { rig, task, source } = await setup();
     try {
       const layer = Tools.layer.pipe(
+        Layer.provide(PreparationRig.legacyInputLayer),
         Layer.provide(
           Layer.succeed(Source.SourceAccess, {
             read: () => Effect.succeed(source),
@@ -354,6 +361,7 @@ describe("review engine boundary", () => {
     const { rig, task, source } = await setup();
     try {
       const layer = Tools.layer.pipe(
+        Layer.provide(PreparationRig.legacyInputLayer),
         Layer.provide(
           Layer.succeed(Source.SourceAccess, {
             read: () => Effect.succeed(source),
@@ -395,6 +403,7 @@ describe("review engine boundary", () => {
     const dispatched: C.CheckRequest[] = [];
     try {
       const layer = Tools.layer.pipe(
+        Layer.provide(PreparationRig.legacyInputLayer),
         Layer.provide(
           Layer.succeed(Source.SourceAccess, {
             read: () => Effect.succeed(source),
@@ -473,6 +482,7 @@ describe("review engine boundary", () => {
       let dispatches = 0;
       try {
         const layer = Tools.layer.pipe(
+          Layer.provide(PreparationRig.legacyInputLayer),
           Layer.provide(
             Layer.succeed(Source.SourceAccess, {
               read: () => Effect.succeed(source),
@@ -646,6 +656,7 @@ function post(url, headers, body) {
       const layer = Layer.merge(
         Claude.nodeProcessLayer.pipe(Layer.provide(Layer.succeed(HostProcessPlatform, "darwin"))),
         Tools.layer.pipe(
+          Layer.provide(PreparationRig.legacyInputLayer),
           Layer.provide(
             Layer.succeed(Source.SourceAccess, {
               read: () => Effect.succeed(source),
@@ -931,6 +942,7 @@ function post(url, headers, body) {
       const focused = await bindInvestigation(rig, granted);
       const dispatched: C.CheckRequest[] = [];
       const layer = Tools.layer.pipe(
+        Layer.provide(PreparationRig.legacyInputLayer),
         Layer.provide(
           Layer.succeed(Source.SourceAccess, {
             read: () => Effect.succeed(source),
@@ -995,6 +1007,7 @@ function post(url, headers, body) {
           executableDigest: "digest",
         };
         const layer = Claude.layer.pipe(
+          Layer.provide(Layer.succeed(Input.ModelInput, PreparationRig.legacyInput)),
           Layer.provide(
             Layer.mergeAll(
               Layer.succeed(Runner.Connections, { resolve: () => Effect.succeed(connection) }),
@@ -1145,6 +1158,7 @@ function post(url, headers, body) {
     let spawned = 0;
     try {
       const layer = Claude.layer.pipe(
+        Layer.provide(Layer.succeed(Input.ModelInput, PreparationRig.legacyInput)),
         Layer.provide(
           Layer.mergeAll(
             Layer.succeed(Runner.Connections, {

@@ -1,3 +1,8 @@
+import * as SecretPreparation from "./input/SecretPreparation.ts";
+import * as SecretPreparationStore from "./input/SecretPreparationStore.ts";
+import * as CredentialGuard from "./input/CredentialGuard.ts";
+import * as ScannerProcess from "./input/ScannerProcess.ts";
+import * as PreparationConfiguration from "./input/PreparationConfiguration.ts";
 import * as C from "@t3tools/contracts";
 import { Context, Effect, FileSystem, Layer, Option, Path } from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
@@ -176,7 +181,43 @@ const factoryLayer = executionFactoryLayer.pipe(
   Layer.provide(sourceLayer),
   Layer.provide(recoveredStoreLayer),
 );
+const secretPreparationStoreLayer = SecretPreparationStore.layer.pipe(
+  Layer.provide(Configuration.layer),
+  Layer.provide(recoveredStoreLayer),
+);
+const scannerIOLayer = Layer.effect(
+  ScannerProcess.ScannerProcessIO,
+  Effect.gen(function* () {
+    const supplied = yield* Effect.serviceOption(ScannerProcess.ScannerProcessIO);
+    if (Option.isSome(supplied)) return supplied.value;
+    return yield* ScannerProcess.ScannerProcessIO.pipe(Effect.provide(ScannerProcess.nodeIOLayer));
+  }),
+);
+const preparationConfigurationLayer = Layer.effect(
+  PreparationConfiguration.PreparationConfiguration,
+  Effect.gen(function* () {
+    const supplied = yield* Effect.serviceOption(PreparationConfiguration.PreparationConfiguration);
+    if (Option.isSome(supplied)) return supplied.value;
+    return yield* PreparationConfiguration.PreparationConfiguration.pipe(
+      Effect.provide(PreparationConfiguration.layer),
+    );
+  }),
+);
+const secretPreparationLayer = SecretPreparation.layer.pipe(
+  Layer.provide(CredentialGuard.layer),
+  Layer.provide(
+    ScannerProcess.layer.pipe(
+      Layer.provide(scannerIOLayer),
+      Layer.provide(Containers.capacityLayer),
+    ),
+  ),
+  Layer.provide(secretPreparationStoreLayer),
+  Layer.provide(Configuration.layer),
+  Layer.provide(recoveredStoreLayer),
+);
 const resolverLayer = Resolver.layer.pipe(
+  Layer.provide(secretPreparationLayer),
+  Layer.provide(preparationConfigurationLayer),
   Layer.provide(capabilityStoreLayer),
   Layer.provide(settingsLayer),
   Layer.provide(Configuration.layer),

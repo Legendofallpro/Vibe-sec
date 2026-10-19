@@ -1,3 +1,6 @@
+import * as ModelInput from "./input/ModelInput.ts";
+import * as ScannerProcess from "./input/ScannerProcess.ts";
+import * as PreparationConfiguration from "./input/PreparationConfiguration.ts";
 import * as CapabilityStore from "./ReviewCapabilityStore.ts";
 import * as Capabilities from "./ReviewCapabilityService.ts";
 import * as Authority from "./ReviewAuthority.ts";
@@ -30,6 +33,8 @@ import * as Containers from "./worker/ContainerController.ts";
 import * as NativeRig from "./testkit/NativeProcessRig.ts";
 import * as C from "@t3tools/contracts";
 import * as Engine from "./AutomatedReviewService.ts";
+import * as PreparationRig from "./testkit/PreparationRig.ts";
+import * as SecretPreparation from "./input/SecretPreparation.ts";
 import * as Policy from "./EvidencePolicy.ts";
 import * as Reports from "./ReportRenderer.ts";
 import * as Store from "./ReviewStore.ts";
@@ -44,6 +49,9 @@ const decodeNativeMcpReply = Schema.decodeUnknownEffect(
   Schema.Struct({
     result: Schema.Struct({ content: Schema.Array(Schema.Struct({ text: Schema.String })) }),
   }),
+);
+const decodeResponsesConnection = Schema.decodeUnknownSync(
+  Configuration.ResponsesConnectionConfiguration,
 );
 const decodeConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
 const decodeNativeIdentifier = Schema.decodeUnknownSync(C.NativeSafeIdentifier);
@@ -69,6 +77,20 @@ const candidateProposal = {
 const setup = Effect.fnUntraced(function* (
   options: {
     filename?: string;
+    preparationIO?: ScannerProcess.ScannerProcessIO["Service"];
+    onInputSink?: (taskId: C.TaskId, sink: ScannerProcess.InputChildSink) => void;
+    dispatch?: (
+      task: C.RoleTask,
+      tools: Runner.ReviewToolPorts,
+      input: ModelInput.ModelInput["Service"],
+      signal: AbortSignal,
+    ) => Effect.Effect<C.RunnerResult, C.ReviewError>;
+    onReport?: (artifact: Store.StoredArtifact) => Effect.Effect<void>;
+    preparedContext?: {
+      readonly key: string;
+      readonly binary: string;
+      readonly received: (value: C.JsonObject) => Effect.Effect<void>;
+    };
     behavior?:
       | "normal"
       | "repair"
@@ -107,10 +129,33 @@ const setup = Effect.fnUntraced(function* (
       interventionsPerCandidate: 8,
     },
   });
-  const profile = options.profile?.(baseProfile) ?? baseProfile;
+  let profile = options.profile?.(baseProfile) ?? baseProfile;
+  if (options.preparedContext)
+    profile = decodeReviewProfile({
+      ...profile,
+      routes: Object.fromEntries(
+        Object.entries(profile.routes).map(([role, route]) => [
+          role,
+          { ...route, fallback: { connectionId: "fallback", model: "fixture-model", options: {} } },
+        ]),
+      ),
+    });
   const input = Schema.decodeUnknownSync(C.CreateReviewInput)({
     ...rig.job().input,
     mode: "detailed",
+    ...(options.preparedContext
+      ? {
+          requirements: [
+            {
+              id: "requirement",
+              source: "owner",
+              revision: "1",
+              text: `Keep ${options.preparedContext.key} private`,
+              digest: hash(`Keep ${options.preparedContext.key} private`),
+            },
+          ],
+        }
+      : {}),
   });
   const snapshots = ["base-captured", "head-captured"].map((id) =>
     Schema.decodeUnknownSync(C.SourceSnapshot)({
@@ -119,8 +164,20 @@ const setup = Effect.fnUntraced(function* (
       baseCommit: "base-commit",
       headCommit: id === "base-captured" ? "base-commit" : "head-commit",
       files: [
+        ...(options.preparedContext
+          ? [
+              {
+                path: "binary.dat",
+                digest: NodeCrypto.createHash("sha256")
+                  .update(Buffer.from(options.preparedContext.binary, "base64"))
+                  .digest("hex"),
+                mode: 0o100644,
+                kind: "file",
+              },
+            ]
+          : []),
         {
-          path: "app.ts",
+          path: options.preparedContext ? `${options.preparedContext.key}.ts` : "app.ts",
           digest: hash("export const empty = () => null;\n"),
           mode: 0o100644,
           kind: "file",
@@ -139,6 +196,16 @@ const setup = Effect.fnUntraced(function* (
   let returnedTask: C.RoleTask | null = null;
   const store: Store.ReviewStore["Service"] = {
     ...rig.store,
+    putArtifact: (artifact) =>
+      rig.store
+        .putArtifact(artifact)
+        .pipe(
+          Effect.tap(() =>
+            artifact.kind === "review-report"
+              ? (options.onReport?.(artifact) ?? Effect.void)
+              : Effect.void,
+          ),
+        ),
     completeDirectTask: (task, attemptId, output) =>
       (options.onDirectAdmission?.() ?? Effect.void).pipe(
         Effect.andThen(rig.store.completeDirectTask(task, attemptId, output)),
@@ -153,6 +220,35 @@ const setup = Effect.fnUntraced(function* (
         return yield* rig.store.getSnapshot(id);
       }),
   };
+  const preparationContext = options.preparedContext
+    ? yield* Effect.promise(() =>
+        rig.run(
+          Layer.buildWithScope(
+            PreparationRig.sessionLayer(
+              new Map([[decodeConnectionId("fallback"), options.preparedContext!.key]]),
+              options.preparationIO,
+            ),
+            scope,
+          ),
+        ),
+      )
+    : null;
+  if (preparationContext)
+    yield* Effect.gen(function* () {
+      const configuration = yield* Configuration.ReviewConfigurationStore;
+      for (const id of ["connection", "fallback"])
+        yield* configuration.putConnection(
+          decodeResponsesConnection({
+            id,
+            identity: id,
+            label: id,
+            kind: "openai-responses",
+            endpoint: "https://example.invalid/responses",
+          }),
+        );
+      yield* configuration.putExecution(PreparationRig.execution);
+      yield* configuration.appendProfile({ profile, executionId: PreparationRig.execution.id }, 0);
+    }).pipe(Effect.provide(preparationContext));
   let captures = 0;
   let calls = 0;
   const external = Layer.mergeAll(
@@ -182,12 +278,29 @@ const setup = Effect.fnUntraced(function* (
       run: () => Effect.fail(Runner.error("WORKER_UNAVAILABLE", "No check was requested.")),
     }),
     Layer.succeed(Engine.ExecutionSelection, {
-      select: () =>
-        Effect.succeed({
-          identity: "isolated-immutable-v1",
-          worker: options.worker ?? {
-            run: () => Effect.fail(Runner.error("WORKER_UNAVAILABLE", "No check was requested.")),
-          },
+      select: (job) =>
+        Effect.gen(function* () {
+          const secretPreparation = preparationContext
+            ? yield* Context.get(
+                preparationContext,
+                SecretPreparation.SecretPreparationFactory,
+              ).open(job, PreparationRig.qualified(PreparationRig.execution))
+            : undefined;
+          return {
+            secretPreparation: secretPreparation
+              ? {
+                  ...secretPreparation,
+                  prepare: (material, window, signal, sink) => {
+                    options.onInputSink?.(window.taskId, sink);
+                    return secretPreparation.prepare(material, window, signal, sink);
+                  },
+                }
+              : PreparationRig.legacySession,
+            identity: "isolated-immutable-v1",
+            worker: options.worker ?? {
+              run: () => Effect.fail(Runner.error("WORKER_UNAVAILABLE", "No check was requested.")),
+            },
+          };
         }),
     }),
     Layer.succeed(Source.SourceAccess, {
@@ -207,7 +320,9 @@ const setup = Effect.fnUntraced(function* (
         }),
       search: (snapshotId, query) =>
         Effect.gen(function* () {
-          const content = { query, matches: [] };
+          const content = options.preparedContext
+            ? { path: "binary.dat", encoding: "base64", data: options.preparedContext.binary }
+            : { query, matches: [] };
           const artifact = {
             id: Schema.decodeUnknownSync(C.ArtifactId)(`search-${snapshotId}-${hash(query)}`),
             reviewId: null,
@@ -221,9 +336,10 @@ const setup = Effect.fnUntraced(function* (
         }),
     }),
     Layer.succeed(Engine.RunnerDispatch, {
-      run: (task, tools, signal) =>
+      run: (task, tools, signal, input) =>
         Effect.gen(function* () {
           calls++;
+          if (options.dispatch) return yield* options.dispatch(task, tools, input, signal);
           const budget = yield* Runner.RequestBudget;
           const rounds =
             ["repair", "repair-once"].includes(options.behavior ?? "") && calls === 1 ? 23 : 1;
@@ -234,6 +350,10 @@ const setup = Effect.fnUntraced(function* (
             { snapshot: "task", query: "__review_context__" },
             task,
           );
+          if (options.preparedContext) {
+            yield* options.preparedContext.received(response);
+            return yield* Runner.error("SYNTHETIC_STOP", "Context captured.");
+          }
           const context = Schema.decodeUnknownSync(C.JsonObject)(response.taskContext);
           const candidates = Schema.decodeUnknownSync(Schema.Array(C.Candidate))(
             context.candidates,
@@ -391,6 +511,7 @@ const setup = Effect.fnUntraced(function* (
   const service = Context.get(context, Engine.AutomatedReviewService);
   return {
     rig,
+    fork: <A, E>(operation: Effect.Effect<A, E>) => Effect.forkIn(operation, scope),
     service,
     input,
     profile,
@@ -406,6 +527,7 @@ const setup = Effect.fnUntraced(function* (
 const nativeSetup = Effect.fnUntraced(function* (
   options: {
     manual?: boolean;
+    preparationIO?: ScannerProcess.ScannerProcessIO["Service"];
     onJobRead?: () => Effect.Effect<void>;
     onCancellationWrite?: () => Effect.Effect<void>;
     beforeReport?: () => Effect.Effect<void>;
@@ -424,7 +546,11 @@ const nativeSetup = Effect.fnUntraced(function* (
     onCompletionPersistence?: () => Effect.Effect<void>;
     onCompletionCommit?: () => Effect.Effect<void, C.ReviewError>;
     worker?: Worker.ManagedWorker["Service"];
-    onSession?: (session: NativeRig.Rig, task: C.RoleTask) => Effect.Effect<void, C.ReviewError>;
+    onSession?: (
+      session: NativeRig.Rig,
+      task: C.RoleTask,
+      tools: Runner.ReviewToolPorts,
+    ) => Effect.Effect<void, C.ReviewError>;
   } = {},
 ) {
   const scope = yield* Scope.fork(yield* Effect.scope);
@@ -555,12 +681,23 @@ const nativeSetup = Effect.fnUntraced(function* (
   yield* configuration.putConnection({ ...NativeRig.binding, label: "Synthetic trusted host" });
   if (options.fallback)
     yield* configuration.putConnection({ ...fallbackBinding, label: "Synthetic fallback" });
-  yield* configuration.putExecution({
-    id: decodeConfigurationId("native-execution"),
-    runtime: null,
-    preparation: { registry: "https://registry.npmjs.org/", commands: [] },
-    scripts: false,
-  });
+  const nativeExecution = options.preparationIO
+    ? { ...PreparationRig.execution, id: decodeConfigurationId("native-execution") }
+    : {
+        id: decodeConfigurationId("native-execution"),
+        runtime: null,
+        preparation: { registry: "https://registry.npmjs.org/", commands: [] },
+        scripts: false as const,
+      };
+  yield* configuration.putExecution(nativeExecution);
+  const preparationFactory = options.preparationIO
+    ? yield* SecretPreparation.SecretPreparationFactory.pipe(
+        Effect.provide(PreparationRig.sessionLayer(new Map(), options.preparationIO)),
+        Effect.provideService(Store.ReviewStore, store),
+        Effect.provideService(Configuration.ReviewConfigurationStore, configuration),
+        Effect.provideService(SqlClient.SqlClient, completionSql),
+      )
+    : null;
   yield* configuration.appendProfile(
     { profile, executionId: decodeConfigurationId("native-execution") },
     0,
@@ -680,7 +817,7 @@ const nativeSetup = Effect.fnUntraced(function* (
                 )
                   return;
                 yield* rig.sync;
-                if (options.onSession) yield* options.onSession(rig, task);
+                if (options.onSession) yield* options.onSession(rig, task, tools);
                 else
                   yield* rig.emit(
                     NativeRig.resultEvent({
@@ -708,7 +845,21 @@ const nativeSetup = Effect.fnUntraced(function* (
     }),
     Layer.succeed(Resolver.ExecutionFactory, { build: () => Effect.succeed(worker) }),
     Layer.succeed(Engine.ExecutionSelection, {
-      select: () => Effect.succeed({ identity: "synthetic-execution", worker }),
+      select: (job) =>
+        Effect.gen(function* () {
+          return {
+            identity: "synthetic-execution",
+            worker,
+            secretPreparation: preparationFactory
+              ? yield* preparationFactory.open(
+                  job,
+                  PreparationRig.qualified(
+                    nativeExecution as Configuration.ReviewExecutionConfigurationV2,
+                  ),
+                )
+              : PreparationRig.legacySession,
+          };
+        }),
     }),
     Layer.succeed(Policy.RegisteredRequirementSources, { resolve: () => Effect.succeed(null) }),
     Layer.succeed(Worker.ManagedWorker, worker),
@@ -727,7 +878,20 @@ const nativeSetup = Effect.fnUntraced(function* (
           yield* store.putArtifact(artifact);
           return artifact;
         }),
-      search: () => Effect.die("No source search requested"),
+      search: (snapshotId, query) =>
+        Effect.gen(function* () {
+          const content = { query, matches: [] };
+          const artifact = {
+            id: decodeArtifactId(`native-search-${snapshotId}-${hash(query)}`),
+            reviewId: null,
+            snapshotId,
+            kind: "source",
+            content,
+            digest: hash(JSON.stringify(content)),
+          };
+          yield* store.putArtifact(artifact);
+          return artifact;
+        }),
     }),
     Layer.succeed(Snapshots.SnapshotService, {
       capture: (repositoryId) =>
@@ -763,6 +927,8 @@ const nativeSetup = Effect.fnUntraced(function* (
     }),
   );
   const resolver = Resolver.layer.pipe(
+    Layer.provide(PreparationRig.legacyFactoryLayer),
+    Layer.provide(PreparationConfiguration.layer),
     Layer.provideMerge(CapabilityStore.layer),
     Layer.provideMerge(external),
     Layer.provideMerge(Containers.capacityLayer),
@@ -772,8 +938,8 @@ const nativeSetup = Effect.fnUntraced(function* (
     Effect.gen(function* () {
       const resolved = yield* Resolver.ReviewRunnerResolver;
       return Engine.RunnerDispatch.of({
-        run: (task, tools, signal, owned) =>
-          resolved.run(task, tools, signal, owned).pipe(
+        run: (task, tools, signal, input, owned) =>
+          resolved.run(task, tools, signal, input, owned).pipe(
             Effect.tap(() =>
               Effect.sync(() => {
                 resultDelivered = true;
@@ -833,6 +999,7 @@ const nativeSetup = Effect.fnUntraced(function* (
   });
   return {
     service,
+    fork: <A, E>(operation: Effect.Effect<A, E>) => Effect.forkIn(operation, scope),
     store,
     capabilityStore,
     configuration,
@@ -853,6 +1020,341 @@ const nativeSetup = Effect.fnUntraced(function* (
 });
 
 describe("automated review engine", () => {
+  it.effect("foreign_cancelled_and_late_input_registration_is_denied", () =>
+    Effect.gen(function* () {
+      let captured: { taskId: C.TaskId; sink: ScannerProcess.InputChildSink } | undefined;
+      const received = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const test = yield* setup({
+        preparedContext: {
+          key: "input-registration-canary",
+          binary: "YmluYXJ5",
+          received: () => Effect.void,
+        },
+        onInputSink: (taskId, sink) => {
+          captured = { taskId, sink };
+        },
+        dispatch: (task, _tools, input) =>
+          Effect.gen(function* () {
+            yield* input.context(task);
+            yield* Deferred.succeed(received, undefined);
+            yield* Deferred.await(release);
+            return yield* Runner.error("SYNTHETIC_STOP", "Synthetic input registration milestone.");
+          }),
+      });
+      const job = yield* test.service.create(test.input, principal, "input-registration");
+      yield* Deferred.await(received);
+      const registration = captured!;
+      expect(
+        (yield* Effect.flip(registration.sink.retainUntil(C.TaskId.make("foreign"), Effect.void)))
+          .code,
+      ).toBe("TASK_DENIED");
+      yield* test.service.cancel(job.id, principal, "synthetic stop");
+      expect(
+        (yield* Effect.flip(registration.sink.retainUntil(registration.taskId, Effect.void))).code,
+      ).toBe("TASK_DENIED");
+      yield* Deferred.succeed(release, undefined);
+      yield* test.service.drain();
+      expect(
+        (yield* Effect.flip(registration.sink.retainUntil(registration.taskId, Effect.void))).code,
+      ).toBe("TASK_DENIED");
+      yield* test.dispose();
+    }),
+  );
+  it.effect("direct_input_close_unknown_stop_halts_later_effects", () =>
+    Effect.gen(function* () {
+      let captured: { taskId: C.TaskId; sink: ScannerProcess.InputChildSink } | undefined;
+      let calls = 0;
+      const report = yield* Deferred.make<void>();
+      const test = yield* setup({
+        preparedContext: {
+          key: "unknown-input-canary",
+          binary: "YmluYXJ5",
+          received: () => Effect.void,
+        },
+        onInputSink: (taskId, sink) => {
+          captured = { taskId, sink };
+        },
+        onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
+        dispatch: (task, _tools, input, signal) =>
+          Effect.gen(function* () {
+            calls++;
+            yield* input.context(task);
+            yield* captured!.sink.retainUntil(
+              task.id,
+              Effect.die("Synthetic unknown scanner stop"),
+            );
+            yield* Effect.callback<void>((resume) => {
+              const abort = () => resume(Effect.void);
+              signal.addEventListener("abort", abort, { once: true });
+              if (signal.aborted) abort();
+              return Effect.sync(() => signal.removeEventListener("abort", abort));
+            });
+            return yield* Runner.error(
+              "SECRET_PREPARATION_BLOCKED",
+              "Input closure is unavailable.",
+            );
+          }),
+      });
+      const job = yield* test.service.create(test.input, principal, "unknown-input-stop");
+      yield* Deferred.await(report);
+      expect(calls).toBe(1);
+      const events = yield* Effect.promise(() => test.rig.events(job.id));
+      expect(events.some((event) => event.type === "native.progress")).toBe(false);
+      expect(events.some((event) => event.type === "task.completed")).toBe(false);
+      expect(
+        (yield* Effect.flip(captured!.sink.retainUntil(captured!.taskId, Effect.void))).code,
+      ).toBe("TASK_DENIED");
+      yield* test.dispose();
+    }),
+  );
+  it.effect.each([true, false])(
+    "input_native_aggregate_waits_for_both_close_orders scanner first %s",
+    (scannerFirst) =>
+      Effect.gen(function* () {
+        const testScope = yield* Effect.scope;
+        const scannerEntered = yield* Deferred.make<void>();
+        const scannerClose = yield* Deferred.make<void>();
+        const scannerSettled = yield* Deferred.make<void>();
+        const allowNative = yield* Deferred.make<void>();
+        const bodyPending = yield* Deferred.make<void>();
+        const bodySeal = yield* Deferred.make<void>();
+        let delivered = 0;
+        const test = yield* nativeSetup({
+          preparationIO: {
+            acquire: (invocation) =>
+              Effect.gen(function* () {
+                const held = Buffer.from(invocation.input).toString("utf8") === "__held_task3__";
+                if (held) yield* Deferred.succeed(scannerEntered, undefined);
+                return {
+                  writeInput: () => Effect.void,
+                  closeInput: () => Effect.void,
+                  stdout: Stream.make(Buffer.from("[]")),
+                  stderr: Stream.empty,
+                  terminate: () => Effect.void,
+                  kill: () => Effect.void,
+                  closed: (held ? Deferred.await(scannerClose) : Effect.void).pipe(
+                    Effect.as({ exitCode: 0 }),
+                  ),
+                };
+              }),
+          },
+          beforeResult: () =>
+            Effect.gen(function* () {
+              delivered++;
+              if (delivered <= 2) {
+                yield* Deferred.succeed(bodyPending, undefined);
+                yield* Deferred.await(bodySeal);
+              }
+            }),
+          onSession: (rig, task, tools) =>
+            Effect.gen(function* () {
+              if (task.role === "discovery") {
+                yield* Effect.forkIn(
+                  tools
+                    .invoke("snapshot.search", { snapshot: "task", query: "__held_task3__" }, task)
+                    .pipe(
+                      Effect.result,
+                      Effect.andThen(Deferred.succeed(scannerSettled, undefined)),
+                    ),
+                  testScope,
+                );
+                yield* Deferred.await(scannerEntered);
+                if (scannerFirst) yield* Deferred.await(allowNative);
+              }
+              yield* rig.emit(
+                NativeRig.resultEvent({
+                  result: JSON.stringify(
+                    task.role === "discovery"
+                      ? {
+                          role: "discovery",
+                          candidates: [],
+                          reviewedPaths: ["app.ts"],
+                          unreviewedPaths: [],
+                        }
+                      : {
+                          role: "reporting",
+                          narrative: "Synthetic result.",
+                          findingIds: [],
+                          observationIds: [],
+                        },
+                  ),
+                }),
+              );
+            }),
+        });
+        const job = yield* test.service.create(test.input, principal, `aggregate-${scannerFirst}`);
+        const rig = yield* test.sessionStarted(job.id);
+        yield* Deferred.await(scannerEntered);
+        if (scannerFirst) {
+          yield* Deferred.succeed(scannerClose, undefined);
+          yield* Deferred.await(scannerSettled);
+          expect(yield* Deferred.isDone(rig.stopped)).toBe(false);
+          yield* Deferred.succeed(allowNative, undefined);
+        }
+        yield* Deferred.await(rig.stopped);
+        yield* Deferred.await(bodyPending);
+        // Native acknowledgement is observable while Engine's task body is deliberately still open.
+        expect((yield* test.store.listAttempts(job.id))[0]?.state).toBe("running");
+        if (!scannerFirst) {
+          expect(yield* Deferred.isDone(scannerSettled)).toBe(false);
+          yield* Deferred.succeed(scannerClose, undefined);
+          yield* Deferred.await(scannerSettled);
+        }
+        const owner = { ...principal, repositories: ["repo", "aggregate-two", "aggregate-three"] };
+        const second = yield* test.service.create(
+          { ...test.input, repositoryId: "aggregate-two" },
+          owner,
+          `aggregate-two-${scannerFirst}`,
+        );
+        const secondRig = yield* test.sessionStarted(second.id);
+        yield* Deferred.await(secondRig.stopped);
+        const third = yield* test.service.create(
+          { ...test.input, repositoryId: "aggregate-three" },
+          owner,
+          `aggregate-three-${scannerFirst}`,
+        );
+        expect(yield* test.store.listTasks(third.id)).toEqual([]);
+        yield* Deferred.succeed(bodySeal, undefined);
+        yield* test.service.drain();
+        expect((yield* test.store.listAttempts(job.id))[0]?.state).toBe("completed");
+        yield* test.dispose();
+      }),
+  );
+
+  it.effect("direct_input_close_retains_capacity_without_native", () =>
+    Effect.gen(function* () {
+      const testScope = yield* Effect.scope;
+      const entered = new Map<C.ReviewId, Deferred.Deferred<void>>();
+      const closed = new Map<C.ReviewId, Deferred.Deferred<void>>();
+      const reports = yield* Deferred.make<void>();
+      const thirdStarted = yield* Deferred.make<void>();
+      let reported = 0;
+      let starts = 0;
+      const gate = (map: Map<C.ReviewId, Deferred.Deferred<void>>, id: C.ReviewId) => {
+        let value = map.get(id);
+        if (!value) {
+          value = Deferred.makeUnsafe<void>();
+          map.set(id, value);
+        }
+        return value;
+      };
+      const test = yield* setup({
+        preparedContext: {
+          key: "private-capacity-canary",
+          binary: "YmluYXJ5",
+          received: () => Effect.void,
+        },
+        preparationIO: {
+          acquire: (invocation) =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(gate(entered, invocation.reviewId), undefined);
+              return {
+                writeInput: () => Effect.void,
+                closeInput: () => Effect.void,
+                stdout: Stream.make(Buffer.from("[]")),
+                stderr: Stream.empty,
+                terminate: () => Effect.void,
+                kill: () => Effect.void,
+                closed: Deferred.await(gate(closed, invocation.reviewId)).pipe(
+                  Effect.as({ exitCode: 0 }),
+                ),
+              };
+            }),
+        },
+        onReport: () =>
+          Effect.gen(function* () {
+            reported++;
+            if (reported === 2) yield* Deferred.succeed(reports, undefined);
+          }),
+        dispatch: (task, _tools, input) =>
+          Effect.gen(function* () {
+            if (task.role === "discovery") {
+              starts++;
+              if (starts === 3) yield* Deferred.succeed(thirdStarted, undefined);
+              if (starts <= 2) {
+                yield* Effect.forkIn(input.context(task).pipe(Effect.ignore), testScope);
+                yield* Deferred.await(gate(entered, task.reviewId));
+              }
+            }
+            return {
+              status: "completed",
+              artifact:
+                task.role === "discovery"
+                  ? {
+                      role: "discovery",
+                      candidates: [],
+                      reviewedPaths: ["private-capacity-canary.ts", "binary.dat"],
+                      unreviewedPaths: [],
+                    }
+                  : {
+                      role: "reporting",
+                      narrative: "Synthetic result.",
+                      findingIds: [],
+                      observationIds: [],
+                    },
+              actualConnectionId: task.route.connectionId,
+              actualModel: "observed-model",
+              usage: {},
+              remoteStop: "confirmed",
+            };
+          }),
+      });
+      const first = yield* test.service.create(
+        { ...test.input, repositoryId: "capacity-one" },
+        { ...principal, repositories: ["capacity-one", "capacity-two", "capacity-three"] },
+        "input-close-one",
+      );
+      const second = yield* test.service.create(
+        { ...test.input, repositoryId: "capacity-two" },
+        { ...principal, repositories: ["capacity-one", "capacity-two", "capacity-three"] },
+        "input-close-two",
+      );
+      yield* Deferred.await(reports);
+      const third = yield* test.service.create(
+        { ...test.input, repositoryId: "capacity-three" },
+        { ...principal, repositories: ["capacity-one", "capacity-two", "capacity-three"] },
+        "input-close-three",
+      );
+      expect(yield* Effect.promise(() => test.rig.run(test.rig.store.listTasks(third.id)))).toEqual(
+        [],
+      );
+      expect(starts).toBe(2);
+      expect(yield* Deferred.isDone(thirdStarted)).toBe(false);
+      yield* Deferred.succeed(gate(closed, first.id), undefined);
+      yield* Deferred.await(thirdStarted);
+      yield* Deferred.succeed(gate(closed, second.id), undefined);
+      yield* test.service.drain();
+      yield* test.dispose();
+    }),
+  );
+
+  it.live("common_context_withholds_raw_material_before_dispatch", () =>
+    Effect.gen(function* () {
+      const contextReceived = yield* Deferred.make<void>();
+      const fallbackKeyCanary = "task3-fallback-private-canary";
+      const binaryBase64Canary = "dGFzazMtYmluYXJ5LXByaXZhdGU=";
+      let capturedContext: C.JsonObject = {};
+      const test = yield* setup({
+        preparedContext: {
+          key: fallbackKeyCanary,
+          binary: binaryBase64Canary,
+          received: (value) =>
+            Effect.sync(() => {
+              capturedContext = value;
+            }).pipe(Effect.andThen(Deferred.succeed(contextReceived, undefined)), Effect.asVoid),
+        },
+      });
+      const rawRequirement = test.input.requirements[0]!;
+      yield* test.service.create(test.input, principal, "common-context");
+      yield* Deferred.await(contextReceived);
+      expect(JSON.stringify(capturedContext)).not.toContain(fallbackKeyCanary);
+      expect(JSON.stringify(capturedContext)).not.toContain(binaryBase64Canary);
+      expect(rawRequirement.text).toContain(fallbackKeyCanary);
+      yield* test.service.drain();
+      yield* test.dispose();
+    }),
+  );
   it.effect(
     "trusted native invalid initialization fails partially without replacement or fallback",
     () =>

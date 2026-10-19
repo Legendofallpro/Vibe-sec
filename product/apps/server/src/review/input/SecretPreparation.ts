@@ -279,7 +279,11 @@ const make = Effect.gen(function* () {
     task: C.RoleTask | null,
   ) {
     const origin = observation.origin;
-    if (origin.kind === "task-text") return yield* error();
+    if (origin.kind === "task-text") {
+      if (!task || origin.taskId !== task.id || !Store.transientField(origin.field))
+        return yield* error();
+      return { bytes: null, text: null, unsupported: false };
+    }
     if (origin.kind === "requirement") {
       const requirement = job.input.requirements[origin.requirementIndex];
       if (!requirement) return yield* error();
@@ -649,7 +653,9 @@ const make = Effect.gen(function* () {
         reasons: observation.reasons,
         limitations: observation.limitations,
       };
-      const result = yield* store.commit(observation, view);
+      const result = yield* material.origin.kind === "task-text"
+        ? store.commitTransient(observation, view, material.bytes)
+        : store.commit(observation, view);
       spanCount += spans.length;
       entries.set(material.id, {
         material: { ...material, bytes: material.bytes.slice() },
@@ -727,7 +733,10 @@ const make = Effect.gen(function* () {
               job,
               task,
             );
-            if (!Buffer.from(original.bytes).equals(Buffer.from(material.bytes)))
+            if (
+              original.bytes !== null &&
+              !Buffer.from(original.bytes).equals(Buffer.from(material.bytes))
+            )
               return yield* error();
             // Store ceilings cannot admit an extra unit as an observation either; reject before acquiring credentials.
             if (
@@ -761,9 +770,12 @@ const make = Effect.gen(function* () {
             else if (original.unsupported) reason = "unsupported-artifact";
             else if (material.bytes.length > 65536) reason = "unit-limit";
             else if (
-              original.text !== null &&
-              (Buffer.from(material.bytes).toString("utf8") !== original.text ||
-                material.bytes.includes(0))
+              (original.text !== null &&
+                Buffer.from(material.bytes).toString("utf8") !== original.text) ||
+              !Buffer.from(material.bytes).equals(
+                Buffer.from(Buffer.from(material.bytes).toString("utf8")),
+              ) ||
+              material.bytes.includes(0)
             )
               reason = "invalid-utf8";
             else if (
