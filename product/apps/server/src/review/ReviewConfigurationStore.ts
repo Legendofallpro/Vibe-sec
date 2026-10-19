@@ -104,7 +104,7 @@ export const routeContractsMatch = (
         )))
   );
 };
-export const ExecutionConfiguration = Schema.Struct({
+export const LegacyReviewExecutionConfiguration = Schema.Struct({
   id: C.ReviewConfigurationId,
   runtime: Schema.NullOr(
     Schema.Struct({
@@ -128,6 +128,17 @@ export const ExecutionConfiguration = Schema.Struct({
   }),
   scripts: Schema.Literal(false),
 });
+export type LegacyReviewExecutionConfiguration = typeof LegacyReviewExecutionConfiguration.Type;
+export const ReviewExecutionConfigurationV2 = Schema.Struct({
+  ...LegacyReviewExecutionConfiguration.fields,
+  schemaVersion: Schema.Literal(2),
+  secretPreparation: C.SecretPreparationSelectionV1,
+});
+export type ReviewExecutionConfigurationV2 = typeof ReviewExecutionConfigurationV2.Type;
+export const ExecutionConfiguration = Schema.Union([
+  ReviewExecutionConfigurationV2,
+  LegacyReviewExecutionConfiguration,
+]);
 export type ExecutionConfiguration = typeof ExecutionConfiguration.Type;
 export const RepositoryConfiguration = Schema.Struct({
   id: C.ReviewConfigurationId,

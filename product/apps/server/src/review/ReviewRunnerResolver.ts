@@ -298,6 +298,11 @@ const make = Effect.gen(function* () {
         }
         const record = yield* configuration.getExecution(saved.executionId);
         if (!record || record.value.id !== saved.executionId) return yield* executionUnavailable();
+        if ("schemaVersion" in record.value)
+          return yield* Runner.error(
+            "SECRET_PREPARATION_UNAVAILABLE",
+            "The selected secret preparation producer is unavailable.",
+          );
         const old = selected.get(saved.executionId);
         if (old) return old;
         const producing = freeze(record.value);
