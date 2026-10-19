@@ -1,0 +1,853 @@
+import * as NodeCrypto from "node:crypto";
+import * as C from "@t3tools/contracts";
+import { Clock, Context, Effect, Layer, Schema } from "effect";
+import * as Store from "../ReviewStore.ts";
+import * as Source from "../SourceAccess.ts";
+import * as Runner from "../runners/ReviewRunner.ts";
+import * as Evidence from "../ManagedEvidence.ts";
+import * as Result from "../worker/VitestResult.ts";
+import { readTaskFocus } from "../TaskFocus.ts";
+import * as Preparation from "./SecretPreparation.ts";
+import type { InputChildSink } from "./ScannerProcess.ts";
+const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
+const decodePublicSnapshot = Schema.decodeUnknownEffect(C.PublicSourceSnapshot);
+const path = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024));
+const denied = () =>
+  Runner.error("TOOL_DENIED", "The tool proposal is not authorized for this review task.");
+const object = (value: unknown): value is C.JsonObject =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+export interface InputTaskWindow {
+  readonly taskId: C.TaskId;
+  readonly window: Preparation.PreparationWindow;
+  readonly signal: AbortSignal;
+  readonly inputOwned: InputChildSink;
+}
+export class ModelInput extends Context.Service<
+  ModelInput,
+  {
+    readonly mode: "legacy-unprepared" | "closed-model-text-v1";
+    readonly retain: <A>(
+      task: C.RoleTask,
+      operation: Effect.Effect<A, C.ReviewError>,
+    ) => Effect.Effect<A, C.ReviewError>;
+    readonly registerSelected: (
+      task: C.RoleTask,
+      id: C.ConnectionId,
+      actual: string,
+    ) => Effect.Effect<void, C.ReviewError>;
+    readonly context: (task: C.RoleTask) => Effect.Effect<C.JsonObject, C.ReviewError>;
+    readonly source: (
+      task: C.RoleTask,
+      id: C.SnapshotId,
+      path: string,
+    ) => Effect.Effect<C.JsonObject, C.ReviewError>;
+    readonly search: (
+      task: C.RoleTask,
+      id: C.SnapshotId,
+      query: string,
+    ) => Effect.Effect<C.JsonObject, C.ReviewError>;
+    readonly projectArtifact: (
+      task: C.RoleTask,
+      id: C.ArtifactId,
+    ) => Effect.Effect<C.JsonObject, C.ReviewError>;
+    readonly projectResult: (
+      task: C.RoleTask,
+      kind: "candidate" | "check-request",
+      value: C.JsonObject,
+    ) => Effect.Effect<C.JsonObject, C.ReviewError>;
+    readonly assertSafeOutput: (
+      task: C.RoleTask,
+      kind: "candidate" | "check-request" | "role-artifact",
+      value: C.JsonObject,
+    ) => Effect.Effect<void, C.ReviewError>;
+    readonly requireRequirements: (
+      task: C.RoleTask,
+      ids: ReadonlyArray<string>,
+    ) => Effect.Effect<void, C.ReviewError>;
+    readonly finalizeProviderBody: (
+      task: C.RoleTask,
+      selection:
+        | "responses"
+        | "messages"
+        | "openai-strict"
+        | "deepseek-nonthinking-json-v1"
+        | "openrouter-strict-v1",
+      id: C.ConnectionId,
+      body: C.JsonObject,
+      actual: string,
+    ) => Effect.Effect<Preparation.FinalizedProviderBody, C.ReviewError>;
+    readonly preflight: (task: C.RoleTask) => Effect.Effect<void, C.ReviewError>;
+  }
+>()("t3/review/input/ModelInput") {}
+/** This projection contains only registered review data, never raw job/profile or host paths. */
+export interface TaskContext {
+  readonly role: C.ReviewRole;
+  readonly focus: ReadonlyArray<C.FindingId> | null;
+  readonly outputInstructions: string;
+  readonly snapshot: C.PublicSourceSnapshot;
+  readonly baseSnapshot: C.PublicSourceSnapshot;
+  readonly requirements: ReadonlyArray<C.RequirementRef>;
+  readonly candidates: ReadonlyArray<C.Candidate>;
+  readonly observations: ReadonlyArray<C.CheckObservation>;
+  readonly artifacts: ReadonlyArray<{
+    readonly artifactId: C.ArtifactId;
+    readonly snapshotId: C.SnapshotId;
+    readonly kind: string;
+    readonly content: C.JsonObject;
+  }>;
+}
+const sourceContent = Schema.Union([
+  Schema.Struct({ path, text: Schema.String }),
+  Schema.Struct({ path, encoding: Schema.Literal("base64"), data: Schema.String }),
+  Schema.Struct({
+    query: Schema.String,
+    matches: Schema.Array(Schema.Struct({ path, line: Schema.Int, text: Schema.String })),
+  }),
+]);
+
+// One call-local collection, never a review/global raw registry. Duplicate exact units share one capture.
+class ProjectionReferences extends Context.Service<
+  ProjectionReferences,
+  Map<
+    string,
+    {
+      readonly reference: C.PreparedMaterial;
+      readonly text: string | null;
+      readonly provenance: C.JsonObject;
+    }
+  >
+>()("t3/review/input/ProjectionReferences") {}
+
+export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
+  const bound = structuredClone(task);
+  const captured = { ...inputWindow, window: { ...inputWindow.window } };
+  return Layer.effect(
+    ModelInput,
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const clock = yield* Clock.Clock;
+      const source = yield* Source.SourceAccess;
+      const preparation = yield* Preparation.SecretPreparation;
+      const closed = preparation.mode === "closed-model-text-v1";
+      const check = Effect.fnUntraced(function* (task: C.RoleTask) {
+        if (
+          task.id !== captured.taskId ||
+          Result.canonicalJson(task) !== Result.canonicalJson(bound) ||
+          captured.signal.aborted ||
+          (yield* Clock.currentTimeMillis) >=
+            Math.min(captured.window.taskDeadline, captured.window.jobDeadline)
+        )
+          return yield* denied();
+        const job = yield* Runner.authorize(store, task);
+        if (closed) {
+          const events = yield* store.events(job.id);
+          const dispatch = events.find(
+            (event) => event.type === "task.dispatch" && event.payload.taskId === task.id,
+          );
+          const attempt = (yield* store.listAttempts(job.id)).find(
+            (entry) => entry.id === dispatch?.payload.attemptId,
+          );
+          if (
+            !dispatch ||
+            !attempt ||
+            attempt.taskId !== task.id ||
+            !["planned", "running"].includes(attempt.state) ||
+            events.some(
+              (event) =>
+                ["task.completed", "task.failed", "task.cancelled"].includes(event.type) &&
+                event.payload.taskId === task.id,
+            )
+          )
+            return yield* denied();
+        }
+        if (
+          captured.signal.aborted ||
+          (yield* Clock.currentTimeMillis) >=
+            Math.min(captured.window.taskDeadline, captured.window.jobDeadline)
+        )
+          return yield* denied();
+        return job;
+      });
+      const checked = <A>(task: C.RoleTask, operation: Effect.Effect<A, C.ReviewError>) =>
+        Effect.gen(function* () {
+          const references = new Map<
+            string,
+            { reference: C.PreparedMaterial; text: string | null; provenance: C.JsonObject }
+          >();
+          yield* check(task);
+          const value = yield* operation.pipe(
+            Effect.provideService(ProjectionReferences, references),
+          );
+          // No scanner runs during these reads. A later discovery invalidating any used field
+          // refuses the whole projection, including its detached strings and provenance.
+          for (const { reference } of references.values()) yield* preparation.readView(reference);
+          yield* check(task);
+          return value;
+        });
+      const prepare = Effect.fnUntraced(function* (origin: C.PreparationOriginV1, text: string) {
+        yield* check(bound);
+        const material = yield* Preparation.materialFromString(bound.reviewId, origin, text);
+        const references = yield* Effect.serviceOption(ProjectionReferences);
+        const cache = references._tag === "Some" ? references.value : null;
+        const existing = cache?.get(material.id);
+        if (existing) {
+          yield* preparation.readView(existing.reference);
+          return existing;
+        }
+        const result = yield* preparation.prepare(
+          material,
+          captured.window,
+          captured.signal,
+          captured.inputOwned,
+        );
+        yield* check(bound);
+        const view = yield* preparation.readView(result);
+        yield* check(bound);
+        const prepared = {
+          reference: result,
+          text: view.text,
+          provenance: Runner.json({
+            observationId: result.observationId,
+            viewArtifactId: result.viewArtifactId,
+            rawDigest: result.rawDigest,
+            viewDigest: result.viewDigest,
+            state: result.state,
+          }),
+        };
+        cache?.set(material.id, prepared);
+        return prepared;
+      });
+      const grant = Effect.fnUntraced(function* (artifact: Store.StoredArtifact) {
+        yield* check(bound);
+        yield* store.appendNext(bound.reviewId, {
+          type: "task.source-granted",
+          handler: "information",
+          intentId: `source:${bound.id}:${artifact.id}`,
+          at: new Date().toISOString(),
+          payload: { taskId: bound.id, artifactId: artifact.id },
+        });
+        yield* check(bound);
+      });
+      const taskContext = Effect.fnUntraced(function* (task: C.RoleTask, job: C.ReviewJob) {
+        const snapshot = yield* store.getSnapshot(task.snapshotId);
+        const baseSnapshot = yield* store.getSnapshot(job.baseSnapshotId);
+        if (!snapshot || !baseSnapshot) return yield* denied();
+        const focus = yield* readTaskFocus(store, task);
+        const observations: C.CheckObservation[] = [];
+        for (const observation of yield* store.listObservations(task.reviewId)) {
+          const tasks = yield* store.listTasks(job.id);
+          const producer = tasks.find((entry) => entry.id === observation.request.taskId);
+          if (!producer) return yield* denied();
+          const producerFocus = yield* readTaskFocus(store, producer);
+          const relevant =
+            !focus ||
+            (task.role === "discovery" && producer.id === task.id) ||
+            producerFocus?.findingIds.some((id) => focus.findingIds.includes(id));
+          const granted =
+            producer.id === task.id ||
+            (observation.resultArtifactId !== null &&
+              task.contextArtifactIds.includes(observation.resultArtifactId));
+          if (relevant && granted) {
+            yield* Evidence.verifyObservation(store, job, observation, task);
+            observations.push(observation);
+          }
+        }
+        const artifacts: Array<TaskContext["artifacts"][number]> = [];
+        const ownResults = observations.flatMap((observation) =>
+          observation.request.taskId === task.id
+            ? [
+                decodeArtifactId(`check-request-${observation.request.checkId}`),
+                observation.request.sourceArtifactId,
+                ...(observation.request.variantArtifactId
+                  ? [observation.request.variantArtifactId]
+                  : []),
+                ...(observation.resultArtifactId ? [observation.resultArtifactId] : []),
+              ]
+            : [],
+        );
+        for (const id of new Set([...task.contextArtifactIds, ...ownResults])) {
+          const artifact = yield* store.getArtifact(id);
+          if (
+            !artifact ||
+            ![task.snapshotId, job.baseSnapshotId].includes(artifact.snapshotId) ||
+            (artifact.reviewId !== task.reviewId &&
+              !(artifact.reviewId === null && artifact.kind === "source"))
+          )
+            return yield* denied();
+          let content: C.JsonObject;
+          // Unknown artifact kinds fail closed rather than exposing arbitrary backend payloads.
+          switch (artifact.kind) {
+            case "source":
+              if (focus) yield* Evidence.verifySourceArtifact(store, job, artifact.id);
+              content = Runner.json(yield* Runner.decode(sourceContent, artifact.content));
+              break;
+            case "check-source":
+            case "check-variant":
+              content = Runner.json(
+                yield* Runner.decode(
+                  Schema.Struct({ path, text: Schema.String.check(Schema.isMaxLength(65536)) }),
+                  artifact.content,
+                ),
+              );
+              break;
+            case "check-request":
+              content = Runner.json(yield* Runner.decode(C.CheckRequest, artifact.content));
+              break;
+            case "role-artifact":
+              if (artifact.digest !== Result.digest(Result.canonicalJson(artifact.content)))
+                return yield* denied();
+              content = Runner.json(yield* Runner.decode(C.RoleArtifact, artifact.content));
+              break;
+            case "check-result": {
+              const observation = observations.find(
+                (item) => item.resultArtifactId === artifact.id,
+              );
+              if (!observation) return yield* denied();
+              const verified = yield* Evidence.verifyObservation(store, job, observation, task);
+              content = Evidence.project(verified, [snapshot.root, baseSnapshot.root]);
+              break;
+            }
+            default:
+              return yield* denied();
+          }
+          artifacts.push({
+            artifactId: artifact.id,
+            snapshotId: artifact.snapshotId,
+            kind: artifact.kind,
+            content,
+          });
+        }
+        // PublicSourceSnapshot deliberately strips the internal canonical storage root.
+        const context: TaskContext = {
+          role: task.role,
+          focus: focus?.findingIds ?? null,
+          outputInstructions:
+            (focus
+              ? ""
+              : "This legacy task has no recorded backend focus. Source reads/search and exact-provenance diagnostics remain available; new checks and paid dispatch are unavailable. ") +
+            "Investigation and challenge may request bounded focused checks under the shared candidate intervention limit. Investigation may give a bounded impactAssessment independently of evidence strength. Challenge may give a semanticAssessment bound to the focused claim, conditions, expected behavior, granted sources and exact named check cases. Current-only reproduction requires distinct positive and negative named controls with expected behavior and granted expectation sources. Positive means a known conforming input; negative means a known violating input or test-only synthetic result whose detection assertion passes. Controls may pass in the same suite as a failing claim case. Assertion text is a source locator; inputs, setup, control meaning and explanation are fallible interpretation. Never choose an evidence state or invent observations.",
+          snapshot: yield* decodePublicSnapshot(snapshot).pipe(Effect.mapError(denied)),
+          baseSnapshot: yield* decodePublicSnapshot(baseSnapshot).pipe(Effect.mapError(denied)),
+          requirements: job.input.requirements,
+          candidates: (yield* store.listCandidates(task.reviewId)).filter(
+            (candidate) =>
+              !focus || task.role === "discovery" || focus.findingIds.includes(candidate.id),
+          ),
+          observations,
+          artifacts,
+        };
+        return Runner.json(context);
+      });
+
+      const transient = (field: string, text: string) =>
+        prepare({ kind: "task-text", taskId: bound.id, field }, text);
+      const projectCandidate = Effect.fnUntraced(function* (
+        candidate: C.Candidate,
+        prefix: string,
+      ) {
+        const fields: Record<string, C.JsonObject[string]> = { ...candidate };
+        const provenance: Record<string, C.JsonObject[string]> = {};
+        for (const field of ["claim", "conditions", "expected", "path"] as const) {
+          const view = yield* transient(`${prefix}.${field}`, candidate[field]);
+          fields[field] = view.text;
+          provenance[field] = view.provenance;
+        }
+        const requirementIds: string[] = [];
+        for (let index = 0; index < candidate.requirementIds.length; index++) {
+          const raw = candidate.requirementIds[index]!;
+          const view = yield* transient(`${prefix}.requirementIds.${index}`, raw);
+          if (view.text === raw) requirementIds.push(raw);
+        }
+        fields.requirementIds = requirementIds;
+        return Runner.json({ ...fields, preparation: provenance });
+      });
+      let substantiveArtifact = false;
+      const projectClosed = Effect.fnUntraced(function* (
+        artifact: Store.StoredArtifact,
+        value: unknown,
+      ) {
+        // The caller has decoded a closed producer schema. Keys never come from arbitrary JSON.
+        const job = artifact.kind === "check-result" ? yield* check(bound) : null;
+        const snapshot = job ? yield* store.getSnapshot(artifact.snapshotId) : null;
+        const base = job ? yield* store.getSnapshot(job.baseSnapshotId) : null;
+        const roots = [snapshot?.root, base?.root].filter(
+          (root): root is string => typeof root === "string" && root.length > 0,
+        );
+        const walk = (item: unknown, field: string): Effect.Effect<unknown, C.ReviewError> =>
+          Effect.gen(function* () {
+            if (typeof item === "string") {
+              const view = yield* prepare(
+                { kind: "artifact", artifactId: artifact.id, field },
+                item,
+              );
+              if (
+                view.text?.trim() &&
+                /(?:^|\.)(?:text|narrative|claim|conditions|expected|explanation|assertion|inputs|setup|impact)(?:$|\[)/.test(
+                  field,
+                )
+              )
+                substantiveArtifact = true;
+              return view.text === null
+                ? null
+                : roots.reduce((text, root) => text.replaceAll(root, "[snapshot]"), view.text);
+            }
+            if (Array.isArray(item))
+              return yield* Effect.forEach(item, (child, index) =>
+                walk(child, `${field}[${index}]`),
+              );
+            if (item !== null && typeof item === "object") {
+              const output: Record<string, unknown> = {};
+              for (const [key, child] of Object.entries(item)) {
+                if (artifact.kind === "check-result" && key === "handle") continue;
+                output[key] = yield* walk(child, field ? `${field}.${key}` : key);
+              }
+              return output;
+            }
+            return item;
+          });
+        return Runner.json(yield* walk(value, ""));
+      });
+      const artifactView = Effect.fnUntraced(function* (id: C.ArtifactId) {
+        const job = yield* check(bound);
+        // Reuse all original context/grant/focus validation, including own check observations.
+        const raw = yield* taskContext(bound, job);
+        const entries = raw.artifacts;
+        if (!Array.isArray(entries)) return yield* denied();
+        const allowed = entries.find((entry) => object(entry) && entry.artifactId === id);
+        if (!allowed) return yield* denied();
+        const artifact = yield* store.getArtifact(id);
+        if (!artifact) return yield* denied();
+        return yield* projectStored(artifact);
+      });
+      const projectStored = Effect.fnUntraced(function* (
+        artifact: Store.StoredArtifact,
+      ): Effect.fn.Return<C.JsonObject, C.ReviewError> {
+        const job = yield* check(bound);
+        let value: unknown;
+        switch (artifact.kind) {
+          case "source": {
+            yield* Evidence.verifySourceArtifact(store, job, artifact.id);
+            const decoded = yield* Runner.decode(sourceContent, artifact.content);
+            if ("encoding" in decoded) {
+              const material = yield* Preparation.materialFromString(
+                job.id,
+                { kind: "artifact", artifactId: artifact.id, field: "content" },
+                Result.canonicalJson(artifact.content),
+              );
+              const result = yield* preparation.prepare(
+                material,
+                captured.window,
+                captured.signal,
+                captured.inputOwned,
+              );
+              yield* check(bound);
+              return Runner.json({
+                artifactId: artifact.id,
+                snapshotId: artifact.snapshotId,
+                kind: artifact.kind,
+                rawDigest: artifact.digest,
+                content: {
+                  status: "unsupported-content",
+                  encoding: "base64",
+                  length: Buffer.from(decoded.data, "base64").byteLength,
+                  observationId: result.observationId,
+                },
+              });
+            }
+            if ("text" in decoded) {
+              const snapshot = yield* store.getSnapshot(artifact.snapshotId);
+              const file = snapshot?.files.find((file) => file.path === decoded.path);
+              if (!file) return yield* denied();
+              const origin = {
+                kind: "source" as const,
+                snapshotId: artifact.snapshotId,
+                artifactId: artifact.id,
+                fileDigest: file.digest,
+              };
+              const path = yield* prepare({ ...origin, field: "path" }, decoded.path);
+              if (path.text !== decoded.path)
+                return Runner.json({
+                  artifactId: artifact.id,
+                  snapshotId: artifact.snapshotId,
+                  kind: artifact.kind,
+                  rawDigest: artifact.digest,
+                  content: { status: "withheld", preparation: path.provenance },
+                });
+              const text = yield* prepare({ ...origin, field: "text" }, decoded.text);
+              return Runner.json({
+                artifactId: artifact.id,
+                snapshotId: artifact.snapshotId,
+                kind: artifact.kind,
+                rawDigest: artifact.digest,
+                content: {
+                  path: path.text,
+                  text: text.text,
+                  preparation: { path: path.provenance, text: text.provenance },
+                },
+              });
+            }
+            // Search display lines are derived exclusively from whole-file prepared text by search().
+            return yield* searchView(artifact, decoded.query, decoded.matches);
+          }
+          case "check-source":
+          case "check-variant":
+            value = yield* Runner.decode(
+              Schema.Struct({ path, text: Schema.String }),
+              artifact.content,
+            );
+            break;
+          case "check-request":
+            value = yield* Runner.decode(C.CheckRequest, artifact.content);
+            break;
+          case "role-artifact":
+            value = yield* Runner.decode(C.RoleArtifact, artifact.content);
+            break;
+          case "check-result": {
+            const observation = (yield* store.listObservations(job.id)).find(
+              (entry) => entry.resultArtifactId === artifact.id,
+            );
+            if (!observation) return yield* denied();
+            value = (yield* Evidence.verifyObservation(store, job, observation, bound)).result;
+            break;
+          }
+          default:
+            return yield* denied();
+        }
+        const content = yield* projectClosed(artifact, value);
+        return Runner.json({
+          artifactId: artifact.id,
+          snapshotId: artifact.snapshotId,
+          kind: artifact.kind,
+          rawDigest: artifact.digest,
+          viewDigest: hash(Result.canonicalJson(content)),
+          content,
+        });
+      });
+      const readView = Effect.fnUntraced(function* (
+        snapshotId: C.SnapshotId,
+        path: string,
+      ): Effect.fn.Return<C.JsonObject, C.ReviewError> {
+        const job = yield* check(bound);
+        if (![bound.snapshotId, job.baseSnapshotId].includes(snapshotId) || !Runner.safePath(path))
+          return yield* denied();
+        const snapshot = yield* store.getSnapshot(snapshotId);
+        if (!snapshot?.files.some((file) => file.path === path)) return yield* denied();
+        const artifact = yield* source.read(snapshotId, path);
+        yield* check(bound);
+        yield* grant(artifact);
+        if (!closed)
+          return Runner.json({
+            artifactId: artifact.id,
+            snapshotId: artifact.snapshotId,
+            content: artifact.content,
+          });
+        return yield* projectStored(artifact);
+      });
+      const searchView = Effect.fnUntraced(function* (
+        artifact: Store.StoredArtifact,
+        query: string,
+        matches: ReadonlyArray<{
+          readonly path: string;
+          readonly line: number;
+          readonly text: string;
+        }>,
+      ): Effect.fn.Return<C.JsonObject, C.ReviewError> {
+        const queryView = yield* transient("search.query", query);
+        const files = new Map<string, C.JsonObject>();
+        for (const match of matches)
+          if (!files.has(match.path))
+            files.set(match.path, yield* readView(artifact.snapshotId, match.path));
+        const filtered: C.JsonObject[] = [];
+        for (const match of matches) {
+          const file = files.get(match.path);
+          const content = file?.content;
+          if (
+            object(content) &&
+            typeof content.text === "string" &&
+            typeof content.path === "string"
+          )
+            filtered.push({
+              path: content.path,
+              line: match.line,
+              text: content.text.split(/\r?\n/)[match.line - 1] ?? "",
+              sourceArtifactId: file!.artifactId!,
+            });
+        }
+        return Runner.json({
+          artifactId: artifact.id,
+          snapshotId: artifact.snapshotId,
+          rawDigest: artifact.digest,
+          content: { query: queryView.text, matches: filtered, preparation: queryView.provenance },
+        });
+      });
+      const context = Effect.fnUntraced(function* () {
+        const job = yield* check(bound);
+        const raw = yield* taskContext(bound, job);
+        if (!closed) return raw;
+        const requirements: C.JsonObject[] = [];
+        for (let index = 0; index < job.input.requirements.length; index++) {
+          const requirement = job.input.requirements[index]!;
+          const views = new Map<string, { text: string | null; provenance: C.JsonObject }>();
+          for (const field of ["id", "source", "revision", "text"] as const)
+            views.set(
+              field,
+              yield* prepare(
+                { kind: "requirement", requirementIndex: index, field },
+                requirement[field],
+              ),
+            );
+          if (views.get("id")!.text !== requirement.id) {
+            requirements.push({ status: "withheld", preparation: views.get("id")!.provenance });
+            continue;
+          }
+          requirements.push({
+            id: requirement.id,
+            source: views.get("source")!.text,
+            revision: views.get("revision")!.text,
+            text: views.get("text")!.text,
+            rawDigest: requirement.digest,
+            preparation: Object.fromEntries(
+              [...views].map(([field, view]) => [field, view.provenance]),
+            ),
+          });
+        }
+        const snapshotView = Effect.fnUntraced(function* (id: C.SnapshotId) {
+          const snapshot = yield* store.getSnapshot(id);
+          if (!snapshot) return yield* denied();
+          const files: C.JsonObject[] = [];
+          const withheld: C.JsonObject[] = [];
+          for (const file of snapshot.files) {
+            const view = yield* prepare(
+              {
+                kind: "source",
+                snapshotId: id,
+                artifactId: null,
+                fileDigest: file.digest,
+                field: "path",
+              },
+              file.path,
+            );
+            if (view.text === file.path) files.push({ ...file, preparation: view.provenance });
+            else withheld.push({ status: "withheld", preparation: view.provenance });
+          }
+          return { id: snapshot.id, files, withheld };
+        });
+        const candidates = (yield* store.listCandidates(bound.reviewId)).filter(
+          (candidate) =>
+            !Array.isArray(raw.focus) ||
+            bound.role === "discovery" ||
+            raw.focus.includes(candidate.id),
+        );
+        const preparedCandidates = yield* Effect.forEach(candidates, (candidate, index) =>
+          projectCandidate(candidate, `candidate.${index}`),
+        );
+        const artifacts: C.JsonObject[] = [];
+        if (Array.isArray(raw.artifacts))
+          for (const entry of raw.artifacts)
+            if (object(entry) && typeof entry.artifactId === "string")
+              artifacts.push(yield* artifactView(decodeArtifactId(entry.artifactId)));
+        return Runner.json({
+          ...raw,
+          snapshot: yield* snapshotView(bound.snapshotId),
+          baseSnapshot: yield* snapshotView(job.baseSnapshotId),
+          requirements,
+          candidates: preparedCandidates,
+          observations: Array.isArray(raw.observations)
+            ? raw.observations
+                .filter(object)
+                .map((entry) => ({ id: entry.id, resultArtifactId: entry.resultArtifactId }))
+            : [],
+          artifacts,
+        });
+      });
+      const requireRequirements = Effect.fnUntraced(function* (ids: ReadonlyArray<string>) {
+        const job = yield* check(bound);
+        for (const id of ids) {
+          const index = job.input.requirements.findIndex((ref) => ref.id === id);
+          if (index < 0) return yield* denied();
+          if (closed) {
+            const ref = job.input.requirements[index]!;
+            for (const field of ["id", "text"] as const) {
+              const view = yield* prepare(
+                { kind: "requirement", requirementIndex: index, field },
+                ref[field],
+              );
+              if (view.text === null || (field === "id" && view.text !== id))
+                return yield* Runner.error(
+                  "SECRET_PREPARATION_BLOCKED",
+                  "The required prepared requirement is unavailable.",
+                );
+            }
+          }
+        }
+      });
+      return ModelInput.of({
+        mode: preparation.mode,
+        retain: (task, operation) =>
+          !closed
+            ? operation
+            : Effect.gen(function* () {
+                yield* check(task);
+                return yield* store.withInputRetention(operation, () => {
+                  if (
+                    captured.signal.aborted ||
+                    Result.canonicalJson(task) !== Result.canonicalJson(bound) ||
+                    clock.currentTimeMillisUnsafe() >=
+                      Math.min(captured.window.taskDeadline, captured.window.jobDeadline)
+                  )
+                    throw Runner.error(
+                      "INPUT_STOP_UNAVAILABLE",
+                      "The task input no longer admits retained output.",
+                    );
+                });
+              }),
+        registerSelected: (task, id, actual) =>
+          checked(task, preparation.registerSelected(task, id, actual)),
+        context: (task) => checked(task, context()),
+        source: (task, id, path) => checked(task, readView(id, path)),
+        search: (task, id, query) =>
+          checked(
+            task,
+            Effect.gen(function* () {
+              const job = yield* check(task);
+              if (![task.snapshotId, job.baseSnapshotId].includes(id)) return yield* denied();
+              const artifact = yield* source.search(id, query);
+              yield* check(task);
+              yield* grant(artifact);
+              const projected = closed
+                ? yield* projectStored(artifact)
+                : {
+                    artifactId: artifact.id,
+                    snapshotId: artifact.snapshotId,
+                    content: artifact.content,
+                  };
+              const response = Runner.json({ ...projected, taskContext: yield* context() });
+              if (Buffer.byteLength(JSON.stringify(response)) > 1024 * 1024)
+                return yield* Runner.error(
+                  "OUTPUT_LIMIT",
+                  "The registered task context exceeds its output limit.",
+                );
+              return response;
+            }),
+          ),
+        projectArtifact: (task, id) =>
+          checked(
+            task,
+            closed
+              ? artifactView(id)
+              : Effect.gen(function* () {
+                  const job = yield* check(task);
+                  const context = yield* taskContext(task, job);
+                  if (!Array.isArray(context.artifacts)) return yield* denied();
+                  const entry = context.artifacts.find(
+                    (entry) => object(entry) && entry.artifactId === id,
+                  );
+                  if (!object(entry)) return yield* denied();
+                  return entry;
+                }),
+          ),
+        projectResult: (task, kind, value) =>
+          checked(
+            task,
+            closed
+              ? Effect.gen(function* () {
+                  if (kind === "candidate")
+                    return yield* projectCandidate(
+                      yield* Runner.decode(C.Candidate, value),
+                      "result.candidate",
+                    );
+                  const request = yield* Runner.decode(C.CheckRequest, value);
+                  const projected: Record<string, C.JsonObject[string]> = { ...request };
+                  for (const field of ["profile", "targetId"] as const)
+                    if (request[field] !== null)
+                      projected[field] = (yield* transient(
+                        `result.check-request.${field}`,
+                        request[field]!,
+                      )).text;
+                  const ids: string[] = [];
+                  for (let index = 0; index < request.assertionRequirementIds.length; index++) {
+                    const id = request.assertionRequirementIds[index]!;
+                    if (
+                      (yield* transient(
+                        `result.check-request.assertionRequirementIds.${index}`,
+                        id,
+                      )).text === id
+                    )
+                      ids.push(id);
+                  }
+                  projected.assertionRequirementIds = ids;
+                  return projected;
+                })
+              : Effect.succeed(value),
+          ),
+        assertSafeOutput: (task, _kind, value) =>
+          checked(
+            task,
+            closed
+              ? preparation
+                  .assertNoKnownValue(task, value)
+                  .pipe(
+                    Effect.mapError(() =>
+                      Runner.error(
+                        "PRIVATE_VALUE_REFLECTION",
+                        "The output contains protected review material.",
+                      ),
+                    ),
+                  )
+              : Effect.void,
+          ),
+        requireRequirements: (task, ids) => checked(task, requireRequirements(ids)),
+        finalizeProviderBody: (task, _selection, id, body, actual) =>
+          checked(task, preparation.finalizeProviderBody(task, id, body, actual)),
+        preflight: (task) =>
+          checked(
+            task,
+            Effect.gen(function* () {
+              if (!closed) return;
+              substantiveArtifact = false;
+              const initial = yield* context();
+              const requirements = initial.requirements;
+              if (
+                Array.isArray(requirements) &&
+                requirements.some(
+                  (entry) =>
+                    object(entry) &&
+                    typeof entry.id === "string" &&
+                    typeof entry.text === "string" &&
+                    entry.text.trim(),
+                )
+              )
+                return;
+              const job = yield* check(task);
+              for (const id of [task.snapshotId, job.baseSnapshotId]) {
+                const snapshot = yield* store.getSnapshot(id);
+                for (const file of snapshot?.files ?? []) {
+                  const path = yield* prepare(
+                    {
+                      kind: "source",
+                      snapshotId: id,
+                      artifactId: null,
+                      fileDigest: file.digest,
+                      field: "path",
+                    },
+                    file.path,
+                  );
+                  if (path.text !== file.path) continue;
+                  const view = yield* readView(id, file.path);
+                  const content = view.content;
+                  if (object(content) && typeof content.text === "string" && content.text.trim())
+                    return;
+                }
+              }
+              if (substantiveArtifact) return;
+              return yield* Runner.error(
+                "SECRET_PREPARATION_BLOCKED",
+                "Useful prepared task context is unavailable.",
+              );
+            }),
+          ),
+      });
+    }),
+  );
+};

@@ -1,3 +1,4 @@
+import * as Input from "../input/ModelInput.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
@@ -58,6 +59,7 @@ export const unverifiedPolicyLayer = Layer.succeed(NativePolicy, {
 /** Backend-only handles for one trusted native session; none is a result field or a model tool. */
 export interface NativeSessionControl {
   readonly attemptId: string;
+  readonly preflight: () => Effect.Effect<void, C.ReviewError>;
   /** Persists one monotonic observed fact; a failure seals the session. */
   readonly record: (fact: Store.NativeProgress) => Effect.Effect<void, C.ReviewError>;
   /** Reserves the one engine-controllable dispatch and returns its persisted event sequence. */
@@ -385,6 +387,7 @@ export const makeTrustedRun =
       let facts = yield* Store.initialNativeFacts(binding, task.id, control.attemptId);
 
       // ---- the paid boundary: one reservation, then durable preparation, then allocation
+      yield* control.preflight();
       const sequence = yield* control.reserve();
       const checkedAt = new Date(yield* Clock.currentTimeMillis).toISOString();
       const recordLock = yield* Semaphore.make(1);
@@ -1571,6 +1574,7 @@ export const nodeProcessLayer = Layer.effect(
   }),
 );
 const make = Effect.gen(function* () {
+  const input = yield* Input.ModelInput;
   const connections = yield* Runner.Connections;
   const budget = yield* Runner.RequestBudget;
   const policy = yield* NativePolicy;
@@ -1614,6 +1618,7 @@ const make = Effect.gen(function* () {
             "NATIVE_POLICY_UNVERIFIED",
             "Native review needs verified startup policy for this connection and runtime.",
           );
+        yield* input.preflight(task);
         yield* budget.reserve(task, "native-dispatch");
         const output = yield* process.run(connection, task, tools, ownedSignal, {
           dispatched: () => {
@@ -1650,6 +1655,7 @@ const make = Effect.gen(function* () {
 export const layer = Layer.effect(Runner.ReviewRunner, make);
 
 const makeTrusted = Effect.gen(function* () {
+  const input = yield* Input.ModelInput;
   const connections = yield* Runner.Connections;
   const budget = yield* Runner.RequestBudget;
   const process = yield* NativeProcess;
@@ -1683,6 +1689,7 @@ const makeTrusted = Effect.gen(function* () {
     let reserved = false;
     const control: NativeSessionControl = {
       attemptId: attempt.id,
+      preflight: () => input.preflight(task),
       record: (fact) => store.recordNativeProgress(task.id, attempt.id, fact),
       reserve: () =>
         Effect.gen(function* () {

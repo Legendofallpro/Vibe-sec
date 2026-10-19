@@ -279,7 +279,11 @@ const make = Effect.gen(function* () {
     task: C.RoleTask | null,
   ) {
     const origin = observation.origin;
-    if (origin.kind === "task-text") return yield* error();
+    if (origin.kind === "task-text") {
+      if (!task || origin.taskId !== task.id || !Store.transientField(origin.field))
+        return yield* error();
+      return { bytes: null, text: null, unsupported: false };
+    }
     if (origin.kind === "requirement") {
       const requirement = job.input.requirements[origin.requirementIndex];
       if (!requirement) return yield* error();
@@ -592,6 +596,7 @@ const make = Effect.gen(function* () {
       process: C.SecretPreparationObservationV1["process"],
       reason: C.PreparationReason | null,
       usable = false,
+      initiatingTaskId = window.taskId,
     ) {
       if (spanCount + spans.length > 4096) return yield* error();
       const id = observationId(`preparation-${NodeCrypto.randomUUID()}`);
@@ -649,7 +654,18 @@ const make = Effect.gen(function* () {
         reasons: observation.reasons,
         limitations: observation.limitations,
       };
-      const result = yield* store.commit(observation, view);
+      const previous = entries.get(material.id);
+      const result = yield* material.origin.kind === "task-text"
+        ? previous && initiatingTaskId !== window.taskId
+          ? store.reviseTransient(
+              previous.observation.id,
+              observation,
+              view,
+              material.bytes,
+              initiatingTaskId,
+            )
+          : store.commitTransient(observation, view, material.bytes)
+        : store.commit(observation, view);
       spanCount += spans.length;
       entries.set(material.id, {
         material: { ...material, bytes: material.bytes.slice() },
@@ -662,6 +678,7 @@ const make = Effect.gen(function* () {
       return result;
     });
     const invalidate = Effect.fnUntraced(function* (
+      initiatingTaskId: C.TaskId,
       reason: C.PreparationReason = "structure-conflict",
     ) {
       for (const entry of entries.values())
@@ -674,20 +691,25 @@ const make = Effect.gen(function* () {
             entry.observation.scannerInputDigest,
             entry.observation.process,
             reason,
+            false,
+            initiatingTaskId,
           );
     });
-    const latchVocabulary = Effect.fnUntraced(function* () {
+    const latchVocabulary = Effect.fnUntraced(function* (initiatingTaskId: C.TaskId) {
       vocabularyLimited = true;
       yield* guard.close();
-      yield* invalidate("vocabulary-limit");
+      yield* invalidate(initiatingTaskId, "vocabulary-limit");
     });
-    const checkVocabulary = Effect.fnUntraced(function* (bytes: number) {
+    const checkVocabulary = Effect.fnUntraced(function* (
+      bytes: number,
+      initiatingTaskId: C.TaskId,
+    ) {
       if (
         [...vocabulary.keys()].reduce((total, value) => total + Buffer.byteLength(value), 0) +
           bytes >
         1024 * 1024
       ) {
-        yield* latchVocabulary();
+        yield* latchVocabulary(initiatingTaskId);
         return yield* error();
       }
     });
@@ -727,7 +749,10 @@ const make = Effect.gen(function* () {
               job,
               task,
             );
-            if (!Buffer.from(original.bytes).equals(Buffer.from(material.bytes)))
+            if (
+              original.bytes !== null &&
+              !Buffer.from(original.bytes).equals(Buffer.from(material.bytes))
+            )
               return yield* error();
             // Store ceilings cannot admit an extra unit as an observation either; reject before acquiring credentials.
             if (
@@ -761,9 +786,12 @@ const make = Effect.gen(function* () {
             else if (original.unsupported) reason = "unsupported-artifact";
             else if (material.bytes.length > 65536) reason = "unit-limit";
             else if (
-              original.text !== null &&
-              (Buffer.from(material.bytes).toString("utf8") !== original.text ||
-                material.bytes.includes(0))
+              (original.text !== null &&
+                Buffer.from(material.bytes).toString("utf8") !== original.text) ||
+              !Buffer.from(material.bytes).equals(
+                Buffer.from(Buffer.from(material.bytes).toString("utf8")),
+              ) ||
+              material.bytes.includes(0)
             )
               reason = "invalid-utf8";
             else if (
@@ -802,7 +830,7 @@ const make = Effect.gen(function* () {
             const masked = guarded.result;
             if (masked._tag === "Failure") {
               const cause = masked.failure;
-              if (cause.code === "PREPARATION_VOCABULARY_LIMIT") yield* latchVocabulary();
+              if (cause.code === "PREPARATION_VOCABULARY_LIMIT") yield* latchVocabulary(task.id);
               return yield* commit(
                 material,
                 captured,
@@ -822,7 +850,7 @@ const make = Effect.gen(function* () {
                 masked.success.vocabularyBytes >
               1024 * 1024
             ) {
-              yield* latchVocabulary();
+              yield* latchVocabulary(task.id);
               return yield* commit(
                 material,
                 captured,
@@ -835,7 +863,7 @@ const make = Effect.gen(function* () {
             }
             if (generation !== null && generation !== masked.success.generationId) {
               requiresPreparationRefresh = true;
-              yield* invalidate();
+              yield* invalidate(task.id);
             }
             generation = masked.success.generationId;
             requiresPreparationRefresh = false;
@@ -881,7 +909,7 @@ const make = Effect.gen(function* () {
                 1024 * 1024
               ) {
                 reason = "vocabulary-limit";
-                yield* latchVocabulary();
+                yield* latchVocabulary(task.id);
               } else {
                 if (additions.size !== vocabulary.size) revisionPending = true;
                 for (const [value, ruleId] of additions) vocabulary.set(value, ruleId);
@@ -911,6 +939,7 @@ const make = Effect.gen(function* () {
                       entry.observation.process,
                       null,
                       entry.usable,
+                      task.id,
                     );
                 }
             if ((yield* Effect.result(admission(captured)))._tag === "Failure")
@@ -1016,15 +1045,16 @@ const make = Effect.gen(function* () {
           yield* admitTaskNow(task);
           const selected = yield* Effect.result(guard.registerSelected(task, id, actual));
           if (selected._tag === "Failure") {
-            if (selected.failure.code === "PREPARATION_VOCABULARY_LIMIT") yield* latchVocabulary();
+            if (selected.failure.code === "PREPARATION_VOCABULARY_LIMIT")
+              yield* latchVocabulary(task.id);
             return yield* error();
           }
-          yield* checkVocabulary(selected.success.vocabularyBytes);
+          yield* checkVocabulary(selected.success.vocabularyBytes, task.id);
           const next = selected.success.generationId;
           if (generation !== null && next !== generation) {
             requiresPreparationRefresh = true;
             generation = next;
-            yield* invalidate();
+            yield* invalidate(task.id);
             return yield* error();
           }
           generation = next;
@@ -1082,15 +1112,15 @@ const make = Effect.gen(function* () {
               );
               if (finalized._tag === "Failure") {
                 if (finalized.failure.code === "PREPARATION_VOCABULARY_LIMIT")
-                  yield* latchVocabulary();
+                  yield* latchVocabulary(task.id);
                 return yield* error();
               }
               const result = finalized.success;
-              yield* checkVocabulary(result.vocabularyBytes);
+              yield* checkVocabulary(result.vocabularyBytes, task.id);
               if (result.generationId !== generation) {
                 requiresPreparationRefresh = true;
                 generation = result.generationId;
-                yield* invalidate();
+                yield* invalidate(task.id);
                 return yield* error();
               }
               yield* assertNoDetectedValue(result.body, result.serializedBody);

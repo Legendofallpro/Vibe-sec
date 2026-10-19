@@ -134,6 +134,7 @@ export const resultEvent = (changes: Record<string, unknown> = {}) => ({
 });
 
 export interface RigOptions {
+  readonly preflight?: () => Effect.Effect<void, C.ReviewError>;
   readonly exitOnKill?: boolean;
   readonly measurement?: Claude.NativeExecutableMeasurement;
   readonly gateInitialization?: boolean;
@@ -291,6 +292,7 @@ export const makeRig = (options: RigOptions = {}) =>
         }),
     };
     const control: Claude.NativeSessionControl = {
+      preflight: options.preflight ?? (() => Effect.void),
       attemptId: "attempt-1",
       record: (fact) =>
         Effect.gen(function* () {

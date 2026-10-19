@@ -19,6 +19,9 @@ import * as Runner from "./runners/ReviewRunner.ts";
 import * as Tools from "./runners/ReviewTools.ts";
 import * as Worker from "./worker/ManagedWorker.ts";
 import * as Result from "./worker/VitestResult.ts";
+import * as Input from "./input/ModelInput.ts";
+import * as Preparation from "./input/SecretPreparation.ts";
+import type { InputChildSink } from "./input/ScannerProcess.ts";
 
 export class Profiles extends Context.Service<
   Profiles,
@@ -37,6 +40,7 @@ export class RunnerDispatch extends Context.Service<
       task: C.RoleTask,
       tools: Runner.ReviewToolPorts,
       signal: AbortSignal,
+      input: Input.ModelInput["Service"],
       owned?: Runner.OwnedResourceSink,
     ) => Effect.Effect<C.RunnerResult, C.ReviewError, Runner.RequestBudget>;
   }
@@ -51,6 +55,7 @@ export class CapabilityBindings extends Context.Service<
 export interface FrozenExecution {
   readonly identity: string;
   readonly worker: Worker.ManagedWorker["Service"];
+  readonly secretPreparation: Preparation.SecretPreparation["Service"];
 }
 /** Selection must freeze settings/runtime and resolve an original saved identity on recovery. */
 export class ExecutionSelection extends Context.Service<
@@ -215,6 +220,8 @@ const make = Effect.gen(function* () {
       pendingOwned: Set<C.TaskId>;
       pipelineFinished: boolean;
       nativeSettlementFailed: boolean;
+      inputStopUnknown: boolean;
+      execution: FrozenExecution;
     }
   >();
   let idle = yield* Deferred.make<void, C.ReviewError>();
@@ -465,24 +472,68 @@ const make = Effect.gen(function* () {
         ),
       ),
     );
-    const tools = yield* Tools.ReviewTools.pipe(
-      Effect.provide(Tools.layer),
-      Effect.provideService(Store.ReviewStore, store),
-      Effect.provideService(Source.SourceAccess, source),
-      Effect.provideService(Tools.CheckDispatch, {
-        dispatch: (request) => runCheck(job, frozen, taskSignal, request),
-      }),
-    );
     const running = active.get(job.id);
     if (!running) return yield* error("TASK_DENIED", "The review is not active.");
     running.currentTask = task.id;
     const ownedAck = yield* Deferred.make<void>();
     let retained = false;
     let acknowledged = false;
+    let sealed = false;
+    let inputPending = 0;
+    // Capacity belongs to the aggregate; native stop acknowledgement has its own lane.
+    running.pendingOwned.add(task.id);
+    const releaseAggregate = Effect.gen(function* () {
+      if (!sealed || inputPending > 0 || (retained && !acknowledged) || running.inputStopUnknown)
+        return;
+      running.pendingOwned.delete(task.id);
+      if (running.pipelineFinished) yield* finish(job);
+    });
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function* () {
+        sealed = true;
+        running.currentTask = null;
+        yield* releaseAggregate;
+      }),
+    );
+    const inputOwned: InputChildSink = {
+      retainUntil: (registeredTask, stopped) =>
+        Effect.gen(function* () {
+          if (
+            registeredTask !== task.id ||
+            sealed ||
+            taskSignal.aborted ||
+            running.currentTask !== task.id ||
+            active.get(job.id) !== running ||
+            running.pipelineFinished ||
+            running.inputStopUnknown
+          )
+            return yield* error(
+              "TASK_DENIED",
+              "The input resources do not belong to this active task.",
+            );
+          inputPending++;
+          yield* Effect.forkIn(
+            stopped.pipe(
+              Effect.matchCauseEffect({
+                onFailure: () =>
+                  Effect.sync(() => {
+                    running.inputStopUnknown = true;
+                    taskController.controller.abort();
+                  }),
+                onSuccess: () =>
+                  Effect.gen(function* () {
+                    inputPending--;
+                    yield* releaseAggregate;
+                  }),
+              }),
+            ),
+            scope,
+          );
+        }).pipe(Effect.uninterruptible),
+    };
     const owned: Runner.OwnedResourceSink = {
       retainUntil: (registeredTask, stopped) =>
         Effect.gen(function* () {
-          // Register before allocation can start a child; only this active dispatch can retain capacity.
           if (
             registeredTask !== task.id ||
             running.currentTask !== task.id ||
@@ -496,15 +547,13 @@ const make = Effect.gen(function* () {
               "The owned resources do not belong to this active task.",
             );
           retained = true;
-          running.pendingOwned.add(task.id);
           yield* Effect.forkIn(
             stopped.pipe(
               Effect.andThen(
                 Effect.gen(function* () {
                   acknowledged = true;
-                  running.pendingOwned.delete(task.id);
                   yield* Deferred.succeed(ownedAck, undefined);
-                  if (running.pipelineFinished) yield* finish(job);
+                  yield* releaseAggregate;
                 }),
               ),
             ),
@@ -512,9 +561,37 @@ const make = Effect.gen(function* () {
           );
         }).pipe(Effect.uninterruptible),
     };
+    const input = yield* Input.ModelInput.pipe(
+      Effect.provide(
+        Input.layer(task, {
+          taskId: task.id,
+          window: {
+            taskId: task.id,
+            taskDeadline: deadline,
+            jobDeadline: dispatchAt + available.jobMs,
+            preparationDeadline: Math.min(deadline, dispatchAt + available.preparationMs),
+          },
+          signal: taskSignal,
+          inputOwned,
+        }),
+      ),
+      Effect.provideService(Store.ReviewStore, store),
+      Effect.provideService(Source.SourceAccess, source),
+      Effect.provideService(Preparation.SecretPreparation, frozen.secretPreparation),
+    );
+    const tools = yield* Tools.ReviewTools.pipe(
+      Effect.provide(Tools.layer),
+      Effect.provideService(Store.ReviewStore, store),
+      Effect.provideService(Input.ModelInput, input),
+      Effect.provideService(Tools.CheckDispatch, {
+        dispatch: (request) => runCheck(job, frozen, taskSignal, request),
+      }),
+    );
     const trusted = task.route.nativeContract === "native-trusted-host-v1";
     let result = yield* (
-      trusted ? dispatch.run(task, tools, taskSignal, owned) : dispatch.run(task, tools, taskSignal)
+      trusted
+        ? dispatch.run(task, tools, taskSignal, input, owned)
+        : dispatch.run(task, tools, taskSignal, input)
     ).pipe(Effect.provideService(Runner.RequestBudget, budget), Effect.result);
     if (deadlineExpired && !signal.aborted)
       result = yield* Effect.result(
@@ -533,7 +610,6 @@ const make = Effect.gen(function* () {
         ),
       );
     return yield* Effect.gen(function* () {
-      running.currentTask = null;
       yield* store.completeDispatch(job.id, intent.sequence);
       const stored = (yield* store.listAttempts(job.id)).find((item) => item.id === attempt.id);
       const native = stored?.native;
@@ -718,9 +794,10 @@ const make = Effect.gen(function* () {
           stop: trusted || output.remoteStop === "unknown" || output.status === "cancelled",
         };
       }
-      const validated = yield* Tools.validateFocusedArtifact(store, task, output.artifact).pipe(
-        Effect.result,
-      );
+      const validated = yield* input
+        .assertSafeOutput(task, "role-artifact", Runner.json(output.artifact))
+        .pipe(Effect.andThen(Tools.validateFocusedArtifact(store, task, output.artifact)))
+        .pipe(Effect.result);
       // Final validation yields to storage. An accepted parent stop remains distinct from expiry.
       if (!trusted && (signal.aborted || deadlineExpired || Date.now() >= deadline)) {
         yield* store.putAttempt({ ...attempt, state: "cancelled", remoteStop: output.remoteStop });
@@ -756,27 +833,47 @@ const make = Effect.gen(function* () {
           stop: false,
         };
       }
-      if (trusted) {
-        const admission = yield* store.completeNativeTask(task, attempt.id, {
-          ...output,
-          artifact: validated.success,
+      const retain = <A>(operation: Effect.Effect<A, C.ReviewError>) =>
+        input.mode === "legacy-unprepared"
+          ? operation
+          : store.withInputRetention(operation, () => {
+              if (
+                running.inputStopUnknown ||
+                taskSignal.aborted ||
+                signal.aborted ||
+                deadlineExpired ||
+                Date.now() >= deadline ||
+                active.get(job.id) !== running ||
+                running.currentTask !== task.id
+              )
+                throw Runner.error(
+                  "INPUT_STOP_UNAVAILABLE",
+                  "The task input no longer admits retained output.",
+                );
+            });
+      const admission = yield* retain(
+        trusted
+          ? store.completeNativeTask(task, attempt.id, { ...output, artifact: validated.success })
+          : store.completeDirectTask(task, attempt.id, { ...output, artifact: validated.success }),
+      ).pipe(Effect.result);
+      if (admission._tag === "Failure") {
+        if (admission.failure.code !== "INPUT_STOP_UNAVAILABLE") return yield* admission.failure;
+        // Input-stop authority is independent from the observed native/remote facts.
+        yield* store.putAttempt({ ...attempt, state: "failed", remoteStop: output.remoteStop });
+        yield* record(job, "task.limited", {
+          taskId: task.id,
+          role,
+          code: admission.failure.code,
+          remoteStop: output.remoteStop,
+          ...(native === undefined ? {} : { native }),
         });
-        return {
-          artifact: admission === "completed" ? validated.success : null,
-          failure: null,
-          deadline,
-          stop: admission !== "completed",
-        };
+        return { artifact: null, failure: admission.failure, deadline, stop: true };
       }
-      const admission = yield* store.completeDirectTask(task, attempt.id, {
-        ...output,
-        artifact: validated.success,
-      });
       return {
-        artifact: admission === "completed" ? validated.success : null,
+        artifact: admission.success === "completed" ? validated.success : null,
         failure: null,
         deadline,
-        stop: admission !== "completed",
+        stop: admission.success !== "completed",
       };
     }).pipe(
       Effect.catch((failure) => {
@@ -800,6 +897,13 @@ const make = Effect.gen(function* () {
           };
         });
       }),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          sealed = true;
+          running.currentTask = null;
+          yield* releaseAggregate;
+        }),
+      ),
     );
   }, Effect.scoped);
   const runRole = Effect.fnUntraced(function* (
@@ -866,7 +970,7 @@ const make = Effect.gen(function* () {
       role: C.ReviewRole,
       findingIds: ReadonlyArray<C.FindingId>,
     ) {
-      if (stopped || controller.signal.aborted) {
+      if (stopped || controller.signal.aborted || active.get(job.id)?.inputStopUnknown) {
         partial = true;
         return;
       }
@@ -901,11 +1005,29 @@ const make = Effect.gen(function* () {
         }
       }
     });
+    const foldPreparation = Effect.gen(function* () {
+      if (frozen.secretPreparation.mode !== "closed-model-text-v1") return;
+      const summary = yield* frozen.secretPreparation.summary();
+      if (summary.state === "partial" || summary.state === "blocked") {
+        partial = true;
+        yield* record(
+          job,
+          "review.limited",
+          {
+            code: "PREPARATION_SCOPE_WITHHELD",
+            observationIds: summary.observationIds,
+            reason: `Prepared input scope was withheld. Observation references: ${summary.observationIds.join(", ")}`,
+          },
+          `preparation-scope:${Result.digest(Result.canonicalJson(summary))}`,
+        );
+      }
+    });
     const time = yield* remaining(job).pipe(Effect.result);
     const timer =
       time._tag === "Success" ? setTimeout(() => controller.abort(), time.success.jobMs) : null;
     yield* Effect.gen(function* () {
       yield* attemptRole("discovery", []);
+      yield* foldPreparation;
       const groups = candidateGroups(yield* store.listCandidates(job.id));
       const primaryIds: C.FindingId[] = [];
       for (const group of groups) {
@@ -927,7 +1049,9 @@ const make = Effect.gen(function* () {
           break;
         }
         yield* attemptRole("investigation", [candidate.id]);
+        yield* foldPreparation;
         yield* attemptRole("challenge", [candidate.id]);
+        yield* foldPreparation;
         const observations = yield* store.listObservations(job.id);
         const relevant: C.ObservationId[] = [];
         for (const observation of observations) {
@@ -952,6 +1076,7 @@ const make = Effect.gen(function* () {
         } else yield* store.putDecision(job.id, decision.success);
       }
       yield* attemptRole("reporting", primaryIds.slice(0, 64));
+      yield* foldPreparation;
       // Tools can register findings after discovery. Retain additions without starting an unbounded paid loop.
       const groupingEvents = yield* store.events(job.id);
       for (const group of candidateGroups(yield* store.listCandidates(job.id))) {
@@ -1023,6 +1148,7 @@ const make = Effect.gen(function* () {
       if (running.pendingOwned.size > 0) return;
       const current = yield* store.get(job.id);
       if (current?.state === "cancelling") yield* store.updateJob(job.id, { state: "cancelled" });
+      yield* running.execution.secretPreparation.close();
       active.delete(job.id);
       yield* pump().pipe(
         Effect.catch((failure) => Deferred.fail(idle, failure)),
@@ -1058,8 +1184,10 @@ const make = Effect.gen(function* () {
             break;
           waiting.delete(chosen.job.id);
           const current = yield* store.get(chosen.job.id);
-          if (!current || current.cancellationReason !== null || current.state !== "queued")
+          if (!current || current.cancellationReason !== null || current.state !== "queued") {
+            yield* chosen.execution.secretPreparation.close();
             continue;
+          }
           const controller = new AbortController();
           active.set(current.id, {
             job: current,
@@ -1068,6 +1196,8 @@ const make = Effect.gen(function* () {
             pendingOwned: new Set(),
             pipelineFinished: false,
             nativeSettlementFailed: false,
+            inputStopUnknown: false,
+            execution: chosen.execution,
           });
           const work = runPipeline(current, chosen.execution, controller).pipe(
             Effect.catch((failure) =>
@@ -1106,8 +1236,9 @@ const make = Effect.gen(function* () {
     yield* pump();
   });
   yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
+    Effect.gen(function* () {
       for (const running of active.values()) running.controller.abort();
+      for (const queued of waiting.values()) yield* queued.execution.secretPreparation.close();
     }),
   );
   const inspect = Effect.fn("AutomatedReviewService.inspect")(function* (
@@ -1369,25 +1500,28 @@ const make = Effect.gen(function* () {
       frozen.success.identity.length > 512 ||
       /[\r\n\0/\\]/.test(frozen.success.identity)
     ) {
+      if (frozen._tag === "Success") yield* frozen.success.secretPreparation.close();
       yield* record(accepted, "review.limited", {
         code: frozen._tag === "Failure" ? frozen.failure.code : "EXECUTION_CONFIGURATION_INVALID",
       });
       return yield* publicJob(yield* store.updateJob(accepted.id, { state: "partial" }));
     }
-    yield* record(
-      accepted,
-      "execution.selected",
-      { identity: frozen.success.identity },
-      "execution-selection",
-    );
-    yield* store.appendNext(accepted.id, {
-      type: "review.start",
-      handler: "dispatch",
-      intentId: "review-pipeline",
-      at: new Date().toISOString(),
-      payload: { operation: "review.pipeline", executionIdentity: frozen.success.identity },
-    });
-    yield* enqueue(accepted, frozen.success);
+    yield* Effect.gen(function* () {
+      yield* record(
+        accepted,
+        "execution.selected",
+        { identity: frozen.success.identity },
+        "execution-selection",
+      );
+      yield* store.appendNext(accepted.id, {
+        type: "review.start",
+        handler: "dispatch",
+        intentId: "review-pipeline",
+        at: new Date().toISOString(),
+        payload: { operation: "review.pipeline", executionIdentity: frozen.success.identity },
+      });
+      yield* enqueue(accepted, frozen.success);
+    }).pipe(Effect.onError(() => frozen.success.secretPreparation.close()));
     return yield* publicJob(accepted);
   });
   const cancel = Effect.fn("AutomatedReviewService.cancel")(function* (
@@ -1434,7 +1568,9 @@ const make = Effect.gen(function* () {
       yield* store.updateJob(job.id, { state: "cancelled" });
       if (active.get(job.id) === running) yield* finish(job);
     }
+    const queued = waiting.get(job.id);
     waiting.delete(job.id);
+    if (queued) yield* queued.execution.secretPreparation.close();
     yield* pump();
     return yield* publicJob((yield* store.get(job.id))!);
   });
@@ -1487,12 +1623,14 @@ const make = Effect.gen(function* () {
           continue;
         }
         const frozen = yield* execution.select(job, identity);
-        if (frozen.identity !== identity)
+        if (frozen.identity !== identity) {
+          yield* frozen.secretPreparation.close();
           return yield* error(
             "EXECUTION_CONFIGURATION_INVALID",
             "The original execution configuration cannot be substituted.",
           );
-        yield* enqueue(job, frozen);
+        }
+        yield* enqueue(job, frozen).pipe(Effect.onError(() => frozen.secretPreparation.close()));
       }
       cursor = page.nextCursor;
     } while (cursor !== null);

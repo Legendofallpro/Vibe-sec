@@ -2202,3 +2202,34 @@ describe("atomic direct completion", () => {
     }
   });
 });
+
+it("task3_fix1_input_retention_rolls_back_nested_completion_at_final_guard", async () => {
+  const f = await directCompletionFixture();
+  try {
+    const before = await f.rig.events(f.job.id);
+    let checks = 0;
+    const result = await f.rig.run(
+      f.rig.store
+        .withInputRetention(f.rig.store.completeDirectTask(f.task, f.attempt.id, f.output), () => {
+          if (++checks === 2) throw new Error("synthetic stop");
+        })
+        .pipe(Effect.result),
+    );
+    expect(result._tag).toBe("Failure");
+    if (result._tag === "Failure") expect(result.failure.code).toBe("INPUT_STOP_UNAVAILABLE");
+    expect(checks).toBe(2);
+    expect(await f.stored()).toEqual(f.attempt);
+    expect(await f.rig.run(f.rig.store.getArtifact(f.outputId))).toBeNull();
+    expect(await f.rig.events(f.job.id)).toEqual(before);
+    expect(
+      await f.rig.run(
+        f.rig.store.withInputRetention(
+          f.rig.store.completeDirectTask(f.task, f.attempt.id, f.output),
+          () => {},
+        ),
+      ),
+    ).toBe("completed");
+  } finally {
+    await f.rig.dispose();
+  }
+});

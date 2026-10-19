@@ -1,3 +1,5 @@
+import * as PreparationConfiguration from "../input/PreparationConfiguration.ts";
+import * as PreparationRig from "../testkit/PreparationRig.ts";
 import * as CapabilityStore from "../ReviewCapabilityStore.ts";
 import { expect, it, vi } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
@@ -210,6 +212,8 @@ const fixture = (options: Options = {}) => {
     }),
   );
   const layer = Resolver.layer.pipe(
+    Layer.provide(PreparationRig.legacyFactoryLayer),
+    Layer.provide(PreparationConfiguration.layer),
     Layer.provideMerge(CapabilityStore.layer),
     Layer.provideMerge(dependencies),
     Layer.provideMerge(external),
@@ -275,7 +279,7 @@ const fixture = (options: Options = {}) => {
       };
       yield* store.putArtifact(source);
       const engineTools = yield* Tools.ReviewTools.pipe(
-        Effect.provide(Tools.layer),
+        Effect.provide(Tools.layer.pipe(Layer.provide(PreparationRig.legacyInputLayer))),
         Effect.provideService(Source.SourceAccess, {
           read: () => Effect.succeed(source),
           search: () => Effect.succeed(source),
@@ -298,6 +302,7 @@ const fixture = (options: Options = {}) => {
               },
             },
             controller.signal,
+            PreparationRig.legacyInput,
           )
           .pipe(
             Effect.provideService(Runner.RequestBudget, {

@@ -69,6 +69,26 @@ const expectNoPrivateValue = (value: unknown) => {
 };
 
 describe("trusted native transport", () => {
+  it.effect("failed_native_initial_preparation_reserves_and_launches_nothing", () =>
+    Effect.gen(function* () {
+      const rig = yield* makeRig({
+        preflight: () =>
+          Effect.fail(
+            new C.ReviewError({
+              code: "SECRET_PREPARATION_BLOCKED",
+              message: "Useful prepared task context is unavailable.",
+              field: null,
+              retry: "none",
+            }),
+          ),
+      });
+      expect((yield* Effect.flip(rig.invoke())).code).toBe("SECRET_PREPARATION_BLOCKED");
+      expect(rig.log).not.toContain("reserve");
+      expect(rig.plans).toEqual([]);
+      expect(rig.recorded).toEqual([]);
+      expect(yield* Deferred.isDone(rig.spawned)).toBe(false);
+    }),
+  );
   it.effect(
     "trusted native transport grants no source until the initialization commit is acknowledged",
     () =>

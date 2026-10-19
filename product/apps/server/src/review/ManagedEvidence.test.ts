@@ -1,3 +1,4 @@
+import * as PreparationRig from "./testkit/PreparationRig.ts";
 import * as NodeCrypto from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -169,7 +170,7 @@ describe("stored managed evidence provenance", () => {
             test.task,
           );
         }).pipe(
-          Effect.provide(Tools.layer),
+          Effect.provide(Tools.layer.pipe(Layer.provide(PreparationRig.legacyInputLayer))),
           Effect.provideService(Source.SourceAccess, {
             read: () => Effect.succeed(source),
             search: () => Effect.succeed(source),
