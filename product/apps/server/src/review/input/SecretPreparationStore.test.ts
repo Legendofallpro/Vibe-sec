@@ -10,6 +10,7 @@ import * as Configuration from "../ReviewConfigurationStore.ts";
 import * as Reviews from "../ReviewStore.ts";
 import * as Preparation from "./SecretPreparationStore.ts";
 
+const decodeTaskId = Schema.decodeUnknownSync(C.TaskId);
 const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
 const decodeObservationId = Schema.decodeUnknownSync(C.ObservationId);
 const decodeReviewId = Schema.decodeUnknownSync(C.ReviewId);
@@ -993,4 +994,248 @@ it.effect.each(["missing-selection", "mismatched-selection", "missing-start", "m
         ).toEqual([]);
       }),
     ),
+);
+
+const admitBodyTask = Effect.fnUntraced(function* (
+  reviews: Reviews.ReviewStore["Service"],
+  consuming: C.RoleTask,
+) {
+  yield* reviews.updateJob(job.id, { state: "running" });
+  yield* reviews.appendNext(job.id, {
+    type: "execution.selected",
+    handler: "information",
+    intentId: "execution-selection",
+    at: new Date().toISOString(),
+    payload: { identity: execution.id },
+  });
+  yield* reviews.appendNext(job.id, {
+    type: "review.start",
+    handler: "dispatch",
+    intentId: "review-pipeline",
+    at: new Date().toISOString(),
+    payload: { operation: "review.pipeline", executionIdentity: execution.id },
+  });
+  const attemptId = `consuming-attempt-${consuming.id}`;
+  yield* reviews.putAttempt({
+    id: attemptId,
+    taskId: consuming.id,
+    state: "planned",
+    requestDigest: hash(canonical(consuming)),
+    remoteStop: "unknown",
+  });
+  yield* reviews.appendNext(job.id, {
+    type: "task.dispatch",
+    handler: "dispatch",
+    intentId: `task:${consuming.id}`,
+    at: new Date().toISOString(),
+    payload: { taskId: consuming.id, role: consuming.role, attemptId },
+  });
+});
+const bodyFor = (
+  id: string,
+  consuming: C.RoleTask,
+  observationIds: ReadonlyArray<C.ObservationId>,
+) =>
+  decodeBody({
+    schemaVersion: 1,
+    id,
+    reviewId: job.id,
+    taskId: consuming.id,
+    selection: "responses",
+    selectedConnectionId: connection.id,
+    executionId: execution.id,
+    configurationDigest: observation.configurationDigest,
+    policyDigest: observation.policyDigest,
+    bodyDigest: hash("synthetic body"),
+    serializedBytes: 14,
+    observationIds,
+  });
+const noBodyFact = Effect.fnUntraced(function* (
+  reviews: Reviews.ReviewStore["Service"],
+  id: C.ArtifactId,
+) {
+  expect(yield* reviews.getArtifact(id)).toBeNull();
+  expect(
+    (yield* reviews.events(job.id)).filter(
+      (event) =>
+        (event.type === "secret-preparation.body-finalized" &&
+          event.payload.bodyArtifactId === id) ||
+        event.type === "model.request-reserved",
+    ),
+  ).toEqual([]);
+});
+it.effect.each(["source", "artifact-source", "context-artifact", "own-check"])(
+  "nullable_preparation_material_requires_consuming_task_grant_%s",
+  (kind) =>
+    database(
+      Effect.gen(function* () {
+        const { preparation, reviews } = yield* seed;
+        const sourceKind = kind === "source" || kind === "artifact-source";
+        const id = decodeArtifactId(`nullable-${kind}`);
+        const content = { path: sourceKind ? "file.ts" : "case.test.ts", text: raw };
+        yield* reviews.putArtifact({
+          id,
+          reviewId: sourceKind ? null : job.id,
+          snapshotId: job.snapshotId,
+          kind: sourceKind ? "source" : "check-source",
+          content,
+          digest: hash(JSON.stringify(content)),
+        });
+        const origin: C.PreparationOriginV1 =
+          kind === "source"
+            ? {
+                kind: "source",
+                snapshotId: job.snapshotId,
+                artifactId: id,
+                fileDigest: hash(raw),
+                field: "text",
+              }
+            : { kind: "artifact", artifactId: id, field: "text" };
+        const original = withOrigin(`nullable-observation-${kind}`, origin, raw);
+        const nullable = { ...original.observation, taskId: null };
+        yield* preparation.commit(nullable, original.view);
+        const before = yield* preparation.get(job.id, nullable.id);
+        const record = bodyFor(`nullable-body-${kind}`, task, [nullable.id]);
+        yield* admitBodyTask(reviews, task);
+        const denied = yield* Effect.result(preparation.recordProviderBody(record));
+        expect(denied._tag).toBe("Failure");
+        if (denied._tag === "Failure") expect(denied.failure.code).toBe("PREPARATION_INVALID");
+        yield* noBodyFact(reviews, record.id);
+        yield* reviews.appendNext(job.id, {
+          type: "task.source-granted",
+          handler: "information",
+          intentId: `foreign-grant:${id}`,
+          at: new Date().toISOString(),
+          payload: { taskId: "foreign-task", artifactId: id },
+        });
+        expect((yield* Effect.flip(preparation.recordProviderBody(record))).code).toBe(
+          "PREPARATION_INVALID",
+        );
+        yield* noBodyFact(reviews, record.id);
+        if (sourceKind) {
+          yield* reviews.appendNext(job.id, {
+            type: "task.source-granted",
+            handler: "information",
+            intentId: `source:${task.id}:${id}`,
+            at: new Date().toISOString(),
+            payload: { taskId: task.id, artifactId: id },
+          });
+          yield* preparation.recordProviderBody(record);
+          expect((yield* reviews.getArtifact(record.id))?.content).toEqual(record);
+        } else if (kind === "context-artifact") {
+          const contextTask = {
+            ...task,
+            id: decodeTaskId("context-consumer"),
+            contextArtifactIds: [id],
+          };
+          yield* reviews.putTask(contextTask);
+          const attemptId = "context-attempt";
+          yield* reviews.putAttempt({
+            id: attemptId,
+            taskId: contextTask.id,
+            state: "planned",
+            requestDigest: hash(canonical(contextTask)),
+            remoteStop: "unknown",
+          });
+          yield* reviews.appendNext(job.id, {
+            type: "task.dispatch",
+            handler: "dispatch",
+            intentId: `task:${contextTask.id}`,
+            at: new Date().toISOString(),
+            payload: { taskId: contextTask.id, role: contextTask.role, attemptId },
+          });
+          const allowed = bodyFor("context-body", contextTask, [nullable.id]);
+          yield* preparation.recordProviderBody(allowed);
+          expect((yield* reviews.getArtifact(allowed.id))?.content).toEqual(allowed);
+        } else {
+          const otherTask = { ...task, id: decodeTaskId("other-check-task") };
+          yield* reviews.putTask(otherTask);
+          const check = (producer: C.RoleTask, checkId: string) => ({
+            id: decodeObservationId(`check-${checkId}`),
+            request: {
+              taskId: producer.id,
+              snapshotId: job.snapshotId,
+              checkId,
+              sourceArtifactId: id,
+              variantArtifactId: null,
+              assertionRequirementIds: [],
+              profile: "vitest" as const,
+              targetId: null,
+            },
+            outcome: "interrupted" as const,
+            exitCode: null,
+            resultArtifactId: null,
+            environmentDigest: "d".repeat(64),
+            truncated: false,
+          });
+          yield* reviews.putObservation(job.id, check(otherTask, "foreign"));
+          expect((yield* Effect.flip(preparation.recordProviderBody(record))).code).toBe(
+            "PREPARATION_INVALID",
+          );
+          yield* noBodyFact(reviews, record.id);
+          yield* reviews.putObservation(job.id, check(task, "own"));
+          yield* preparation.recordProviderBody(record);
+          expect((yield* reviews.getArtifact(record.id))?.content).toEqual(record);
+        }
+        expect(yield* preparation.get(job.id, nullable.id)).toEqual(before);
+        expect((yield* preparation.get(job.id, nullable.id)).observation.taskId).toBeNull();
+        expect(
+          (yield* reviews.events(job.id)).filter(
+            (event) => event.type === "model.request-reserved",
+          ),
+        ).toEqual([]);
+      }),
+    ),
+);
+
+it.effect("nullable_preparation_global_material_preserves_original_task_ownership", () =>
+  database(
+    Effect.gen(function* () {
+      const { preparation, reviews } = yield* seed;
+      const consuming = { ...task, id: decodeTaskId("global-consumer"), contextArtifactIds: [] };
+      yield* reviews.putTask(consuming);
+      yield* admitBodyTask(reviews, consuming);
+      const requirement = { ...observation, taskId: null };
+      yield* preparation.commit(requirement, view);
+      const manifest = withOrigin(
+        "global-manifest",
+        {
+          kind: "source",
+          snapshotId: job.snapshotId,
+          artifactId: null,
+          fileDigest: hash(raw),
+          field: "path",
+        },
+        "file.ts",
+      );
+      const globalManifest = { ...manifest.observation, taskId: null };
+      yield* preparation.commit(globalManifest, manifest.view);
+      const globalRecord = bodyFor("global-material-body", consuming, [
+        requirement.id,
+        globalManifest.id,
+      ]);
+      yield* preparation.recordProviderBody(globalRecord);
+      expect((yield* reviews.getArtifact(globalRecord.id))?.content).toEqual(globalRecord);
+      expect(yield* preparation.get(job.id, requirement.id)).toEqual({
+        observation: requirement,
+        view,
+      });
+      expect(yield* preparation.get(job.id, globalManifest.id)).toEqual({
+        observation: globalManifest,
+        view: manifest.view,
+      });
+      const bound = {
+        ...observation,
+        id: decodeObservationId("bound-to-original-task"),
+        viewArtifactId: decodeArtifactId("secret-preparation-view-bound-to-original-task"),
+      };
+      yield* preparation.commit(bound, { ...view, observationId: bound.id });
+      const mismatched = bodyFor("mismatched-task-body", consuming, [bound.id]);
+      expect((yield* Effect.flip(preparation.recordProviderBody(mismatched))).code).toBe(
+        "PREPARATION_INVALID",
+      );
+      yield* noBodyFact(reviews, mismatched.id);
+      expect((yield* preparation.get(job.id, bound.id)).observation.taskId).toBe(task.id);
+    }),
+  ),
 );

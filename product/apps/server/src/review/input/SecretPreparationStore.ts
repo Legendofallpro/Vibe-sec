@@ -725,6 +725,7 @@ const make = Effect.gen(function* () {
             latest.get(observation.materialId) !== id
           )
             return yield* error();
+          yield* originBytes(observation, job, task);
         }
         const stored = artifact(
           record.id,
