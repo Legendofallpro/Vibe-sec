@@ -1030,6 +1030,27 @@ const make = Effect.gen(function* () {
           generation = next;
         }),
       );
+    const assertNoDetectedValue = Effect.fnUntraced(function* (
+      body: C.JsonObject,
+      serializedBody: string,
+    ) {
+      const texts: string[] = [serializedBody];
+      const visit = (value: unknown): void => {
+        if (typeof value === "string") texts.push(value);
+        else if (Array.isArray(value)) value.forEach(visit);
+        else if (value !== null && typeof value === "object")
+          for (const [key, child] of Object.entries(value)) {
+            texts.push(key);
+            visit(child);
+          }
+      };
+      visit(body);
+      for (const value of vocabulary.keys()) {
+        const escaped = JSON.stringify(value).slice(1, -1);
+        if (texts.some((text) => text.includes(value) || text.includes(escaped)))
+          return yield* error();
+      }
+    });
     return SecretPreparation.of({
       mode: "closed-model-text-v1",
       prepare,
@@ -1043,6 +1064,8 @@ const make = Effect.gen(function* () {
           yield* registerSelected(task, id, actual);
           return yield* mutex.withPermit(
             Effect.gen(function* () {
+              if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
+                return yield* error();
               const originals = [...entries.values()].filter((entry) => entry.taskId === task.id);
               for (const entry of originals) {
                 if (entry.observation.state === "prepared" && !entry.usable) return yield* error();
@@ -1070,7 +1093,17 @@ const make = Effect.gen(function* () {
                 yield* invalidate();
                 return yield* error();
               }
+              yield* assertNoDetectedValue(result.body, result.serializedBody);
+              if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
+                return yield* error();
+              let deadline = Number.MAX_SAFE_INTEGER;
+              for (const entry of originals) {
+                const current = yield* admission(entry.window);
+                deadline = Math.min(deadline, current.taskDeadline, current.jobDeadline);
+                yield* originBytes(entry.observation, job, current.task);
+              }
               yield* admitTaskNow(task);
+              if ((yield* Clock.currentTimeMillis) >= deadline) return yield* error();
               return {
                 body: result.body,
                 serializedBody: result.serializedBody,

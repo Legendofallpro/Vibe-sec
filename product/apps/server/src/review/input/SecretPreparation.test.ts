@@ -1982,3 +1982,409 @@ it.effect("large_repeated_match_is_never_a_prefix_scan", () =>
     expect(observation.spans).toHaveLength(2);
   }),
 );
+it.effect("stale_captured_body_is_refused_after_detected_value_revision", () =>
+  database(
+    Effect.gen(function* () {
+      const secret = 'detected-"secret"\\秘密\nvalue',
+        text = `prefix ${secret} tail`;
+      const requirements = [0, 1].map((index) => ({
+        ...job.input.requirements[0]!,
+        id: `req-${index}`,
+        text,
+        digest: hash(text),
+      }));
+      const seeded = yield* seedFor(text, "automatic", requirements),
+        sql = yield* SqlClient.SqlClient;
+      let scans = 0,
+        reads = 0;
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const first = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            text,
+          );
+          const second = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 1, field: "text" },
+            text,
+          );
+          const old = yield* session.prepare(
+            first,
+            defaultWindow,
+            new AbortController().signal,
+            sink,
+          );
+          const captured = { input: (yield* session.readView(old)).text! };
+          const discovered = yield* session.prepare(
+            second,
+            defaultWindow,
+            new AbortController().signal,
+            sink,
+          );
+          expect((yield* Effect.result(session.readView(old)))._tag).toBe("Failure");
+          const history = yield* seeded.preparation.list(job.id),
+            revised = history.findLast((value) => value.materialId === first.id)!;
+          expect(revised.id).not.toBe(old.observationId);
+          const freshText = (yield* seeded.preparation.get(job.id, revised.id)).view!.text!;
+          expect(freshText).not.toContain(secret);
+          for (const staleBody of [
+            captured,
+            { input: JSON.stringify(secret).slice(1, -1) },
+            { [secret]: "safe" },
+          ]) {
+            const stale = yield* Effect.result(
+              session.finalizeProviderBody(seeded.task, connection.id, staleBody, "key"),
+            );
+            expect(stale._tag).toBe("Failure");
+            if (stale._tag === "Failure")
+              expect(JSON.stringify(stale.failure)).not.toContain(secret);
+          }
+          const before = reads;
+          const rebuilt = yield* session.finalizeProviderBody(
+            seeded.task,
+            connection.id,
+            { input: freshText },
+            "key",
+          );
+          expect(reads - before).toBe(2);
+          expect(scans).toBe(2);
+          expect(JSON.stringify(rebuilt.body)).toBe(rebuilt.serializedBody);
+          expect(hash(rebuilt.serializedBody)).toBe(rebuilt.bodyDigest);
+          expect(rebuilt.observationIds).toEqual([revised.id, discovered.observationId]);
+          expect(rebuilt.serializedBody).not.toContain(secret);
+          expect(
+            (yield* seeded.reviews.events(job.id)).filter(
+              (event) => event.type === "model.request-reserved",
+            ),
+          ).toEqual([]);
+          expect(
+            (yield* sql<{
+              count: number;
+            }>`SELECT COUNT(*) AS count FROM review_artifacts WHERE json_extract(body, '$.kind') = 'secret-preparation-body'`)[0]
+              ?.count,
+          ).toBe(0);
+          yield* session.close();
+        }),
+        {
+          acquire: () =>
+            Effect.sync(() => {
+              scans++;
+              return childFor(
+                Buffer.from(
+                  JSON.stringify(
+                    scans === 1 ? [] : [{ RuleID: "fixture-rule", Match: secret, Secret: secret }],
+                  ),
+                ),
+                scans === 1 ? 0 : 10,
+              );
+            }),
+        },
+        async () => {
+          reads++;
+          return "key";
+        },
+      );
+    }),
+  ),
+);
+it.effect.each([
+  "detected-revision",
+  "failed-revision",
+  "closed",
+  "refresh-required",
+  "vocabulary-limited",
+] as const)("body_finalization_refuses_after_serialized_queued_%s", (change) =>
+  database(
+    Effect.gen(function* () {
+      const secret = "interleaved-detected-secret";
+      const texts =
+        change === "vocabulary-limited"
+          ? [
+              ...Array.from(
+                { length: 16 },
+                (_, index) =>
+                  `unit-${index.toString().padStart(2, "0")} ` +
+                  "x".repeat(32758) +
+                  "\n" +
+                  "y".repeat(index === 15 ? 32761 : 32768) +
+                  "\n",
+              ),
+              "z",
+            ]
+          : [`prefix ${secret} tail`, `prefix ${secret} tail`];
+      const requirements = texts.map((text, index) => ({
+        ...job.input.requirements[0]!,
+        id: `req-${index}`,
+        text,
+        digest: hash(text),
+      }));
+      const fallbackId = decodeConnectionId("interleaved-fallback"),
+        configuration = yield* Configuration.ReviewConfigurationStore;
+      if (change === "refresh-required")
+        yield* configuration.putConnection({
+          ...connection,
+          id: fallbackId,
+          identity: "interleaved-fallback-identity",
+        });
+      const selectedRoute =
+        change === "refresh-required"
+          ? {
+              ...route,
+              fallback: { connectionId: fallbackId, model: "fallback-model", options: {} },
+            }
+          : route;
+      const producingProfile = {
+        ...profile,
+        routes: {
+          discovery: selectedRoute,
+          investigation: selectedRoute,
+          challenge: selectedRoute,
+          reporting: selectedRoute,
+        },
+      };
+      const seeded = yield* seedFor(texts[0]!, "automatic", requirements, producingProfile),
+        sql = yield* SqlClient.SqlClient;
+      const registrationRead = yield* Deferred.make<void>(),
+        actionQueued = yield* Deferred.make<void>(),
+        revisionStarted = yield* Deferred.make<void>(),
+        allowRevisionClose = yield* Deferred.make<void>(),
+        allowMutation = yield* Deferred.make<void>(),
+        retryQueued = yield* Deferred.make<void>();
+      const allowRegistration = Promise.withResolvers<string | undefined>();
+      let finalizing = false,
+        registrationHeld = false,
+        scans = 0,
+        fallbackValue = "fallback-key";
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          let first: C.PreparedMaterial | undefined;
+          const initialCount = change === "vocabulary-limited" ? 16 : 1;
+          for (let index = 0; index < initialCount; index++) {
+            const prepared = yield* session.prepare(
+              yield* Session.materialFromString(
+                job.id,
+                { kind: "requirement", requirementIndex: index, field: "text" },
+                texts[index]!,
+              ),
+              defaultWindow,
+              new AbortController().signal,
+              sink,
+            );
+            if (index === 0) first = prepared;
+          }
+          const captured =
+            change === "detected-revision"
+              ? { input: (yield* session.readView(first!)).text! }
+              : { input: "safe" };
+          if (change === "failed-revision")
+            yield* sql`CREATE TRIGGER fail_interleaved_revision BEFORE INSERT ON review_artifacts WHEN json_extract(NEW.body, '$.kind') = 'secret-preparation-view' BEGIN SELECT RAISE(ABORT, 'synthetic revision refusal'); END`;
+          finalizing = true;
+          const finalizer = yield* Effect.forkChild(
+            Effect.result(
+              session.finalizeProviderBody(seeded.task, connection.id, captured, "key"),
+            ),
+          );
+          yield* Deferred.await(registrationRead);
+          const mutation =
+            change === "closed"
+              ? session.close().pipe(Effect.as("closed"))
+              : change === "refresh-required"
+                ? Effect.sync(() => {
+                    fallbackValue = "changed-fallback-key";
+                  }).pipe(
+                    Effect.andThen(session.registerSelected(seeded.task, connection.id, "key")),
+                  )
+                : session.prepare(
+                    yield* Session.materialFromString(
+                      job.id,
+                      { kind: "requirement", requirementIndex: initialCount, field: "text" },
+                      texts[initialCount]!,
+                    ),
+                    defaultWindow,
+                    new AbortController().signal,
+                    sink,
+                  );
+          // Explicit milestones serialize this control; a queued semaphore waiter alone
+          // does not establish the registration/finalization gap.
+          const changing = yield* Effect.forkChild(
+            Deferred.succeed(actionQueued, undefined).pipe(
+              Effect.andThen(Deferred.await(allowMutation)),
+              Effect.andThen(Effect.result(mutation)),
+            ),
+          );
+          yield* Deferred.await(actionQueued);
+          allowRegistration.resolve("key");
+          expect((yield* Fiber.join(finalizer))._tag).toBe("Success");
+          yield* Deferred.succeed(allowMutation, undefined);
+          const hasProcess =
+            change === "detected-revision" ||
+            change === "failed-revision" ||
+            change === "vocabulary-limited";
+          if (hasProcess) yield* Deferred.await(revisionStarted);
+          else yield* Fiber.await(changing);
+          // For revision controls, this retry is invoked while the real preparation still
+          // owns its session state and the synthetic process has not reported closure.
+          const retry = yield* Effect.forkChild(
+            Deferred.succeed(retryQueued, undefined).pipe(
+              Effect.andThen(
+                Effect.result(
+                  session.finalizeProviderBody(seeded.task, connection.id, captured, "key"),
+                ),
+              ),
+            ),
+          );
+          yield* Deferred.await(retryQueued);
+          if (hasProcess) yield* Deferred.succeed(allowRevisionClose, undefined);
+          const changed = yield* Fiber.join(changing);
+          expect(changed._tag).toBe(
+            change === "failed-revision" || change === "refresh-required" ? "Failure" : "Success",
+          );
+          if (change === "failed-revision") yield* sql`DROP TRIGGER fail_interleaved_revision`;
+          const result = yield* Fiber.join(retry);
+          expect(result._tag).toBe("Failure");
+          if (result._tag === "Failure")
+            expect(JSON.stringify(result.failure)).not.toContain(secret);
+          expect(
+            (yield* seeded.reviews.events(job.id)).filter(
+              (event) => event.type === "model.request-reserved",
+            ),
+          ).toEqual([]);
+          expect(
+            (yield* sql<{
+              count: number;
+            }>`SELECT COUNT(*) AS count FROM review_artifacts WHERE json_extract(body, '$.kind') = 'secret-preparation-body'`)[0]
+              ?.count,
+          ).toBe(0);
+          if (change !== "closed") yield* session.close();
+        }),
+        {
+          acquire: (invocation) =>
+            Effect.gen(function* () {
+              scans++;
+              const text = Buffer.from(invocation.input).toString();
+              const findings =
+                change === "vocabulary-limited"
+                  ? [{ RuleID: "fixture-rule", Match: text, Secret: text }]
+                  : scans === 1
+                    ? []
+                    : [{ RuleID: "fixture-rule", Match: secret, Secret: secret }];
+              const child = childFor(
+                Buffer.from(JSON.stringify(findings)),
+                findings.length === 0 ? 0 : 10,
+              );
+              if (finalizing) {
+                yield* Deferred.succeed(revisionStarted, undefined);
+                return {
+                  ...child,
+                  closed: Deferred.await(allowRevisionClose).pipe(Effect.as({ exitCode: 10 })),
+                };
+              }
+              return child;
+            }),
+        },
+        async (id) => {
+          if (id === fallbackId) return fallbackValue;
+          if (finalizing && !registrationHeld) {
+            registrationHeld = true;
+            Deferred.doneUnsafe(registrationRead, Effect.void);
+            return await allowRegistration.promise;
+          }
+          return "key";
+        },
+      );
+    }),
+  ),
+);
+
+it.effect("final_body_and_admission_are_checked_after_awaited_credential_refresh", () =>
+  Effect.gen(function* () {
+    for (const change of ["detected-body", "task-expired", "entry-expired", "cancelled"] as const)
+      yield* database(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(0);
+          const secret = 'awaited-"detected"\\秘密\nvalue',
+            seeded = yield* seedFor(secret),
+            lookupStarted = yield* Deferred.make<void>();
+          const allowLookup = Promise.withResolvers<string | undefined>();
+          let finalizing = false,
+            reads = 0,
+            scans = 0;
+          yield* sessionProgram(
+            Effect.gen(function* () {
+              const session = yield* (yield* Session.SecretPreparationFactory).open(
+                seeded.job,
+                qualified,
+              );
+              const material = yield* Session.materialFromString(
+                job.id,
+                { kind: "requirement", requirementIndex: 0, field: "text" },
+                secret,
+              );
+              yield* session.prepare(
+                material,
+                {
+                  ...defaultWindow,
+                  taskDeadline: change === "entry-expired" ? 500 : defaultWindow.taskDeadline,
+                },
+                new AbortController().signal,
+                sink,
+              );
+              const body = { input: "safe" };
+              finalizing = true;
+              const finalizer = yield* Effect.forkChild(
+                Effect.result(
+                  session.finalizeProviderBody(seeded.task, connection.id, body, "key"),
+                ),
+              );
+              yield* Deferred.await(lookupStarted);
+              if (change === "detected-body") body.input = JSON.stringify(secret).slice(1, -1);
+              else if (change === "cancelled")
+                yield* seeded.reviews.updateJob(job.id, {
+                  state: "cancelling",
+                  cancellationReason: "synthetic awaited cancellation",
+                });
+              else yield* TestClock.adjust(change === "entry-expired" ? 500 : 60000);
+              allowLookup.resolve("key");
+              expect((yield* Fiber.join(finalizer))._tag, change).toBe("Failure");
+              expect(reads).toBe(2);
+              expect(scans).toBe(1);
+              expect(
+                (yield* seeded.reviews.events(job.id)).filter(
+                  (event) => event.type === "model.request-reserved",
+                ),
+              ).toEqual([]);
+              yield* session.close();
+            }),
+            {
+              acquire: () =>
+                Effect.sync(() => {
+                  scans++;
+                  return childFor(
+                    Buffer.from(
+                      JSON.stringify([{ RuleID: "fixture-rule", Match: secret, Secret: secret }]),
+                    ),
+                    10,
+                  );
+                }),
+            },
+            async () => {
+              if (finalizing && ++reads === 2) {
+                Deferred.doneUnsafe(lookupStarted, Effect.void);
+                return await allowLookup.promise;
+              }
+              return "key";
+            },
+          );
+        }),
+      );
+  }),
+);
