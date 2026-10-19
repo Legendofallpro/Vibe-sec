@@ -85,8 +85,8 @@ export const TrustedReviewConnection = Schema.Union([
 ]);
 export type TrustedReviewConnection = typeof TrustedReviewConnection.Type;
 export const TrustedReviewExecution = Schema.Struct({
-  runtime: Schema.optional(Configuration.ExecutionConfiguration.fields.runtime),
-  preparation: Schema.optional(Configuration.ExecutionConfiguration.fields.preparation),
+  runtime: Schema.optional(Configuration.LegacyReviewExecutionConfiguration.fields.runtime),
+  preparation: Schema.optional(Configuration.LegacyReviewExecutionConfiguration.fields.preparation),
   scripts: Schema.optional(Schema.Literal(false)),
 });
 export type TrustedReviewExecution = typeof TrustedReviewExecution.Type;

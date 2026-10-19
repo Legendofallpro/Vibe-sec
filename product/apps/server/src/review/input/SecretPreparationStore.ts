@@ -1,0 +1,798 @@
+import * as NodeCrypto from "node:crypto";
+import * as C from "@t3tools/contracts";
+import { Context, Effect, Layer, Schema } from "effect";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Configuration from "../ReviewConfigurationStore.ts";
+import * as Reviews from "../ReviewStore.ts";
+import * as Evidence from "../ManagedEvidence.ts";
+import * as Result from "../worker/VitestResult.ts";
+
+const error = (
+  code:
+    | "PREPARATION_INVALID"
+    | "PREPARATION_CONFLICT"
+    | "PREPARATION_STORAGE" = "PREPARATION_INVALID",
+) =>
+  new C.ReviewError({
+    code,
+    message: "Retained input preparation is unavailable.",
+    field: null,
+    retry: "none",
+  });
+const mapError = (cause: unknown) =>
+  cause instanceof C.ReviewError &&
+  ["PREPARATION_INVALID", "PREPARATION_CONFLICT", "PREPARATION_STORAGE"].includes(cause.code)
+    ? cause
+    : error("PREPARATION_STORAGE");
+const canonical = Result.canonicalJson;
+const hash = (bytes: string | Uint8Array) =>
+  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+const same = (left: unknown, right: unknown) => canonical(left) === canonical(right);
+const decode = <S extends Schema.Top & { readonly DecodingServices: never }>(
+  schema: S,
+  value: unknown,
+) =>
+  Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" })(value).pipe(
+    Effect.mapError(() => error()),
+  );
+const artifactId = Schema.decodeUnknownSync(C.ArtifactId);
+const observationArtifactId = (id: C.ObservationId) =>
+  artifactId(`secret-preparation-observation-${id}`);
+const viewArtifactId = (id: C.ObservationId) => artifactId(`secret-preparation-view-${id}`);
+/** Producing identities shared with preparation; retirement never substitutes a current execution. */
+export const preparationDigests = (execution: Configuration.ReviewExecutionConfigurationV2) => ({
+  configurationDigest: hash(canonical(execution)),
+  policyDigest: hash(canonical(execution.secretPreparation)),
+});
+
+export class SecretPreparationStore extends Context.Service<
+  SecretPreparationStore,
+  {
+    readonly commit: (
+      observation: C.SecretPreparationObservationV1,
+      view: C.SecretPreparationViewV1 | null,
+    ) => Effect.Effect<C.PreparedMaterial, C.ReviewError>;
+    readonly get: (
+      reviewId: C.ReviewId,
+      observationId: C.ObservationId,
+    ) => Effect.Effect<
+      { observation: C.SecretPreparationObservationV1; view: C.SecretPreparationViewV1 | null },
+      C.ReviewError
+    >;
+    readonly list: (
+      reviewId: C.ReviewId,
+    ) => Effect.Effect<ReadonlyArray<C.SecretPreparationObservationV1>, C.ReviewError>;
+    readonly summary: (
+      reviewId: C.ReviewId,
+    ) => Effect.Effect<C.SecretPreparationSummaryV1, C.ReviewError>;
+    readonly recordProviderBody: (
+      record: C.ProviderBodyViewV1,
+    ) => Effect.Effect<void, C.ReviewError>;
+  }
+>()("t3/review/input/SecretPreparationStore") {}
+
+const textSource = Schema.Struct({ path: Schema.String, text: Schema.String });
+const searchableSource = Schema.Union([
+  textSource,
+  Schema.Struct({
+    query: Schema.String,
+    matches: Schema.Array(
+      Schema.Struct({ path: Schema.String, line: Schema.Int, text: Schema.String }),
+    ),
+  }),
+]);
+// Only traverse a closed decoded producer shape. Arbitrary stored JSON never supplies locator keys.
+const leaves = (value: unknown, prefix = ""): ReadonlyMap<string, string> => {
+  const output = new Map<string, string>();
+  const visit = (item: unknown, field: string): void => {
+    if (typeof item === "string") {
+      if (/^[A-Za-z0-9._[\]-]{1,256}$/.test(field)) output.set(field, item);
+    } else if (Array.isArray(item))
+      item.forEach((child, index) => visit(child, `${field}[${index}]`));
+    else if (item !== null && typeof item === "object")
+      for (const [key, child] of Object.entries(item))
+        visit(child, field ? `${field}.${key}` : key);
+  };
+  visit(value, prefix);
+  return output;
+};
+const mask = (original: Uint8Array, spans: ReadonlyArray<C.SecretSpan>) => {
+  const bytes = Buffer.from(original);
+  for (const span of spans)
+    for (let index = span.startByte; index < span.endByte; index++)
+      if (bytes[index] !== 10 && bytes[index] !== 13) bytes[index] = 42;
+  return bytes;
+};
+const material = (observation: C.SecretPreparationObservationV1): C.PreparedMaterial => ({
+  observationId: observation.id,
+  viewArtifactId: observation.viewArtifactId,
+  state: observation.state,
+  rawDigest: observation.rawDigest,
+  scannerInputDigest: observation.scannerInputDigest,
+  viewDigest: observation.viewDigest,
+  reasons: observation.reasons,
+  limitations: observation.limitations,
+});
+const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const reviews = yield* Reviews.ReviewStore;
+  const configuration = yield* Configuration.ReviewConfigurationStore;
+  const transaction = <A, E>(effect: Effect.Effect<A, E>) =>
+    sql.withTransaction(effect).pipe(Effect.mapError(mapError));
+  const producing = Effect.fnUntraced(function* (id: C.ReviewId) {
+    const job = yield* reviews.get(id);
+    if (!job) return yield* error();
+    const profile = yield* configuration.getProfile(job.input.profileId, job.input.profileVersion);
+    if (!profile || !same(profile.value.profile, job.profile)) return yield* error();
+    const saved = yield* configuration.getExecution(profile.value.executionId);
+    if (!saved) return yield* error();
+    return { job, execution: saved.value };
+  });
+  const ownedArtifact = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    id: C.ArtifactId,
+    task: C.RoleTask | null,
+  ) {
+    const artifact = yield* reviews.getArtifact(id);
+    if (
+      !artifact ||
+      ![job.snapshotId, job.baseSnapshotId].includes(artifact.snapshotId) ||
+      (artifact.reviewId !== job.id && !(artifact.reviewId === null && artifact.kind === "source"))
+    )
+      return yield* error();
+    if (task && !task.contextArtifactIds.includes(id)) {
+      const sourceGrant =
+        artifact.kind === "source" &&
+        (yield* reviews.events(job.id)).some(
+          (event) =>
+            event.type === "task.source-granted" &&
+            event.payload.handler === "information" &&
+            event.payload.taskId === task.id &&
+            event.payload.artifactId === id,
+        );
+      const own = (yield* reviews.listObservations(job.id)).some(
+        (entry) =>
+          entry.request.taskId === task.id &&
+          [
+            entry.request.sourceArtifactId,
+            entry.request.variantArtifactId,
+            entry.resultArtifactId,
+            artifactId(`check-request-${entry.request.checkId}`),
+          ].includes(id),
+      );
+      if (!sourceGrant && !own) return yield* error();
+    }
+    const snapshot = yield* reviews.getSnapshot(artifact.snapshotId);
+    if (!snapshot || snapshot.repositoryId !== job.input.repositoryId) return yield* error();
+    return artifact;
+  });
+  const originBytes = Effect.fnUntraced(function* (
+    observation: C.SecretPreparationObservationV1,
+    job: C.ReviewJob,
+    task: C.RoleTask | null,
+  ) {
+    const origin = observation.origin;
+    if (origin.kind === "task-text") return yield* error();
+    if (origin.kind === "requirement") {
+      const requirement = job.input.requirements[origin.requirementIndex];
+      if (!requirement) return yield* error();
+      return {
+        bytes: Buffer.from(requirement[origin.field]),
+        text: requirement[origin.field],
+        unsupported: false,
+      };
+    }
+    if (origin.kind === "source") {
+      if (![job.snapshotId, job.baseSnapshotId].includes(origin.snapshotId)) return yield* error();
+      const snapshot = yield* reviews.getSnapshot(origin.snapshotId);
+      if (!snapshot || snapshot.repositoryId !== job.input.repositoryId) return yield* error();
+      if (origin.artifactId === null) {
+        if (origin.field !== "path") return yield* error();
+        const file = snapshot.files.find(
+          (file) => file.digest === origin.fileDigest && hash(file.path) === observation.rawDigest,
+        );
+        if (!file) return yield* error();
+        return { bytes: Buffer.from(file.path), text: file.path, unsupported: false };
+      }
+      const artifact = yield* ownedArtifact(job, origin.artifactId, task);
+      if (artifact.snapshotId !== origin.snapshotId) return yield* error();
+      yield* Evidence.verifySourceArtifact(reviews, job, artifact.id).pipe(
+        Effect.mapError(() => error()),
+      );
+      const content = yield* decode(textSource, artifact.content);
+      if (
+        !snapshot.files.some(
+          (file) => file.path === content.path && file.digest === origin.fileDigest,
+        ) ||
+        hash(content.text) !== origin.fileDigest
+      )
+        return yield* error();
+      return {
+        bytes: Buffer.from(content[origin.field]),
+        text: content[origin.field],
+        unsupported: false,
+      };
+    }
+    const artifact = yield* ownedArtifact(job, origin.artifactId, task);
+    if (origin.field === "content") {
+      if (
+        observation.state !== "withheld" ||
+        !observation.reasons.some(
+          (reason) => reason === "unsupported-artifact" || reason === "unsupported-content",
+        )
+      )
+        return yield* error();
+      return { bytes: Buffer.from(canonical(artifact.content)), text: null, unsupported: true };
+    }
+    let content: unknown;
+    switch (artifact.kind) {
+      case "source":
+        yield* Evidence.verifySourceArtifact(reviews, job, artifact.id).pipe(
+          Effect.mapError(() => error()),
+        );
+        content = yield* decode(searchableSource, artifact.content);
+        break;
+      case "check-source":
+      case "check-variant": {
+        const decoded = yield* decode(textSource, artifact.content);
+        if (
+          ![
+            JSON.stringify({ path: decoded.path, text: decoded.text }),
+            JSON.stringify({ text: decoded.text, path: decoded.path }),
+          ].some((body) => hash(body) === artifact.digest)
+        )
+          return yield* error();
+        content = decoded;
+        break;
+      }
+      case "check-request": {
+        const request = yield* decode(C.CheckRequest, artifact.content);
+        const producer = (yield* reviews.listTasks(job.id)).find(
+          (entry) => entry.id === request.taskId,
+        );
+        if (
+          !producer ||
+          request.snapshotId !== artifact.snapshotId ||
+          ![producer.snapshotId, job.baseSnapshotId].includes(request.snapshotId) ||
+          artifact.id !== artifactId(`check-request-${request.checkId}`)
+        )
+          return yield* error();
+        const body = JSON.stringify({
+          taskId: request.taskId,
+          snapshotId: request.snapshotId,
+          checkId: request.checkId,
+          sourceArtifactId: request.sourceArtifactId,
+          variantArtifactId: request.variantArtifactId,
+          assertionRequirementIds: request.assertionRequirementIds,
+          profile: request.profile,
+          targetId: request.targetId,
+        });
+        if (
+          hash(body) !== artifact.digest ||
+          !request.assertionRequirementIds.every((id) =>
+            job.input.requirements.some((ref) => ref.id === id),
+          )
+        )
+          return yield* error();
+        yield* ownedArtifact(job, request.sourceArtifactId, null);
+        if (request.variantArtifactId) yield* ownedArtifact(job, request.variantArtifactId, null);
+        content = request;
+        break;
+      }
+      case "role-artifact":
+        if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
+        content = yield* decode(C.RoleArtifact, artifact.content);
+        break;
+      case "check-result": {
+        const stored = (yield* reviews.listObservations(job.id)).find(
+          (entry) => entry.resultArtifactId === artifact.id,
+        );
+        if (!stored) return yield* error();
+        const verified = yield* Evidence.verifyObservation(
+          reviews,
+          job,
+          stored,
+          task ?? undefined,
+        ).pipe(Effect.mapError(() => error()));
+        content = yield* decode(Result.ExecutionResultArtifact, verified.result);
+        break;
+      }
+      default:
+        return yield* error();
+    }
+    const text = leaves(content).get(origin.field);
+    if (text === undefined) return yield* error();
+    return { bytes: Buffer.from(text), text, unsupported: false };
+  });
+  const validate = Effect.fnUntraced(function* (
+    observation: C.SecretPreparationObservationV1,
+    view: C.SecretPreparationViewV1 | null,
+  ) {
+    const { job, execution } = yield* producing(observation.reviewId);
+    if (
+      !("schemaVersion" in execution) ||
+      !same(execution.secretPreparation, observation.selection) ||
+      !same(preparationDigests(execution), {
+        configurationDigest: observation.configurationDigest,
+        policyDigest: observation.policyDigest,
+      })
+    )
+      return yield* error();
+    const task =
+      observation.taskId === null
+        ? null
+        : ((yield* reviews.listTasks(job.id)).find((entry) => entry.id === observation.taskId) ??
+          null);
+    if (observation.taskId !== null && (!task || task.snapshotId !== job.snapshotId))
+      return yield* error();
+    const original = yield* originBytes(observation, job, task);
+    if (
+      hash(original.bytes) !== observation.rawDigest ||
+      original.bytes.length !== observation.originalBytes ||
+      observation.materialId !==
+        `preparation-material-${hash(canonical({ reviewId: job.id, origin: observation.origin, rawDigest: observation.rawDigest }))}`
+    )
+      return yield* error();
+    if (
+      original.text !== null &&
+      original.bytes.toString("utf8") !== original.text &&
+      !(
+        observation.state === "withheld" &&
+        observation.reasons.includes("invalid-utf8") &&
+        observation.scannerInputDigest === null
+      )
+    )
+      return yield* error();
+    let end = 0;
+    for (const span of observation.spans) {
+      if (
+        span.startByte < end ||
+        span.endByte > original.bytes.length ||
+        (span.startByte < original.bytes.length &&
+          (original.bytes[span.startByte]! & 0xc0) === 0x80) ||
+        (span.endByte < original.bytes.length && (original.bytes[span.endByte]! & 0xc0) === 0x80)
+      )
+        return yield* error();
+      end = span.endByte;
+    }
+    const provenance = observation.provenance;
+    if (provenance.rulesId !== observation.selection.rulesId) return yield* error();
+    if (observation.selection.mode === "trusted-static-host-v1") {
+      if (
+        provenance.installationId !== null &&
+        provenance.installationId !== observation.selection.installationId
+      )
+        return yield* error();
+      if (
+        !(
+          (provenance.containment === "trusted-host-unconfined" &&
+            provenance.network === "not-requested-not-enforced") ||
+          (provenance.containment === "unavailable" && provenance.network === "unavailable")
+        ) ||
+        provenance.imageDigest !== null
+      )
+        return yield* error();
+      if (
+        provenance.containment === "trusted-host-unconfined" &&
+        (!observation.limitations.includes("trusted-host-unconfined") ||
+          !observation.limitations.includes("network-not-enforced"))
+      )
+        return yield* error();
+    } else if (
+      provenance.installationId !== null ||
+      !(
+        (provenance.containment === "managed-container" &&
+          provenance.network === "managed-enforced") ||
+        (provenance.containment === "unavailable" && provenance.network === "unavailable")
+      )
+    )
+      return yield* error();
+    if (observation.scannerInputDigest !== null) {
+      if (
+        original.unsupported ||
+        hash(
+          mask(
+            original.bytes,
+            observation.spans.filter((span) => span.reason === "known-credential"),
+          ),
+        ) !== observation.scannerInputDigest
+      )
+        return yield* error();
+    } else if (
+      observation.process.termination !== "not-started" ||
+      observation.spans.some((span) => span.reason !== "known-credential") ||
+      observation.mapping !== "none"
+    )
+      return yield* error();
+    if (
+      observation.process.termination === "not-started" &&
+      (observation.process.exitCode !== null ||
+        observation.process.stdoutBytes !== 0 ||
+        observation.process.stderrBytes !== 0)
+    )
+      return yield* error();
+    if (
+      (observation.process.stdoutBytes > 262144 || observation.process.stderrBytes > 65536) &&
+      !(
+        observation.state === "withheld" &&
+        observation.reasons.includes("output-limit") &&
+        observation.process.truncated
+      )
+    )
+      return yield* error();
+    if (observation.state === "prepared") {
+      if (
+        original.unsupported ||
+        original.bytes.length > 65536 ||
+        original.bytes
+          .toString("utf8")
+          .split(/\r?\n/)
+          .some((line) => Buffer.byteLength(line) > 32768) ||
+        observation.scannerInputDigest === null ||
+        observation.process.termination !== "closed" ||
+        ![0, 1].includes(observation.process.exitCode ?? -1) ||
+        observation.process.truncated ||
+        observation.reasons.length !== 0 ||
+        provenance.protocolId === null ||
+        provenance.toolSourceRef === null ||
+        provenance.toolVersion === null ||
+        provenance.executableDigest === null ||
+        provenance.rulesDigest === null ||
+        provenance.containment === "unavailable" ||
+        !observation.limitations.includes("detection-may-miss-secrets") ||
+        !observation.limitations.includes("stdin-fragment-context")
+      )
+        return yield* error();
+      if (
+        observation.selection.mode === "trusted-static-host-v1" &&
+        provenance.installationId === null
+      )
+        return yield* error();
+      if (
+        provenance.qualificationEvidenceId === null &&
+        !observation.limitations.includes("physical-qualification-unverified")
+      )
+        return yield* error();
+      if (
+        observation.mapping !== "all_exact_match_occurrences" ||
+        !view ||
+        view.text === null ||
+        view.text !== mask(original.bytes, observation.spans).toString("utf8") ||
+        hash(view.text) !== observation.viewDigest
+      )
+        return yield* error();
+    } else if (
+      observation.reasons.length === 0 ||
+      observation.viewDigest !== null ||
+      view?.text != null
+    )
+      return yield* error();
+    if (
+      original.unsupported &&
+      (observation.scannerInputDigest !== null || observation.spans.length !== 0)
+    )
+      return yield* error();
+    if (view === null) {
+      if (observation.viewArtifactId !== null || observation.viewDigest !== null)
+        return yield* error();
+    } else if (
+      observation.viewArtifactId !== viewArtifactId(observation.id) ||
+      !same(
+        {
+          schemaVersion: 1,
+          reviewId: observation.reviewId,
+          observationId: observation.id,
+          origin: observation.origin,
+          rawDigest: observation.rawDigest,
+          scannerInputDigest: observation.scannerInputDigest,
+          viewDigest: observation.viewDigest,
+          state: observation.state,
+          reasons: observation.reasons,
+          limitations: observation.limitations,
+        },
+        { ...view, text: undefined },
+      )
+    )
+      return yield* error();
+    return job;
+  });
+  const readArtifact = Effect.fnUntraced(function* (
+    id: C.ArtifactId,
+    reviewId: C.ReviewId,
+    kind: string,
+  ) {
+    const stored = yield* reviews.getArtifact(id);
+    const job = yield* reviews.get(reviewId);
+    if (
+      !stored ||
+      !job ||
+      stored.id !== id ||
+      stored.reviewId !== reviewId ||
+      stored.kind !== kind ||
+      stored.snapshotId !== job.snapshotId ||
+      hash(canonical(stored.content)) !== stored.digest
+    )
+      return yield* error();
+    return stored;
+  });
+  const get = Effect.fn("SecretPreparationStore.get")(function* (
+    reviewId: C.ReviewId,
+    id: C.ObservationId,
+  ) {
+    const stored = yield* readArtifact(
+      observationArtifactId(id),
+      reviewId,
+      "secret-preparation-observation",
+    );
+    const observation = yield* decode(C.SecretPreparationObservationV1, stored.content);
+    if (observation.id !== id || observation.reviewId !== reviewId) return yield* error();
+    const view =
+      observation.viewArtifactId === null
+        ? null
+        : yield* decode(
+            C.SecretPreparationViewV1,
+            (yield* readArtifact(observation.viewArtifactId, reviewId, "secret-preparation-view"))
+              .content,
+          );
+    yield* validate(observation, view);
+    return { observation, view };
+  }, Effect.mapError(mapError));
+  const list = Effect.fn("SecretPreparationStore.list")(function* (reviewId: C.ReviewId) {
+    yield* producing(reviewId);
+    const events = (yield* reviews.events(reviewId)).filter(
+      (event) => event.type === "secret-preparation.observed",
+    );
+    if (events.length > 4096) return yield* error();
+    const ids = new Set<string>();
+    return yield* Effect.forEach(events, (event) =>
+      Effect.gen(function* () {
+        const id = yield* decode(C.ObservationId, event.payload.observationId);
+        const record = yield* get(reviewId, id);
+        if (
+          ids.has(id) ||
+          event.payload.handler !== "information" ||
+          event.payload.intentId !== `secret-preparation:${id}` ||
+          event.payload.observationArtifactId !== observationArtifactId(id) ||
+          event.payload.viewArtifactId !== record.observation.viewArtifactId
+        )
+          return yield* error();
+        ids.add(id);
+        return record.observation;
+      }),
+    );
+  }, Effect.mapError(mapError));
+  const artifact = (
+    id: C.ArtifactId,
+    job: C.ReviewJob,
+    kind: string,
+    content: C.JsonObject,
+  ): Reviews.StoredArtifact => ({
+    id,
+    reviewId: job.id,
+    snapshotId: job.snapshotId,
+    kind,
+    content,
+    digest: hash(canonical(content)),
+  });
+  const commit = Effect.fn("SecretPreparationStore.commit")(function* (
+    input: C.SecretPreparationObservationV1,
+    inputView: C.SecretPreparationViewV1 | null,
+  ) {
+    const observation = yield* decode(C.SecretPreparationObservationV1, input);
+    const view = inputView === null ? null : yield* decode(C.SecretPreparationViewV1, inputView);
+    return yield* transaction(
+      Effect.gen(function* () {
+        const job = yield* validate(observation, view);
+        const old = yield* reviews.getArtifact(observationArtifactId(observation.id));
+        if (old) {
+          const existing = yield* get(observation.reviewId, observation.id);
+          if (!same(existing, { observation, view })) return yield* error("PREPARATION_CONFLICT");
+          return material(observation);
+        }
+        const history = yield* list(observation.reviewId);
+        const unique = new Map(history.map((entry) => [entry.materialId, entry.originalBytes]));
+        unique.set(observation.materialId, observation.originalBytes);
+        if (
+          history.length >= 4096 ||
+          unique.size > 256 ||
+          [...unique.values()].reduce((sum, count) => sum + count, 0) > 4 * 1024 * 1024 ||
+          history.reduce((sum, entry) => sum + entry.spans.length, observation.spans.length) > 4096
+        )
+          return yield* error();
+        if (view) {
+          const id = viewArtifactId(observation.id);
+          if (yield* reviews.getArtifact(id)) return yield* error("PREPARATION_CONFLICT");
+          yield* reviews.putArtifact(
+            artifact(id, job, "secret-preparation-view", yield* decode(C.JsonObject, view)),
+          );
+        }
+        yield* reviews.putArtifact(
+          artifact(
+            observationArtifactId(observation.id),
+            job,
+            "secret-preparation-observation",
+            yield* decode(C.JsonObject, observation),
+          ),
+        );
+        yield* reviews.appendNext(job.id, {
+          type: "secret-preparation.observed",
+          handler: "information",
+          intentId: `secret-preparation:${observation.id}`,
+          at: new Date().toISOString(),
+          payload: {
+            observationId: observation.id,
+            observationArtifactId: observationArtifactId(observation.id),
+            viewArtifactId: observation.viewArtifactId,
+          },
+        });
+        return material(observation);
+      }),
+    );
+  }, Effect.mapError(mapError));
+  const summary = Effect.fn("SecretPreparationStore.summary")(function* (reviewId: C.ReviewId) {
+    const { execution } = yield* producing(reviewId);
+    if (!("schemaVersion" in execution))
+      return yield* decode(C.SecretPreparationSummaryV1, {
+        schemaVersion: 1,
+        reviewId,
+        state: "legacy-unprepared",
+        mode: null,
+        executionId: null,
+        policyDigest: null,
+        observationIds: [],
+        preparedUnits: 0,
+        withheldUnits: 0,
+        limitations: ["legacy-unprepared"],
+      });
+    const latest = new Map((yield* list(reviewId)).map((entry) => [entry.materialId, entry]));
+    const observations = [...latest.values()];
+    const preparedUnits = observations.filter((entry) => entry.state === "prepared").length;
+    const withheldUnits = observations.length - preparedUnits;
+    return yield* decode(C.SecretPreparationSummaryV1, {
+      schemaVersion: 1,
+      reviewId,
+      state: preparedUnits === 0 ? "blocked" : withheldUnits > 0 ? "partial" : "prepared",
+      mode: execution.secretPreparation.mode,
+      executionId: execution.id,
+      policyDigest: preparationDigests(execution).policyDigest,
+      observationIds: observations.map((entry) => entry.id),
+      preparedUnits,
+      withheldUnits,
+      limitations: [...new Set(observations.flatMap((entry) => entry.limitations))],
+    });
+  }, Effect.mapError(mapError));
+  const recordProviderBody = Effect.fn("SecretPreparationStore.recordProviderBody")(function* (
+    input: C.ProviderBodyViewV1,
+  ) {
+    const record = yield* decode(C.ProviderBodyViewV1, input);
+    yield* transaction(
+      Effect.gen(function* () {
+        const { job, execution } = yield* producing(record.reviewId);
+        if (
+          !("schemaVersion" in execution) ||
+          record.executionId !== execution.id ||
+          !same(preparationDigests(execution), {
+            configurationDigest: record.configurationDigest,
+            policyDigest: record.policyDigest,
+          })
+        )
+          return yield* error();
+        const task = (yield* reviews.listTasks(job.id)).find((entry) => entry.id === record.taskId);
+        if (
+          !task ||
+          task.snapshotId !== job.snapshotId ||
+          record.selectedConnectionId !== task.route.connectionId
+        )
+          return yield* error();
+        const route = job.profile.routes[task.role];
+        if (
+          !same(task.route, route) &&
+          !same(task.route, route.fallback ? { ...route.fallback, fallback: null } : null)
+        )
+          return yield* error();
+        const selected = yield* configuration.getConnection(record.selectedConnectionId);
+        const primary = yield* configuration.getConnection(route.connectionId);
+        const fallback = route.fallback
+          ? yield* configuration.getConnection(route.fallback.connectionId)
+          : null;
+        if (
+          !selected ||
+          !primary ||
+          (route.fallback && !fallback) ||
+          !Configuration.routeContractsMatch(route, primary.value, fallback?.value ?? null)
+        )
+          return yield* error();
+        const selection =
+          selected.value.kind === "openai-responses"
+            ? "responses"
+            : selected.value.kind === "anthropic-messages"
+              ? "messages"
+              : selected.value.kind === "chat-completions"
+                ? selected.value.dialect
+                : null;
+        if (
+          selection !== record.selection ||
+          new Set(record.observationIds).size !== record.observationIds.length
+        )
+          return yield* error();
+        const latest = new Map((yield* list(job.id)).map((entry) => [entry.materialId, entry.id]));
+        for (const id of record.observationIds) {
+          const { observation } = yield* get(job.id, id);
+          if (
+            observation.policyDigest !== record.policyDigest ||
+            observation.configurationDigest !== record.configurationDigest ||
+            (observation.taskId !== null && observation.taskId !== task.id) ||
+            latest.get(observation.materialId) !== id
+          )
+            return yield* error();
+          yield* originBytes(observation, job, task);
+        }
+        const stored = artifact(
+          record.id,
+          job,
+          "secret-preparation-body",
+          yield* decode(C.JsonObject, record),
+        );
+        const old = yield* reviews.getArtifact(record.id);
+        if (old && !same(old, stored)) return yield* error("PREPARATION_CONFLICT");
+        const events = yield* reviews.events(job.id);
+        const accepted = events.find(
+          (event) => event.sequence === 1 && event.type === "review.accepted",
+        );
+        const selections = events.filter((event) => event.type === "execution.selected");
+        const starts = events.filter((event) => event.type === "review.start");
+        const dispatches = events.filter(
+          (event) => event.type === "task.dispatch" && event.payload.taskId === task.id,
+        );
+        const dispatch = dispatches.length === 1 ? dispatches[0] : undefined;
+        const attempt = (yield* reviews.listAttempts(job.id)).find(
+          (entry) => entry.id === dispatch?.payload.attemptId,
+        );
+        const terminal = events.some(
+          (event) =>
+            ["task.completed", "task.failed", "task.cancelled"].includes(event.type) &&
+            event.payload.taskId === task.id,
+        );
+        const limits = Reviews.effectiveLimits(job);
+        if (
+          job.state !== "running" ||
+          job.cancellationReason !== null ||
+          !accepted ||
+          selections.length !== 1 ||
+          selections[0]?.payload.handler !== "information" ||
+          selections[0].payload.intentId !== "execution-selection" ||
+          selections[0].payload.identity !== record.executionId ||
+          starts.length !== 1 ||
+          starts[0]?.payload.handler !== "dispatch" ||
+          starts[0].payload.intentId !== "review-pipeline" ||
+          starts[0].payload.operation !== "review.pipeline" ||
+          starts[0].payload.executionIdentity !== record.executionId ||
+          !dispatch ||
+          dispatch.payload.handler !== "dispatch" ||
+          dispatch.payload.intentId !== `task:${task.id}` ||
+          dispatch.payload.role !== task.role ||
+          !attempt ||
+          attempt.taskId !== task.id ||
+          attempt.requestDigest !== hash(canonical(task)) ||
+          !["planned", "running"].includes(attempt.state) ||
+          terminal ||
+          !Number.isFinite(Date.parse(accepted.at)) ||
+          Date.now() >= Date.parse(accepted.at) + limits.jobMs ||
+          !Number.isFinite(Reviews.taskDeadline(task, dispatch, limits.taskMs)) ||
+          Date.now() >= Reviews.taskDeadline(task, dispatch, limits.taskMs)
+        )
+          return yield* error();
+        if (!old) yield* reviews.putArtifact(stored);
+        yield* reviews.appendNext(job.id, {
+          type: "secret-preparation.body-finalized",
+          handler: "information",
+          intentId: `secret-preparation-body:${record.id}`,
+          at: new Date().toISOString(),
+          payload: { bodyArtifactId: record.id },
+        });
+      }),
+    );
+  }, Effect.mapError(mapError));
+  return SecretPreparationStore.of({ commit, get, list, summary, recordProviderBody });
+});
+export const layer = Layer.effect(SecretPreparationStore, make);

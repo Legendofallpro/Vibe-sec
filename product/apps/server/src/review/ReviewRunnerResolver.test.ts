@@ -20,6 +20,10 @@ import * as Tools from "./runners/ReviewTools.ts";
 import * as Containers from "./worker/ContainerController.ts";
 import * as Spec from "./runners/NativeLaunchSpec.ts";
 import * as Result from "./worker/VitestResult.ts";
+const decodePreparedExecution = Schema.decodeUnknownSync(
+  Configuration.ReviewExecutionConfigurationV2,
+);
+const decodePreparedJob = Schema.decodeUnknownSync(C.ReviewJob);
 const decodeTrustedNative = Schema.decodeUnknownSync(
   Configuration.NativeTrustedHostConnectionConfiguration,
 );
@@ -345,6 +349,57 @@ const registerTask = (reviews: Reviews.ReviewStore["Service"], task: C.RoleTask)
   reviews.putTask(task).pipe(Effect.flatMap(() => Tools.bindTaskFocus(reviews, task, [])));
 const budgetFor = (reviews: Reviews.ReviewStore["Service"]): Runner.RequestBudget["Service"] => ({
   reserve: (task, kind) => reviews.reserveRequest(task, kind).pipe(Effect.asVoid),
+});
+
+it.effect("unwired_prepared_selection_never_dispatches_raw", () => {
+  const rig = fixture();
+  return Effect.gen(function* () {
+    const { configuration, reviews } = yield* seed;
+    const resolver = yield* Resolver.ReviewRunnerResolver;
+    const v2 = decodePreparedExecution({
+      ...execution,
+      id: "prepared-execution",
+      schemaVersion: 2,
+      secretPreparation: {
+        mode: "trusted-static-host-v1",
+        installationId: "synthetic-installation",
+        rulesId: "synthetic-rules",
+        modelInputPolicy: "closed-model-text-v1",
+        trustAcknowledgement: {
+          contractId: "trusted-host-secret-preparation-v1",
+          contractDigest: "a".repeat(64),
+        },
+      },
+    });
+    yield* configuration.putExecution(v2);
+    const preparedProfile = { ...profile, version: 2 };
+    yield* configuration.appendProfile({ profile: preparedProfile, executionId: v2.id }, 1);
+    const preparedJob = decodePreparedJob({
+      ...job,
+      id: "prepared-job",
+      input: { ...job.input, profileVersion: 2 },
+      profile: preparedProfile,
+    });
+    yield* reviews.accept(preparedJob, "session", "prepared-key", "digest");
+    expect((yield* Effect.flip(resolver.select(preparedJob, null))).code).toBe(
+      "SECRET_PREPARATION_UNAVAILABLE",
+    );
+    expect((yield* Effect.flip(resolver.select(preparedJob, v2.id))).code).toBe(
+      "SECRET_PREPARATION_UNAVAILABLE",
+    );
+    expect(rig.builds).toHaveLength(0);
+    expect(rig.requests).toHaveLength(0);
+    expect(rig.messagesRequests).toHaveLength(0);
+    expect(rig.chatRequests).toHaveLength(0);
+    expect(rig.credentialAcquisitions()).toBe(0);
+    expect(
+      (yield* reviews.events(preparedJob.id)).filter(
+        (event) => event.type === "model.request-reserved",
+      ),
+    ).toEqual([]);
+    expect((yield* resolver.select(job, null)).identity).toBe(execution.id);
+    expect(rig.builds).toHaveLength(1);
+  }).pipe(Effect.provide(rig.layer));
 });
 
 it.effect.each([true, false])(

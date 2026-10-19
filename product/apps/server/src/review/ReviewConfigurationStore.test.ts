@@ -7,6 +7,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Migrations from "../persistence/Migrations.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Reviews from "./ReviewStore.ts";
+const decodeConfigurationId = Schema.decodeUnknownSync(C.ReviewConfigurationId);
 const decodeAttempt = Schema.decodeUnknownSync(Reviews.StoredAttempt);
 const decodeOpenRouterConnection = Schema.decodeUnknownSync(
   Configuration.OpenRouterConnectionConfiguration,
@@ -77,6 +78,42 @@ const seed = Effect.gen(function* () {
   yield* store.putRepository(repository);
   return store;
 });
+
+it.effect("prepared_execution_round_trips_without_reinterpreting_legacy", () =>
+  database(
+    Effect.gen(function* () {
+      const configuration = yield* Configuration.ReviewConfigurationStore;
+      const sql = yield* SqlClient.SqlClient;
+      const originalLegacyBody = JSON.stringify(execution, null, 2);
+      yield* sql`INSERT INTO review_configuration_executions (id, body) VALUES (${execution.id}, ${originalLegacyBody})`;
+      const v2 = {
+        ...execution,
+        id: decodeConfigurationId("prepared-execution"),
+        schemaVersion: 2,
+        secretPreparation: {
+          mode: "trusted-static-host-v1",
+          installationId: "synthetic-installation",
+          rulesId: "synthetic-rules",
+          modelInputPolicy: "closed-model-text-v1",
+          trustAcknowledgement: {
+            contractId: "trusted-host-secret-preparation-v1",
+            contractDigest: "a".repeat(64),
+          },
+        },
+      };
+      const v2ThroughCurrentInputType = v2 as Parameters<typeof configuration.putExecution>[0];
+      const saved = yield* Effect.exit(configuration.putExecution(v2ThroughCurrentInputType));
+      expect(saved._tag).toBe("Success");
+      expect((yield* configuration.getExecution(v2.id))?.value).toEqual(v2);
+      expect((yield* configuration.getExecution(execution.id))?.value).toEqual(execution);
+      expect(
+        (yield* sql<{
+          body: string;
+        }>`SELECT body FROM review_configuration_executions WHERE id = ${execution.id}`)[0]?.body,
+      ).toBe(originalLegacyBody);
+    }),
+  ),
+);
 
 const trusted = Schema.decodeUnknownSync(Configuration.NativeTrustedHostConnectionConfiguration)({
   id: "native-new",
