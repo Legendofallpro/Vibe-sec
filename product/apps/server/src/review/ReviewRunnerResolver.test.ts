@@ -208,6 +208,12 @@ const fixture = (
               Effect.sync(() => {
                 keys.delete(id);
               }),
+            resolveExact: (id) =>
+              Effect.succeed(
+                keys.has(id)
+                  ? { state: "present" as const, value: keys.get(id)! }
+                  : { state: "absent" as const },
+              ),
             resolve: (id) =>
               keys.has(id)
                 ? Effect.succeed(keys.get(id)!)

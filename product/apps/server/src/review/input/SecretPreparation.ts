@@ -1,0 +1,1098 @@
+import * as C from "@t3tools/contracts";
+import * as NodeCrypto from "node:crypto";
+import { Clock, Context, Effect, Layer, Schema, Semaphore } from "effect";
+import * as Configuration from "../ReviewConfigurationStore.ts";
+import * as Reviews from "../ReviewStore.ts";
+import * as Evidence from "../ManagedEvidence.ts";
+import * as Result from "../worker/VitestResult.ts";
+import * as Store from "./SecretPreparationStore.ts";
+import * as Guard from "./CredentialGuard.ts";
+import * as Process from "./ScannerProcess.ts";
+import { validateQualifiedDeclaration } from "./PreparationConfiguration.ts";
+import type {
+  FrozenPreparationConfiguration,
+  LegacyPreparationConfiguration,
+} from "./PreparationConfiguration.ts";
+import type { InputChildSink } from "./ScannerProcess.ts";
+
+export interface SecretMaterial {
+  readonly id: typeof C.ReviewConfigurationId.Type;
+  readonly reviewId: C.ReviewId;
+  readonly origin: C.PreparationOriginV1;
+  readonly bytes: Uint8Array;
+}
+export interface PreparationWindow {
+  readonly taskId: C.TaskId;
+  readonly taskDeadline: number;
+  readonly jobDeadline: number;
+  readonly preparationDeadline: number;
+}
+export interface FinalizedProviderBody {
+  readonly body: C.JsonObject;
+  readonly serializedBody: string;
+  readonly bodyDigest: string;
+  readonly observationIds: ReadonlyArray<C.ObservationId>;
+}
+export class SecretPreparation extends Context.Service<
+  SecretPreparation,
+  {
+    readonly mode: "legacy-unprepared" | "closed-model-text-v1";
+    readonly prepare: (
+      material: SecretMaterial,
+      window: PreparationWindow,
+      signal: AbortSignal,
+      inputOwned: InputChildSink,
+    ) => Effect.Effect<C.PreparedMaterial, C.ReviewError>;
+    readonly readView: (
+      material: C.PreparedMaterial,
+    ) => Effect.Effect<C.SecretPreparationViewV1, C.ReviewError>;
+    readonly summary: () => Effect.Effect<C.SecretPreparationSummaryV1, C.ReviewError>;
+    readonly registerSelected: (
+      task: C.RoleTask,
+      selectedConnectionId: C.ConnectionId,
+      actualCredential: string,
+    ) => Effect.Effect<void, C.ReviewError>;
+    readonly assertNoKnownValue: (
+      task: C.RoleTask,
+      value: C.JsonObject,
+    ) => Effect.Effect<void, C.ReviewError>;
+    readonly finalizeProviderBody: (
+      task: C.RoleTask,
+      selectedConnectionId: C.ConnectionId,
+      body: C.JsonObject,
+      actualCredential: string,
+    ) => Effect.Effect<FinalizedProviderBody, C.ReviewError>;
+    readonly close: () => Effect.Effect<void>;
+  }
+>()("t3/review/input/SecretPreparation") {}
+export class SecretPreparationFactory extends Context.Service<
+  SecretPreparationFactory,
+  {
+    readonly open: (
+      job: C.ReviewJob,
+      configuration: LegacyPreparationConfiguration | FrozenPreparationConfiguration,
+    ) => Effect.Effect<SecretPreparation["Service"], C.ReviewError>;
+  }
+>()("t3/review/input/SecretPreparationFactory") {}
+const unavailable = () =>
+  new C.ReviewError({
+    code: "PREPARATION_UNAVAILABLE",
+    message: "Input preparation is unavailable.",
+    field: null,
+    retry: "none",
+  });
+const error = unavailable;
+const canonical = Result.canonicalJson;
+const hash = (bytes: string | Uint8Array) =>
+  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+const same = (a: unknown, b: unknown) => canonical(a) === canonical(b);
+const artifactId = Schema.decodeUnknownSync(C.ArtifactId);
+const configurationId = Schema.decodeUnknownSync(C.ReviewConfigurationId);
+const observationId = Schema.decodeUnknownSync(C.ObservationId);
+const decode = <S extends Schema.Top & { readonly DecodingServices: never }>(
+  schema: S,
+  value: unknown,
+) =>
+  Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" })(value).pipe(
+    Effect.mapError(error),
+  );
+const textSource = Schema.Struct({ path: Schema.String, text: Schema.String });
+const searchableSource = Schema.Union([
+  textSource,
+  Schema.Struct({
+    query: Schema.String,
+    matches: Schema.Array(
+      Schema.Struct({ path: Schema.String, line: Schema.Int, text: Schema.String }),
+    ),
+  }),
+]);
+const leaves = (value: unknown): ReadonlyMap<string, string> => {
+  const output = new Map<string, string>();
+  const visit = (item: unknown, field: string): void => {
+    if (typeof item === "string") {
+      if (/^[A-Za-z0-9._[\]-]{1,256}$/.test(field)) output.set(field, item);
+    } else if (Array.isArray(item))
+      item.forEach((child, index) => visit(child, `${field}[${index}]`));
+    else if (item !== null && typeof item === "object")
+      for (const [key, child] of Object.entries(item))
+        visit(child, field ? `${field}.${key}` : key);
+  };
+  visit(value, "");
+  return output;
+};
+export const materialIdFor = (
+  reviewId: C.ReviewId,
+  origin: C.PreparationOriginV1,
+  rawDigest: string,
+) => configurationId(`preparation-material-${hash(canonical({ reviewId, origin, rawDigest }))}`);
+export const materialFromString = (
+  reviewId: C.ReviewId,
+  origin: C.PreparationOriginV1,
+  text: string,
+): Effect.Effect<SecretMaterial, C.ReviewError> =>
+  Effect.gen(function* () {
+    if (Buffer.from(text).toString("utf8") !== text || text.includes("\0")) return yield* error();
+    const checked = yield* decode(C.PreparationOriginV1, origin);
+    const bytes = Buffer.from(text);
+    return {
+      reviewId,
+      origin: checked,
+      bytes,
+      id: materialIdFor(reviewId, checked, hash(bytes)),
+    };
+  });
+const findingText = Schema.String.check(
+  Schema.makeFilter(
+    (value) => Buffer.from(value).toString("utf8") === value && Buffer.byteLength(value) <= 262144,
+  ),
+);
+const count = Schema.Number.check(
+  Schema.makeFilter((value) => Number.isSafeInteger(value) && value >= 0),
+);
+const finding = Schema.Struct({
+  RuleID: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
+  Match: findingText.check(
+    Schema.isMinLength(1),
+    Schema.makeFilter((value) => Buffer.byteLength(value) <= 65536),
+  ),
+  Secret: findingText.check(
+    Schema.isMinLength(1),
+    Schema.makeFilter((value) => Buffer.byteLength(value) <= 65536),
+  ),
+  Description: Schema.optionalKey(findingText),
+  Line: Schema.optionalKey(findingText),
+  Commit: Schema.optionalKey(findingText),
+  Author: Schema.optionalKey(findingText),
+  Email: Schema.optionalKey(findingText),
+  Date: Schema.optionalKey(findingText),
+  Message: Schema.optionalKey(findingText),
+  Fingerprint: Schema.optionalKey(findingText),
+  StartLine: Schema.optionalKey(count),
+  EndLine: Schema.optionalKey(count),
+  StartColumn: Schema.optionalKey(count),
+  EndColumn: Schema.optionalKey(count),
+  Entropy: Schema.optionalKey(
+    Schema.Number.check(Schema.makeFilter((value) => Number.isFinite(value) && value >= 0)),
+  ),
+  Tags: Schema.optionalKey(
+    Schema.Array(
+      findingText.check(Schema.makeFilter((value) => Buffer.byteLength(value) <= 4096)),
+    ).check(Schema.isMaxLength(128)),
+  ),
+  File: Schema.optionalKey(Schema.Literals(["", "stdin"])),
+  SymlinkFile: Schema.optionalKey(Schema.Literal("")),
+});
+const parseReport = Effect.fnUntraced(function* (
+  report: Uint8Array,
+  exitCode: number | null,
+  ruleIds: ReadonlySet<string>,
+  input: Uint8Array,
+) {
+  const value = yield* Effect.try({
+    try: () =>
+      JSON.parse(
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(report),
+      ) as unknown,
+    catch: error,
+  });
+  if (!Array.isArray(value)) return yield* error();
+  if (value.length > 256) return { reason: "finding-limit" as const, spans: [], values: [] };
+  const findings = yield* decode(Schema.Array(finding), value);
+  if (!((exitCode === 0 && findings.length === 0) || (exitCode === 10 && findings.length > 0)))
+    return yield* error();
+  let spans: ReadonlyArray<C.SecretSpan> = [];
+  const values: { value: string; ruleId: string }[] = [];
+  for (const item of findings) {
+    if (!ruleIds.has(item.RuleID) || !item.Match.includes(item.Secret)) return yield* error();
+    const matches = Guard.exactSpans(input, item.Match, "scanner-match", item.RuleID);
+    const secrets = Guard.exactSpans(input, item.Secret, "detected-value", item.RuleID);
+    if (matches.length === 0 || secrets.length === 0)
+      return { reason: "unmappable-match" as const, spans: [], values: [] };
+    spans = Guard.unionSpans([...spans, ...matches, ...secrets]);
+    values.push(
+      { value: item.Secret, ruleId: item.RuleID },
+      { value: item.Match, ruleId: item.RuleID },
+    );
+    if (spans.length > 4096) return { reason: "span-limit" as const, spans: [], values: [] };
+  }
+  return { reason: null, spans, values };
+});
+const cancelled = (signal: AbortSignal) =>
+  Effect.callback<void>((resume) => {
+    const abort = () => resume(Effect.void);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    return Effect.sync(() => signal.removeEventListener("abort", abort));
+  });
+const make = Effect.gen(function* () {
+  const reviews = yield* Reviews.ReviewStore;
+  const configuration = yield* Configuration.ReviewConfigurationStore;
+  const store = yield* Store.SecretPreparationStore;
+  const guards = yield* Guard.CredentialGuard;
+  const scanner = yield* Process.ScannerProcess;
+  const ownedArtifact = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    id: C.ArtifactId,
+    task: C.RoleTask | null,
+  ) {
+    const artifact = yield* reviews.getArtifact(id);
+    if (
+      !artifact ||
+      ![job.snapshotId, job.baseSnapshotId].includes(artifact.snapshotId) ||
+      (artifact.reviewId !== job.id && !(artifact.reviewId === null && artifact.kind === "source"))
+    )
+      return yield* error();
+    if (task && !task.contextArtifactIds.includes(id)) {
+      const sourceGrant =
+        artifact.kind === "source" &&
+        (yield* reviews.events(job.id)).some(
+          (event) =>
+            event.type === "task.source-granted" &&
+            event.payload.handler === "information" &&
+            event.payload.taskId === task.id &&
+            event.payload.artifactId === id,
+        );
+      const own =
+        artifact.kind !== "source" &&
+        (yield* reviews.listObservations(job.id)).some(
+          (entry) =>
+            entry.request.taskId === task.id &&
+            [
+              entry.request.sourceArtifactId,
+              entry.request.variantArtifactId,
+              entry.resultArtifactId,
+              artifactId(`check-request-${entry.request.checkId}`),
+            ].includes(id),
+        );
+      if (!sourceGrant && !own) return yield* error();
+    }
+    const snapshot = yield* reviews.getSnapshot(artifact.snapshotId);
+    if (!snapshot || snapshot.repositoryId !== job.input.repositoryId) return yield* error();
+    return artifact;
+  });
+  const originBytes = Effect.fnUntraced(function* (
+    observation: Pick<
+      C.SecretPreparationObservationV1,
+      "origin" | "rawDigest" | "state" | "reasons"
+    >,
+    job: C.ReviewJob,
+    task: C.RoleTask | null,
+  ) {
+    const origin = observation.origin;
+    if (origin.kind === "task-text") return yield* error();
+    if (origin.kind === "requirement") {
+      const requirement = job.input.requirements[origin.requirementIndex];
+      if (!requirement) return yield* error();
+      return {
+        bytes: Buffer.from(requirement[origin.field]),
+        text: requirement[origin.field],
+        unsupported: false,
+      };
+    }
+    if (origin.kind === "source") {
+      if (![job.snapshotId, job.baseSnapshotId].includes(origin.snapshotId)) return yield* error();
+      const snapshot = yield* reviews.getSnapshot(origin.snapshotId);
+      if (!snapshot || snapshot.repositoryId !== job.input.repositoryId) return yield* error();
+      if (origin.artifactId === null) {
+        if (origin.field !== "path") return yield* error();
+        const file = snapshot.files.find(
+          (file) => file.digest === origin.fileDigest && hash(file.path) === observation.rawDigest,
+        );
+        if (!file) return yield* error();
+        return { bytes: Buffer.from(file.path), text: file.path, unsupported: false };
+      }
+      const artifact = yield* ownedArtifact(job, origin.artifactId, task);
+      if (artifact.snapshotId !== origin.snapshotId) return yield* error();
+      yield* Evidence.verifySourceArtifact(reviews, job, artifact.id).pipe(
+        Effect.mapError(() => error()),
+      );
+      const content = yield* decode(textSource, artifact.content);
+      if (
+        !snapshot.files.some(
+          (file) => file.path === content.path && file.digest === origin.fileDigest,
+        ) ||
+        hash(content.text) !== origin.fileDigest
+      )
+        return yield* error();
+      return {
+        bytes: Buffer.from(content[origin.field]),
+        text: content[origin.field],
+        unsupported: false,
+      };
+    }
+    const artifact = yield* ownedArtifact(job, origin.artifactId, task);
+    if (origin.field === "content") {
+      if (
+        observation.state !== "withheld" ||
+        !observation.reasons.some(
+          (reason) => reason === "unsupported-artifact" || reason === "unsupported-content",
+        )
+      )
+        return yield* error();
+      return { bytes: Buffer.from(canonical(artifact.content)), text: null, unsupported: true };
+    }
+    let content: unknown;
+    switch (artifact.kind) {
+      case "source":
+        yield* Evidence.verifySourceArtifact(reviews, job, artifact.id).pipe(
+          Effect.mapError(() => error()),
+        );
+        content = yield* decode(searchableSource, artifact.content);
+        break;
+      case "check-source":
+      case "check-variant": {
+        const decoded = yield* decode(textSource, artifact.content);
+        if (
+          ![
+            JSON.stringify({ path: decoded.path, text: decoded.text }),
+            JSON.stringify({ text: decoded.text, path: decoded.path }),
+          ].some((body) => hash(body) === artifact.digest)
+        )
+          return yield* error();
+        content = decoded;
+        break;
+      }
+      case "check-request": {
+        const request = yield* decode(C.CheckRequest, artifact.content);
+        const producer = (yield* reviews.listTasks(job.id)).find(
+          (entry) => entry.id === request.taskId,
+        );
+        if (
+          !producer ||
+          request.snapshotId !== artifact.snapshotId ||
+          ![producer.snapshotId, job.baseSnapshotId].includes(request.snapshotId) ||
+          artifact.id !== artifactId(`check-request-${request.checkId}`)
+        )
+          return yield* error();
+        const body = JSON.stringify({
+          taskId: request.taskId,
+          snapshotId: request.snapshotId,
+          checkId: request.checkId,
+          sourceArtifactId: request.sourceArtifactId,
+          variantArtifactId: request.variantArtifactId,
+          assertionRequirementIds: request.assertionRequirementIds,
+          profile: request.profile,
+          targetId: request.targetId,
+        });
+        if (
+          hash(body) !== artifact.digest ||
+          !request.assertionRequirementIds.every((id) =>
+            job.input.requirements.some((ref) => ref.id === id),
+          )
+        )
+          return yield* error();
+        yield* ownedArtifact(job, request.sourceArtifactId, null);
+        if (request.variantArtifactId) yield* ownedArtifact(job, request.variantArtifactId, null);
+        content = request;
+        break;
+      }
+      case "role-artifact":
+        if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
+        content = yield* decode(C.RoleArtifact, artifact.content);
+        break;
+      case "check-result": {
+        const stored = (yield* reviews.listObservations(job.id)).find(
+          (entry) => entry.resultArtifactId === artifact.id,
+        );
+        if (!stored) return yield* error();
+        const verified = yield* Evidence.verifyObservation(
+          reviews,
+          job,
+          stored,
+          task ?? undefined,
+        ).pipe(Effect.mapError(() => error()));
+        content = yield* decode(Result.ExecutionResultArtifact, verified.result);
+        break;
+      }
+      default:
+        return yield* error();
+    }
+    const text = leaves(content).get(origin.field);
+    if (text === undefined) return yield* error();
+    return { bytes: Buffer.from(text), text, unsupported: false };
+  });
+  const open = Effect.fn("SecretPreparationFactory.open")(function* (
+    input: C.ReviewJob,
+    selected: LegacyPreparationConfiguration | FrozenPreparationConfiguration,
+  ) {
+    const job = yield* reviews.get(input.id);
+    const profile = yield* configuration.getProfile(
+      input.input.profileId,
+      input.input.profileVersion,
+    );
+    if (
+      !job ||
+      !profile ||
+      !same(job.profile, input.profile) ||
+      !same(job.input, input.input) ||
+      !same(profile.value.profile, input.profile) ||
+      job.snapshotId !== input.snapshotId ||
+      job.baseSnapshotId !== input.baseSnapshotId
+    )
+      return yield* error();
+    const execution = yield* configuration.getExecution(profile.value.executionId);
+    if (!execution) return yield* error();
+    if (selected.kind === "legacy-unprepared") {
+      if ("schemaVersion" in execution.value || selected.executionId !== execution.value.id)
+        return yield* error();
+      return SecretPreparation.of({
+        mode: "legacy-unprepared",
+        prepare: () => Effect.fail(error()),
+        readView: () => Effect.fail(error()),
+        summary: () => store.summary(job.id),
+        registerSelected: () => Effect.fail(error()),
+        assertNoKnownValue: () => Effect.void,
+        finalizeProviderBody: (_task, _id, body) =>
+          Effect.gen(function* () {
+            const frozen = Guard.freezeBody(body),
+              serializedBody = JSON.stringify(frozen);
+            if (Buffer.byteLength(serializedBody) > 1024 * 1024) return yield* error();
+            return {
+              body: frozen,
+              serializedBody,
+              bodyDigest: hash(serializedBody),
+              observationIds: [],
+            };
+          }),
+        close: () => Effect.void,
+      });
+    }
+    if (
+      !("schemaVersion" in execution.value) ||
+      !same(selected.selection, execution.value.secretPreparation) ||
+      !same(
+        { configurationDigest: selected.configurationDigest, policyDigest: selected.policyDigest },
+        Store.preparationDigests(execution.value),
+      )
+    )
+      return yield* error();
+    const frozen = structuredClone(selected);
+    if (frozen.availability.state === "qualified-host") {
+      if (
+        frozen.selection.mode !== "trusted-static-host-v1" ||
+        frozen.availability.installation.id !== frozen.selection.installationId ||
+        frozen.availability.rules.id !== frozen.selection.rulesId
+      )
+        return yield* error();
+      yield* validateQualifiedDeclaration({
+        installation: frozen.availability.installation,
+        rules: frozen.availability.rules,
+      });
+    } else if (
+      frozen.selection.mode === "managed-container-v1" &&
+      frozen.availability.reason !== "managed-preparation-unavailable"
+    )
+      return yield* error();
+    const guard = yield* guards.open(job);
+    const mutex = yield* Semaphore.make(1);
+    const limits = Reviews.effectiveLimits(job);
+    let remaining = Math.min(job.input.mode === "automatic" ? 10000 : 30000, limits.preparationMs);
+    let vocabularyLimited = false,
+      requiresPreparationRefresh = false,
+      revisionPending = false;
+    let closed = false,
+      totalBytes = 0,
+      spanCount = 0;
+    let generation: string | null = null;
+    const admitted = new Map<string, number>();
+    const vocabulary = new Map<string, string>();
+    interface Entry {
+      readonly material: SecretMaterial;
+      readonly taskId: C.TaskId;
+      readonly window: PreparationWindow;
+      readonly observation: C.SecretPreparationObservationV1;
+      readonly result: C.PreparedMaterial;
+      readonly usable: boolean;
+    }
+    const entries = new Map<string, Entry>();
+    const propagatedSpans = (bytes: Uint8Array) => {
+      let spans: ReadonlyArray<C.SecretSpan> = [];
+      for (const [value, ruleId] of vocabulary) {
+        spans = Guard.unionSpans([
+          ...spans,
+          ...Guard.exactSpans(bytes, value, "detected-value", ruleId),
+        ]);
+        if (spans.length > 4096) break;
+      }
+      return spans;
+    };
+    const admission = Effect.fnUntraced(function* (window: PreparationWindow) {
+      const current = yield* reviews.get(job.id);
+      const task = (yield* reviews.listTasks(job.id)).find((entry) => entry.id === window.taskId);
+      const events = yield* reviews.events(job.id);
+      const accepted = events.find(
+        (event) => event.sequence === 1 && event.type === "review.accepted",
+      );
+      const dispatches = events.filter(
+        (event) => event.type === "task.dispatch" && event.payload.taskId === window.taskId,
+      );
+      const dispatch = dispatches.length === 1 ? dispatches[0] : undefined;
+      const attempt = (yield* reviews.listAttempts(job.id)).find(
+        (attempt) => attempt.id === dispatch?.payload.attemptId,
+      );
+      if (
+        closed ||
+        !current ||
+        current.state !== "running" ||
+        current.cancellationReason !== null ||
+        !task ||
+        task.snapshotId !== job.snapshotId ||
+        !accepted ||
+        !dispatch ||
+        !attempt ||
+        attempt.taskId !== task.id ||
+        attempt.requestDigest !== hash(canonical(task)) ||
+        !["planned", "running"].includes(attempt.state) ||
+        dispatch.payload.role !== task.role ||
+        dispatch.payload.handler !== "dispatch" ||
+        dispatch.payload.intentId !== `task:${task.id}` ||
+        events.some(
+          (event) =>
+            ["task.completed", "task.failed", "task.cancelled"].includes(event.type) &&
+            event.payload.taskId === task.id,
+        )
+      )
+        return yield* error();
+      const jobDeadline = Date.parse(accepted.at) + limits.jobMs;
+      const taskDeadline = Reviews.taskDeadline(task, dispatch, limits.taskMs);
+      if (
+        ![
+          window.taskDeadline,
+          window.jobDeadline,
+          window.preparationDeadline,
+          jobDeadline,
+          taskDeadline,
+        ].every((value) => Number.isSafeInteger(value) && value >= 0) ||
+        window.jobDeadline > jobDeadline ||
+        window.taskDeadline > taskDeadline
+      )
+        return yield* error();
+      return {
+        task,
+        jobDeadline: Math.min(jobDeadline, window.jobDeadline),
+        taskDeadline: Math.min(taskDeadline, window.taskDeadline),
+      };
+    });
+    const limitations: C.PreparationLimitation[] = [
+      "physical-qualification-unverified",
+      "detection-may-miss-secrets",
+      "stdin-fragment-context",
+      "all-exact-match-occurrences",
+      "propagated-detected-values",
+      ...(frozen.selection.mode === "trusted-static-host-v1"
+        ? ["trusted-host-unconfined" as const, "network-not-enforced" as const]
+        : []),
+    ];
+    const commit = Effect.fnUntraced(function* (
+      material: SecretMaterial,
+      window: PreparationWindow,
+      rawDigest: string,
+      spans: ReadonlyArray<C.SecretSpan>,
+      scannerInputDigest: string | null,
+      process: C.SecretPreparationObservationV1["process"],
+      reason: C.PreparationReason | null,
+      usable = false,
+    ) {
+      if (spanCount + spans.length > 4096) return yield* error();
+      const id = observationId(`preparation-${NodeCrypto.randomUUID()}`);
+      const state = reason === null ? ("prepared" as const) : ("withheld" as const);
+      const text =
+        reason === null
+          ? Buffer.from(Guard.maskBytes(material.bytes, spans)).toString("utf8")
+          : null;
+      const available = frozen.availability.state === "qualified-host" ? frozen.availability : null;
+      const observation: C.SecretPreparationObservationV1 = {
+        schemaVersion: 1,
+        id,
+        reviewId: job.id,
+        taskId: window.taskId,
+        materialId: material.id,
+        origin: material.origin,
+        rawDigest,
+        originalBytes: material.bytes.length,
+        scannerInputDigest,
+        viewArtifactId: artifactId(`secret-preparation-view-${id}`),
+        viewDigest: text === null ? null : hash(text),
+        state,
+        selection: frozen.selection,
+        configurationDigest: frozen.configurationDigest,
+        policyDigest: frozen.policyDigest,
+        provenance: {
+          installationId: available?.installation.id ?? null,
+          protocolId: available?.installation.protocolId ?? null,
+          toolSourceRef: available?.installation.toolSourceRef ?? null,
+          toolVersion: available?.installation.actualVersion ?? null,
+          executableDigest: available?.installation.executable.sha256 ?? null,
+          rulesId: frozen.selection.rulesId,
+          rulesDigest: available?.rules.rules.sha256 ?? null,
+          imageDigest: null,
+          containment: available ? "trusted-host-unconfined" : "unavailable",
+          network: available ? "not-requested-not-enforced" : "unavailable",
+          qualificationEvidenceId: available?.installation.qualificationEvidenceId ?? null,
+        },
+        process,
+        spans,
+        mapping: scannerInputDigest === null ? "none" : "all_exact_match_occurrences",
+        reasons: reason === null ? [] : [reason],
+        limitations: [...limitations, ...(reason === null ? [] : ["scope-withheld" as const])],
+      };
+      const view: C.SecretPreparationViewV1 = {
+        schemaVersion: 1,
+        reviewId: job.id,
+        observationId: id,
+        origin: material.origin,
+        rawDigest,
+        scannerInputDigest,
+        viewDigest: observation.viewDigest,
+        text,
+        state,
+        reasons: observation.reasons,
+        limitations: observation.limitations,
+      };
+      const result = yield* store.commit(observation, view);
+      spanCount += spans.length;
+      entries.set(material.id, {
+        material: { ...material, bytes: material.bytes.slice() },
+        window,
+        taskId: window.taskId,
+        observation,
+        result: structuredClone(result),
+        usable: reason === null && usable,
+      });
+      return result;
+    });
+    const invalidate = Effect.fnUntraced(function* (
+      reason: C.PreparationReason = "structure-conflict",
+    ) {
+      for (const entry of entries.values())
+        if (entry.observation.state === "prepared")
+          yield* commit(
+            entry.material,
+            entry.window,
+            entry.observation.rawDigest,
+            entry.observation.spans,
+            entry.observation.scannerInputDigest,
+            entry.observation.process,
+            reason,
+          );
+    });
+    const latchVocabulary = Effect.fnUntraced(function* () {
+      vocabularyLimited = true;
+      yield* guard.close();
+      yield* invalidate("vocabulary-limit");
+    });
+    const checkVocabulary = Effect.fnUntraced(function* (bytes: number) {
+      if (
+        [...vocabulary.keys()].reduce((total, value) => total + Buffer.byteLength(value), 0) +
+          bytes >
+        1024 * 1024
+      ) {
+        yield* latchVocabulary();
+        return yield* error();
+      }
+    });
+    const prepare = (
+      supplied: SecretMaterial,
+      window: PreparationWindow,
+      signal: AbortSignal,
+      inputOwned: InputChildSink,
+    ) =>
+      Effect.gen(function* () {
+        const admittedAt = yield* Clock.currentTimeMillis;
+        if (!(supplied.bytes instanceof Uint8Array) || supplied.bytes.byteLength > 4 * 1024 * 1024)
+          return yield* error();
+        const origin = yield* decode(C.PreparationOriginV1, supplied.origin);
+        const captured = { ...window };
+        const material = {
+          ...supplied,
+          origin,
+          bytes: supplied.bytes.slice(),
+        };
+        return yield* mutex.withPermit(
+          Effect.gen(function* () {
+            const { task, taskDeadline, jobDeadline } = yield* admission(captured);
+            const rawDigest = hash(material.bytes);
+            if (
+              material.reviewId !== job.id ||
+              material.id !== materialIdFor(job.id, material.origin, rawDigest)
+            )
+              return yield* error();
+            const original = yield* originBytes(
+              {
+                origin: material.origin,
+                rawDigest,
+                state: "withheld",
+                reasons: ["unsupported-artifact", "unsupported-content"],
+              },
+              job,
+              task,
+            );
+            if (!Buffer.from(original.bytes).equals(Buffer.from(material.bytes)))
+              return yield* error();
+            // Store ceilings cannot admit an extra unit as an observation either; reject before acquiring credentials.
+            if (
+              !admitted.has(material.id) &&
+              (admitted.size >= 256 || totalBytes + material.bytes.length > 4 * 1024 * 1024)
+            )
+              return yield* error();
+            if (!admitted.has(material.id)) {
+              admitted.set(material.id, material.bytes.length);
+              totalBytes += material.bytes.length;
+            }
+            let reason: C.PreparationReason | null = null;
+            const emptyProcess: C.SecretPreparationObservationV1["process"] = {
+              exitCode: null,
+              termination: "not-started",
+              stdoutBytes: 0,
+              stderrBytes: 0,
+              truncated: false,
+            };
+            const deadline = Math.min(
+              captured.preparationDeadline,
+              taskDeadline,
+              jobDeadline,
+              admittedAt + remaining,
+              admittedAt + task.remaining.preparationMs,
+            );
+            if (signal.aborted) reason = "cancelled";
+            else if ((yield* Clock.currentTimeMillis) >= deadline || remaining <= 0)
+              reason = "time-limit";
+            else if (vocabularyLimited) reason = "vocabulary-limit";
+            else if (original.unsupported) reason = "unsupported-artifact";
+            else if (material.bytes.length > 65536) reason = "unit-limit";
+            else if (
+              original.text !== null &&
+              (Buffer.from(material.bytes).toString("utf8") !== original.text ||
+                material.bytes.includes(0))
+            )
+              reason = "invalid-utf8";
+            else if (
+              Buffer.from(material.bytes)
+                .toString("utf8")
+                .split(/\r?\n/)
+                .some((line) => Buffer.byteLength(line) > 32768)
+            )
+              reason = "line-limit";
+            else if (frozen.availability.state === "unavailable")
+              reason = frozen.availability.reason;
+            if (reason !== null)
+              return yield* commit(material, captured, rawDigest, [], null, emptyProcess, reason);
+            const beforeGuard = yield* Clock.currentTimeMillis;
+            const guarded = yield* Effect.raceFirst(
+              Effect.result(guard.mask(material)).pipe(
+                Effect.map((result) => ({ kind: "masked" as const, result })),
+              ),
+              Effect.raceFirst(
+                cancelled(signal).pipe(Effect.as("cancelled" as const)),
+                Effect.sleep(Math.max(0, deadline - beforeGuard)).pipe(
+                  Effect.as("time-limit" as const),
+                ),
+              ).pipe(Effect.map((reason) => ({ kind: "stopped" as const, reason }))),
+            );
+            if (guarded.kind === "stopped")
+              return yield* commit(
+                material,
+                captured,
+                rawDigest,
+                [],
+                null,
+                emptyProcess,
+                guarded.reason,
+              );
+            const masked = guarded.result;
+            if (masked._tag === "Failure") {
+              const cause = masked.failure;
+              if (cause.code === "PREPARATION_VOCABULARY_LIMIT") yield* latchVocabulary();
+              return yield* commit(
+                material,
+                captured,
+                rawDigest,
+                [],
+                null,
+                emptyProcess,
+                cause.code === "PREPARATION_VOCABULARY_LIMIT"
+                  ? "vocabulary-limit"
+                  : cause.code === "PREPARATION_SPAN_LIMIT"
+                    ? "span-limit"
+                    : "credential-guard-unavailable",
+              );
+            }
+            if (
+              [...vocabulary.keys()].reduce((total, value) => total + Buffer.byteLength(value), 0) +
+                masked.success.vocabularyBytes >
+              1024 * 1024
+            ) {
+              yield* latchVocabulary();
+              return yield* commit(
+                material,
+                captured,
+                rawDigest,
+                [],
+                null,
+                emptyProcess,
+                "vocabulary-limit",
+              );
+            }
+            if (generation !== null && generation !== masked.success.generationId) {
+              requiresPreparationRefresh = true;
+              yield* invalidate();
+            }
+            generation = masked.success.generationId;
+            requiresPreparationRefresh = false;
+            const availability = frozen.availability;
+            if (availability.state !== "qualified-host") return yield* error();
+            const scanned = yield* scanner
+              .run(
+                {
+                  reviewId: job.id,
+                  taskId: task.id,
+                  installation: availability.installation,
+                  rules: availability.rules,
+                  input: masked.success.bytes,
+                  deadline: Math.min(deadline, admittedAt + 2000),
+                },
+                signal,
+                inputOwned,
+              )
+              .pipe(Effect.mapError(error));
+            const parsed =
+              scanned.reason !== null || scanned.report === null
+                ? { reason: scanned.reason ?? ("invalid-report" as const), spans: [], values: [] }
+                : yield* parseReport(
+                    scanned.report,
+                    scanned.exitCode,
+                    new Set(availability.rules.descriptors.map((rule) => rule.id)),
+                    masked.success.bytes,
+                  ).pipe(
+                    Effect.catch(() =>
+                      Effect.succeed({ reason: "invalid-report" as const, spans: [], values: [] }),
+                    ),
+                  );
+            reason = parsed.reason;
+            if (reason === null) {
+              const additions = new Map(vocabulary);
+              for (const detected of parsed.values) additions.set(detected.value, detected.ruleId);
+              if (
+                [...additions.keys()].reduce(
+                  (total, value) => total + Buffer.byteLength(value),
+                  0,
+                ) +
+                  masked.success.vocabularyBytes >
+                1024 * 1024
+              ) {
+                reason = "vocabulary-limit";
+                yield* latchVocabulary();
+              } else {
+                if (additions.size !== vocabulary.size) revisionPending = true;
+                for (const [value, ruleId] of additions) vocabulary.set(value, ruleId);
+              }
+            }
+            const propagated = propagatedSpans(material.bytes);
+            let spans = Guard.unionSpans([...masked.success.spans, ...parsed.spans, ...propagated]);
+            if (spans.length + spanCount > 4096) {
+              reason = "span-limit";
+              spans = masked.success.spans;
+            }
+            // Newly detected values create fresh immutable revisions; old view IDs can no longer be consumed.
+            if (reason === null)
+              for (const entry of entries.values())
+                if (entry.observation.state === "prepared" && entry.material.id !== material.id) {
+                  const changed = Guard.unionSpans([
+                    ...entry.observation.spans,
+                    ...propagatedSpans(entry.material.bytes),
+                  ]);
+                  if (!same(changed, entry.observation.spans))
+                    yield* commit(
+                      entry.material,
+                      entry.window,
+                      entry.observation.rawDigest,
+                      changed,
+                      entry.observation.scannerInputDigest,
+                      entry.observation.process,
+                      null,
+                      entry.usable,
+                    );
+                }
+            if ((yield* Effect.result(admission(captured)))._tag === "Failure")
+              reason = "closed-review";
+            if (signal.aborted || (yield* Clock.currentTimeMillis) >= deadline)
+              reason = signal.aborted ? "cancelled" : "time-limit";
+            const result = yield* commit(
+              material,
+              captured,
+              rawDigest,
+              spans,
+              hash(masked.success.bytes),
+              {
+                exitCode: scanned.exitCode,
+                termination: scanned.termination,
+                stdoutBytes: scanned.stdoutBytes,
+                stderrBytes: scanned.stderrBytes,
+                truncated: scanned.truncated,
+              },
+              reason,
+            );
+            if (
+              result.state === "prepared" &&
+              ((yield* Effect.result(admission(captured)))._tag === "Failure" ||
+                (yield* Clock.currentTimeMillis) >= deadline ||
+                signal.aborted)
+            )
+              return yield* error();
+            if (result.state === "prepared") {
+              const current = entries.get(material.id)!;
+              entries.set(material.id, { ...current, usable: true });
+              revisionPending = false;
+            }
+            return result;
+          }).pipe(
+            Effect.ensuring(
+              Effect.gen(function* () {
+                remaining = Math.max(
+                  0,
+                  remaining - Math.max(0, (yield* Clock.currentTimeMillis) - admittedAt),
+                );
+              }),
+            ),
+          ),
+        );
+      });
+    const readView = (material: C.PreparedMaterial) =>
+      mutex.withPermit(
+        Effect.gen(function* () {
+          if (
+            closed ||
+            (material.state === "prepared" &&
+              (vocabularyLimited || requiresPreparationRefresh || revisionPending))
+          )
+            return yield* error();
+          const entry = [...entries.values()].find(
+            (entry) => entry.result.observationId === material.observationId,
+          );
+          if (
+            !entry ||
+            !same(entry.result, material) ||
+            (material.state === "prepared" && !entry.usable)
+          )
+            return yield* error();
+          const bounds = yield* admission(entry.window);
+          if ((yield* Clock.currentTimeMillis) >= Math.min(bounds.taskDeadline, bounds.jobDeadline))
+            return yield* error();
+          const record = yield* store.get(job.id, material.observationId);
+          if (!record.view) return yield* error();
+          yield* originBytes(entry.observation, job, bounds.task);
+          const current = yield* admission(entry.window);
+          if (
+            (yield* Clock.currentTimeMillis) >= Math.min(current.taskDeadline, current.jobDeadline)
+          )
+            return yield* error();
+          return record.view;
+        }),
+      );
+    const admitTaskNow = Effect.fnUntraced(function* (task: C.RoleTask) {
+      const events = yield* reviews.events(job.id);
+      const accepted = events.find(
+        (event) => event.sequence === 1 && event.type === "review.accepted",
+      );
+      const dispatches = events.filter(
+        (event) => event.type === "task.dispatch" && event.payload.taskId === task.id,
+      );
+      if (!accepted || dispatches.length !== 1 || task.reviewId !== job.id) return yield* error();
+      const window = {
+        taskId: task.id,
+        jobDeadline: Date.parse(accepted.at) + limits.jobMs,
+        taskDeadline: Reviews.taskDeadline(task, dispatches[0]!, limits.taskMs),
+        preparationDeadline: Number.MAX_SAFE_INTEGER,
+      };
+      const bounds = yield* admission(window);
+      if ((yield* Clock.currentTimeMillis) >= Math.min(bounds.taskDeadline, bounds.jobDeadline))
+        return yield* error();
+    });
+    const registerSelected = (task: C.RoleTask, id: C.ConnectionId, actual: string) =>
+      mutex.withPermit(
+        Effect.gen(function* () {
+          if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
+            return yield* error();
+          yield* admitTaskNow(task);
+          const selected = yield* Effect.result(guard.registerSelected(task, id, actual));
+          if (selected._tag === "Failure") {
+            if (selected.failure.code === "PREPARATION_VOCABULARY_LIMIT") yield* latchVocabulary();
+            return yield* error();
+          }
+          yield* checkVocabulary(selected.success.vocabularyBytes);
+          const next = selected.success.generationId;
+          if (generation !== null && next !== generation) {
+            requiresPreparationRefresh = true;
+            generation = next;
+            yield* invalidate();
+            return yield* error();
+          }
+          generation = next;
+        }),
+      );
+    return SecretPreparation.of({
+      mode: "closed-model-text-v1",
+      prepare,
+      readView,
+      summary: () => store.summary(job.id),
+      registerSelected,
+      assertNoKnownValue: (task, value) =>
+        vocabularyLimited ? Effect.fail(error()) : guard.assertNoKnownValue(task, value),
+      finalizeProviderBody: (task, id, body, actual) =>
+        Effect.gen(function* () {
+          yield* registerSelected(task, id, actual);
+          return yield* mutex.withPermit(
+            Effect.gen(function* () {
+              const originals = [...entries.values()].filter((entry) => entry.taskId === task.id);
+              for (const entry of originals) {
+                if (entry.observation.state === "prepared" && !entry.usable) return yield* error();
+                const bounds = yield* admission(entry.window);
+                if (
+                  (yield* Clock.currentTimeMillis) >=
+                  Math.min(bounds.taskDeadline, bounds.jobDeadline)
+                )
+                  return yield* error();
+                yield* originBytes(entry.observation, job, bounds.task);
+              }
+              const finalized = yield* Effect.result(
+                guard.finalizeProviderBody(task, id, body, actual),
+              );
+              if (finalized._tag === "Failure") {
+                if (finalized.failure.code === "PREPARATION_VOCABULARY_LIMIT")
+                  yield* latchVocabulary();
+                return yield* error();
+              }
+              const result = finalized.success;
+              yield* checkVocabulary(result.vocabularyBytes);
+              if (result.generationId !== generation) {
+                requiresPreparationRefresh = true;
+                generation = result.generationId;
+                yield* invalidate();
+                return yield* error();
+              }
+              yield* admitTaskNow(task);
+              return {
+                body: result.body,
+                serializedBody: result.serializedBody,
+                bodyDigest: result.bodyDigest,
+                observationIds: originals.map((entry) => entry.result.observationId),
+              };
+            }),
+          );
+        }),
+      close: () =>
+        mutex.withPermit(
+          Effect.gen(function* () {
+            closed = true;
+            entries.clear();
+            admitted.clear();
+            vocabulary.clear();
+            generation = null;
+            yield* guard.close();
+          }),
+        ),
+    });
+  });
+  return SecretPreparationFactory.of({ open });
+});
+export const layer = Layer.effect(SecretPreparationFactory, make);

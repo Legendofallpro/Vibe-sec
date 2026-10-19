@@ -23,6 +23,13 @@ export class CredentialStore extends Context.Service<
       connectionId: C.ConnectionId,
       secret: string,
     ) => Effect.Effect<void, C.ReviewError>;
+    readonly resolveExact: (
+      connectionId: C.ConnectionId,
+    ) => Effect.Effect<
+      | { readonly state: "present"; readonly value: string }
+      | { readonly state: "absent" }
+      | { readonly state: "unavailable" }
+    >;
     readonly resolve: (connectionId: C.ConnectionId) => Effect.Effect<string, C.ReviewError>;
     readonly remove: (connectionId: C.ConnectionId) => Effect.Effect<void, C.ReviewError>;
   }
@@ -62,6 +69,25 @@ const make = Effect.gen(function* () {
     if (!secret || !secret.trim() || /[\r\n\0]/.test(secret)) return yield* unavailable();
     return secret;
   });
+  const resolveExact = Effect.fn("CredentialStore.resolveExact")(function* (id: C.ConnectionId) {
+    return yield* Effect.gen(function* () {
+      const target = yield* entry(id);
+      const value = yield* Effect.tryPromise({
+        try: (signal) => target.getPassword(signal),
+        catch: unavailable,
+      });
+      if (value === undefined) return { state: "absent" as const };
+      if (
+        typeof value !== "string" ||
+        !value.trim() ||
+        value.length > 16384 ||
+        /[\r\n\0]/.test(value) ||
+        Buffer.from(value).toString("utf8") !== value
+      )
+        return { state: "unavailable" as const };
+      return { state: "present" as const, value };
+    }).pipe(Effect.catch(() => Effect.succeed({ state: "unavailable" as const })));
+  });
   const remove = Effect.fn("CredentialStore.remove")(function* (id: C.ConnectionId) {
     const target = yield* entry(id);
     yield* Effect.tryPromise({
@@ -69,7 +95,7 @@ const make = Effect.gen(function* () {
       catch: unavailable,
     });
   });
-  return CredentialStore.of({ put, resolve, remove });
+  return CredentialStore.of({ put, resolve, resolveExact, remove });
 });
 export const layer = Layer.effect(CredentialStore, make);
 export const nodeKeyringLayer = Layer.effect(

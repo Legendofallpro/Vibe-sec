@@ -1,0 +1,1984 @@
+import * as NodeCrypto from "node:crypto";
+import { expect, it } from "@effect/vitest";
+import * as C from "@t3tools/contracts";
+import * as Sqlite from "@t3tools/shared/nodeSqliteClient";
+import { Clock, Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect";
+import { TestClock } from "effect/testing";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Migrations from "../../persistence/Migrations.ts";
+import * as Configuration from "../ReviewConfigurationStore.ts";
+import * as Reviews from "../ReviewStore.ts";
+import * as Preparation from "./SecretPreparationStore.ts";
+
+const decodeTaskId = Schema.decodeUnknownSync(C.TaskId);
+const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
+const decodeReviewId = Schema.decodeUnknownSync(C.ReviewId);
+const decodeConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
+const decodeProfileId = Schema.decodeUnknownSync(C.ProfileId);
+const decodeSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot);
+const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+// Independent fixture encoding: expected JSON bytes are sorted here, never by production helpers.
+const canonical = (value: unknown): string =>
+  JSON.stringify(value, (_key, item: unknown) =>
+    item !== null && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b, "en")))
+      : item,
+  );
+const raw = "alpha 秘密\r\nomega";
+const execution = Schema.decodeUnknownSync(Configuration.ReviewExecutionConfigurationV2)({
+  id: "prepared-execution",
+  runtime: null,
+  preparation: { registry: "", commands: [] },
+  scripts: false,
+  schemaVersion: 2,
+  secretPreparation: {
+    mode: "trusted-static-host-v1",
+    installationId: "synthetic-installation",
+    rulesId: "synthetic-rules",
+    modelInputPolicy: "closed-model-text-v1",
+    trustAcknowledgement: {
+      contractId: "trusted-host-secret-preparation-v1",
+      contractDigest: "a".repeat(64),
+    },
+  },
+});
+const connection = Schema.decodeUnknownSync(Configuration.ResponsesConnectionConfiguration)({
+  id: "connection",
+  identity: "connection",
+  label: "Fixture",
+  kind: "openai-responses",
+  endpoint: "https://example.invalid/responses",
+});
+const route = { connectionId: connection.id, model: "fixture-model", options: {}, fallback: null };
+const profile = Schema.decodeUnknownSync(C.SavedReviewProfile)({
+  id: "profile",
+  version: 1,
+  routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+  limits: {
+    jobMs: 90000,
+    taskMs: 60000,
+    checkMs: 60000,
+    preparationMs: 60000,
+    modelRequests: 6,
+    interventionsPerCandidate: 8,
+  },
+});
+const job = Schema.decodeUnknownSync(C.ReviewJob)({
+  id: "review",
+  state: "queued",
+  input: {
+    repositoryId: "repo",
+    mode: "automatic",
+    input: { kind: "saved", baseRef: "base" },
+    profileId: profile.id,
+    profileVersion: 1,
+    requirements: [{ id: "req", source: "owner", revision: "1", text: raw, digest: hash(raw) }],
+    exclusions: [],
+    limits: null,
+    targetProfileId: null,
+  },
+  snapshotId: "snapshot",
+  baseSnapshotId: "snapshot",
+  profile,
+  cancellationReason: null,
+});
+const task = Schema.decodeUnknownSync(C.RoleTask)({
+  id: "task",
+  reviewId: job.id,
+  snapshotId: job.snapshotId,
+  role: "discovery",
+  route,
+  remaining: profile.limits,
+  contextArtifactIds: ["source"],
+});
+const database = <A, E>(
+  effect: Effect.Effect<
+    A,
+    E,
+    | Preparation.SecretPreparationStore
+    | Configuration.ReviewConfigurationStore
+    | Reviews.ReviewStore
+    | SqlClient.SqlClient
+  >,
+  filename = ":memory:",
+) =>
+  Effect.gen(function* () {
+    yield* Migrations.runMigrations();
+    return yield* effect;
+  }).pipe(
+    Effect.provide(
+      Preparation.layer.pipe(
+        Layer.provideMerge(Layer.mergeAll(Configuration.layer, Reviews.layer)),
+        Layer.provideMerge(Sqlite.layer({ filename })),
+      ),
+    ),
+  );
+const seedFor = (
+  text = raw,
+  mode: "automatic" | "detailed" = "automatic",
+  requirements?: C.ReviewJob["input"]["requirements"],
+  producingProfile: C.SavedReviewProfile = profile,
+) =>
+  Effect.gen(function* () {
+    const fixtureProfile =
+      mode === "detailed"
+        ? {
+            ...producingProfile,
+            limits: {
+              ...producingProfile.limits,
+              jobMs: 900000,
+              taskMs: 300000,
+              preparationMs: 300000,
+              modelRequests: 24,
+            },
+          }
+        : producingProfile;
+    const activeJob = {
+      ...job,
+      profile: fixtureProfile,
+      input: {
+        ...job.input,
+        mode,
+        profileId: fixtureProfile.id,
+        profileVersion: fixtureProfile.version,
+        requirements: requirements ?? [{ ...job.input.requirements[0]!, text, digest: hash(text) }],
+      },
+    };
+    const activeTask = {
+      ...task,
+      route: fixtureProfile.routes.discovery,
+      remaining: fixtureProfile.limits,
+    };
+    const configuration = yield* Configuration.ReviewConfigurationStore;
+    const reviews = yield* Reviews.ReviewStore;
+    yield* configuration.putConnection(connection);
+    yield* configuration.putExecution(execution);
+    yield* configuration.appendProfile({ profile: fixtureProfile, executionId: execution.id }, 0);
+    yield* reviews.putSnapshot(
+      decodeSnapshot({
+        id: job.snapshotId,
+        repositoryId: "repo",
+        root: "/fixture",
+        baseCommit: "base",
+        headCommit: null,
+        files: [{ path: "file.ts", digest: hash(raw), mode: 420, kind: "file" }],
+        requirementsDigest: "requirements",
+        configDigest: "configuration",
+      }),
+    );
+    yield* reviews.putArtifact({
+      id: decodeArtifactId("source"),
+      reviewId: null,
+      snapshotId: job.snapshotId,
+      kind: "source",
+      content: { path: "file.ts", text: raw },
+      digest: hash(JSON.stringify({ path: "file.ts", text: raw })),
+    });
+    yield* reviews.accept(activeJob, "principal", "key", "original-receipt-digest");
+    const events = yield* reviews.events(job.id);
+    const sql = yield* SqlClient.SqlClient;
+    for (const event of events)
+      yield* sql`UPDATE review_events SET body = ${JSON.stringify({ ...event, at: new Date(0).toISOString() })} WHERE review_id = ${job.id} AND sequence = ${event.sequence}`;
+    yield* reviews.updateJob(job.id, { state: "running" });
+    yield* reviews.appendNext(job.id, {
+      type: "task.dispatch",
+      handler: "dispatch",
+      intentId: `task:${task.id}`,
+      at: new Date(0).toISOString(),
+      payload: {
+        taskId: task.id,
+        role: task.role,
+        attemptId: "attempt",
+        deadline: fixtureProfile.limits.taskMs,
+      },
+    });
+    yield* reviews.putTask(activeTask);
+    yield* reviews.putAttempt({
+      id: "attempt",
+      taskId: task.id,
+      state: "planned",
+      requestDigest: hash(canonical(activeTask)),
+      remoteStop: "unknown",
+    });
+    return {
+      job: activeJob,
+      task: activeTask,
+      preparation: yield* Preparation.SecretPreparationStore,
+      reviews,
+      configuration,
+      sql: yield* SqlClient.SqlClient,
+    };
+  });
+const seed = seedFor();
+import * as Guard from "./CredentialGuard.ts";
+import * as Credentials from "../CredentialStore.ts";
+import * as Settings from "../ReviewSettingsService.ts";
+import * as Containers from "../worker/ContainerController.ts";
+import * as Session from "./SecretPreparation.ts";
+import * as Process from "./ScannerProcess.ts";
+import type { FrozenPreparationConfiguration } from "./PreparationConfiguration.ts";
+
+const qualified: FrozenPreparationConfiguration = {
+  kind: "closed-model-text-v1",
+  selection: execution.secretPreparation,
+  ...Preparation.preparationDigests(execution),
+  availability: {
+    state: "qualified-host",
+    installation: {
+      id: Schema.decodeUnknownSync(C.ReviewConfigurationId)("synthetic-installation"),
+      executable: {
+        path: "/synthetic/scanner",
+        sha256: "b".repeat(64),
+        device: "1",
+        inode: "2",
+        sizeBytes: 1,
+      },
+      actualVersion: "synthetic-1",
+      platform: "synthetic",
+      architecture: "synthetic",
+      protocolId: "gitleaks-stdin-unredacted-v1",
+      toolSourceRef: "synthetic-only",
+      qualificationEvidenceId: Schema.decodeUnknownSync(C.ReviewConfigurationId)(
+        "synthetic-qualification",
+      ),
+    },
+    rules: {
+      id: Schema.decodeUnknownSync(C.ReviewConfigurationId)("synthetic-rules"),
+      rules: {
+        path: "/synthetic/rules",
+        sha256: hash(
+          'title = "Review standalone secret rules"\n\n[[rules]]\nid = "fixture-rule"\nregex = "secret=(.+)"\nsecretGroup = 1\nkeywords = ["secret"]\n',
+        ),
+        device: "1",
+        inode: "3",
+        sizeBytes: 132,
+      },
+      emptyIgnore: {
+        path: "/synthetic/ignore",
+        sha256: hash(""),
+        device: "1",
+        inode: "4",
+        sizeBytes: 0,
+      },
+      descriptors: [
+        { id: "fixture-rule", contentRegex: "secret=(.+)", secretGroup: 1, keywords: ["secret"] },
+      ],
+      declaredClasses: ["synthetic-only"],
+      omissions: ["physical-qualification-unverified"],
+      qualificationEvidenceId: Schema.decodeUnknownSync(C.ReviewConfigurationId)(
+        "synthetic-qualification",
+      ),
+    },
+  },
+};
+const material: Session.SecretMaterial = {
+  id: Schema.decodeUnknownSync(C.ReviewConfigurationId)(
+    `preparation-material-${hash(canonical({ reviewId: job.id, origin: { kind: "requirement", requirementIndex: 0, field: "text" }, rawDigest: hash(raw) }))}`,
+  ),
+  reviewId: job.id,
+  origin: { kind: "requirement", requirementIndex: 0, field: "text" },
+  bytes: Buffer.from(raw),
+};
+it.effect("preparation_waits_for_owned_close_before_committing", () =>
+  database(
+    Effect.gen(function* () {
+      const { preparation, reviews, configuration } = yield* seed;
+      const started = yield* Deferred.make<void>();
+      const reportDrained = yield* Deferred.make<void>();
+      const allowClose = yield* Deferred.make<void>();
+      const committed = yield* Deferred.make<void>();
+      const retained: Effect.Effect<void>[] = [];
+      const inputOwned: Process.InputChildSink = {
+        retainUntil: (id, stopped) =>
+          Effect.sync(() => {
+            expect(id).toBe(task.id);
+            retained.push(stopped);
+          }),
+      };
+      const processIO = Layer.succeed(Process.ScannerProcessIO, {
+        acquire: () =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(started, undefined);
+            return {
+              writeInput: () => Effect.void,
+              closeInput: () => Effect.void,
+              stdout: Stream.fromEffect(
+                Deferred.succeed(reportDrained, undefined).pipe(
+                  Effect.as(
+                    Buffer.from(
+                      JSON.stringify([{ RuleID: "fixture-rule", Match: "秘密", Secret: "秘密" }]),
+                    ),
+                  ),
+                ),
+              ),
+              stderr: Stream.empty,
+              terminate: () => Effect.void,
+              kill: () => Effect.void,
+              closed: Deferred.await(allowClose).pipe(Effect.as({ exitCode: 10 })),
+            };
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const factory = yield* Session.SecretPreparationFactory;
+        const session = yield* factory.open(job, qualified);
+        const window: Session.PreparationWindow = {
+          taskId: task.id,
+          taskDeadline: 60000,
+          jobDeadline: 90000,
+          preparationDeadline: 10000,
+        };
+        const preparing = yield* Effect.forkChild(
+          session.prepare(material, window, new AbortController().signal, inputOwned),
+        );
+        const first = yield* Effect.raceFirst(
+          Deferred.await(started).pipe(Effect.as("started")),
+          Fiber.await(preparing).pipe(Effect.as("ended")),
+        );
+        expect(first).toBe("started");
+        yield* Deferred.await(reportDrained);
+        expect(yield* Deferred.isDone(committed)).toBe(false);
+        yield* Deferred.succeed(allowClose, undefined);
+        const result = yield* Fiber.join(preparing);
+        expect(result.state).toBe("prepared");
+        expect((yield* session.readView(result)).text).not.toContain("秘密");
+        expect(yield* Deferred.isDone(committed)).toBe(true);
+        yield* Effect.all(retained);
+        yield* session.close();
+      }).pipe(
+        Effect.provide(
+          Session.layer.pipe(
+            Layer.provide(Layer.mergeAll(Guard.layer, Process.layer)),
+            Layer.provide(
+              Layer.mergeAll(
+                processIO,
+                Containers.capacityLayer,
+                Layer.succeed(Settings.CredentialAccess, {
+                  get: () =>
+                    Effect.succeed({
+                      put: () => Effect.void,
+                      resolve: () =>
+                        Effect.fail(
+                          new C.ReviewError({
+                            code: "TEST",
+                            message: "Synthetic missing key.",
+                            field: null,
+                            retry: "none",
+                          }),
+                        ),
+                      resolveExact: () => Effect.succeed({ state: "absent" as const }),
+                      remove: () => Effect.void,
+                    }),
+                }),
+              ),
+            ),
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(Reviews.ReviewStore, reviews),
+                Layer.succeed(Configuration.ReviewConfigurationStore, configuration),
+                Layer.succeed(Preparation.SecretPreparationStore, {
+                  ...preparation,
+                  commit: (observation, view) =>
+                    preparation
+                      .commit(observation, view)
+                      .pipe(Effect.tap(() => Deferred.succeed(committed, undefined))),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+    }),
+  ),
+);
+
+const sink: Process.InputChildSink = { retainUntil: () => Effect.void };
+const defaultWindow: Session.PreparationWindow = {
+  taskId: task.id,
+  taskDeadline: 60000,
+  jobDeadline: 90000,
+  preparationDeadline: 10000,
+};
+const childFor = (report: Uint8Array, exitCode: number | null): Process.ScannerChild => ({
+  writeInput: () => Effect.void,
+  closeInput: () => Effect.void,
+  stdout: Stream.make(report),
+  stderr: Stream.empty,
+  closed: Effect.succeed({ exitCode }),
+  terminate: () => Effect.void,
+  kill: () => Effect.void,
+});
+const sessionProgram = <A, E>(
+  effect: Effect.Effect<A, E, Session.SecretPreparationFactory>,
+  io: Process.ScannerProcessIO["Service"],
+  read: (id: string, signal?: AbortSignal) => Promise<string | undefined> = async () => undefined,
+  afterCommit: Effect.Effect<void> = Effect.void,
+) =>
+  Effect.gen(function* () {
+    const reviews = yield* Reviews.ReviewStore,
+      configuration = yield* Configuration.ReviewConfigurationStore,
+      preparation = yield* Preparation.SecretPreparationStore;
+    const access = Layer.effect(
+      Settings.CredentialAccess,
+      Effect.gen(function* () {
+        const credentials = yield* Credentials.CredentialStore;
+        return { get: () => Effect.succeed(credentials) };
+      }),
+    ).pipe(
+      Layer.provide(
+        Credentials.layer.pipe(
+          Layer.provide(
+            Layer.succeed(Credentials.Keyring, {
+              platform: "darwin",
+              entry: (_service, id) => ({
+                getPassword: (signal) => read(id, signal),
+                setPassword: async () => {},
+                deleteCredential: async () => false,
+              }),
+            }),
+          ),
+        ),
+      ),
+    );
+    return yield* effect.pipe(
+      Effect.provide(
+        Session.layer.pipe(
+          Layer.provide(Layer.mergeAll(Guard.layer, Process.layer)),
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(Process.ScannerProcessIO, io),
+              Containers.capacityLayer,
+              access,
+            ),
+          ),
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(Reviews.ReviewStore, reviews),
+              Layer.succeed(Configuration.ReviewConfigurationStore, configuration),
+              Layer.succeed(Preparation.SecretPreparationStore, {
+                ...preparation,
+                commit: (observation, view) =>
+                  preparation.commit(observation, view).pipe(Effect.tap(() => afterCommit)),
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+  });
+const runMaterial = (text: string, report: unknown, exitCode: number | null = 0) =>
+  database(
+    Effect.gen(function* () {
+      const seeded = yield* seedFor(text);
+      return yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const material = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            text,
+          );
+          const result = yield* session.prepare(
+            material,
+            defaultWindow,
+            new AbortController().signal,
+            sink,
+          );
+          const view = yield* session.readView(result);
+          const observation = (yield* seeded.preparation.get(job.id, result.observationId))
+            .observation;
+          yield* session.close();
+          return { result, view, observation };
+        }),
+        {
+          acquire: () =>
+            Effect.succeed(
+              childFor(
+                report instanceof Uint8Array ? report : Buffer.from(JSON.stringify(report)),
+                exitCode,
+              ),
+            ),
+        },
+      );
+    }),
+  );
+it.effect("ordinary_identifier_is_not_a_secret", () =>
+  Effect.gen(function* () {
+    const text = "validateRepositoryAuthorizationBoundary ZGF0YS1pZGVudGlmaWVy";
+    const { result, view, observation } = yield* runMaterial(text, []);
+    expect(result.state).toBe("prepared");
+    expect(view.text).toBe(text);
+    expect(observation.spans).toEqual([]);
+    expect(observation.scannerInputDigest).toBe(hash(text));
+  }),
+);
+it.effect("exact_multiline_unicode_crlf_and_repeat_mapping", () =>
+  Effect.gen(function* () {
+    const match = "秘密😀\r\nvalue",
+      secret = "秘密😀";
+    const text = `\ufeffprefix ${match} middle ${match} extra ${secret} tail`;
+    const { view, observation } = yield* runMaterial(
+      text,
+      [
+        {
+          RuleID: "fixture-rule",
+          Match: match,
+          Secret: secret,
+          File: "stdin",
+          StartLine: 999999,
+          EndLine: 0,
+          StartColumn: 0,
+          Fingerprint: "raw-report-only-canary",
+        },
+      ],
+      10,
+    );
+    expect(observation.mapping).toBe("all_exact_match_occurrences");
+    expect(view.text).toBe(
+      "\ufeffprefix " +
+        "*".repeat(10) +
+        "\r\n" +
+        "*".repeat(5) +
+        " middle " +
+        "*".repeat(10) +
+        "\r\n" +
+        "*".repeat(5) +
+        " extra " +
+        "*".repeat(10) +
+        " tail",
+    );
+    expect(Buffer.byteLength(view.text!)).toBe(Buffer.byteLength(text));
+    expect(view.text!.match(/\r\n/g)).toHaveLength(2);
+    expect(JSON.stringify({ view, observation })).not.toContain("raw-report-only-canary");
+  }),
+);
+it.effect("malformed_report_withholds_whole_unit", () =>
+  Effect.gen(function* () {
+    const base = { RuleID: "fixture-rule", Match: "secret", Secret: "secret" };
+    const cases: ReadonlyArray<readonly [unknown, number | null, C.PreparationReason]> = [
+      [[], 10, "invalid-report"],
+      [[base], 0, "invalid-report"],
+      [[base], 1, "invalid-report"],
+      [[base], 11, "invalid-report"],
+      [[], null, "invalid-report"],
+      [[{ ...base, Unknown: "raw-private-canary" }], 10, "invalid-report"],
+      [[{ ...base, RuleID: "unknown" }], 10, "invalid-report"],
+      [[{ ...base, Match: "" }], 10, "invalid-report"],
+      [[{ ...base, Secret: "" }], 10, "invalid-report"],
+      [[{ ...base, Match: "other" }], 10, "invalid-report"],
+      [[{ ...base, File: "/private/path" }], 10, "invalid-report"],
+      [[{ ...base, SymlinkFile: "stdin" }], 10, "invalid-report"],
+      [[{ ...base, StartLine: -1 }], 10, "invalid-report"],
+      [[{ ...base, Entropy: -1 }], 10, "invalid-report"],
+      [[{ ...base, Tags: Array.from({ length: 129 }, () => "tag") }], 10, "invalid-report"],
+      [[{ ...base, Match: "decoded-only", Secret: "decoded" }], 10, "unmappable-match"],
+      [Buffer.from([0xff]), 10, "invalid-report"],
+      [Buffer.from("{not-json}"), 10, "invalid-report"],
+    ];
+    for (const [report, exitCode, reason] of cases) {
+      const { result, view, observation } = yield* runMaterial(
+        "prefix secret tail",
+        report,
+        exitCode,
+      );
+      expect(result.state).toBe("withheld");
+      expect(result.reasons).toContain(reason);
+      expect(view.text).toBeNull();
+      expect(observation.viewDigest).toBeNull();
+      expect(JSON.stringify({ result, view, observation })).not.toContain("raw-private-canary");
+      expect(JSON.stringify(observation)).not.toContain("/private/path");
+    }
+  }),
+);
+it.effect("input_and_finding_bounds_are_closed", () =>
+  Effect.gen(function* () {
+    for (const [text, state, reason] of [
+      ["x".repeat(32768), "prepared", null],
+      ["x".repeat(32769), "withheld", "line-limit"],
+      ["x".repeat(32768) + "\n" + "y".repeat(32767), "prepared", null],
+      ["x".repeat(32768) + "\n" + "y".repeat(32768), "withheld", "unit-limit"],
+    ] as const) {
+      const { result } = yield* runMaterial(text, []);
+      expect(result.state).toBe(state);
+      expect(result.reasons).toEqual(reason ? [reason] : []);
+    }
+    for (const count of [256, 257]) {
+      const { result } = yield* runMaterial(
+        "secret",
+        Array.from({ length: count }, () => ({
+          RuleID: "fixture-rule",
+          Match: "secret",
+          Secret: "secret",
+        })),
+        10,
+      );
+      expect(result.state).toBe(count === 256 ? "prepared" : "withheld");
+      if (count > 256) expect(result.reasons).toContain("finding-limit");
+    }
+    for (const text of ["a\0b", "a\ud800b"])
+      expect(
+        (yield* Effect.result(
+          Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            text,
+          ),
+        ))._tag,
+      ).toBe("Failure");
+  }),
+);
+it.effect(
+  "known_values_are_masked_in_actual_scanner_input_and_late_key_change_invalidates_views",
+  () =>
+    database(
+      Effect.gen(function* () {
+        const key = "synthetic-selected-key";
+        let current = key;
+        const spellings = Guard.credentialSpellings(key),
+          text = spellings.join(" ");
+        const seeded = yield* seedFor(text);
+        const inputs: string[] = [];
+        yield* sessionProgram(
+          Effect.gen(function* () {
+            const session = yield* (yield* Session.SecretPreparationFactory).open(
+              seeded.job,
+              qualified,
+            );
+            const material = yield* Session.materialFromString(
+              job.id,
+              { kind: "requirement", requirementIndex: 0, field: "text" },
+              text,
+            );
+            const prepared = yield* session.prepare(
+              material,
+              defaultWindow,
+              new AbortController().signal,
+              sink,
+            );
+            expect(prepared.state).toBe("prepared");
+            for (const spelling of spellings) expect(inputs[0]).not.toContain(spelling);
+            const observation = (yield* seeded.preparation.get(job.id, prepared.observationId))
+              .observation;
+            expect(observation.scannerInputDigest).toBe(hash(inputs[0]!));
+            expect(JSON.stringify(observation)).not.toContain(key);
+            current = "new-synthetic-key";
+            expect(
+              (yield* Effect.result(session.registerSelected(seeded.task, connection.id, current)))
+                ._tag,
+            ).toBe("Failure");
+            expect((yield* Effect.result(session.readView(prepared)))._tag).toBe("Failure");
+            const latest = (yield* seeded.preparation.list(job.id)).at(-1)!;
+            expect(latest.state).toBe("withheld");
+            expect(latest.reasons).toContain("structure-conflict");
+            yield* session.close();
+          }),
+          {
+            acquire: (invocation) =>
+              Effect.sync(() => {
+                inputs.push(Buffer.from(invocation.input).toString());
+                return childFor(Buffer.from("[]"), 0);
+              }),
+          },
+          async () => current,
+        );
+      }),
+    ),
+);
+it.effect("detected_values_invalidate_still_unsent_view_revisions", () =>
+  database(
+    Effect.gen(function* () {
+      const text = "prefix detected-secret tail";
+      const requirements = [
+        { ...job.input.requirements[0]!, text, digest: hash(text) },
+        { ...job.input.requirements[0]!, id: "other", text, digest: hash(text) },
+      ];
+      const seeded = yield* seedFor(text, "automatic", requirements);
+      let calls = 0;
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const first = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            text,
+          );
+          const second = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 1, field: "text" },
+            text,
+          );
+          const old = yield* session.prepare(
+            first,
+            defaultWindow,
+            new AbortController().signal,
+            sink,
+          );
+          yield* session.prepare(second, defaultWindow, new AbortController().signal, sink);
+          expect((yield* Effect.result(session.readView(old)))._tag).toBe("Failure");
+          const history = yield* seeded.preparation.list(job.id);
+          const latest = history.findLast((value) => value.materialId === first.id)!;
+          expect((yield* seeded.preparation.get(job.id, latest.id)).view?.text).not.toContain(
+            "detected-secret",
+          );
+          yield* session.close();
+        }),
+        {
+          acquire: () =>
+            Effect.sync(() => {
+              calls++;
+              return childFor(
+                Buffer.from(
+                  JSON.stringify(
+                    calls === 1
+                      ? []
+                      : [
+                          {
+                            RuleID: "fixture-rule",
+                            Match: "detected-secret",
+                            Secret: "detected-secret",
+                          },
+                        ],
+                  ),
+                ),
+                calls === 1 ? 0 : 10,
+              );
+            }),
+        },
+      );
+    }),
+  ),
+);
+it.effect("preparation_allowance_survives_idle_review_time_without_reset", () =>
+  database(
+    Effect.gen(function* () {
+      const seeded = yield* seedFor("safe", "detailed");
+      let gate: { started: Deferred.Deferred<void>; close: Deferred.Deferred<void> } | undefined;
+      let calls = 0;
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const material = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            "safe",
+          );
+          const step = Effect.fnUntraced(function* (window: Session.PreparationWindow) {
+            gate = { started: yield* Deferred.make<void>(), close: yield* Deferred.make<void>() };
+            const running = yield* Effect.forkChild(
+              session.prepare(material, window, new AbortController().signal, sink),
+            );
+            expect(
+              yield* Effect.raceFirst(
+                Deferred.await(gate.started).pipe(Effect.as("started")),
+                Fiber.await(running).pipe(Effect.as("ended")),
+              ),
+            ).toBe("started");
+            yield* TestClock.adjust(1500);
+            yield* Deferred.succeed(gate.close, undefined);
+            return yield* Fiber.join(running);
+          });
+          expect(
+            (yield* step({
+              taskId: task.id,
+              taskDeadline: 300000,
+              jobDeadline: 900000,
+              preparationDeadline: 30000,
+            })).state,
+          ).toBe("prepared");
+          yield* seeded.reviews.appendNext(job.id, {
+            type: "task.completed",
+            handler: "information",
+            at: new Date(1500).toISOString(),
+            payload: { taskId: task.id },
+          });
+          yield* TestClock.adjust(310000);
+          const now = yield* Clock.currentTimeMillis;
+          const later = { ...seeded.task, id: decodeTaskId("later-task") };
+          yield* seeded.reviews.putTask(later);
+          yield* seeded.reviews.putAttempt({
+            id: "later-attempt",
+            taskId: later.id,
+            state: "planned",
+            requestDigest: hash(canonical(later)),
+            remoteStop: "unknown",
+          });
+          yield* seeded.reviews.appendNext(job.id, {
+            type: "task.dispatch",
+            handler: "dispatch",
+            intentId: `task:${later.id}`,
+            at: new Date(now).toISOString(),
+            payload: {
+              taskId: later.id,
+              role: later.role,
+              attemptId: "later-attempt",
+              deadline: now + 300000,
+            },
+          });
+          for (let index = 1; index < 20; index++) {
+            const current = yield* Clock.currentTimeMillis;
+            const result = yield* step({
+              taskId: later.id,
+              taskDeadline: now + 300000,
+              jobDeadline: 900000,
+              preparationDeadline: current + 30000,
+            });
+            expect(result.state).toBe(index === 19 ? "withheld" : "prepared");
+            if (index === 19) expect(result.reasons).toContain("time-limit");
+          }
+          const exhausted = yield* session.prepare(
+            material,
+            {
+              taskId: later.id,
+              taskDeadline: now + 300000,
+              jobDeadline: 900000,
+              preparationDeadline: 900000,
+            },
+            new AbortController().signal,
+            sink,
+          );
+          expect(exhausted.reasons).toContain("time-limit");
+          expect(calls).toBe(20);
+          yield* session.close();
+        }),
+        {
+          acquire: () =>
+            Effect.gen(function* () {
+              calls++;
+              const current = gate!;
+              yield* Deferred.succeed(current.started, undefined);
+              return {
+                ...childFor(Buffer.from("[]"), 0),
+                closed: Deferred.await(current.close).pipe(Effect.as({ exitCode: 0 })),
+              };
+            }),
+        },
+      );
+    }),
+  ),
+);
+it.effect("automatic_allowance_is_shared_across_every_round", () =>
+  database(
+    Effect.gen(function* () {
+      const seeded = yield* seedFor("safe");
+      let gate: { started: Deferred.Deferred<void>; close: Deferred.Deferred<void> } | undefined,
+        calls = 0;
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const material = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            "safe",
+          );
+          for (let index = 0; index < 7; index++) {
+            gate = { started: yield* Deferred.make<void>(), close: yield* Deferred.make<void>() };
+            const now = yield* Clock.currentTimeMillis;
+            const running = yield* Effect.forkChild(
+              session.prepare(
+                material,
+                { ...defaultWindow, preparationDeadline: now + 10000 },
+                new AbortController().signal,
+                sink,
+              ),
+            );
+            yield* Deferred.await(gate.started);
+            yield* TestClock.adjust(1500);
+            yield* Deferred.succeed(gate.close, undefined);
+            const result = yield* Fiber.join(running);
+            expect(result.state).toBe(index === 6 ? "withheld" : "prepared");
+          }
+          expect(
+            (yield* session.prepare(
+              material,
+              { ...defaultWindow, preparationDeadline: 90000 },
+              new AbortController().signal,
+              sink,
+            )).reasons,
+          ).toContain("time-limit");
+          expect(calls).toBe(7);
+          yield* session.close();
+        }),
+        {
+          acquire: () =>
+            Effect.gen(function* () {
+              calls++;
+              const current = gate!;
+              yield* Deferred.succeed(current.started, undefined);
+              return {
+                ...childFor(Buffer.from("[]"), 0),
+                closed: Deferred.await(current.close).pipe(Effect.as({ exitCode: 0 })),
+              };
+            }),
+        },
+      );
+    }),
+  ),
+);
+it.effect("two_review_sessions_do_not_share_private_state", () =>
+  database(
+    Effect.gen(function* () {
+      const text = "private-detected-secret";
+      const seeded = yield* seedFor(text);
+      let calls = 0;
+      const other = { ...seeded.job, id: decodeReviewId("second-review") },
+        otherTask = {
+          ...seeded.task,
+          id: decodeTaskId("second-task"),
+          reviewId: decodeReviewId("second-review"),
+        };
+      yield* seeded.reviews.accept(other, "principal", "second-key", "second-digest");
+      const sql = yield* SqlClient.SqlClient;
+      for (const event of yield* seeded.reviews.events(other.id))
+        yield* sql`UPDATE review_events SET body = ${JSON.stringify({ ...event, at: new Date(0).toISOString() })} WHERE review_id = ${other.id} AND sequence = ${event.sequence}`;
+      yield* seeded.reviews.updateJob(other.id, { state: "running" });
+      yield* seeded.reviews.putTask(otherTask);
+      yield* seeded.reviews.putAttempt({
+        id: "second-attempt",
+        taskId: otherTask.id,
+        state: "planned",
+        requestDigest: hash(canonical(otherTask)),
+        remoteStop: "unknown",
+      });
+      yield* seeded.reviews.appendNext(other.id, {
+        type: "task.dispatch",
+        handler: "dispatch",
+        intentId: `task:${otherTask.id}`,
+        at: new Date(0).toISOString(),
+        payload: {
+          taskId: otherTask.id,
+          role: otherTask.role,
+          attemptId: "second-attempt",
+          deadline: 60000,
+        },
+      });
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const factory = yield* Session.SecretPreparationFactory;
+          const first = yield* factory.open(seeded.job, qualified),
+            second = yield* factory.open(other, qualified);
+          const a = yield* first.prepare(
+            yield* Session.materialFromString(
+              job.id,
+              { kind: "requirement", requirementIndex: 0, field: "text" },
+              text,
+            ),
+            defaultWindow,
+            new AbortController().signal,
+            sink,
+          );
+          const b = yield* second.prepare(
+            yield* Session.materialFromString(
+              other.id,
+              { kind: "requirement", requirementIndex: 0, field: "text" },
+              text,
+            ),
+            { ...defaultWindow, taskId: otherTask.id },
+            new AbortController().signal,
+            sink,
+          );
+          expect((yield* first.readView(a)).text).not.toContain(text);
+          expect((yield* second.readView(b)).text).toBe(text);
+          yield* first.close();
+          expect((yield* second.readView(b)).text).toBe(text);
+          yield* second.close();
+        }),
+        {
+          acquire: () =>
+            Effect.sync(() => {
+              calls++;
+              return childFor(
+                Buffer.from(
+                  JSON.stringify(
+                    calls === 1 ? [{ RuleID: "fixture-rule", Match: text, Secret: text }] : [],
+                  ),
+                ),
+                calls === 1 ? 10 : 0,
+              );
+            }),
+        },
+      );
+    }),
+  ),
+);
+it.effect("exact_source_grants_are_required_before_private_io", () =>
+  database(
+    Effect.gen(function* () {
+      const seeded = yield* seed;
+      let calls = 0;
+      const fresh = { ...seeded.task, id: decodeTaskId("fresh-task"), contextArtifactIds: [] };
+      yield* seeded.reviews.putTask(fresh);
+      yield* seeded.reviews.putAttempt({
+        id: "fresh-attempt",
+        taskId: fresh.id,
+        state: "planned",
+        requestDigest: hash(canonical(fresh)),
+        remoteStop: "unknown",
+      });
+      yield* seeded.reviews.appendNext(job.id, {
+        type: "task.dispatch",
+        handler: "dispatch",
+        intentId: `task:${fresh.id}`,
+        at: new Date(0).toISOString(),
+        payload: {
+          taskId: fresh.id,
+          role: fresh.role,
+          attemptId: "fresh-attempt",
+          deadline: 60000,
+        },
+      });
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const material = yield* Session.materialFromString(
+            job.id,
+            {
+              kind: "source",
+              snapshotId: job.snapshotId,
+              artifactId: decodeArtifactId("source"),
+              fileDigest: hash(raw),
+              field: "text",
+            },
+            raw,
+          );
+          const original = yield* session.prepare(
+            material,
+            defaultWindow,
+            new AbortController().signal,
+            sink,
+          );
+          yield* seeded.reviews.appendNext(job.id, {
+            type: "task.completed",
+            handler: "information",
+            at: new Date(0).toISOString(),
+            payload: { taskId: task.id },
+          });
+          const window = { ...defaultWindow, taskId: fresh.id };
+          expect(
+            (yield* Effect.result(
+              session.prepare(material, window, new AbortController().signal, sink),
+            ))._tag,
+          ).toBe("Failure");
+          expect(calls).toBe(1);
+          yield* seeded.reviews.appendNext(job.id, {
+            type: "task.source-granted",
+            handler: "information",
+            at: new Date(0).toISOString(),
+            payload: { taskId: task.id, artifactId: "source" },
+          });
+          expect(
+            (yield* Effect.result(
+              session.prepare(material, window, new AbortController().signal, sink),
+            ))._tag,
+          ).toBe("Failure");
+          expect(calls).toBe(1);
+          yield* seeded.reviews.appendNext(job.id, {
+            type: "task.source-granted",
+            handler: "information",
+            at: new Date(0).toISOString(),
+            payload: { taskId: fresh.id, artifactId: "source" },
+          });
+          expect(
+            (yield* session.prepare(material, window, new AbortController().signal, sink)).state,
+          ).toBe("prepared");
+          expect(calls).toBe(2);
+          const latest = (yield* seeded.preparation.list(job.id)).at(-1)!;
+          expect(latest.taskId).toBe(fresh.id);
+          expect(latest.materialId).toBe(material.id);
+          expect(latest.id).not.toBe(original.observationId);
+          expect((yield* Effect.result(session.readView(original)))._tag).toBe("Failure");
+          yield* session.close();
+        }),
+        {
+          acquire: () =>
+            Effect.sync(() => {
+              calls++;
+              return childFor(Buffer.from("[]"), 0);
+            }),
+        },
+      );
+    }),
+  ),
+);
+it.effect("span_limit_accepts_the_exact_union_ceiling_and_withholds_the_next_span", () =>
+  Effect.gen(function* () {
+    for (const count of [4096, 4097]) {
+      const { result, observation } = yield* runMaterial(
+        "s ".repeat(count),
+        [{ RuleID: "fixture-rule", Match: "s", Secret: "s" }],
+        10,
+      );
+      expect(result.state).toBe(count === 4096 ? "prepared" : "withheld");
+      if (count === 4096) expect(observation.spans).toHaveLength(4096);
+      else expect(result.reasons).toContain("span-limit");
+    }
+  }),
+);
+it.effect("private_vocabulary_limit_accepts_exact_bytes_and_withholds_the_next_value", () =>
+  database(
+    Effect.gen(function* () {
+      const texts = Array.from(
+        { length: 17 },
+        (_, index) =>
+          `unit-${index.toString().padStart(2, "0")} ` +
+          "x".repeat(32758) +
+          "\n" +
+          "y".repeat(32768) +
+          "\n",
+      );
+      expect(Buffer.byteLength(texts[0]!)).toBe(65536);
+      const requirements = texts.map((text, index) => ({
+        ...job.input.requirements[0]!,
+        id: `req-${index}`,
+        text,
+        digest: hash(text),
+      }));
+      const seeded = yield* seedFor(texts[0]!, "automatic", requirements);
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          for (let index = 0; index < texts.length; index++) {
+            const material = yield* Session.materialFromString(
+              job.id,
+              { kind: "requirement", requirementIndex: index, field: "text" },
+              texts[index]!,
+            );
+            const result = yield* session.prepare(
+              material,
+              defaultWindow,
+              new AbortController().signal,
+              sink,
+            );
+            expect(result.state).toBe(index === 16 ? "withheld" : "prepared");
+            if (index === 16) expect(result.reasons).toContain("vocabulary-limit");
+          }
+          yield* session.close();
+        }),
+        {
+          acquire: (invocation) =>
+            Effect.succeed(
+              childFor(
+                Buffer.from(
+                  JSON.stringify([
+                    {
+                      RuleID: "fixture-rule",
+                      Match: Buffer.from(invocation.input).toString(),
+                      Secret: Buffer.from(invocation.input).toString(),
+                    },
+                  ]),
+                ),
+                10,
+              ),
+            ),
+        },
+      );
+    }),
+  ),
+);
+it.effect(
+  "unit_and_total_job_byte_limits_reject_without_scanning_prefixes",
+  () =>
+    Effect.gen(function* () {
+      for (const scenario of ["units", "bytes"] as const)
+        yield* database(
+          Effect.gen(function* () {
+            const count = scenario === "units" ? 257 : 65;
+            const text = scenario === "units" ? "x" : "x".repeat(32768) + "\n" + "y".repeat(32767);
+            const requirements = Array.from({ length: count }, (_, index) => ({
+              ...job.input.requirements[0]!,
+              id: `req-${index}`,
+              text: index === count - 1 && scenario === "bytes" ? "z" : text,
+              digest: hash(index === count - 1 && scenario === "bytes" ? "z" : text),
+            }));
+            const seeded = yield* seedFor(text, "automatic", requirements);
+            let calls = 0;
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`CREATE TRIGGER reject_preparation_fixture BEFORE INSERT ON review_artifacts WHEN json_extract(NEW.body, '$.kind') = 'secret-preparation-view' BEGIN SELECT RAISE(ABORT, 'synthetic storage refusal'); END`;
+            yield* sessionProgram(
+              Effect.gen(function* () {
+                const session = yield* (yield* Session.SecretPreparationFactory).open(
+                  seeded.job,
+                  qualified,
+                );
+                const maximum = scenario === "units" ? 256 : 64;
+                for (let index = 0; index < maximum; index++) {
+                  const material = yield* Session.materialFromString(
+                    job.id,
+                    { kind: "requirement", requirementIndex: index, field: "text" },
+                    requirements[index]!.text,
+                  );
+                  // Failed persistence still consumes an admitted original unit; only the final boundary unit commits.
+                  if (index === maximum - 1) yield* sql`DROP TRIGGER reject_preparation_fixture`;
+                  const result = yield* Effect.result(
+                    session.prepare(material, defaultWindow, new AbortController().signal, sink),
+                  );
+                  expect(result._tag).toBe(index === maximum - 1 ? "Success" : "Failure");
+                  if (result._tag === "Success") expect(result.success.state).toBe("prepared");
+                }
+                const extra = yield* Session.materialFromString(
+                  job.id,
+                  { kind: "requirement", requirementIndex: maximum, field: "text" },
+                  requirements[maximum]!.text,
+                );
+                expect(
+                  (yield* Effect.result(
+                    session.prepare(extra, defaultWindow, new AbortController().signal, sink),
+                  ))._tag,
+                ).toBe("Failure");
+                expect(calls).toBe(maximum);
+                yield* session.close();
+              }),
+              {
+                acquire: () =>
+                  Effect.sync(() => {
+                    calls++;
+                    return childFor(Buffer.from("[]"), 0);
+                  }),
+              },
+            );
+          }),
+        );
+    }),
+  60000,
+);
+it.effect("unqualified_v2_and_original_legacy_never_fall_back_to_host_or_raw_preparation", () =>
+  database(
+    Effect.gen(function* () {
+      const seeded = yield* seed;
+      let processes = 0,
+        credentials = 0;
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const factory = yield* Session.SecretPreparationFactory;
+          expect(
+            (yield* Effect.result(
+              factory.open(seeded.job, { kind: "legacy-unprepared", executionId: execution.id }),
+            ))._tag,
+          ).toBe("Failure");
+          const unavailable = {
+            ...qualified,
+            availability: { state: "unavailable" as const, reason: "scanner-unavailable" as const },
+          };
+          const service = yield* factory.open(seeded.job, unavailable);
+          const result = yield* service.prepare(
+            material,
+            defaultWindow,
+            new AbortController().signal,
+            sink,
+          );
+          expect(result.state).toBe("withheld");
+          expect(result.reasons).toContain("scanner-unavailable");
+          yield* service.close();
+          const legacy = {
+            id: "legacy-execution",
+            runtime: null,
+            preparation: { registry: "", commands: [] },
+            scripts: false as const,
+          };
+          yield* seeded.configuration.putExecution(legacy);
+          const legacyProfile = {
+            ...profile,
+            id: decodeProfileId("legacy-profile"),
+          };
+          yield* seeded.configuration.appendProfile(
+            { profile: legacyProfile, executionId: legacy.id },
+            0,
+          );
+          const legacyJob = {
+            ...job,
+            id: decodeReviewId("legacy-review"),
+            profile: legacyProfile,
+            input: { ...job.input, profileId: legacyProfile.id },
+          };
+          yield* seeded.reviews.accept(legacyJob, "principal", "legacy-key", "legacy-digest");
+          const legacyService = yield* factory.open(legacyJob, {
+            kind: "legacy-unprepared",
+            executionId: legacy.id,
+          });
+          expect(legacyService.mode).toBe("legacy-unprepared");
+          expect(
+            (yield* Effect.result(
+              legacyService.prepare(
+                { ...material, reviewId: legacyJob.id },
+                defaultWindow,
+                new AbortController().signal,
+                sink,
+              ),
+            ))._tag,
+          ).toBe("Failure");
+          expect((yield* legacyService.summary()).state).toBe("legacy-unprepared");
+          expect(yield* seeded.preparation.list(legacyJob.id)).toEqual([]);
+          yield* legacyService.close();
+        }),
+        {
+          acquire: () =>
+            Effect.sync(() => {
+              processes++;
+              return childFor(Buffer.from("[]"), 0);
+            }),
+        },
+        async () => {
+          credentials++;
+          throw new Error("lookup prohibited");
+        },
+      );
+      expect(processes).toBe(0);
+      expect(credentials).toBe(0);
+    }),
+  ),
+);
+it.effect("explicit_binary_and_base64_artifacts_and_unregistered_task_text_are_withheld", () =>
+  database(
+    Effect.gen(function* () {
+      const seeded = yield* seed;
+      let processes = 0;
+      const content = { encoding: "base64", data: "cHJpdmF0ZS1jYW5hcnk=" };
+      const id = decodeArtifactId("binary-artifact"),
+        text = canonical(content);
+      yield* seeded.reviews.putArtifact({
+        id,
+        reviewId: job.id,
+        snapshotId: job.snapshotId,
+        kind: "unknown-binary",
+        content,
+        digest: hash(text),
+      });
+      const fresh = { ...task, id: decodeTaskId("binary-task"), contextArtifactIds: [id] };
+      yield* seeded.reviews.putTask(fresh);
+      yield* seeded.reviews.putAttempt({
+        id: "binary-attempt",
+        taskId: fresh.id,
+        state: "planned",
+        requestDigest: hash(canonical(fresh)),
+        remoteStop: "unknown",
+      });
+      yield* seeded.reviews.appendNext(job.id, {
+        type: "task.dispatch",
+        handler: "dispatch",
+        intentId: `task:${fresh.id}`,
+        at: new Date(0).toISOString(),
+        payload: {
+          taskId: fresh.id,
+          role: fresh.role,
+          attemptId: "binary-attempt",
+          deadline: 60000,
+        },
+      });
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const binary = yield* Session.materialFromString(
+            job.id,
+            { kind: "artifact", artifactId: id, field: "content" },
+            text,
+          );
+          const result = yield* session.prepare(
+            binary,
+            { ...defaultWindow, taskId: fresh.id },
+            new AbortController().signal,
+            sink,
+          );
+          expect(result.reasons).toContain("unsupported-artifact");
+          expect((yield* session.readView(result)).text).toBeNull();
+          const transient = yield* Session.materialFromString(
+            job.id,
+            { kind: "task-text", taskId: fresh.id, field: "invented.rawTask" },
+            "private-task-canary",
+          );
+          expect(
+            (yield* Effect.result(
+              session.prepare(
+                transient,
+                { ...defaultWindow, taskId: fresh.id },
+                new AbortController().signal,
+                sink,
+              ),
+            ))._tag,
+          ).toBe("Failure");
+          expect(processes).toBe(0);
+          yield* session.close();
+        }),
+        {
+          acquire: () =>
+            Effect.sync(() => {
+              processes++;
+              return childFor(Buffer.from("[]"), 0);
+            }),
+        },
+      );
+    }),
+  ),
+);
+it.effect("combined_vocabulary_cap_and_generation_growth_latch_without_forgetting", () =>
+  Effect.gen(function* () {
+    for (const growth of ["detected", "credential"] as const)
+      yield* database(
+        Effect.gen(function* () {
+          const texts = Array.from(
+            { length: 16 },
+            (_, index) =>
+              `unit-${index.toString().padStart(2, "0")} ` +
+              "x".repeat(32758) +
+              "\n" +
+              "y".repeat(index === 15 ? 32761 : 32768) +
+              "\n",
+          );
+          texts.push("z");
+          expect(texts.slice(0, 16).reduce((sum, text) => sum + Buffer.byteLength(text), 0)).toBe(
+            1048569,
+          );
+          // "key" plus its distinct base64 spelling occupy 7 bytes; both private sets are individually below 1MiB.
+          let actual = "key",
+            calls = 0;
+          const requirements = texts.map((text, index) => ({
+            ...job.input.requirements[0]!,
+            id: `req-${index}`,
+            text,
+            digest: hash(text),
+          }));
+          const seeded = yield* seedFor(texts[0]!, "automatic", requirements);
+          yield* sessionProgram(
+            Effect.gen(function* () {
+              const session = yield* (yield* Session.SecretPreparationFactory).open(
+                seeded.job,
+                qualified,
+              );
+              const materials: Session.SecretMaterial[] = [];
+              for (let index = 0; index < 16; index++) {
+                const material = yield* Session.materialFromString(
+                  job.id,
+                  { kind: "requirement", requirementIndex: index, field: "text" },
+                  texts[index]!,
+                );
+                materials.push(material);
+                expect(
+                  (yield* session.prepare(
+                    material,
+                    defaultWindow,
+                    new AbortController().signal,
+                    sink,
+                  )).state,
+                ).toBe("prepared");
+              }
+              if (growth === "credential") actual = "keys";
+              const extra = yield* Session.materialFromString(
+                job.id,
+                { kind: "requirement", requirementIndex: 16, field: "text" },
+                texts[16]!,
+              );
+              const result = yield* session.prepare(
+                growth === "credential" ? materials[0]! : extra,
+                defaultWindow,
+                new AbortController().signal,
+                sink,
+              );
+              expect(result.state).toBe("withheld");
+              expect(result.reasons).toContain("vocabulary-limit");
+              const after = calls;
+              actual = "key";
+              const retry = yield* session.prepare(
+                materials[0]!,
+                defaultWindow,
+                new AbortController().signal,
+                sink,
+              );
+              expect(retry.reasons).toContain("vocabulary-limit");
+              expect(calls).toBe(after);
+              expect(
+                (yield* Effect.result(
+                  session.finalizeProviderBody(
+                    seeded.task,
+                    connection.id,
+                    { input: "safe" },
+                    actual,
+                  ),
+                ))._tag,
+              ).toBe("Failure");
+              const latest = new Map(
+                (yield* seeded.preparation.list(job.id)).map((value) => [value.materialId, value]),
+              );
+              expect([...latest.values()].every((value) => value.state === "withheld")).toBe(true);
+              yield* session.close();
+            }),
+            {
+              acquire: (invocation) =>
+                Effect.sync(() => {
+                  calls++;
+                  const text = Buffer.from(invocation.input).toString();
+                  return childFor(
+                    Buffer.from(
+                      JSON.stringify([{ RuleID: "fixture-rule", Match: text, Secret: text }]),
+                    ),
+                    10,
+                  );
+                }),
+            },
+            async () => actual,
+          );
+        }),
+      );
+  }),
+);
+it.effect("known_credential_span_bound_is_exact_before_scanning", () =>
+  Effect.gen(function* () {
+    for (const count of [4096, 4097])
+      yield* database(
+        Effect.gen(function* () {
+          const text = "s ".repeat(count),
+            seeded = yield* seedFor(text);
+          let calls = 0;
+          yield* sessionProgram(
+            Effect.gen(function* () {
+              const session = yield* (yield* Session.SecretPreparationFactory).open(
+                seeded.job,
+                qualified,
+              );
+              const material = yield* Session.materialFromString(
+                job.id,
+                { kind: "requirement", requirementIndex: 0, field: "text" },
+                text,
+              );
+              const result = yield* session.prepare(
+                material,
+                defaultWindow,
+                new AbortController().signal,
+                sink,
+              );
+              expect(result.state).toBe(count === 4096 ? "prepared" : "withheld");
+              expect(calls).toBe(count === 4096 ? 1 : 0);
+              if (count === 4097) expect(result.reasons).toContain("span-limit");
+              yield* session.close();
+            }),
+            {
+              acquire: () =>
+                Effect.sync(() => {
+                  calls++;
+                  return childFor(Buffer.from("[]"), 0);
+                }),
+            },
+            async () => "s",
+          );
+        }),
+      );
+  }),
+);
+it.effect("finalizer_refresh_enforces_its_exact_generation_and_strips_private_state", () =>
+  Effect.gen(function* () {
+    for (const changeDuringFinalizer of [false, true])
+      yield* database(
+        Effect.gen(function* () {
+          const fallback = {
+            ...connection,
+            id: decodeConnectionId("body-fallback"),
+            identity: "body-fallback-identity",
+          };
+          const configuration = yield* Configuration.ReviewConfigurationStore;
+          yield* configuration.putConnection(fallback);
+          const bodyRoute = {
+            ...route,
+            fallback: { connectionId: fallback.id, model: "fallback-model", options: {} },
+          };
+          const bodyProfile = {
+            ...profile,
+            routes: {
+              discovery: bodyRoute,
+              investigation: bodyRoute,
+              challenge: bodyRoute,
+              reporting: bodyRoute,
+            },
+          };
+          const texts = Array.from(
+            { length: 16 },
+            (_, index) =>
+              `unit-${index.toString().padStart(2, "0")} ` +
+              "x".repeat(32758) +
+              "\n" +
+              "y".repeat(index === 15 ? 32761 : 32768) +
+              "\n",
+          );
+          const requirements = texts.map((text, index) => ({
+            ...job.input.requirements[0]!,
+            id: `req-${index}`,
+            text,
+            digest: hash(text),
+          }));
+          const seeded = yield* seedFor(texts[0]!, "automatic", requirements, bodyProfile);
+          let finalizing = false,
+            fallbackReads = 0,
+            processes = 0;
+          const sql = yield* SqlClient.SqlClient;
+          yield* sessionProgram(
+            Effect.gen(function* () {
+              const session = yield* (yield* Session.SecretPreparationFactory).open(
+                seeded.job,
+                qualified,
+              );
+              for (let index = 0; index < texts.length; index++)
+                expect(
+                  (yield* session.prepare(
+                    yield* Session.materialFromString(
+                      job.id,
+                      { kind: "requirement", requirementIndex: index, field: "text" },
+                      texts[index]!,
+                    ),
+                    defaultWindow,
+                    new AbortController().signal,
+                    sink,
+                  )).state,
+                ).toBe("prepared");
+              finalizing = true;
+              const result = yield* Effect.result(
+                session.finalizeProviderBody(
+                  seeded.task,
+                  connection.id,
+                  { input: [{ text: "safe" }] },
+                  "key",
+                ),
+              );
+              expect(result._tag).toBe(changeDuringFinalizer ? "Failure" : "Success");
+              if (result._tag === "Success") {
+                expect(Object.keys(result.success).sort()).toEqual([
+                  "body",
+                  "bodyDigest",
+                  "observationIds",
+                  "serializedBody",
+                ]);
+                expect(result.success.observationIds).toHaveLength(16);
+                expect(JSON.stringify(result.success.body)).toBe(result.success.serializedBody);
+                expect(result.success.bodyDigest).toBe(hash(result.success.serializedBody));
+                expect(Object.isFrozen(result.success.body.input)).toBe(true);
+              } else {
+                expect((yield* session.summary()).state).toBe("blocked");
+                expect(
+                  (yield* session.prepare(
+                    yield* Session.materialFromString(
+                      job.id,
+                      { kind: "requirement", requirementIndex: 0, field: "text" },
+                      texts[0]!,
+                    ),
+                    defaultWindow,
+                    new AbortController().signal,
+                    sink,
+                  )).reasons,
+                ).toContain("vocabulary-limit");
+              }
+              expect(processes).toBe(16);
+              expect(fallbackReads).toBe(2);
+              expect(
+                (yield* seeded.reviews.events(job.id)).filter(
+                  (event) => event.type === "model.request-reserved",
+                ),
+              ).toEqual([]);
+              expect(
+                (yield* sql<{
+                  count: number;
+                }>`SELECT COUNT(*) AS count FROM review_artifacts WHERE json_extract(body, '$.kind') = 'secret-preparation-body'`)[0]
+                  ?.count,
+              ).toBe(0);
+              yield* session.close();
+            }),
+            {
+              acquire: (invocation) =>
+                Effect.sync(() => {
+                  processes++;
+                  const text = Buffer.from(invocation.input).toString();
+                  return childFor(
+                    Buffer.from(
+                      JSON.stringify([{ RuleID: "fixture-rule", Match: text, Secret: text }]),
+                    ),
+                    10,
+                  );
+                }),
+            },
+            async (id) => {
+              if (id === connection.id) return "key";
+              if (finalizing) {
+                fallbackReads++;
+                if (changeDuringFinalizer && fallbackReads >= 2) return "z";
+              }
+              return undefined;
+            },
+          );
+        }),
+      );
+  }),
+);
+it.effect("failed_detected_value_revision_cannot_leave_an_unsent_view_usable", () =>
+  database(
+    Effect.gen(function* () {
+      const text = "detected-secret",
+        requirements = [0, 1].map((index) => ({
+          ...job.input.requirements[0]!,
+          id: `req-${index}`,
+          text,
+          digest: hash(text),
+        }));
+      const seeded = yield* seedFor(text, "automatic", requirements),
+        sql = yield* SqlClient.SqlClient;
+      let calls = 0;
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const first = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            text,
+          );
+          const old = yield* session.prepare(
+            first,
+            defaultWindow,
+            new AbortController().signal,
+            sink,
+          );
+          yield* sql`CREATE TRIGGER fail_revision_fixture BEFORE INSERT ON review_artifacts WHEN json_extract(NEW.body, '$.kind') = 'secret-preparation-view' BEGIN SELECT RAISE(ABORT, 'synthetic revision refusal'); END`;
+          const second = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 1, field: "text" },
+            text,
+          );
+          expect(
+            (yield* Effect.result(
+              session.prepare(second, defaultWindow, new AbortController().signal, sink),
+            ))._tag,
+          ).toBe("Failure");
+          expect((yield* Effect.result(session.readView(old)))._tag).toBe("Failure");
+          expect(
+            (yield* Effect.result(
+              session.finalizeProviderBody(seeded.task, connection.id, { input: "safe" }, "key"),
+            ))._tag,
+          ).toBe("Failure");
+          yield* sql`DROP TRIGGER fail_revision_fixture`;
+          yield* session.close();
+        }),
+        {
+          acquire: () =>
+            Effect.sync(() => {
+              calls++;
+              return childFor(
+                Buffer.from(
+                  JSON.stringify(
+                    calls === 1 ? [] : [{ RuleID: "fixture-rule", Match: text, Secret: text }],
+                  ),
+                ),
+                calls === 1 ? 0 : 10,
+              );
+            }),
+        },
+        async () => "key",
+      );
+    }),
+  ),
+);
+it.effect(
+  "successful_cached_view_survives_idle_preparation_cutoff_but_not_task_expiry_or_cancel",
+  () =>
+    Effect.gen(function* () {
+      for (const terminal of ["expired", "cancelled"] as const)
+        yield* database(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(0);
+            const seeded = yield* seedFor("safe");
+            let calls = 0;
+            yield* sessionProgram(
+              Effect.gen(function* () {
+                const session = yield* (yield* Session.SecretPreparationFactory).open(
+                  seeded.job,
+                  qualified,
+                );
+                const material = yield* Session.materialFromString(
+                  job.id,
+                  { kind: "requirement", requirementIndex: 0, field: "text" },
+                  "safe",
+                );
+                const prepared = yield* session.prepare(
+                  material,
+                  defaultWindow,
+                  new AbortController().signal,
+                  sink,
+                );
+                yield* TestClock.adjust(15000);
+                expect((yield* session.readView(prepared)).text).toBe("safe");
+                expect(
+                  (yield* session.finalizeProviderBody(
+                    seeded.task,
+                    connection.id,
+                    { input: "safe" },
+                    "key",
+                  )).observationIds,
+                ).toEqual([prepared.observationId]);
+                if (terminal === "expired") yield* TestClock.adjust(45000);
+                else
+                  yield* seeded.reviews.updateJob(job.id, {
+                    state: "cancelling",
+                    cancellationReason: "synthetic cancellation",
+                  });
+                expect((yield* Effect.result(session.readView(prepared)))._tag).toBe("Failure");
+                expect(
+                  (yield* Effect.result(
+                    session.finalizeProviderBody(
+                      seeded.task,
+                      connection.id,
+                      { input: "safe" },
+                      "key",
+                    ),
+                  ))._tag,
+                ).toBe("Failure");
+                expect(calls).toBe(1);
+                yield* session.close();
+              }),
+              {
+                acquire: () =>
+                  Effect.sync(() => {
+                    calls++;
+                    return childFor(Buffer.from("[]"), 0);
+                  }),
+              },
+              async () => "key",
+            );
+          }),
+        );
+    }),
+);
+it.effect("credential_acquisition_honors_cancellation_and_the_shared_preparation_cutoff", () =>
+  Effect.gen(function* () {
+    for (const stop of ["cancelled", "time-limit"] as const)
+      yield* database(
+        Effect.gen(function* () {
+          const seeded = yield* seedFor("safe"),
+            started = yield* Deferred.make<void>(),
+            aborted = yield* Deferred.make<void>();
+          let processes = 0;
+          const controller = new AbortController();
+          yield* sessionProgram(
+            Effect.gen(function* () {
+              const session = yield* (yield* Session.SecretPreparationFactory).open(
+                seeded.job,
+                qualified,
+              );
+              const material = yield* Session.materialFromString(
+                job.id,
+                { kind: "requirement", requirementIndex: 0, field: "text" },
+                "safe",
+              );
+              const preparing = yield* Effect.forkChild(
+                session.prepare(material, defaultWindow, controller.signal, sink),
+              );
+              yield* Deferred.await(started);
+              if (stop === "cancelled") controller.abort();
+              else yield* TestClock.adjust(10001);
+              const result = yield* Fiber.join(preparing);
+              expect(result.state).toBe("withheld");
+              expect(result.reasons).toContain(stop);
+              expect(processes).toBe(0);
+              yield* Deferred.await(aborted);
+              yield* session.close();
+            }),
+            {
+              acquire: () =>
+                Effect.sync(() => {
+                  processes++;
+                  return childFor(Buffer.from("[]"), 0);
+                }),
+            },
+            (_id, signal) =>
+              new Promise((_resolve, reject) => {
+                const abort = () => {
+                  Deferred.doneUnsafe(aborted, Effect.void);
+                  reject(new Error("synthetic aborted key lookup"));
+                };
+                if (signal?.aborted) abort();
+                else signal?.addEventListener("abort", abort, { once: true });
+                Deferred.doneUnsafe(started, Effect.void);
+              }),
+          );
+        }),
+      );
+  }),
+);
+it.effect("late_commit_is_historical_and_cannot_authorize_a_prepared_view", () =>
+  database(
+    Effect.gen(function* () {
+      const seeded = yield* seedFor("safe"),
+        committed = yield* Deferred.make<void>(),
+        allowReturn = yield* Deferred.make<void>();
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const material = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            "safe",
+          );
+          const preparing = yield* Effect.forkChild(
+            Effect.result(
+              session.prepare(material, defaultWindow, new AbortController().signal, sink),
+            ),
+          );
+          yield* Deferred.await(committed);
+          yield* TestClock.adjust(10001);
+          yield* Deferred.succeed(allowReturn, undefined);
+          expect((yield* Fiber.join(preparing))._tag).toBe("Failure");
+          const observation = (yield* seeded.preparation.list(job.id)).at(-1)!;
+          const historical: C.PreparedMaterial = {
+            observationId: observation.id,
+            viewArtifactId: observation.viewArtifactId,
+            state: observation.state,
+            rawDigest: observation.rawDigest,
+            scannerInputDigest: observation.scannerInputDigest,
+            viewDigest: observation.viewDigest,
+            reasons: observation.reasons,
+            limitations: observation.limitations,
+          };
+          expect(observation.state).toBe("prepared");
+          expect((yield* Effect.result(session.readView(historical)))._tag).toBe("Failure");
+          expect(
+            (yield* Effect.result(
+              session.finalizeProviderBody(seeded.task, connection.id, { input: "safe" }, "key"),
+            ))._tag,
+          ).toBe("Failure");
+          yield* session.close();
+        }),
+        { acquire: () => Effect.succeed(childFor(Buffer.from("[]"), 0)) },
+        async () => "key",
+        Deferred.succeed(committed, undefined).pipe(Effect.andThen(Deferred.await(allowReturn))),
+      );
+    }),
+  ),
+);
+it.effect("large_repeated_match_is_never_a_prefix_scan", () =>
+  Effect.gen(function* () {
+    const text = "s".repeat(5000) + " extra s";
+    const { view, observation } = yield* runMaterial(
+      text,
+      [{ RuleID: "fixture-rule", Match: "s", Secret: "s" }],
+      10,
+    );
+    expect(view.text).toBe("*".repeat(5000) + " extra *");
+    expect(observation.spans).toHaveLength(2);
+  }),
+);

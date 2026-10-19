@@ -99,6 +99,7 @@ const runCase = async (
             put: () => Effect.void,
             remove: () => Effect.void,
             resolve: () => Effect.succeed("test-key-canary"),
+            resolveExact: () => Effect.succeed({ state: "present", value: "test-key-canary" }),
           }),
           Layer.succeed(Responses.ResponsesHttp, {
             post: (request) => {

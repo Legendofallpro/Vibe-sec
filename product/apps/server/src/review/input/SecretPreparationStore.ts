@@ -430,7 +430,7 @@ const make = Effect.gen(function* () {
           .some((line) => Buffer.byteLength(line) > 32768) ||
         observation.scannerInputDigest === null ||
         observation.process.termination !== "closed" ||
-        ![0, 1].includes(observation.process.exitCode ?? -1) ||
+        ![0, 10].includes(observation.process.exitCode ?? -1) ||
         observation.process.truncated ||
         observation.reasons.length !== 0 ||
         provenance.protocolId === null ||
