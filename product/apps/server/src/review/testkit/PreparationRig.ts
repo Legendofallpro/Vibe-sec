@@ -191,6 +191,7 @@ export const legacyInputLayer = Layer.effect(
       );
     return Input.ModelInput.of({
       mode: "legacy-unprepared",
+      retain: (_task, operation) => operation,
       registerSelected: (task, id, key) =>
         Effect.flatMap(service(task), (input) => input.registerSelected(task, id, key)),
       context: (task) => Effect.flatMap(service(task), (input) => input.context(task)),
@@ -214,6 +215,7 @@ export const legacyInputLayer = Layer.effect(
 /** No material reads are needed by resolver dispatch-only fixtures. */
 export const legacyInput: Input.ModelInput["Service"] = {
   mode: "legacy-unprepared",
+  retain: (_task, operation) => operation,
   registerSelected: unavailable,
   context: unavailable,
   source: unavailable,

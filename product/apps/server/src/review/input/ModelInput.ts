@@ -27,6 +27,10 @@ export class ModelInput extends Context.Service<
   ModelInput,
   {
     readonly mode: "legacy-unprepared" | "closed-model-text-v1";
+    readonly retain: <A>(
+      task: C.RoleTask,
+      operation: Effect.Effect<A, C.ReviewError>,
+    ) => Effect.Effect<A, C.ReviewError>;
     readonly registerSelected: (
       task: C.RoleTask,
       id: C.ConnectionId,
@@ -102,6 +106,19 @@ const sourceContent = Schema.Union([
   }),
 ]);
 
+// One call-local collection, never a review/global raw registry. Duplicate exact units share one capture.
+class ProjectionReferences extends Context.Service<
+  ProjectionReferences,
+  Map<
+    string,
+    {
+      readonly reference: C.PreparedMaterial;
+      readonly text: string | null;
+      readonly provenance: C.JsonObject;
+    }
+  >
+>()("t3/review/input/ProjectionReferences") {}
+
 export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
   const bound = structuredClone(task);
   const captured = { ...inputWindow, window: { ...inputWindow.window } };
@@ -109,6 +126,7 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
     ModelInput,
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
+      const clock = yield* Clock.Clock;
       const source = yield* Source.SourceAccess;
       const preparation = yield* Preparation.SecretPreparation;
       const closed = preparation.mode === "closed-model-text-v1";
@@ -153,14 +171,30 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
       });
       const checked = <A>(task: C.RoleTask, operation: Effect.Effect<A, C.ReviewError>) =>
         Effect.gen(function* () {
+          const references = new Map<
+            string,
+            { reference: C.PreparedMaterial; text: string | null; provenance: C.JsonObject }
+          >();
           yield* check(task);
-          const value = yield* operation;
+          const value = yield* operation.pipe(
+            Effect.provideService(ProjectionReferences, references),
+          );
+          // No scanner runs during these reads. A later discovery invalidating any used field
+          // refuses the whole projection, including its detached strings and provenance.
+          for (const { reference } of references.values()) yield* preparation.readView(reference);
           yield* check(task);
           return value;
         });
       const prepare = Effect.fnUntraced(function* (origin: C.PreparationOriginV1, text: string) {
         yield* check(bound);
         const material = yield* Preparation.materialFromString(bound.reviewId, origin, text);
+        const references = yield* Effect.serviceOption(ProjectionReferences);
+        const cache = references._tag === "Some" ? references.value : null;
+        const existing = cache?.get(material.id);
+        if (existing) {
+          yield* preparation.readView(existing.reference);
+          return existing;
+        }
         const result = yield* preparation.prepare(
           material,
           captured.window,
@@ -170,7 +204,8 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
         yield* check(bound);
         const view = yield* preparation.readView(result);
         yield* check(bound);
-        return {
+        const prepared = {
+          reference: result,
           text: view.text,
           provenance: Runner.json({
             observationId: result.observationId,
@@ -180,6 +215,8 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
             state: result.state,
           }),
         };
+        cache?.set(material.id, prepared);
+        return prepared;
       });
       const grant = Effect.fnUntraced(function* (artifact: Store.StoredArtifact) {
         yield* check(bound);
@@ -647,6 +684,24 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
       });
       return ModelInput.of({
         mode: preparation.mode,
+        retain: (task, operation) =>
+          !closed
+            ? operation
+            : Effect.gen(function* () {
+                yield* check(task);
+                return yield* store.withInputRetention(operation, () => {
+                  if (
+                    captured.signal.aborted ||
+                    Result.canonicalJson(task) !== Result.canonicalJson(bound) ||
+                    clock.currentTimeMillisUnsafe() >=
+                      Math.min(captured.window.taskDeadline, captured.window.jobDeadline)
+                  )
+                    throw Runner.error(
+                      "INPUT_STOP_UNAVAILABLE",
+                      "The task input no longer admits retained output.",
+                    );
+                });
+              }),
         registerSelected: (task, id, actual) =>
           checked(task, preparation.registerSelected(task, id, actual)),
         context: (task) => checked(task, context()),

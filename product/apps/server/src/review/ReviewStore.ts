@@ -339,6 +339,11 @@ export const effectiveLimits = (job: Pick<C.ReviewJob, "input" | "profile">): C.
 export class ReviewStore extends Context.Service<
   ReviewStore,
   {
+    /** Local persistence only; synchronous input authority is checked at the transaction decision. */
+    readonly withInputRetention: <A>(
+      operation: Effect.Effect<A, C.ReviewError>,
+      assertActive: () => void,
+    ) => Effect.Effect<A, C.ReviewError>;
     readonly accept: (
       job: C.ReviewJob,
       principalId: string,
@@ -1616,6 +1621,20 @@ const make = Effect.gen(function* () {
     return { jobs, nextCursor: rows.length > limit ? jobs[jobs.length - 1]!.id : null };
   }, Effect.mapError(mapError));
   return ReviewStore.of({
+    withInputRetention: (operation, assertActive) =>
+      transaction(
+        Effect.gen(function* () {
+          const guard = Effect.try({
+            try: assertActive,
+            catch: () =>
+              error("INPUT_STOP_UNAVAILABLE", "The task input no longer admits retained output."),
+          });
+          yield* guard;
+          const value = yield* operation;
+          yield* guard;
+          return value;
+        }),
+      ),
     accept,
     findReceipt,
     get,

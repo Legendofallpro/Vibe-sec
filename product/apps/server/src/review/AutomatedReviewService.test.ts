@@ -77,6 +77,7 @@ const candidateProposal = {
 const setup = Effect.fnUntraced(function* (
   options: {
     filename?: string;
+    sourceFilename?: string;
     preparationIO?: ScannerProcess.ScannerProcessIO["Service"];
     onInputSink?: (taskId: C.TaskId, sink: ScannerProcess.InputChildSink) => void;
     dispatch?: (
@@ -102,7 +103,13 @@ const setup = Effect.fnUntraced(function* (
       | "unreviewed"
       | "forged-native";
     onFinalValidation?: (task: C.RoleTask) => Effect.Effect<void>;
+    onFinalCandidateValidation?: () => Effect.Effect<void>;
     onDirectAdmission?: () => Effect.Effect<void>;
+    afterDirectAdmission?: () => Effect.Effect<void>;
+    onSnapshotRead?: () => Effect.Effect<void>;
+    onProposalFocusValidation?: () => Effect.Effect<void>;
+    afterCandidatePersistence?: () => Effect.Effect<void>;
+    afterCheckSourcePersistence?: () => Effect.Effect<void>;
     onDiscovery?: (task: C.RoleTask) => Effect.Effect<void, C.ReviewError>;
     worker?: Worker.ManagedWorker["Service"];
     submitDuring?: C.ReviewRole;
@@ -177,7 +184,9 @@ const setup = Effect.fnUntraced(function* (
             ]
           : []),
         {
-          path: options.preparedContext ? `${options.preparedContext.key}.ts` : "app.ts",
+          path:
+            options.sourceFilename ??
+            (options.preparedContext ? `${options.preparedContext.key}.ts` : "app.ts"),
           digest: hash("export const empty = () => null;\n"),
           mode: 0o100644,
           kind: "file",
@@ -196,6 +205,15 @@ const setup = Effect.fnUntraced(function* (
   let returnedTask: C.RoleTask | null = null;
   const store: Store.ReviewStore["Service"] = {
     ...rig.store,
+    putCandidate: (id, candidate) =>
+      rig.store
+        .putCandidate(id, candidate)
+        .pipe(Effect.tap(() => options.afterCandidatePersistence?.() ?? Effect.void)),
+    getArtifact: (id) =>
+      (String(id).startsWith("task-focus-")
+        ? (options.onProposalFocusValidation?.() ?? Effect.void)
+        : Effect.void
+      ).pipe(Effect.andThen(rig.store.getArtifact(id))),
     putArtifact: (artifact) =>
       rig.store
         .putArtifact(artifact)
@@ -203,15 +221,27 @@ const setup = Effect.fnUntraced(function* (
           Effect.tap(() =>
             artifact.kind === "review-report"
               ? (options.onReport?.(artifact) ?? Effect.void)
-              : Effect.void,
+              : artifact.kind === "check-source"
+                ? (options.afterCheckSourcePersistence?.() ?? Effect.void)
+                : Effect.void,
           ),
         ),
     completeDirectTask: (task, attemptId, output) =>
       (options.onDirectAdmission?.() ?? Effect.void).pipe(
         Effect.andThen(rig.store.completeDirectTask(task, attemptId, output)),
+        Effect.tap(() => options.afterDirectAdmission?.() ?? Effect.void),
       ),
+    listCandidates: (id) =>
+      Effect.gen(function* () {
+        if (returnedTask && options.onFinalCandidateValidation) {
+          returnedTask = null;
+          yield* options.onFinalCandidateValidation();
+        }
+        return yield* rig.store.listCandidates(id);
+      }),
     getSnapshot: (id) =>
       Effect.gen(function* () {
+        yield* options.onSnapshotRead?.() ?? Effect.void;
         if (returnedTask && options.onFinalValidation) {
           const task = returnedTask;
           returnedTask = null;
@@ -339,7 +369,11 @@ const setup = Effect.fnUntraced(function* (
       run: (task, tools, signal, input) =>
         Effect.gen(function* () {
           calls++;
-          if (options.dispatch) return yield* options.dispatch(task, tools, input, signal);
+          if (options.dispatch) {
+            const result = yield* options.dispatch(task, tools, input, signal);
+            returnedTask = task;
+            return result;
+          }
           const budget = yield* Runner.RequestBudget;
           const rounds =
             ["repair", "repair-once"].includes(options.behavior ?? "") && calls === 1 ? 23 : 1;
@@ -528,6 +562,7 @@ const nativeSetup = Effect.fnUntraced(function* (
   options: {
     manual?: boolean;
     preparationIO?: ScannerProcess.ScannerProcessIO["Service"];
+    onInputSink?: (taskId: C.TaskId, sink: ScannerProcess.InputChildSink) => void;
     onJobRead?: () => Effect.Effect<void>;
     onCancellationWrite?: () => Effect.Effect<void>;
     beforeReport?: () => Effect.Effect<void>;
@@ -541,8 +576,11 @@ const nativeSetup = Effect.fnUntraced(function* (
     settlementBindingFailure?: boolean;
     transform?: (result: C.RunnerResult) => C.RunnerResult;
     ignoreOwnership?: boolean;
+    nativeLaneStop?: Effect.Effect<void>;
+    onPreparationSummary?: () => Effect.Effect<void>;
     beforeResult?: () => Effect.Effect<void>;
     onFinalValidation?: () => Effect.Effect<void>;
+    onFinalCandidateValidation?: () => Effect.Effect<void>;
     onCompletionPersistence?: () => Effect.Effect<void>;
     onCompletionCommit?: () => Effect.Effect<void, C.ReviewError>;
     worker?: Worker.ManagedWorker["Service"];
@@ -550,6 +588,7 @@ const nativeSetup = Effect.fnUntraced(function* (
       session: NativeRig.Rig,
       task: C.RoleTask,
       tools: Runner.ReviewToolPorts,
+      signal: AbortSignal,
     ) => Effect.Effect<void, C.ReviewError>;
   } = {},
 ) {
@@ -622,6 +661,14 @@ const nativeSetup = Effect.fnUntraced(function* (
   let validationGated = false;
   const store: Store.ReviewStore["Service"] = {
     ...actualStore,
+    listCandidates: (id) =>
+      Effect.gen(function* () {
+        if (resultDelivered && !validationGated && options.onFinalCandidateValidation) {
+          validationGated = true;
+          yield* options.onFinalCandidateValidation();
+        }
+        return yield* actualStore.listCandidates(id);
+      }),
     get: (id) => (options.onJobRead?.() ?? Effect.void).pipe(Effect.andThen(actualStore.get(id))),
     updateJob: (id, changes) =>
       (changes.cancellationReason !== undefined
@@ -800,7 +847,10 @@ const nativeSetup = Effect.fnUntraced(function* (
                   ? Effect.void
                   : control.owned.retainUntil(
                       taskId,
-                      stopped.pipe(Effect.andThen(Deferred.succeed(rig.stopped, undefined))),
+                      stopped.pipe(
+                        Effect.andThen(Deferred.succeed(rig.stopped, undefined)),
+                        Effect.andThen(options.nativeLaneStop ?? Effect.void),
+                      ),
                     ),
             },
           });
@@ -817,7 +867,7 @@ const nativeSetup = Effect.fnUntraced(function* (
                 )
                   return;
                 yield* rig.sync;
-                if (options.onSession) yield* options.onSession(rig, task, tools);
+                if (options.onSession) yield* options.onSession(rig, task, tools, signal);
                 else
                   yield* rig.emit(
                     NativeRig.resultEvent({
@@ -851,12 +901,31 @@ const nativeSetup = Effect.fnUntraced(function* (
             identity: "synthetic-execution",
             worker,
             secretPreparation: preparationFactory
-              ? yield* preparationFactory.open(
-                  job,
-                  PreparationRig.qualified(
-                    nativeExecution as Configuration.ReviewExecutionConfigurationV2,
-                  ),
-                )
+              ? yield* preparationFactory
+                  .open(
+                    job,
+                    PreparationRig.qualified(
+                      nativeExecution as Configuration.ReviewExecutionConfigurationV2,
+                    ),
+                  )
+                  .pipe(
+                    Effect.map((session) => ({
+                      ...session,
+                      summary: () =>
+                        session
+                          .summary()
+                          .pipe(Effect.tap(() => options.onPreparationSummary?.() ?? Effect.void)),
+                      prepare: (
+                        material: SecretPreparation.SecretMaterial,
+                        window: SecretPreparation.PreparationWindow,
+                        signal: AbortSignal,
+                        sink: ScannerProcess.InputChildSink,
+                      ) => {
+                        options.onInputSink?.(window.taskId, sink);
+                        return session.prepare(material, window, signal, sink);
+                      },
+                    })),
+                  )
               : PreparationRig.legacySession,
           };
         }),
@@ -3441,6 +3510,629 @@ it.effect(
         expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(1);
       } finally {
         yield* Deferred.succeed(release, undefined);
+        yield* test.dispose();
+      }
+    }),
+);
+
+it.effect.each([
+  "direct-validation",
+  "direct-persistence",
+  "native-validation",
+  "native-persistence",
+] as const)("task3_fix1_unknown_input_stop_blocks_final_admission %s", (boundary) =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const stop = yield* Deferred.make<void>();
+    const aborted = yield* Deferred.make<void>();
+    const report = yield* Deferred.make<void>();
+    let inputSink: ScannerProcess.InputChildSink | undefined;
+    let taskId: C.TaskId | undefined;
+    const hold = () =>
+      Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)));
+    const register = (task: C.RoleTask, signal: AbortSignal) =>
+      Effect.gen(function* () {
+        taskId = task.id;
+        yield* inputSink!.retainUntil(
+          task.id,
+          Deferred.await(stop).pipe(Effect.andThen(Effect.die("Synthetic unknown input stop"))),
+        );
+        signal.addEventListener("abort", () => Deferred.doneUnsafe(aborted, Effect.void), {
+          once: true,
+        });
+        if (signal.aborted) Deferred.doneUnsafe(aborted, Effect.void);
+      });
+    const native = boundary.startsWith("native");
+    const test = native
+      ? yield* nativeSetup({
+          preparationIO: {
+            acquire: () =>
+              Effect.succeed({
+                writeInput: () => Effect.void,
+                closeInput: () => Effect.void,
+                stdout: Stream.make(Buffer.from("[]")),
+                stderr: Stream.empty,
+                terminate: () => Effect.void,
+                kill: () => Effect.void,
+                closed: Effect.succeed({ exitCode: 0 }),
+              }),
+          },
+          onInputSink: (_id, sink) => {
+            inputSink = sink;
+          },
+          ...(boundary.endsWith("validation")
+            ? { onFinalCandidateValidation: hold }
+            : { onCompletionCommit: hold }),
+          onSession: (rig, task, _tools, signal) =>
+            Effect.gen(function* () {
+              yield* register(task, signal);
+              yield* rig.emit(
+                NativeRig.resultEvent({
+                  result: JSON.stringify({
+                    role: "discovery",
+                    candidates: [],
+                    reviewedPaths: ["app.ts"],
+                    unreviewedPaths: [],
+                  }),
+                }),
+              );
+            }),
+        })
+      : yield* setup({
+          preparedContext: {
+            key: "task3-fix1-key",
+            binary: "YmluYXJ5",
+            received: () => Effect.void,
+          },
+          onInputSink: (_id, sink) => {
+            inputSink = sink;
+          },
+          ...(boundary.endsWith("validation")
+            ? { onFinalCandidateValidation: hold }
+            : { afterDirectAdmission: hold }),
+          onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
+          dispatch: (task, _tools, input, signal) =>
+            Effect.gen(function* () {
+              yield* input.context(task);
+              yield* register(task, signal);
+              return {
+                status: "completed",
+                artifact: {
+                  role: "discovery",
+                  candidates: [],
+                  reviewedPaths: [],
+                  unreviewedPaths: [],
+                },
+                actualConnectionId: task.route.connectionId,
+                actualModel: "observed-model",
+                usage: {},
+                remoteStop: "confirmed",
+              };
+            }),
+        });
+    try {
+      const job = yield* test.service.create(test.input, principal, boundary);
+      const reached = yield* Effect.raceFirst(
+        Deferred.await(entered).pipe(Effect.as("entered")),
+        ("finished" in test ? test.finished(job.id) : Deferred.await(report)).pipe(
+          Effect.as("ended"),
+        ),
+      );
+      expect(reached).toBe("entered");
+      yield* Deferred.succeed(stop, undefined);
+      yield* Deferred.await(aborted);
+      yield* Deferred.succeed(release, undefined);
+      if ("finished" in test) yield* test.finished(job.id);
+      else yield* Deferred.await(report);
+      const events =
+        "store" in test
+          ? yield* test.store.events(job.id)
+          : yield* test.run(test.rig.store.events(job.id));
+      const artifact =
+        "store" in test
+          ? yield* test.store.getArtifact(decodeArtifactId(`role-output-${taskId}`))
+          : yield* test.run(test.rig.store.getArtifact(decodeArtifactId(`role-output-${taskId}`)));
+      expect(artifact).toBeNull();
+      if ("store" in test) {
+        const attempt = (yield* test.store.listAttempts(job.id)).find(
+          (entry) => entry.taskId === taskId,
+        );
+        expect(attempt?.native).toMatchObject({
+          terminal: "normal",
+          localStop: "confirmed-owned-resources",
+          childExited: true,
+          endpointClosed: true,
+          toolsSettled: true,
+          streamsClosed: true,
+        });
+        expect(attempt?.remoteStop).toBe("unknown");
+      }
+      expect(
+        events.some(
+          (event) =>
+            event.type === "task.limited" &&
+            event.payload.taskId === taskId &&
+            event.payload.code === "INPUT_STOP_UNAVAILABLE",
+        ),
+      ).toBe(true);
+      expect(
+        events.some(
+          (event) =>
+            event.type === "task.limited" && event.payload.code === "NATIVE_SETTLEMENT_UNAVAILABLE",
+        ),
+      ).toBe(false);
+      expect(
+        events.filter(
+          (event) => event.type === "task.completed" && event.payload.taskId === taskId,
+        ),
+      ).toEqual([]);
+    } finally {
+      yield* Deferred.succeed(stop, undefined);
+      yield* Deferred.succeed(release, undefined);
+      yield* test.dispose();
+    }
+  }),
+);
+
+it.effect.each([
+  "candidate-validation",
+  "candidate-persistence",
+  "check-validation",
+  "check-persistence",
+] as const)("task3_fix1_unknown_input_stop_rolls_back_proposals %s", (boundary) =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const stop = yield* Deferred.make<void>();
+    const aborted = yield* Deferred.make<void>();
+    const report = yield* Deferred.make<void>();
+    const check = boundary.startsWith("check");
+    let armed = false;
+    let sink: ScannerProcess.InputChildSink | undefined;
+    let registered = false;
+    let toolResult:
+      | { readonly _tag: "Success"; readonly success: C.JsonObject }
+      | { readonly _tag: "Failure"; readonly failure: C.ReviewError }
+      | undefined;
+    let rigStore: Store.ReviewStore["Service"];
+    const hold = () =>
+      armed
+        ? Effect.gen(function* () {
+            armed = false;
+            yield* Deferred.succeed(entered, undefined);
+            yield* Deferred.await(release);
+          })
+        : Effect.void;
+    const test = yield* setup({
+      sourceFilename: "app.ts",
+      preparedContext: {
+        key: "task3-fix1-proposal-key",
+        binary: "YmluYXJ5",
+        received: () => Effect.void,
+      },
+      onInputSink: (_id, value) => {
+        sink = value;
+      },
+      ...(boundary === "candidate-validation"
+        ? { onSnapshotRead: hold }
+        : boundary === "check-validation"
+          ? { onProposalFocusValidation: hold }
+          : boundary === "candidate-persistence"
+            ? { afterCandidatePersistence: hold }
+            : { afterCheckSourcePersistence: hold }),
+      onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
+      dispatch: (task, tools, input, signal) =>
+        Effect.gen(function* () {
+          yield* input.context(task);
+          if (check && task.role === "discovery") {
+            yield* tools.invoke("snapshot.read", { snapshot: "task", path: "app.ts" }, task);
+            yield* tools.invoke(
+              "finding.submit",
+              {
+                ...candidateProposal,
+                path: "app.ts",
+                sourceArtifactIds: [`source-${task.snapshotId}`],
+              },
+              task,
+            );
+            const candidates = yield* rigStore.listCandidates(task.reviewId);
+            return {
+              status: "completed",
+              artifact: {
+                role: "discovery",
+                candidates,
+                reviewedPaths: ["app.ts"],
+                unreviewedPaths: [],
+              },
+              actualConnectionId: task.route.connectionId,
+              actualModel: "observed-model",
+              usage: {},
+              remoteStop: "confirmed",
+            };
+          }
+          if (!registered) {
+            if (!check)
+              yield* tools.invoke("snapshot.read", { snapshot: "task", path: "app.ts" }, task);
+            registered = true;
+            yield* sink!.retainUntil(
+              task.id,
+              Deferred.await(stop).pipe(Effect.andThen(Effect.die("Synthetic unknown input stop"))),
+            );
+            signal.addEventListener("abort", () => Deferred.doneUnsafe(aborted, Effect.void), {
+              once: true,
+            });
+            const original = input.assertSafeOutput;
+            Object.assign(input, {
+              assertSafeOutput: (
+                bound: C.RoleTask,
+                kind: "candidate" | "check-request" | "role-artifact",
+                value: C.JsonObject,
+              ) =>
+                original(bound, kind, value).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      armed = true;
+                    }),
+                  ),
+                ),
+            });
+            toolResult = yield* tools
+              .invoke(
+                check ? "check.request" : "finding.submit",
+                check
+                  ? {
+                      snapshot: "task",
+                      source: { path: "witness.test.ts", text: "test('x',()=>{});" },
+                      variant: { path: "variant.test.ts", text: "test('y',()=>{});" },
+                      assertionRequirementIds: [],
+                      profile: "vitest",
+                    }
+                  : {
+                      ...candidateProposal,
+                      path: "app.ts",
+                      sourceArtifactIds: [`source-${task.snapshotId}`],
+                    },
+                task,
+              )
+              .pipe(Effect.result);
+          }
+          return yield* Runner.error("SYNTHETIC_STOP", "Synthetic proposal finished.");
+        }),
+    });
+    rigStore = test.rig.store;
+    try {
+      const job = yield* test.service.create(test.input, principal, boundary);
+      expect(
+        yield* Effect.raceFirst(
+          Deferred.await(entered).pipe(Effect.as("entered")),
+          Deferred.await(report).pipe(Effect.as("ended")),
+        ),
+      ).toBe("entered");
+      yield* Deferred.succeed(stop, undefined);
+      yield* Deferred.await(aborted);
+      yield* Deferred.succeed(release, undefined);
+      yield* Deferred.await(report);
+      expect(toolResult?._tag).toBe("Failure");
+      const candidates = yield* test.run(test.rig.store.listCandidates(job.id));
+      expect(candidates).toHaveLength(check ? 1 : 0);
+      const retained = yield* Effect.promise(() =>
+        test.rig.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            return yield* sql`SELECT id FROM review_artifacts WHERE review_id = ${job.id} AND json_extract(body, '$.kind') IN ('check-source', 'check-variant', 'check-request')`;
+          }),
+        ),
+      );
+      expect(retained).toEqual([]);
+      const events = yield* test.run(test.rig.store.events(job.id));
+      expect(events.filter((event) => event.type === "check.requested")).toEqual([]);
+    } finally {
+      yield* Deferred.succeed(stop, undefined);
+      yield* Deferred.succeed(release, undefined);
+      yield* test.dispose();
+    }
+  }),
+);
+
+it.effect.each([true, false])(
+  "task3_fix1_combined_capacity_body_sealed_with_last_lane_held scanner-first %s",
+  (scannerFirst) =>
+    Effect.gen(function* () {
+      const scope = yield* Effect.scope;
+      const scannerEntered = new Map<C.ReviewId, Deferred.Deferred<void>>();
+      const scannerSettledByReview = new Map<C.ReviewId, Deferred.Deferred<void>>();
+      const milestone = (map: Map<C.ReviewId, Deferred.Deferred<void>>, id: C.ReviewId) => {
+        let gate = map.get(id);
+        if (!gate) {
+          gate = Deferred.makeUnsafe<void>();
+          map.set(id, gate);
+        }
+        return gate;
+      };
+      const scannerClose = yield* Deferred.make<void>();
+      const nativeClose = yield* Deferred.make<void>();
+      const bodySealed = yield* Deferred.make<void>();
+      const test = yield* nativeSetup({
+        preparationIO: {
+          acquire: (invocation) => {
+            const held = Buffer.from(invocation.input).toString("utf8") === "__held_task3_fix1__";
+            return (
+              held
+                ? Deferred.succeed(milestone(scannerEntered, invocation.reviewId), undefined)
+                : Effect.void
+            ).pipe(
+              Effect.as({
+                writeInput: () => Effect.void,
+                closeInput: () => Effect.void,
+                stdout: Stream.make(Buffer.from("[]")),
+                stderr: Stream.empty,
+                terminate: () => Effect.void,
+                kill: () => Effect.void,
+                closed: (held ? Deferred.await(scannerClose) : Effect.void).pipe(
+                  Effect.as({ exitCode: 0 }),
+                ),
+              }),
+            );
+          },
+        },
+        nativeLaneStop: scannerFirst ? Deferred.await(nativeClose) : Effect.void,
+        transform: (result) => ({ ...result, status: "uncertain", artifact: null }),
+        onPreparationSummary: () => Deferred.succeed(bodySealed, undefined).pipe(Effect.asVoid),
+        onSession: (rig, task, tools) =>
+          Effect.gen(function* () {
+            yield* Effect.forkIn(
+              tools
+                .invoke("snapshot.search", { snapshot: "task", query: "__held_task3_fix1__" }, task)
+                .pipe(
+                  Effect.result,
+                  Effect.andThen(
+                    Deferred.succeed(milestone(scannerSettledByReview, task.reviewId), undefined),
+                  ),
+                ),
+              scope,
+            );
+            yield* Deferred.await(milestone(scannerEntered, task.reviewId));
+            if (scannerFirst) {
+              yield* Deferred.succeed(scannerClose, undefined);
+              yield* Deferred.await(milestone(scannerSettledByReview, task.reviewId));
+            }
+            yield* rig.emit(
+              NativeRig.resultEvent({
+                result: JSON.stringify({
+                  role: "discovery",
+                  candidates: [],
+                  reviewedPaths: ["app.ts"],
+                  unreviewedPaths: [],
+                }),
+              }),
+            );
+          }),
+      });
+      const owner = { ...principal, repositories: ["repo", "combined-two", "combined-three"] };
+      try {
+        const first = yield* test.service.create(
+          test.input,
+          owner,
+          `combined-first-${scannerFirst}`,
+        );
+        const firstRig = yield* test.sessionStarted(first.id);
+        yield* Deferred.await(firstRig.stopped);
+        // Engine calls backend scope summary only after runTask's scoped body has sealed.
+        yield* Deferred.await(bodySealed);
+        yield* test.finished(first.id);
+        const second = yield* test.service.create(
+          { ...test.input, repositoryId: "combined-two" },
+          owner,
+          `combined-second-${scannerFirst}`,
+        );
+        const secondRig = yield* test.sessionStarted(second.id);
+        yield* Deferred.await(secondRig.stopped);
+        yield* test.finished(second.id);
+        const third = yield* test.service.create(
+          { ...test.input, repositoryId: "combined-three" },
+          owner,
+          `combined-third-${scannerFirst}`,
+        );
+        expect(yield* test.store.listTasks(third.id)).toEqual([]);
+        if (scannerFirst) yield* Deferred.succeed(nativeClose, undefined);
+        else {
+          expect(yield* Deferred.isDone(milestone(scannerSettledByReview, first.id))).toBe(false);
+          yield* Deferred.succeed(scannerClose, undefined);
+        }
+        yield* test.sessionStarted(third.id);
+        yield* test.service.drain();
+      } finally {
+        yield* Deferred.succeed(nativeClose, undefined);
+        yield* Deferred.succeed(scannerClose, undefined);
+        yield* test.dispose();
+      }
+    }),
+);
+
+it.effect("task3_fix1_same_input_identity_reaches_tools_and_dispatch", () =>
+  Effect.gen(function* () {
+    const report = yield* Deferred.make<void>();
+    let observed: ModelInput.ModelInput["Service"] | undefined;
+    let supplied: ModelInput.ModelInput["Service"] | undefined;
+    const test = yield* setup({
+      preparedContext: { key: "identity-private", binary: "YmluYXJ5", received: () => Effect.void },
+      onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
+      dispatch: (task, tools, input) =>
+        Effect.gen(function* () {
+          supplied = input;
+          const search = input.search;
+          Object.assign(input, {
+            search: (bound: C.RoleTask, id: C.SnapshotId, query: string) =>
+              Effect.sync(() => {
+                observed = input;
+              }).pipe(Effect.andThen(search(bound, id, query))),
+          });
+          yield* tools.invoke(
+            "snapshot.search",
+            { snapshot: "task", query: "__review_context__" },
+            task,
+          );
+          expect(observed).toBe(input);
+          return yield* Runner.error("SYNTHETIC_STOP", "Identity observed.");
+        }),
+    });
+    try {
+      yield* test.service.create(test.input, principal, "same-input");
+      yield* Deferred.await(report);
+      expect(observed).toBe(supplied);
+      expect(observed).toBeDefined();
+    } finally {
+      yield* test.dispose();
+    }
+  }),
+);
+
+it.effect.each(["raw", "base64", "base64url"] as const)(
+  "task3_fix1_complete_role_reflection_has_zero_role_retention %s",
+  (spelling) =>
+    Effect.gen(function* () {
+      const key = "task3-fix1-role-private-key";
+      const value = spelling === "raw" ? key : Buffer.from(key).toString(spelling);
+      const report = yield* Deferred.make<void>();
+      let reflected: C.TaskId | undefined;
+      const test = yield* setup({
+        preparedContext: { key, binary: "YmluYXJ5", received: () => Effect.void },
+        onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
+        dispatch: (task, _tools, input) =>
+          Effect.gen(function* () {
+            yield* input.context(task);
+            if (task.role === "reporting") reflected = task.id;
+            return {
+              status: "completed",
+              artifact:
+                task.role === "discovery"
+                  ? { role: "discovery", candidates: [], reviewedPaths: [], unreviewedPaths: [] }
+                  : { role: "reporting", narrative: value, findingIds: [], observationIds: [] },
+              actualConnectionId: task.route.connectionId,
+              actualModel: "observed-model",
+              usage: {},
+              remoteStop: "confirmed",
+            };
+          }),
+      });
+      try {
+        const job = yield* test.service.create(
+          test.input,
+          principal,
+          `role-reflection-${spelling}`,
+        );
+        yield* Deferred.await(report);
+        expect(reflected).toBeDefined();
+        expect(
+          yield* test.run(test.rig.store.getArtifact(decodeArtifactId(`role-output-${reflected}`))),
+        ).toBeNull();
+        const events = yield* test.run(test.rig.store.events(job.id));
+        expect(
+          events.some(
+            (event) =>
+              event.type === "task.limited" &&
+              event.payload.taskId === reflected &&
+              event.payload.code === "PRIVATE_VALUE_REFLECTION",
+          ),
+        ).toBe(true);
+        expect(
+          events.some(
+            (event) => event.type === "task.completed" && event.payload.taskId === reflected,
+          ),
+        ).toBe(false);
+      } finally {
+        yield* test.dispose();
+      }
+    }),
+);
+
+it.effect(
+  "task3_fix1_failed_scanner_acquisition_without_child_releases_capacity_after_cleanup",
+  () =>
+    Effect.gen(function* () {
+      const scope = yield* Effect.scope;
+      const releases = new Map<C.ReviewId, Deferred.Deferred<void>>();
+      const entered = new Map<C.ReviewId, Deferred.Deferred<void>>();
+      const reports = yield* Deferred.make<void>();
+      const thirdStarted = yield* Deferred.make<void>();
+      let starts = 0;
+      let finished = 0;
+      let acquisitions = 0;
+      const gate = (map: Map<C.ReviewId, Deferred.Deferred<void>>, id: C.ReviewId) => {
+        let value = map.get(id);
+        if (!value) {
+          value = Deferred.makeUnsafe<void>();
+          map.set(id, value);
+        }
+        return value;
+      };
+      const test = yield* setup({
+        preparedContext: {
+          key: "failed-acquire-private",
+          binary: "YmluYXJ5",
+          received: () => Effect.void,
+        },
+        preparationIO: {
+          acquire: (invocation) =>
+            Effect.gen(function* () {
+              acquisitions++;
+              yield* Deferred.succeed(gate(entered, invocation.reviewId), undefined);
+              yield* Deferred.await(gate(releases, invocation.reviewId));
+              // Acquisition never returns a child, so there is no child close/terminate cleanup to invent.
+              return yield* Runner.error(
+                "SYNTHETIC_ACQUIRE_FAILED",
+                "Synthetic no-child acquisition failure.",
+              );
+            }),
+        },
+        onReport: () =>
+          Effect.gen(function* () {
+            finished++;
+            if (finished === 2) yield* Deferred.succeed(reports, undefined);
+          }),
+        dispatch: (task, _tools, input) =>
+          Effect.gen(function* () {
+            if (task.role !== "discovery")
+              return yield* Runner.error("SYNTHETIC_STOP", "Synthetic reporting stop.");
+            starts++;
+            if (starts <= 2) {
+              yield* Effect.forkIn(input.context(task).pipe(Effect.ignore), scope);
+              yield* Deferred.await(gate(entered, task.reviewId));
+            } else yield* Deferred.succeed(thirdStarted, undefined);
+            return yield* Runner.error("SYNTHETIC_STOP", "Synthetic task body sealed.");
+          }),
+      });
+      const owner = {
+        ...principal,
+        repositories: ["no-child-one", "no-child-two", "no-child-three"],
+      };
+      try {
+        const first = yield* test.service.create(
+          { ...test.input, repositoryId: "no-child-one" },
+          owner,
+          "no-child-one",
+        );
+        const second = yield* test.service.create(
+          { ...test.input, repositoryId: "no-child-two" },
+          owner,
+          "no-child-two",
+        );
+        yield* Deferred.await(reports);
+        const third = yield* test.service.create(
+          { ...test.input, repositoryId: "no-child-three" },
+          owner,
+          "no-child-three",
+        );
+        expect(yield* test.run(test.rig.store.listTasks(third.id))).toEqual([]);
+        expect(yield* Deferred.isDone(thirdStarted)).toBe(false);
+        yield* Deferred.succeed(gate(releases, first.id), undefined);
+        yield* Deferred.await(thirdStarted);
+        yield* Deferred.succeed(gate(releases, second.id), undefined);
+        yield* test.service.drain();
+        expect(acquisitions).toBe(2);
+      } finally {
+        for (const release of releases.values()) yield* Deferred.succeed(release, undefined);
         yield* test.dispose();
       }
     }),

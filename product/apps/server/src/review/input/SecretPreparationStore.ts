@@ -67,6 +67,14 @@ export class SecretPreparationStore extends Context.Service<
       view: C.SecretPreparationViewV1 | null,
       bytes: Uint8Array,
     ) => Effect.Effect<C.PreparedMaterial, C.ReviewError>;
+    /** Conservative derivative of the latest retained capture; never new consuming authority. */
+    readonly reviseTransient: (
+      prior: C.ObservationId,
+      observation: C.SecretPreparationObservationV1,
+      view: C.SecretPreparationViewV1 | null,
+      bytes: Uint8Array,
+      initiatingTaskId: C.TaskId,
+    ) => Effect.Effect<C.PreparedMaterial, C.ReviewError>;
     readonly get: (
       reviewId: C.ReviewId,
       observationId: C.ObservationId,
@@ -333,6 +341,7 @@ const make = Effect.gen(function* () {
     observation: C.SecretPreparationObservationV1,
     view: C.SecretPreparationViewV1 | null,
     captured?: Uint8Array,
+    initiatingTaskId?: C.TaskId,
   ) {
     const { job, execution } = yield* producing(observation.reviewId);
     if (
@@ -361,9 +370,20 @@ const make = Effect.gen(function* () {
         captured.includes(0)
       )
         return yield* error();
+      const activeTask =
+        initiatingTaskId === undefined
+          ? task
+          : (yield* reviews.listTasks(job.id)).find((entry) => entry.id === initiatingTaskId);
+      if (
+        !activeTask ||
+        activeTask.reviewId !== job.id ||
+        activeTask.snapshotId !== job.snapshotId ||
+        (initiatingTaskId !== undefined && activeTask.id === task.id)
+      )
+        return yield* error();
       const events = yield* reviews.events(job.id);
       const dispatches = events.filter(
-        (event) => event.type === "task.dispatch" && event.payload.taskId === task.id,
+        (event) => event.type === "task.dispatch" && event.payload.taskId === activeTask.id,
       );
       const dispatch = dispatches.length === 1 ? dispatches[0] : undefined;
       const accepted = events.find(
@@ -374,31 +394,31 @@ const make = Effect.gen(function* () {
       );
       const limits = Reviews.effectiveLimits(job);
       const originalTaskDeadline = dispatch
-        ? Reviews.taskDeadline(task, dispatch, limits.taskMs)
+        ? Reviews.taskDeadline(activeTask, dispatch, limits.taskMs)
         : NaN;
       const originalJobDeadline = accepted ? Date.parse(accepted.at) + limits.jobMs : NaN;
-      const route = job.profile.routes[task.role];
+      const route = job.profile.routes[activeTask.role];
       if (
         !Number.isSafeInteger(originalTaskDeadline) ||
         !Number.isSafeInteger(originalJobDeadline) ||
-        (!same(task.route, route) &&
-          !same(task.route, route.fallback ? { ...route.fallback, fallback: null } : null)) ||
+        (!same(activeTask.route, route) &&
+          !same(activeTask.route, route.fallback ? { ...route.fallback, fallback: null } : null)) ||
         dispatch?.payload.handler !== "dispatch" ||
-        dispatch.payload.intentId !== `task:${task.id}` ||
-        dispatch.payload.role !== task.role ||
+        dispatch.payload.intentId !== `task:${activeTask.id}` ||
+        dispatch.payload.role !== activeTask.role ||
         job.state !== "running" ||
         job.cancellationReason !== null ||
         !dispatch ||
         !accepted ||
         !attempt ||
-        attempt.taskId !== task.id ||
+        attempt.taskId !== activeTask.id ||
         !["planned", "running"].includes(attempt.state) ||
-        attempt.requestDigest !== hash(canonical(task)) ||
+        attempt.requestDigest !== hash(canonical(activeTask)) ||
         (yield* Clock.currentTimeMillis) >= Math.min(originalTaskDeadline, originalJobDeadline) ||
         events.some(
           (event) =>
             ["task.completed", "task.failed", "task.cancelled"].includes(event.type) &&
-            event.payload.taskId === task.id,
+            event.payload.taskId === activeTask.id,
         )
       )
         return yield* error();
@@ -671,6 +691,7 @@ const make = Effect.gen(function* () {
     input: C.SecretPreparationObservationV1,
     inputView: C.SecretPreparationViewV1 | null,
     captured?: Uint8Array,
+    revision?: { readonly prior: C.ObservationId; readonly initiatingTaskId: C.TaskId },
   ) {
     const observation = yield* decode(C.SecretPreparationObservationV1, input);
     const view = inputView === null ? null : yield* decode(C.SecretPreparationViewV1, inputView);
@@ -678,7 +699,43 @@ const make = Effect.gen(function* () {
     const bytes = captured?.slice();
     return yield* transaction(
       Effect.gen(function* () {
-        const job = yield* validate(observation, view, bytes);
+        if (revision) {
+          const prior = (yield* get(observation.reviewId, revision.prior)).observation;
+          const history = yield* list(observation.reviewId);
+          const latest = history.findLast((entry) => entry.materialId === prior.materialId);
+          if (
+            prior.origin.kind !== "task-text" ||
+            prior.state !== "prepared" ||
+            latest?.id !== prior.id ||
+            prior.id === observation.id ||
+            !same(
+              {
+                ...prior,
+                id: observation.id,
+                viewArtifactId: observation.viewArtifactId,
+                viewDigest: observation.viewDigest,
+                state: observation.state,
+                spans: observation.spans,
+                reasons: observation.reasons,
+                limitations: observation.limitations,
+              },
+              observation,
+            ) ||
+            (observation.state === "prepared" &&
+              prior.spans.some((span) => {
+                let end = span.startByte;
+                for (const next of observation.spans) {
+                  if (next.startByte > end) break;
+                  if (next.endByte > end) end = next.endByte;
+                  if (end >= span.endByte) return false;
+                }
+                return true;
+              })) ||
+            (yield* reviews.getArtifact(observationArtifactId(observation.id))) !== null
+          )
+            return yield* error();
+        }
+        const job = yield* validate(observation, view, bytes, revision?.initiatingTaskId);
         const old = yield* reviews.getArtifact(observationArtifactId(observation.id));
         if (old) {
           const existing = yield* get(observation.reviewId, observation.id);
@@ -918,6 +975,8 @@ const make = Effect.gen(function* () {
   return SecretPreparationStore.of({
     commit: (observation, view) => commit(observation, view),
     commitTransient: (observation, view, bytes) => commit(observation, view, bytes),
+    reviseTransient: (prior, observation, view, bytes, initiatingTaskId) =>
+      commit(observation, view, bytes, { prior, initiatingTaskId }),
     get,
     list,
     summary,

@@ -368,7 +368,7 @@ const make = Effect.gen(function* () {
           id: NodeCrypto.randomUUID(),
           ...proposal,
         });
-        yield* store.putCandidate(task.reviewId, candidate);
+        yield* input.retain(task, store.putCandidate(task.reviewId, candidate));
         return yield* input.projectResult(task, "candidate", Runner.json(candidate));
       }
       case "check.request": {
@@ -384,7 +384,7 @@ const make = Effect.gen(function* () {
           return yield* denied();
         if (!requirementIds(proposal.assertionRequirementIds)) return yield* denied();
         const snapshotId = proposal.snapshot === "task" ? task.snapshotId : job.baseSnapshotId;
-        const storeSource = Effect.fnUntraced(function* (
+        const validateSource = Effect.fnUntraced(function* (
           value: typeof CheckSource.Type,
           kind: "check-source" | "check-variant",
         ) {
@@ -406,39 +406,46 @@ const make = Effect.gen(function* () {
               artifact.content,
             );
             if (!validCheckContent(content)) return yield* denied();
-            return artifact.id;
+            return { id: artifact.id, write: Effect.void };
           }
           if (!validCheckContent(value)) return yield* denied();
-          return yield* register(
-            task,
-            snapshotId,
-            kind,
-            `${kind}-${NodeCrypto.randomUUID()}`,
-            Runner.json(value),
-          );
+          const id = decodeArtifactId(`${kind}-${NodeCrypto.randomUUID()}`);
+          return {
+            id,
+            write: register(task, snapshotId, kind, id, Runner.json(value)).pipe(Effect.asVoid),
+          };
         });
-        const sourceArtifactId = yield* storeSource(proposal.source, "check-source");
-        const variantArtifactId = proposal.variant
-          ? yield* storeSource(proposal.variant, "check-variant")
+        const source = yield* validateSource(proposal.source, "check-source");
+        const variant = proposal.variant
+          ? yield* validateSource(proposal.variant, "check-variant")
           : null;
         const request = yield* Runner.decode(C.CheckRequest, {
           taskId: task.id,
           snapshotId,
           checkId: NodeCrypto.randomUUID(),
-          sourceArtifactId,
-          variantArtifactId,
+          sourceArtifactId: source.id,
+          variantArtifactId: variant?.id ?? null,
           assertionRequirementIds: proposal.assertionRequirementIds,
           profile: proposal.profile,
           targetId: null,
         });
-        yield* register(
+        yield* input.retain(
           task,
-          snapshotId,
-          "check-request",
-          `check-request-${request.checkId}`,
-          Runner.json(request),
+          Effect.gen(function* () {
+            yield* source.write;
+            if (variant) yield* variant.write;
+            yield* register(
+              task,
+              snapshotId,
+              "check-request",
+              `check-request-${request.checkId}`,
+              Runner.json(request),
+            );
+            yield* store.registerCheckIntent(task, request);
+          }),
         );
-        yield* store.registerCheckIntent(task, request);
+        // External execution is outside the local transaction and needs current authority again.
+        yield* input.assertSafeOutput(task, "check-request", Runner.json(proposal));
         yield* checks.dispatch(request);
         return yield* input.projectResult(task, "check-request", Runner.json(request));
       }

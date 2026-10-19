@@ -1475,3 +1475,145 @@ it.effect("preparation_summary_counts_masked_structure_as_withheld_scope_after_r
     );
   }),
 );
+
+it.effect("task3_fix1_transient_derivative_requires_latest_capture_and_current_initiator", () =>
+  database(
+    Effect.gen(function* () {
+      const { preparation, reviews } = yield* activateTransient;
+      const { record, filteredView } = transientRecord();
+      yield* preparation.commitTransient(record, filteredView, Buffer.from(raw));
+      yield* reviews.putAttempt({
+        id: "attempt",
+        taskId: task.id,
+        state: "completed",
+        requestDigest: hash(canonical(task)),
+        remoteStop: "confirmed",
+      });
+      yield* reviews.appendNext(job.id, {
+        type: "task.completed",
+        handler: "information",
+        at: new Date(0).toISOString(),
+        payload: { taskId: task.id, role: task.role },
+      });
+      const next = { ...task, id: decodeTaskId("next-task"), role: "investigation" as const };
+      yield* reviews.putTask(next);
+      yield* reviews.putAttempt({
+        id: "next-attempt",
+        taskId: next.id,
+        state: "running",
+        requestDigest: hash(canonical(next)),
+        remoteStop: "unknown",
+      });
+      yield* reviews.appendNext(job.id, {
+        type: "task.dispatch",
+        handler: "dispatch",
+        intentId: `task:${next.id}`,
+        at: new Date(0).toISOString(),
+        payload: { taskId: next.id, role: next.role, attemptId: "next-attempt", deadline: 60000 },
+      });
+      const id = decodeObservationId("derivative");
+      const revised = {
+        ...record,
+        id,
+        viewArtifactId: decodeArtifactId(`secret-preparation-view-${id}`),
+      };
+      const revisedView = { ...filteredView, observationId: id };
+      expect(
+        (yield* preparation
+          .commitTransient(revised, revisedView, Buffer.from(raw))
+          .pipe(Effect.result))._tag,
+      ).toBe("Failure");
+      for (const initiator of [task.id, decodeTaskId("foreign")])
+        expect(
+          (yield* preparation
+            .reviseTransient(record.id, revised, revisedView, Buffer.from(raw), initiator)
+            .pipe(Effect.result))._tag,
+        ).toBe("Failure");
+      const nonconservative = { ...revised, spans: [], viewDigest: hash(raw) };
+      expect(
+        (yield* preparation
+          .reviseTransient(
+            record.id,
+            nonconservative,
+            { ...revisedView, text: raw, viewDigest: hash(raw) },
+            Buffer.from(raw),
+            next.id,
+          )
+          .pipe(Effect.result))._tag,
+      ).toBe("Failure");
+      expect(
+        (yield* preparation
+          .reviseTransient(
+            record.id,
+            { ...revised, rawDigest: hash("foreign") },
+            revisedView,
+            Buffer.from(raw),
+            next.id,
+          )
+          .pipe(Effect.result))._tag,
+      ).toBe("Failure");
+      expect(
+        (yield* preparation
+          .reviseTransient(record.id, revised, revisedView, Buffer.from(raw + "x"), next.id)
+          .pipe(Effect.result))._tag,
+      ).toBe("Failure");
+      yield* preparation.reviseTransient(
+        record.id,
+        revised,
+        revisedView,
+        Buffer.from(raw),
+        next.id,
+      );
+      const nextId = decodeObservationId("derivative-next");
+      const later = {
+        ...revised,
+        id: nextId,
+        viewArtifactId: decodeArtifactId(`secret-preparation-view-${nextId}`),
+      };
+      const laterView = { ...revisedView, observationId: nextId };
+      expect(
+        (yield* preparation
+          .reviseTransient(record.id, later, laterView, Buffer.from(raw), next.id)
+          .pipe(Effect.result))._tag,
+      ).toBe("Failure");
+      const withheld = {
+        ...later,
+        state: "withheld" as const,
+        viewDigest: null,
+        reasons: ["structure-conflict" as const],
+        limitations: [...later.limitations, "scope-withheld" as const],
+      };
+      yield* preparation.reviseTransient(
+        revised.id,
+        withheld,
+        {
+          ...laterView,
+          state: "withheld",
+          viewDigest: null,
+          text: null,
+          reasons: withheld.reasons,
+          limitations: withheld.limitations,
+        },
+        Buffer.from(raw),
+        next.id,
+      );
+      const revivedId = decodeObservationId("revived");
+      expect(
+        (yield* preparation
+          .reviseTransient(
+            withheld.id,
+            {
+              ...revised,
+              id: revivedId,
+              viewArtifactId: decodeArtifactId(`secret-preparation-view-${revivedId}`),
+            },
+            { ...revisedView, observationId: revivedId },
+            Buffer.from(raw),
+            next.id,
+          )
+          .pipe(Effect.result))._tag,
+      ).toBe("Failure");
+      expect((yield* preparation.get(job.id, record.id)).view).toEqual(filteredView);
+    }),
+  ),
+);

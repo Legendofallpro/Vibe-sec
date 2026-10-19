@@ -833,27 +833,47 @@ const make = Effect.gen(function* () {
           stop: false,
         };
       }
-      if (trusted) {
-        const admission = yield* store.completeNativeTask(task, attempt.id, {
-          ...output,
-          artifact: validated.success,
+      const retain = <A>(operation: Effect.Effect<A, C.ReviewError>) =>
+        input.mode === "legacy-unprepared"
+          ? operation
+          : store.withInputRetention(operation, () => {
+              if (
+                running.inputStopUnknown ||
+                taskSignal.aborted ||
+                signal.aborted ||
+                deadlineExpired ||
+                Date.now() >= deadline ||
+                active.get(job.id) !== running ||
+                running.currentTask !== task.id
+              )
+                throw Runner.error(
+                  "INPUT_STOP_UNAVAILABLE",
+                  "The task input no longer admits retained output.",
+                );
+            });
+      const admission = yield* retain(
+        trusted
+          ? store.completeNativeTask(task, attempt.id, { ...output, artifact: validated.success })
+          : store.completeDirectTask(task, attempt.id, { ...output, artifact: validated.success }),
+      ).pipe(Effect.result);
+      if (admission._tag === "Failure") {
+        if (admission.failure.code !== "INPUT_STOP_UNAVAILABLE") return yield* admission.failure;
+        // Input-stop authority is independent from the observed native/remote facts.
+        yield* store.putAttempt({ ...attempt, state: "failed", remoteStop: output.remoteStop });
+        yield* record(job, "task.limited", {
+          taskId: task.id,
+          role,
+          code: admission.failure.code,
+          remoteStop: output.remoteStop,
+          ...(native === undefined ? {} : { native }),
         });
-        return {
-          artifact: admission === "completed" ? validated.success : null,
-          failure: null,
-          deadline,
-          stop: admission !== "completed",
-        };
+        return { artifact: null, failure: admission.failure, deadline, stop: true };
       }
-      const admission = yield* store.completeDirectTask(task, attempt.id, {
-        ...output,
-        artifact: validated.success,
-      });
       return {
-        artifact: admission === "completed" ? validated.success : null,
+        artifact: admission.success === "completed" ? validated.success : null,
         failure: null,
         deadline,
-        stop: admission !== "completed",
+        stop: admission.success !== "completed",
       };
     }).pipe(
       Effect.catch((failure) => {

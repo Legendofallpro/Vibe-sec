@@ -2438,3 +2438,276 @@ it.effect("preparation_transient_uses_current_task_capture_and_bounded_existing_
     }),
   ),
 );
+
+it.effect.each(["detection", "generation"] as const)(
+  "fix1_terminal_transient_revisions_allow_current_task_recapture %s",
+  (trigger) =>
+    database(
+      Effect.gen(function* () {
+        const seeded = yield* seed;
+        let key: string | undefined;
+        yield* sessionProgram(
+          Effect.gen(function* () {
+            const session = yield* Effect.flatMap(Session.SecretPreparationFactory, (factory) =>
+              factory.open(job, qualified),
+            );
+            const query = trigger === "detection" ? "alpha 秘密" : "alpha";
+            const first = yield* Session.materialFromString(
+              job.id,
+              { kind: "task-text", taskId: task.id, field: "search.query" },
+              query,
+            );
+            const prior = yield* session.prepare(
+              first,
+              defaultWindow,
+              new AbortController().signal,
+              sink,
+            );
+            expect((yield* session.readView(prior)).text).toBe(
+              trigger === "detection" ? "alpha ******" : "alpha",
+            );
+            yield* seeded.reviews.putAttempt({
+              id: "attempt",
+              taskId: task.id,
+              state: "completed",
+              requestDigest: hash(canonical(task)),
+              remoteStop: "confirmed",
+            });
+            yield* seeded.reviews.appendNext(job.id, {
+              type: "task.completed",
+              handler: "information",
+              at: new Date(0).toISOString(),
+              payload: { taskId: task.id, role: task.role },
+            });
+            const next = { ...task, id: decodeTaskId("task-b"), role: "investigation" as const };
+            yield* seeded.reviews.putTask(next);
+            yield* seeded.reviews.putAttempt({
+              id: "attempt-b",
+              taskId: next.id,
+              state: "running",
+              requestDigest: hash(canonical(next)),
+              remoteStop: "unknown",
+            });
+            yield* seeded.reviews.appendNext(job.id, {
+              type: "task.dispatch",
+              handler: "dispatch",
+              intentId: `task:${next.id}`,
+              at: new Date(0).toISOString(),
+              payload: {
+                taskId: next.id,
+                role: next.role,
+                attemptId: "attempt-b",
+                deadline: 60000,
+              },
+            });
+            if (trigger === "generation") key = "new-review-private-key";
+            const nextWindow = { ...defaultWindow, taskId: next.id };
+            const current = yield* session.prepare(
+              material,
+              nextWindow,
+              new AbortController().signal,
+              sink,
+            );
+            expect(current.state).toBe("prepared");
+            expect((yield* session.readView(prior).pipe(Effect.result))._tag).toBe("Failure");
+            const recaptured = yield* Session.materialFromString(
+              job.id,
+              { kind: "task-text", taskId: next.id, field: "search.query" },
+              query,
+            );
+            const currentQuery = yield* session.prepare(
+              recaptured,
+              nextWindow,
+              new AbortController().signal,
+              sink,
+            );
+            expect(recaptured.id).not.toBe(first.id);
+            expect((yield* session.readView(currentQuery)).text).toBe(
+              trigger === "detection" ? "************" : "alpha",
+            );
+            expect(
+              (yield* session
+                .prepare(first, nextWindow, new AbortController().signal, sink)
+                .pipe(Effect.result))._tag,
+            ).toBe("Failure");
+            yield* session.close();
+          }),
+          {
+            acquire: (invocation) => {
+              const input = Buffer.from(invocation.input).toString("utf8");
+              const found = trigger === "detection" && (input === raw || input === "alpha 秘密");
+              return Effect.succeed(
+                childFor(
+                  Buffer.from(
+                    found
+                      ? JSON.stringify([
+                          {
+                            RuleID: "fixture-rule",
+                            Match: input === raw ? raw : "秘密",
+                            Secret: input === raw ? "alpha 秘密" : "秘密",
+                          },
+                        ])
+                      : "[]",
+                  ),
+                  found ? 10 : 0,
+                ),
+              );
+            },
+          },
+          async () => key,
+        );
+      }),
+    ),
+);
+
+it.effect.each(["units", "bytes"] as const)(
+  "task3_fix1_stored_and_transient_share_original_bounds %s",
+  (limit) =>
+    database(
+      Effect.gen(function* () {
+        const count = limit === "units" ? 128 : 32;
+        const text = limit === "units" ? "x" : "x".repeat(32767) + "\n" + "y".repeat(32768);
+        const requirements = Array.from({ length: count }, (_, index) => ({
+          id: `req-${index}`,
+          source: "owner",
+          revision: "1",
+          text,
+          digest: hash(text),
+        }));
+        const seeded = yield* seedFor("", "automatic", requirements);
+        let scans = 0;
+        yield* sessionProgram(
+          Effect.gen(function* () {
+            const session = yield* Effect.flatMap(Session.SecretPreparationFactory, (factory) =>
+              factory.open(seeded.job, qualified),
+            );
+            for (let index = 0; index < count; index++) {
+              const stored = yield* Session.materialFromString(
+                job.id,
+                { kind: "requirement", requirementIndex: index, field: "text" },
+                text,
+              );
+              yield* session.prepare(stored, defaultWindow, new AbortController().signal, sink);
+              const transient = yield* Session.materialFromString(
+                job.id,
+                {
+                  kind: "task-text",
+                  taskId: task.id,
+                  field: `candidate.${index % 64}.${index < 64 ? "claim" : "conditions"}`,
+                },
+                text,
+              );
+              yield* session.prepare(transient, defaultWindow, new AbortController().signal, sink);
+            }
+            const before = scans;
+            const extra = yield* Session.materialFromString(
+              job.id,
+              { kind: "task-text", taskId: task.id, field: "search.query" },
+              "z",
+            );
+            const refused = yield* session
+              .prepare(extra, defaultWindow, new AbortController().signal, sink)
+              .pipe(Effect.result);
+            expect(refused._tag).toBe("Failure");
+            if (refused._tag === "Failure")
+              expect(refused.failure.code).toBe("PREPARATION_UNAVAILABLE");
+            expect(scans).toBe(before);
+            const summary = yield* session.summary();
+            expect(summary.preparedUnits).toBe(count * 2);
+            expect(
+              (yield* seeded.preparation.list(job.id)).reduce(
+                (sum, entry) => sum + entry.originalBytes,
+                0,
+              ),
+            ).toBe(count * 2 * Buffer.byteLength(text));
+            yield* session.close();
+          }),
+          {
+            acquire: () => {
+              scans++;
+              return Effect.succeed(childFor(Buffer.from("[]"), 0));
+            },
+          },
+        );
+      }),
+    ),
+  { timeout: 60000 },
+);
+
+it.effect.each(["acquisition", "child-close"] as const)(
+  "task3_fix1_scanner_cutoff_waits_true_owned_stop %s",
+  (boundary) =>
+    database(
+      Effect.gen(function* () {
+        yield* seed;
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const stopped = yield* Deferred.make<void>();
+        let stopEffect: Effect.Effect<void> | undefined;
+        let terminated = 0;
+        yield* sessionProgram(
+          Effect.gen(function* () {
+            const session = yield* Effect.flatMap(Session.SecretPreparationFactory, (factory) =>
+              factory.open(job, qualified),
+            );
+            const completed = yield* Deferred.make<void>();
+            const pending = yield* Effect.forkChild(
+              session
+                .prepare(material, defaultWindow, new AbortController().signal, {
+                  retainUntil: (_id, whenStopped) =>
+                    Effect.sync(() => {
+                      stopEffect = whenStopped;
+                    }),
+                })
+                .pipe(Effect.tap(() => Deferred.succeed(completed, undefined))),
+            );
+            try {
+              yield* Deferred.await(entered);
+              const observing = yield* Effect.forkChild(
+                stopEffect!.pipe(Effect.andThen(Deferred.succeed(stopped, undefined))),
+              );
+              yield* TestClock.adjust(2000);
+              if (boundary === "child-close") yield* TestClock.adjust(1000);
+              expect(yield* Deferred.isDone(stopped)).toBe(false);
+              expect(yield* Deferred.isDone(completed)).toBe(false);
+              yield* Deferred.succeed(release, undefined);
+              const result = yield* Fiber.join(pending);
+              expect(result.state).toBe("withheld");
+              expect(result.reasons).toContain("time-limit");
+              yield* Fiber.join(observing);
+              expect(yield* Deferred.isDone(stopped)).toBe(true);
+              expect(terminated).toBeGreaterThan(0);
+            } finally {
+              yield* Deferred.succeed(release, undefined);
+              yield* session.close();
+            }
+          }),
+          {
+            acquire: () =>
+              Effect.gen(function* () {
+                if (boundary === "acquisition") {
+                  yield* Deferred.succeed(entered, undefined);
+                  yield* Deferred.await(release);
+                }
+                return {
+                  writeInput: () => Effect.void,
+                  closeInput: () => Effect.void,
+                  stdout: Stream.fromEffect(
+                    Deferred.succeed(entered, undefined).pipe(Effect.as(Buffer.from("[]"))),
+                  ),
+                  stderr: Stream.empty,
+                  closed: (boundary === "child-close" ? Deferred.await(release) : Effect.void).pipe(
+                    Effect.as({ exitCode: 0 }),
+                  ),
+                  terminate: () =>
+                    Effect.sync(() => {
+                      terminated++;
+                    }),
+                  kill: () => Effect.void,
+                };
+              }),
+          },
+        );
+      }),
+    ),
+);

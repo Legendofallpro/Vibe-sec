@@ -121,6 +121,7 @@ const seedFor = (
   inherited = false,
   filename = "file.ts",
   grantedEvidence = false,
+  grantSource = true,
 ) =>
   Effect.gen(function* () {
     const fixtureProfile =
@@ -152,7 +153,7 @@ const seedFor = (
       route: fixtureProfile.routes.discovery,
       remaining: fixtureProfile.limits,
       contextArtifactIds: [
-        ...task.contextArtifactIds,
+        ...(grantSource ? task.contextArtifactIds : []),
         ...(inherited ? [decodeArtifactId("inherited-role")] : []),
         ...(grantedEvidence
           ? [
@@ -269,6 +270,7 @@ const fixture = Effect.fnUntraced(function* (
     inherited?: boolean;
     filename?: string;
     grantedEvidence?: boolean;
+    grantSource?: boolean;
     scannerIO?: Scanner.ScannerProcessIO["Service"];
   } = {},
 ) {
@@ -311,6 +313,7 @@ const fixture = Effect.fnUntraced(function* (
     options.inherited ?? false,
     options.filename ?? "file.ts",
     options.grantedEvidence ?? false,
+    options.grantSource ?? true,
   );
   const { reviews } = seeded;
   const bound = seeded.task;
@@ -959,6 +962,173 @@ it.effect("prepared_focus_projection_denies_unrelated_granted_observations", () 
       );
       expect((yield* Effect.flip(input.context(receiver))).code).toBe("TOOL_DENIED");
       yield* test.session.close();
+    }),
+  ),
+);
+
+it.effect.each(["source", "context", "result"] as const)(
+  "fix1_later_context_detection_never_publishes_stale_fields %s",
+  (operation) =>
+    database(
+      Effect.gen(function* () {
+        const test = yield* fixture({
+          native: "strict",
+          filename: "alpha.ts",
+          requirement: operation === "context" ? "alpha" : "Useful ordinary requirement.",
+          scannerIO: {
+            acquire: (invocation) =>
+              Effect.sync(() => {
+                const found = Buffer.from(invocation.input).toString("utf8").includes(raw);
+                return {
+                  writeInput: () => Effect.void,
+                  closeInput: () => Effect.void,
+                  stdout: Stream.make(
+                    Buffer.from(
+                      found
+                        ? JSON.stringify([{ RuleID: "fixture-rule", Match: raw, Secret: "alpha" }])
+                        : "[]",
+                    ),
+                  ),
+                  stderr: Stream.empty,
+                  terminate: () => Effect.void,
+                  kill: () => Effect.void,
+                  closed: Effect.succeed({ exitCode: found ? 10 : 0 }),
+                };
+              }),
+          },
+        });
+        const project =
+          operation === "source"
+            ? test.tools.invoke("snapshot.read", { snapshot: "task", path: "alpha.ts" }, test.task)
+            : operation === "context"
+              ? test.input.context(test.task)
+              : test.input.projectResult(test.task, "candidate", {
+                  id: "generated",
+                  type: "production_defect",
+                  claim: "alpha",
+                  conditions: raw,
+                  expected: "expected",
+                  path: "alpha.ts",
+                  line: 1,
+                  requirementIds: [],
+                  sourceArtifactIds: ["source"],
+                });
+        const projected = yield* project.pipe(Effect.result);
+        expect(projected._tag).toBe("Failure");
+        if (projected._tag === "Failure")
+          expect(projected.failure.code).toBe("PREPARATION_UNAVAILABLE");
+        if (operation !== "result") expect((yield* test.session.summary()).state).toBe("partial");
+        const current = yield* project;
+        expect(JSON.stringify(current)).not.toContain("alpha");
+        if (operation === "source")
+          expect((current.content as C.JsonObject).status).toBe("withheld");
+        const original = yield* test.reviews.getArtifact(decodeArtifactId("source"));
+        expect(original?.content.text).toBe(raw);
+        expect(original?.content.path).toBe("alpha.ts");
+        expect(original?.digest).toBe(hash(JSON.stringify({ path: "alpha.ts", text: raw })));
+        expect((yield* test.reviews.get(job.id))?.input.requirements[0]?.text).toBe(
+          operation === "context" ? "alpha" : "Useful ordinary requirement.",
+        );
+        yield* test.session.close();
+      }),
+    ),
+);
+
+it.effect("task3_fix1_native_tool_read_refuses_later_detection_without_app_key_vocabulary", () =>
+  database(
+    Effect.gen(function* () {
+      let detections = 0;
+      let reads = 0;
+      let refusal: string | undefined;
+      const test = yield* fixture({
+        native: "trusted",
+        grantSource: false,
+        onRead: () =>
+          Effect.sync(() => {
+            reads++;
+          }),
+        filename: "alpha.ts",
+        requirement: "Useful ordinary requirement.",
+        scannerIO: {
+          acquire: (invocation) => {
+            const found = Buffer.from(invocation.input).toString("utf8") === raw;
+            if (found) detections++;
+            return Effect.succeed({
+              writeInput: () => Effect.void,
+              closeInput: () => Effect.void,
+              stdout: Stream.make(
+                Buffer.from(
+                  found
+                    ? JSON.stringify([{ RuleID: "fixture-rule", Match: raw, Secret: "alpha" }])
+                    : "[]",
+                ),
+              ),
+              stderr: Stream.empty,
+              terminate: () => Effect.void,
+              kill: () => Effect.void,
+              closed: Effect.succeed({ exitCode: found ? 10 : 0 }),
+            });
+          },
+        },
+      });
+      const rig = yield* NativeRig.makeRig();
+      const run = yield* Effect.forkChild(
+        Native.makeTrustedRun(rig.io, [NativeRig.descriptor])(
+          NativeRig.binding,
+          test.task,
+          {
+            invoke: (name, args, task) =>
+              test.tools.invoke(name, args, task).pipe(
+                Effect.tapError((error) =>
+                  Effect.sync(() => {
+                    refusal = error.code;
+                  }),
+                ),
+              ),
+          },
+          test.controller.signal,
+          { ...rig.control, preflight: () => test.input.preflight(test.task) },
+        ),
+      );
+      try {
+        yield* Deferred.await(rig.spawned);
+        expect((yield* rig.request(NativeRig.initializeBody)).status).toBe(200);
+        yield* rig.emit(NativeRig.initEvent());
+        yield* Deferred.await(rig.initRecorded);
+        yield* rig.sync;
+        expect(reads).toBe(0);
+        expect(detections).toBe(0);
+        const reply = yield* rig.request({
+          jsonrpc: "2.0",
+          id: "later-read",
+          method: "tools/call",
+          params: { name: "snapshot_read", arguments: { snapshot: "task", path: "alpha.ts" } },
+        });
+        expect(reads).toBe(1);
+        expect(detections).toBe(1);
+        expect(refusal).toBe("PREPARATION_UNAVAILABLE");
+        expect(reply.status).toBe(400);
+        expect(JSON.stringify(reply)).not.toContain("alpha");
+        yield* rig.emit(
+          NativeRig.resultEvent({
+            result: JSON.stringify({
+              role: "discovery",
+              candidates: [],
+              reviewedPaths: [],
+              unreviewedPaths: [],
+            }),
+          }),
+        );
+        expect((yield* Fiber.join(run)).failure).toBeNull();
+        expect((yield* test.reviews.getArtifact(decodeArtifactId("source")))?.content).toEqual({
+          path: "alpha.ts",
+          text: raw,
+        });
+      } finally {
+        test.controller.abort();
+        yield* Fiber.interrupt(run);
+        yield* test.session.close();
+      }
     }),
   ),
 );
