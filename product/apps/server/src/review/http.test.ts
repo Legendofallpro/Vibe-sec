@@ -58,6 +58,11 @@ import * as Containers from "./worker/ContainerController.ts";
 import * as Resolver from "./ReviewRunnerResolver.ts";
 import * as Result from "./worker/VitestResult.ts";
 
+const decodeSavedHttpProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
+const decodeFixtureHttpConnection = Schema.decodeUnknownSync(
+  Configuration.ResponsesConnectionConfiguration,
+);
+const decodeFixtureHttpExecution = Schema.decodeUnknownSync(Configuration.ExecutionConfiguration);
 const decodeCapabilityRecord = Schema.decodeUnknownSync(C.CapabilityRecord);
 const decodeCapabilityInspection = Schema.decodeUnknownSync(C.PublicCapabilityInspection);
 const decodeCapabilityNative = Schema.decodeUnknownSync(
@@ -283,6 +288,14 @@ const setup = (
       }),
     );
     const engineLayer = Engine.layer.pipe(
+      Layer.provideMerge(
+        Layer.effect(
+          Engine.CapabilityBindings,
+          Effect.map(Capabilities.ReviewCapabilityService, (capabilities) =>
+            Engine.CapabilityBindings.of({ bind: capabilities.bindTask }),
+          ),
+        ),
+      ),
       Layer.provideMerge(Reports.layer),
       Layer.provideMerge(Policy.layer),
       Layer.provideMerge(Policy.requirementVerificationLayer),
@@ -301,6 +314,34 @@ const setup = (
 
     const auth = yield* run(Auth.EnvironmentAuth);
     const configuration = yield* run(Configuration.ReviewConfigurationStore);
+    // The configured binder validates immutable originals even with this controlled runner port.
+    yield* run(
+      configuration.putConnection(
+        decodeFixtureHttpConnection({
+          id: route.connectionId,
+          identity: "synthetic-http-original",
+          label: "Synthetic HTTP original",
+          kind: "openai-responses",
+          endpoint: "https://synthetic-http.invalid/responses",
+        }),
+      ),
+    );
+    yield* run(
+      configuration.putExecution(
+        decodeFixtureHttpExecution({
+          id: "frozen-source-only",
+          runtime: null,
+          preparation: { registry: "https://registry.npmjs.org/", commands: [] },
+          scripts: false,
+        }),
+      ),
+    );
+    yield* run(
+      configuration.appendProfile(
+        { profile: decodeSavedHttpProfile(profile), executionId: "frozen-source-only" },
+        0,
+      ),
+    );
     for (const id of ["repo-one", "repo-two"])
       yield* run(
         configuration.putRepository(
@@ -1383,6 +1424,7 @@ const applicationFixture = (
       if (options.inspectionOnly)
         throw new Error("Inspection must not touch an execution, network or credential port");
     };
+    let applicationCapabilities: CapabilityStore.ReviewCapabilityStore["Service"] | undefined;
     const boundaryLayer = Layer.mergeAll(
       options.inspectionOnly
         ? Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
@@ -1463,102 +1505,128 @@ const applicationFixture = (
       ),
       Layer.succeed(Responses.ResponsesHttp, {
         post: (request) =>
-          Effect.sync(() => {
-            inspectionPort();
-            requests++;
-            const history = Schema.decodeUnknownSync(Schema.Array(C.JsonObject))(
-              request.body.input,
-            );
-            const assigned = JSON.parse(String(history[0]!.content)) as {
-              role: C.ReviewRole;
-              paths: string[];
-            };
-            const outputs = history
-              .filter((item) => item.type === "function_call_output")
-              .map((item) =>
-                Schema.decodeUnknownSync(C.JsonObject)(JSON.parse(String(item.output))),
+          Effect.gen(function* () {
+            // The real Application binder must have committed before any synthetic HTTP effect.
+            const capabilityStore = applicationCapabilities;
+            if (!capabilityStore)
+              return yield* Effect.die("Application capability graph is unavailable");
+            const jobs = yield* runBase(reviews.listJobs({ cursor: null, limit: 200 }));
+            const running = jobs.jobs.filter((job) => job.state === "running");
+            for (const job of running) {
+              const attempts = yield* runBase(reviews.listAttempts(job.id));
+              for (const attempt of attempts.filter((attempt) => attempt.state === "running")) {
+                const binding = yield* runBase(capabilityStore.getAttemptBinding(attempt.id));
+                expect(binding).toMatchObject({
+                  attemptId: attempt.id,
+                  taskId: attempt.taskId,
+                  requestDigest: attempt.requestDigest,
+                });
+              }
+            }
+            return yield* Effect.sync(() => {
+              inspectionPort();
+              requests++;
+              const history = Schema.decodeUnknownSync(Schema.Array(C.JsonObject))(
+                request.body.input,
               );
-            const tool = (name: string, args: C.JsonObject) =>
-              frames([
+              const assigned = JSON.parse(String(history[0]!.content)) as {
+                role: C.ReviewRole;
+                paths: string[];
+              };
+              const outputs = history
+                .filter((item) => item.type === "function_call_output")
+                .map((item) =>
+                  Schema.decodeUnknownSync(C.JsonObject)(JSON.parse(String(item.output))),
+                );
+              const tool = (name: string, args: C.JsonObject) =>
+                frames([
+                  {
+                    type: "function_call",
+                    id: `item-${requests}`,
+                    call_id: `call-${requests}`,
+                    name,
+                    arguments: JSON.stringify(args),
+                    status: "completed",
+                  },
+                ]);
+              if (assigned.role === "discovery" && outputs.length === 0)
+                return tool("snapshot_read", { snapshot: "task", path: "app.ts" });
+              if (assigned.role === "discovery" && outputs.length === 1)
+                return tool("finding_submit", {
+                  type: "production_defect",
+                  claim: "Empty input returns null.",
+                  conditions: "Input is empty.",
+                  expected: "An array is expected.",
+                  path: "app.ts",
+                  line: 1,
+                  requirementIds: [],
+                  sourceArtifactIds: [String(outputs[0]!.artifactId)],
+                });
+              if (assigned.role !== "discovery" && outputs.length === 0)
+                return tool("snapshot_search", { snapshot: "task", query: "__review_context__" });
+              const context =
+                assigned.role === "discovery"
+                  ? null
+                  : Schema.decodeUnknownSync(C.JsonObject)(outputs[0]!.taskContext);
+              const candidates =
+                assigned.role === "discovery"
+                  ? [Schema.decodeUnknownSync(C.Candidate)(outputs[1])]
+                  : Schema.decodeUnknownSync(Schema.Array(C.Candidate))(context!.candidates);
+              if (
+                options.requestedCheck &&
+                assigned.role === "investigation" &&
+                outputs.length === 1
+              )
+                return tool("check_request", {
+                  snapshot: "task",
+                  source: {
+                    path: "check.test.ts",
+                    text: "test('empty', () => expect(empty()).toEqual([]));",
+                  },
+                  variant: null,
+                  assertionRequirementIds: [],
+                  profile: "vitest",
+                });
+              let artifact: C.RoleArtifact;
+              if (assigned.role === "discovery")
+                artifact = {
+                  role: "discovery",
+                  candidates,
+                  reviewedPaths: assigned.paths,
+                  unreviewedPaths: [],
+                };
+              else if (assigned.role === "investigation")
+                artifact = {
+                  role: "investigation",
+                  findingId: candidates[0]!.id,
+                  requirementIds: [],
+                  sourceArtifactIds: candidates[0]!.sourceArtifactIds,
+                  checkRequests: [],
+                  assumptions: [],
+                  conflicts: [],
+                };
+              else if (assigned.role === "challenge")
+                artifact = { role: "challenge", findingId: candidates[0]!.id, objections: [] };
+              else
+                artifact = {
+                  role: "reporting",
+                  narrative:
+                    "The recorded source returns null. Execution support is not certified.",
+                  findingIds: candidates.map((candidate) => candidate.id),
+                  observationIds: [],
+                };
+              return frames([
                 {
-                  type: "function_call",
-                  id: `item-${requests}`,
-                  call_id: `call-${requests}`,
-                  name,
-                  arguments: JSON.stringify(args),
+                  type: "message",
+                  id: `message-${requests}`,
+                  role: "assistant",
                   status: "completed",
+                  content: [
+                    { type: "output_text", text: JSON.stringify(artifact), annotations: [] },
+                  ],
                 },
               ]);
-            if (assigned.role === "discovery" && outputs.length === 0)
-              return tool("snapshot_read", { snapshot: "task", path: "app.ts" });
-            if (assigned.role === "discovery" && outputs.length === 1)
-              return tool("finding_submit", {
-                type: "production_defect",
-                claim: "Empty input returns null.",
-                conditions: "Input is empty.",
-                expected: "An array is expected.",
-                path: "app.ts",
-                line: 1,
-                requirementIds: [],
-                sourceArtifactIds: [String(outputs[0]!.artifactId)],
-              });
-            if (assigned.role !== "discovery" && outputs.length === 0)
-              return tool("snapshot_search", { snapshot: "task", query: "__review_context__" });
-            const context =
-              assigned.role === "discovery"
-                ? null
-                : Schema.decodeUnknownSync(C.JsonObject)(outputs[0]!.taskContext);
-            const candidates =
-              assigned.role === "discovery"
-                ? [Schema.decodeUnknownSync(C.Candidate)(outputs[1])]
-                : Schema.decodeUnknownSync(Schema.Array(C.Candidate))(context!.candidates);
-            if (options.requestedCheck && assigned.role === "investigation" && outputs.length === 1)
-              return tool("check_request", {
-                snapshot: "task",
-                source: {
-                  path: "check.test.ts",
-                  text: "test('empty', () => expect(empty()).toEqual([]));",
-                },
-                variant: null,
-                assertionRequirementIds: [],
-                profile: "vitest",
-              });
-            let artifact: C.RoleArtifact;
-            if (assigned.role === "discovery")
-              artifact = {
-                role: "discovery",
-                candidates,
-                reviewedPaths: assigned.paths,
-                unreviewedPaths: [],
-              };
-            else if (assigned.role === "investigation")
-              artifact = {
-                role: "investigation",
-                findingId: candidates[0]!.id,
-                requirementIds: [],
-                sourceArtifactIds: candidates[0]!.sourceArtifactIds,
-                checkRequests: [],
-                assumptions: [],
-                conflicts: [],
-              };
-            else if (assigned.role === "challenge")
-              artifact = { role: "challenge", findingId: candidates[0]!.id, objections: [] };
-            else
-              artifact = {
-                role: "reporting",
-                narrative: "The recorded source returns null. Execution support is not certified.",
-                findingIds: candidates.map((candidate) => candidate.id),
-                observationIds: [],
-              };
-            return frames([
-              {
-                type: "message",
-                id: `message-${requests}`,
-                role: "assistant",
-                status: "completed",
-                content: [{ type: "output_text", text: JSON.stringify(artifact), annotations: [] }],
-              },
-            ]);
+            });
           }),
       }),
     );
@@ -1615,6 +1683,7 @@ const applicationFixture = (
         Layer.provideMerge(Layer.succeedContext(baseContext)),
       ),
     );
+    applicationCapabilities = Context.get(context, CapabilityStore.ReviewCapabilityStore);
     const run = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
       operation.pipe(Effect.provide(context));
 
@@ -2582,6 +2651,25 @@ it.live.each([false, true])(
         );
         expect(report.content).toContain("Empty input returns null");
         expect(report.content).toContain("observed-direct-model");
+        const capabilities = JSON.parse(report.content).capabilityAttempts;
+        const attempts = yield* fixture.run(fixture.reviews.listAttempts(job.id));
+        expect(capabilities).toHaveLength(attempts.length);
+        for (const attempt of capabilities)
+          expect(attempt).toMatchObject({
+            recordedAt: expect.any(String),
+            inspection: { status: "unverified", checkedAt: null, recordIds: [] },
+          });
+        const beforeExport = fixture.counts();
+        const markdownResponse = yield* Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${job.id}/export?format=markdown`, fixture.issued.token),
+            fixture.context,
+          ),
+        );
+        expect(markdownResponse.status).toBe(200);
+        const markdown = decodeReviewExport(yield* Effect.promise(() => markdownResponse.json()));
+        expect(markdown.content).toContain("## Attempt capability history");
+        expect(fixture.counts()).toEqual(beforeExport);
         expect(fixture.counts().nativeCalls).toBe(0);
         expect(fixture.counts().dockerCalls).toBe(0);
         expect(fixture.counts().requests).toBeGreaterThan(0);

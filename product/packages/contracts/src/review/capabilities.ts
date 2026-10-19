@@ -144,3 +144,35 @@ export const CapabilityInspectionQuery = Schema.Unknown.pipe(
   ),
 );
 export type CapabilityInspectionQuery = typeof CapabilityInspectionQuery.Type;
+
+const attemptBindingShape = Schema.Struct({
+  attemptId: Configuration.ReviewConfigurationId,
+  taskId: Review.TaskId.check(Schema.makeFilter(Schema.is(Configuration.ReviewConfigurationId))),
+  reviewId: Review.ReviewId.check(
+    Schema.makeFilter(Schema.is(Configuration.ReviewConfigurationId)),
+  ),
+  requestDigest: sha256,
+  key: CapabilityKey,
+  keyDigest: sha256,
+  recordedAt: timestamp,
+  inspection: PublicCapabilityInspection,
+}).check(
+  Schema.makeFilter(
+    (value) =>
+      value.keyDigest === value.inspection.keyDigest &&
+      value.inspection.recordIds.length === value.inspection.records.length &&
+      value.inspection.recordIds.every((id, index) => id === value.inspection.records[index]?.id) &&
+      new TextEncoder().encode(JSON.stringify(value)).byteLength <= 1048576,
+  ),
+);
+/** Immutable backend history. Public reports select only the safe inspection and capture time. */
+export const AttemptCapabilityBinding = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    attemptBindingShape,
+    SchemaTransformation.transformEffect<typeof attemptBindingShape.Encoded, unknown>({
+      decode: SchemaParser.decodeUnknownEffect(attemptBindingShape, { onExcessProperty: "error" }),
+      encode: (value) => Effect.succeed(value),
+    }),
+  ),
+);
+export type AttemptCapabilityBinding = typeof AttemptCapabilityBinding.Type;

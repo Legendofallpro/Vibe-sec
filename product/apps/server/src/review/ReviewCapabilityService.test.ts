@@ -134,6 +134,8 @@ it.effect(
         ),
         Layer.provide(
           Layer.succeed(Store.ReviewCapabilityStore, {
+            bindAttempt: () => Effect.die("No bind"),
+            getAttemptBinding: () => Effect.die("No historical read"),
             appendEvidence: () => Effect.die("No append"),
             listForKey: (digest) => {
               expect(digest).toBe(Key.keyDigest(key));

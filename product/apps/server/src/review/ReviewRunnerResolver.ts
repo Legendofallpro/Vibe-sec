@@ -4,6 +4,8 @@ import { Context, Effect, Layer, Option, Semaphore } from "effect";
 import * as Engine from "./AutomatedReviewService.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Reviews from "./ReviewStore.ts";
+import * as Capabilities from "./ReviewCapabilityStore.ts";
+import * as CapabilityKey from "./ReviewCapabilityKey.ts";
 import * as Settings from "./ReviewSettingsService.ts";
 import * as Credentials from "./CredentialStore.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
@@ -72,6 +74,7 @@ const freeze = <A>(value: A): A => {
 const make = Effect.gen(function* () {
   const configuration = yield* Configuration.ReviewConfigurationStore;
   const reviews = yield* Reviews.ReviewStore;
+  const capabilities = yield* Capabilities.ReviewCapabilityStore;
   const credentialAccess = yield* Settings.CredentialAccess;
   const settings = yield* Effect.serviceOption(Settings.ReviewSettingsService);
   const responsesHttp = yield* Responses.ResponsesHttp;
@@ -172,6 +175,35 @@ const make = Effect.gen(function* () {
       !Configuration.routeContractsMatch(route, primary.value, fallbackConnection?.value ?? null)
     )
       return yield* profileUnavailable();
+    const original = task.route.connectionId === primary.value.id ? primary : fallbackConnection;
+    if (!original) return yield* profileUnavailable();
+    const expectedKey = yield* CapabilityKey.deriveKey(original.value, task.route.model, task.role);
+    // Inspect actual retained IDs, including legacy IDs outside the engine naming convention.
+    const attempts = (yield* reviews.listAttempts(job.id)).filter(
+      (attempt) => attempt.taskId === task.id,
+    );
+    let bound = 0;
+    for (const attempt of attempts) {
+      const binding = yield* capabilities.getAttemptBinding(attempt.id);
+      if (!binding) continue;
+      bound++;
+      if (
+        binding.taskId !== task.id ||
+        binding.reviewId !== job.id ||
+        binding.requestDigest !== attempt.requestDigest ||
+        binding.keyDigest !== CapabilityKey.keyDigest(expectedKey) ||
+        !NodeUtil.isDeepStrictEqual(binding.key, expectedKey)
+      )
+        return yield* Runner.error(
+          "CAPABILITY_BINDING_MISMATCH",
+          "The original attempt capability selection does not match this implementation.",
+        );
+    }
+    if (bound > 0 && attempts.length !== 1)
+      return yield* Runner.error(
+        "CAPABILITY_BINDING_MISMATCH",
+        "The original attempt capability selection does not match this implementation.",
+      );
     const connection = yield* resolveConnection(task.route.connectionId);
     const budget = yield* Runner.RequestBudget;
     const common = Layer.mergeAll(

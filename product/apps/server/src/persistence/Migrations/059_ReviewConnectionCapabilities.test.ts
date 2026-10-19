@@ -13,7 +13,10 @@ it.effect(
       yield* sql`INSERT INTO review_snapshots (id, repository_id, body) VALUES ('snapshot', 'repo', '{"preserved":true}')`;
       yield* sql`INSERT INTO review_jobs (id, repository_id, snapshot_id, base_snapshot_id, state, body) VALUES ('job', 'repo', 'snapshot', 'snapshot', 'queued', '{"accepted":true}')`;
       yield* sql`INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at) VALUES ('session', 'owner', '["access:write"]', 'bearer-access-token', '2026-01-01', '2027-01-01')`;
-      expect(yield* Migrations.runMigrations()).toEqual([[59, "ReviewConnectionCapabilities"]]);
+      expect(yield* Migrations.runMigrations()).toEqual([
+        [59, "ReviewConnectionCapabilities"],
+        [60, "ReviewAttemptCapabilities"],
+      ]);
       expect(
         (yield* sql<{ name: string }>`PRAGMA table_info(review_connection_capabilities)`).map(
           (row) => row.name,

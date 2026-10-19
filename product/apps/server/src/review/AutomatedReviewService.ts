@@ -41,6 +41,13 @@ export class RunnerDispatch extends Context.Service<
     ) => Effect.Effect<C.RunnerResult, C.ReviewError, Runner.RequestBudget>;
   }
 >()("t3/review/RunnerDispatch") {}
+/** Every new attempt captures its original capability history before dispatch authority exists. */
+export class CapabilityBindings extends Context.Service<
+  CapabilityBindings,
+  {
+    readonly bind: (task: C.RoleTask, attemptId: string) => Effect.Effect<void, C.ReviewError>;
+  }
+>()("t3/review/CapabilityBindings") {}
 export interface FrozenExecution {
   readonly identity: string;
   readonly worker: Worker.ManagedWorker["Service"];
@@ -182,6 +189,7 @@ const make = Effect.gen(function* () {
   const source = yield* Source.SourceAccess;
   const registeredSources = yield* Policy.RegisteredRequirementSources;
   const dispatch = yield* RunnerDispatch;
+  const capabilityBindings = yield* CapabilityBindings;
   const execution = yield* ExecutionSelection;
   const evidence = yield* Policy.EvidencePolicy;
   const renderer = yield* Reports.ReportRenderer;
@@ -232,10 +240,10 @@ const make = Effect.gen(function* () {
       ? events.find((event) => event.type === "task.dispatch" && event.payload.taskId === task.id)
       : null;
     const taskMs = started
-      ? task!.remaining.taskMs - Math.max(0, Date.now() - Date.parse(started.at))
+      ? Store.taskDeadline(task!, started, limits.taskMs) - Date.now()
       : limits.taskMs;
     const requests = events.filter((event) => event.type === "model.request-reserved").length;
-    if (!Number.isFinite(jobMs) || jobMs <= 0 || taskMs <= 0)
+    if (!Number.isFinite(jobMs) || !Number.isFinite(taskMs) || jobMs <= 0 || taskMs <= 0)
       return yield* error("TIME_LIMIT", "The review or task time limit is exhausted.");
     if (needsModelRequest && requests >= limits.modelRequests)
       return yield* error("REQUEST_LIMIT", "The review model request limit is exhausted.");
@@ -394,12 +402,33 @@ const make = Effect.gen(function* () {
       remoteStop: "confirmed",
     };
     yield* store.putAttempt(attempt);
+    yield* capabilityBindings.bind(task, attempt.id);
+    // Binding yields to persistence. Cancellation and the original deadline can win that milestone.
+    const current = yield* store.get(job.id);
+    if (
+      signal.aborted ||
+      !current ||
+      current.state !== "running" ||
+      current.cancellationReason !== null ||
+      !active.has(job.id)
+    )
+      return yield* error("TASK_DENIED", "The review is not active.");
+    const available = yield* remaining(job);
+    if (repairDeadline !== undefined && repairDeadline <= Date.now())
+      return yield* error("TIME_LIMIT", "The original task deadline is exhausted.");
+    const dispatchAt = Date.now();
+    const deadline = Math.min(
+      dispatchAt + task.remaining.taskMs,
+      dispatchAt + available.taskMs,
+      repairDeadline ?? Infinity,
+    );
     const intent = yield* store.appendNext(job.id, {
       type: "task.dispatch",
       handler: "dispatch",
       intentId: `task:${task.id}`,
-      at: new Date().toISOString(),
+      at: new Date(dispatchAt).toISOString(),
       payload: {
+        deadline,
         taskId: task.id,
         role,
         purpose,
@@ -410,12 +439,38 @@ const make = Effect.gen(function* () {
     if (!(yield* store.claimDispatch(job.id, intent.sequence)))
       return yield* error("TASK_RECONCILIATION", "The original task dispatch cannot be replayed.");
     yield* store.putAttempt({ ...attempt, state: "running", remoteStop: "unknown" });
+    let deadlineExpired = false;
+    const taskController = yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        signal.addEventListener("abort", abort, { once: true });
+        if (signal.aborted) abort();
+        return { controller, abort };
+      }),
+      ({ controller, abort }) =>
+        Effect.sync(() => {
+          signal.removeEventListener("abort", abort);
+          controller.abort();
+        }),
+    );
+    const taskSignal = taskController.controller.signal;
+    yield* Effect.forkScoped(
+      Effect.sleep(Math.max(0, deadline - Date.now())).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            deadlineExpired = true;
+            taskController.controller.abort();
+          }),
+        ),
+      ),
+    );
     const tools = yield* Tools.ReviewTools.pipe(
       Effect.provide(Tools.layer),
       Effect.provideService(Store.ReviewStore, store),
       Effect.provideService(Source.SourceAccess, source),
       Effect.provideService(Tools.CheckDispatch, {
-        dispatch: (request) => runCheck(job, frozen, signal, request),
+        dispatch: (request) => runCheck(job, frozen, taskSignal, request),
       }),
     );
     const running = active.get(job.id);
@@ -458,9 +513,25 @@ const make = Effect.gen(function* () {
         }).pipe(Effect.uninterruptible),
     };
     const trusted = task.route.nativeContract === "native-trusted-host-v1";
-    const result = yield* (
-      trusted ? dispatch.run(task, tools, signal, owned) : dispatch.run(task, tools, signal)
+    let result = yield* (
+      trusted ? dispatch.run(task, tools, taskSignal, owned) : dispatch.run(task, tools, taskSignal)
     ).pipe(Effect.provideService(Runner.RequestBudget, budget), Effect.result);
+    if (deadlineExpired && !signal.aborted)
+      result = yield* Effect.result(
+        Effect.fail(
+          Runner.error(
+            "DISPATCHED_TIME_LIMIT",
+            "The original task deadline is exhausted.",
+            (
+              result._tag === "Failure"
+                ? result.failure.retry === "uncertain"
+                : result.success.status === "uncertain"
+            )
+              ? "uncertain"
+              : "none",
+          ),
+        ),
+      );
     return yield* Effect.gen(function* () {
       running.currentTask = null;
       yield* store.completeDispatch(job.id, intent.sequence);
@@ -550,7 +621,7 @@ const make = Effect.gen(function* () {
         return {
           artifact: null,
           failure: result.failure,
-          deadline: Date.parse(intent.at) + task.remaining.taskMs,
+          deadline,
           interrupted: trusted && uncertain,
           stop: trusted
             ? uncertain || (paid && !repairable)
@@ -572,7 +643,7 @@ const make = Effect.gen(function* () {
         return {
           artifact: null,
           failure: decoded.failure,
-          deadline: Date.parse(intent.at) + task.remaining.taskMs,
+          deadline,
           stop: true,
           interrupted: true,
         };
@@ -594,9 +665,9 @@ const make = Effect.gen(function* () {
         confirmed &&
         nativeMatches &&
         acknowledged &&
-        (output.status === "cancelled" || signal.aborted);
+        (output.status === "cancelled" || taskSignal.aborted);
       const nativeCompletion =
-        trusted && nativeMatches && normal && acknowledged && !signal.aborted;
+        trusted && nativeMatches && normal && acknowledged && !taskSignal.aborted;
       if (
         output.status !== "completed" ||
         output.artifact === null ||
@@ -642,7 +713,7 @@ const make = Effect.gen(function* () {
         return {
           artifact: null,
           failure: null,
-          deadline: Date.parse(intent.at) + task.remaining.taskMs,
+          deadline,
           interrupted: trusted && !nativeCancelled,
           stop: trusted || output.remoteStop === "unknown" || output.status === "cancelled",
         };
@@ -650,6 +721,22 @@ const make = Effect.gen(function* () {
       const validated = yield* Tools.validateFocusedArtifact(store, task, output.artifact).pipe(
         Effect.result,
       );
+      // Final validation yields to storage. An accepted parent stop remains distinct from expiry.
+      if (!trusted && (signal.aborted || deadlineExpired || Date.now() >= deadline)) {
+        yield* store.putAttempt({ ...attempt, state: "cancelled", remoteStop: output.remoteStop });
+        yield* record(job, "task.limited", {
+          taskId: task.id,
+          role,
+          code: signal.aborted ? "CANCELLED" : "TIME_LIMIT",
+          requestedConnectionId: task.route.connectionId,
+          requestedModel: task.route.model,
+          actualConnectionId: output.actualConnectionId,
+          actualModel: output.actualModel,
+          usage: output.usage,
+          remoteStop: output.remoteStop,
+        });
+        return { artifact: null, failure: null, deadline, stop: true };
+      }
       if (validated._tag === "Failure") {
         yield* store.putAttempt({ ...attempt, state: "failed", remoteStop: output.remoteStop });
         yield* record(job, "task.limited", {
@@ -665,7 +752,7 @@ const make = Effect.gen(function* () {
         return {
           artifact: null,
           failure: validated.failure,
-          deadline: Date.parse(intent.at) + task.remaining.taskMs,
+          deadline,
           stop: false,
         };
       }
@@ -677,37 +764,19 @@ const make = Effect.gen(function* () {
         return {
           artifact: admission === "completed" ? validated.success : null,
           failure: null,
-          deadline: Date.parse(intent.at) + task.remaining.taskMs,
+          deadline,
           stop: admission !== "completed",
         };
       }
-      const outputId = artifactId(`role-output-${task.id}`);
-      yield* store.putArtifact({
-        id: outputId,
-        reviewId: job.id,
-        snapshotId: job.snapshotId,
-        kind: "role-artifact",
-        content: Schema.decodeUnknownSync(C.JsonObject)(validated.success),
-        digest: Result.digest(Result.canonicalJson(validated.success)),
-      });
-      yield* store.putAttempt({ ...attempt, state: "completed", remoteStop: output.remoteStop });
-      yield* record(job, "task.completed", {
-        taskId: task.id,
-        role,
-        artifactId: outputId,
-        ...(native === undefined ? {} : { native }),
-        requestedConnectionId: task.route.connectionId,
-        requestedModel: task.route.model,
-        actualConnectionId: output.actualConnectionId,
-        actualModel: output.actualModel,
-        usage: output.usage,
-        remoteStop: output.remoteStop,
+      const admission = yield* store.completeDirectTask(task, attempt.id, {
+        ...output,
+        artifact: validated.success,
       });
       return {
-        artifact: validated.success,
+        artifact: admission === "completed" ? validated.success : null,
         failure: null,
-        deadline: Date.parse(intent.at) + task.remaining.taskMs,
-        stop: false,
+        deadline,
+        stop: admission !== "completed",
       };
     }).pipe(
       Effect.catch((failure) => {
@@ -725,14 +794,14 @@ const make = Effect.gen(function* () {
           return {
             artifact: null,
             failure,
-            deadline: Date.parse(intent.at) + task.remaining.taskMs,
+            deadline,
             stop: true,
             interrupted: true,
           };
         });
       }),
     );
-  });
+  }, Effect.scoped);
   const runRole = Effect.fnUntraced(function* (
     job: C.ReviewJob,
     frozen: FrozenExecution,
@@ -1327,22 +1396,47 @@ const make = Effect.gen(function* () {
     reason: string,
   ) {
     const principal = yield* strict(C.ReviewPrincipal, rawPrincipal);
-    const job = yield* store.get(yield* strict(C.ReviewId, reviewId));
+    const requestedId = yield* strict(C.ReviewId, reviewId);
+    const owned = active.get(requestedId);
+    let acceptedOwnedStop = false;
+    if (owned) {
+      // The accepted immutable repository grants only stopping this already-owned active entry.
+      // Stop before a database read can queue behind completion; durable authority still follows.
+      yield* authorize(principal, owned.job.input.repositoryId, "cancel");
+      if (!reason.trim() || Buffer.byteLength(reason) > 8192)
+        return yield* error("INVALID_INPUT", "A bounded cancellation reason is required.");
+      if (active.get(requestedId) === owned) {
+        owned.controller.abort();
+        acceptedOwnedStop = true;
+      }
+    }
+    const job = yield* store.get(requestedId);
     if (!job) return yield* error("NOT_FOUND", "The review does not exist.");
     yield* authorize(principal, job.input.repositoryId, "cancel");
     if (!reason.trim() || Buffer.byteLength(reason) > 8192)
       return yield* error("INVALID_INPUT", "A bounded cancellation reason is required.");
-    if (!["queued", "running", "cancelling"].includes(job.state)) return yield* publicJob(job);
-    const running = active.get(job.id);
-    const cancelled = yield* store.updateJob(job.id, {
+    if (!acceptedOwnedStop && !["queued", "running", "cancelling"].includes(job.state))
+      return yield* publicJob(job);
+    const current = active.get(job.id);
+    const running = acceptedOwnedStop ? (current === owned ? current : undefined) : current;
+    // Finish this accepted owned stop durably even if its pipeline finalized during the read.
+    // Previously saved reports and completed attempts keep their original facts.
+    // Authorized cancellation stops new effects while its durable state/event writes wait.
+    running?.controller.abort();
+    yield* store.updateJob(job.id, {
       state: running ? "cancelling" : "cancelled",
       cancellationReason: reason,
     });
     yield* record(job, "review.cancel-requested", { reason });
-    running?.controller.abort();
+    // Finish may have read the pre-cancellation state while this durable write waited.
+    // The captured owner remains authoritative for its finished/acknowledged resources.
+    if (running?.pipelineFinished && running.pendingOwned.size === 0) {
+      yield* store.updateJob(job.id, { state: "cancelled" });
+      if (active.get(job.id) === running) yield* finish(job);
+    }
     waiting.delete(job.id);
     yield* pump();
-    return yield* publicJob(cancelled);
+    return yield* publicJob((yield* store.get(job.id))!);
   });
   const dispatchPending = Effect.fn("AutomatedReviewService.dispatchPending")(function* () {
     let cursor: string | null = null;

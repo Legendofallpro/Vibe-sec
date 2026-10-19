@@ -1,3 +1,7 @@
+import * as CapabilityKey from "./ReviewCapabilityKey.ts";
+import * as Projection from "./ReviewCapabilityProjection.ts";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as CapabilityStore from "./ReviewCapabilityStore.ts";
 import { expect, it } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
 import { Cause, Deferred, Effect, Fiber, Layer, Queue, Schema, Stream } from "effect";
@@ -283,6 +287,7 @@ const fixture = (
     }),
   );
   const layer = Resolver.layer.pipe(
+    Layer.provideMerge(CapabilityStore.layer),
     Layer.provideMerge(
       Layer.mergeAll(Configuration.layer, Reviews.layer).pipe(
         Layer.provideMerge(SqlitePersistenceMemory),
@@ -1544,5 +1549,78 @@ it.effect(
         }).pipe(Effect.provide(production.layer)),
       ),
     );
+  },
+);
+
+it.effect.each(["exact", "legacy", "noncanonical-mismatch", "ambiguous"] as const)(
+  "original capability binding %s is checked before credentials reservation and selected runtime",
+  (kind) => {
+    const rig = fixture();
+    return Effect.gen(function* () {
+      const { reviews } = yield* seed;
+      const task = taskFor(job);
+      yield* registerTask(reviews, task);
+      const attempt: Reviews.StoredAttempt = {
+        id: "retained-noncanonical-attempt",
+        taskId: task.id,
+        state: "planned",
+        remoteStop: "confirmed",
+        requestDigest: Result.digest(Result.canonicalJson(task)),
+      };
+      yield* reviews.putAttempt(attempt);
+      if (kind !== "legacy") {
+        const key = yield* CapabilityKey.deriveKey(connection, task.route.model, task.role);
+        const originalKey =
+          kind === "noncanonical-mismatch"
+            ? { ...key, adapterVersion: "private-older-adapter-canary" }
+            : key;
+        const binding = {
+          attemptId: attempt.id,
+          taskId: task.id,
+          reviewId: job.id,
+          requestDigest: attempt.requestDigest,
+          key: originalKey,
+          keyDigest: CapabilityKey.keyDigest(originalKey),
+          recordedAt: "2026-10-18T00:00:00.000Z",
+          inspection: Projection.project(originalKey, CapabilityKey.declaration(connection), []),
+        };
+        const capabilities = yield* CapabilityStore.ReviewCapabilityStore;
+        if (kind === "noncanonical-mismatch") {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO review_attempt_capabilities VALUES (${binding.attemptId}, ${binding.taskId}, ${binding.reviewId}, ${binding.keyDigest}, ${Result.canonicalJson(binding)})`;
+        } else yield* capabilities.bindAttempt(binding);
+        if (kind === "ambiguous")
+          yield* reviews.putAttempt({ ...attempt, id: "second-retained-attempt" });
+      }
+      const resolver = yield* Resolver.ReviewRunnerResolver;
+      const result = yield* resolver
+        .run(task, tools, new AbortController().signal)
+        .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)), Effect.result);
+      if (kind === "noncanonical-mismatch" || kind === "ambiguous") {
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure") {
+          expect(result.failure.code).toBe("CAPABILITY_BINDING_MISMATCH");
+          expect(JSON.stringify(result.failure)).not.toContain("private-older-adapter-canary");
+        }
+        expect(rig.credentialAcquisitions()).toBe(0);
+        expect(rig.requests).toEqual([]);
+        expect(rig.nativeProcesses()).toBe(0);
+        expect(rig.nativePolicies()).toBe(0);
+        expect(
+          (yield* reviews.events(job.id)).filter(
+            (event) => event.type === "model.request-reserved",
+          ),
+        ).toEqual([]);
+      } else {
+        expect(result._tag).toBe("Success");
+        expect(rig.requests).toHaveLength(1);
+        expect(rig.credentialAcquisitions()).toBe(1);
+        expect(
+          (yield* reviews.events(job.id)).filter(
+            (event) => event.type === "model.request-reserved",
+          ),
+        ).toHaveLength(1);
+      }
+    }).pipe(Effect.provide(rig.layer));
   },
 );
