@@ -1,9 +1,12 @@
+import * as NodeCrypto from "node:crypto";
+import * as PreparationStore from "./input/SecretPreparationStore.ts";
 import * as C from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Store from "./ReviewStore.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Capabilities from "./ReviewCapabilityStore.ts";
 import * as Evidence from "./ManagedEvidence.ts";
 import * as Result from "./worker/VitestResult.ts";
@@ -18,6 +21,10 @@ export interface ExportArtifact {
 export class ReportRenderer extends Context.Service<
   ReportRenderer,
   {
+    readonly renderPreparedView: (
+      job: C.ReviewJob,
+      format: "json" | "markdown",
+    ) => Effect.Effect<ExportArtifact, C.ReviewError>;
     readonly render: (
       job: C.ReviewJob,
       format: "json" | "markdown",
@@ -121,9 +128,117 @@ const literalBlock = (text: string, language: "json" | "text") => {
 };
 const error = (code: string, message: string) =>
   new C.ReviewError({ code, message, field: null, retry: "none" });
+/** Historical policy semantics are immutable; a future policy must use a new mapping key. */
+const closedModelTextV1Limits = Object.freeze({
+  unitBytes: 65536,
+  lineBytes: 32768,
+  units: 256,
+  originalBytes: 4194304,
+  findingsPerUnit: 256,
+  spansPerJob: 4096,
+  stdoutBytes: 262144,
+  stderrBytes: 65536,
+  automaticMs: 10000,
+  detailedMs: 30000,
+  processMs: 2000,
+});
+const nominalPreparationLimits = (policy: string) =>
+  policy === "closed-model-text-v1" ? closedModelTextV1Limits : null;
 const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
+  const configuration = yield* Configuration.ReviewConfigurationStore;
+  const preparation = yield* PreparationStore.SecretPreparationStore;
   const capabilities = yield* Capabilities.ReviewCapabilityStore;
+  const preparationLimits = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    summary: C.SecretPreparationSummaryV1,
+    observations: ReadonlyArray<C.SecretPreparationObservationV1>,
+  ) {
+    const unavailable = (reason: string) => ({
+      schemaVersion: 1,
+      state: "unavailable",
+      executionId: summary.executionId,
+      policyDigest: summary.policyDigest,
+      nominal: null,
+      effective: null,
+      limitations: [reason],
+    });
+    if (summary.state === "legacy-unprepared") return unavailable("legacy-unprepared");
+    const profile = yield* configuration.getProfile(job.input.profileId, job.input.profileVersion);
+    if (
+      !profile ||
+      Result.canonicalJson(profile.value.profile) !== Result.canonicalJson(job.profile) ||
+      profile.value.executionId !== summary.executionId
+    )
+      return unavailable("producing-policy-unavailable");
+    const saved = yield* configuration.getExecution(profile.value.executionId);
+    if (!saved || !("schemaVersion" in saved.value))
+      return unavailable("producing-policy-unavailable");
+    const execution = saved.value;
+    const digests = PreparationStore.preparationDigests(execution);
+    if (
+      execution.id !== summary.executionId ||
+      execution.secretPreparation.mode !== summary.mode ||
+      digests.policyDigest !== summary.policyDigest ||
+      observations.some(
+        (entry) =>
+          entry.policyDigest !== digests.policyDigest ||
+          entry.configurationDigest !== digests.configurationDigest,
+      )
+    )
+      return unavailable("producing-policy-unavailable");
+    const nominal = nominalPreparationLimits(execution.secretPreparation.modelInputPolicy);
+    if (!nominal) return unavailable("unsupported-producing-policy");
+    return {
+      schemaVersion: 1,
+      state: "recorded-policy",
+      modelInputPolicy: execution.secretPreparation.modelInputPolicy,
+      executionId: execution.id,
+      ...digests,
+      nominal,
+      effective: {
+        initialSharedAllowanceUpperBoundMs: Math.min(
+          job.input.mode === "automatic" ? nominal.automaticMs : nominal.detailedMs,
+          Store.effectiveLimits(job).preparationMs,
+        ),
+        remainingAllowanceMs: null,
+        deadlineBoundedAllowanceMs: null,
+      },
+      limitations: [
+        "Historical remaining and deadline-bounded allowances were not recorded; actual allowance may have been smaller than the initial shared upper bound.",
+      ],
+    };
+  });
+  const preparationSection = Effect.fnUntraced(function* (job: C.ReviewJob) {
+    const summary = yield* preparation.summary(job.id);
+    const observations =
+      summary.state === "legacy-unprepared"
+        ? []
+        : (yield* preparation.list(job.id)).filter((entry) =>
+            summary.observationIds.includes(entry.id),
+          );
+    return {
+      schemaVersion: 1,
+      summary,
+      producingProfile: { id: job.profile.id, version: job.profile.version },
+      limits: yield* preparationLimits(job, summary, observations),
+      observations: observations.map((entry) => ({
+        id: entry.id,
+        rawDigest: entry.rawDigest,
+        scannerInputDigest: entry.scannerInputDigest,
+        viewArtifactId: entry.viewArtifactId,
+        viewDigest: entry.viewDigest,
+        state: entry.state,
+        originalBytes: entry.originalBytes,
+        maskedSpans: entry.spans.length,
+        configurationDigest: entry.configurationDigest,
+        policyDigest: entry.policyDigest,
+        provenance: entry.provenance,
+        reasons: entry.reasons,
+        limitations: entry.limitations,
+      })),
+    };
+  });
   const render = Effect.fn("ReportRenderer.render")(function* (
     requested: C.ReviewJob,
     format: "json" | "markdown",
@@ -327,6 +442,80 @@ const make = Effect.gen(function* () {
         ...snapshot.files.map((file) => file.path).filter((path) => !reviewedPaths.includes(path)),
       ]),
     ];
+    const secretPreparation = yield* preparationSection(job);
+    const prepared = secretPreparation.summary.state !== "legacy-unprepared";
+    const observations = prepared
+      ? (yield* preparation.list(job.id)).filter((entry) =>
+          secretPreparation.summary.observationIds.includes(entry.id),
+        )
+      : [];
+    const retained = yield* Effect.forEach(observations, (entry) =>
+      preparation.get(job.id, entry.id),
+    );
+    const requirementField = (index: number, field: "id" | "source" | "revision" | "text") =>
+      retained.find(
+        ({ observation }) =>
+          observation.origin.kind === "requirement" &&
+          observation.origin.requirementIndex === index &&
+          observation.origin.field === field,
+      );
+    const preparedRequirements = job.input.requirements.map((ref, index) => {
+      const id = requirementField(index, "id");
+      const source = requirementField(index, "source");
+      const revision = requirementField(index, "revision");
+      const text = requirementField(index, "text");
+      const usable =
+        id?.view?.text === ref.id &&
+        source?.view?.text === ref.source &&
+        revision?.view?.text === ref.revision &&
+        text?.view?.text !== null &&
+        text?.view?.text !== undefined;
+      return {
+        id: usable ? ref.id : null,
+        source: source?.view?.text ?? null,
+        revision: revision?.view?.text ?? null,
+        digest: ref.digest,
+        expectation: usable ? text.view!.text : null,
+        text: usable ? text.view!.text : null,
+        scope: usable ? "prepared-view" : "withheld",
+        observationIds: [id, source, revision, text].flatMap((entry) =>
+          entry ? [entry.observation.id] : [],
+        ),
+        viewArtifactId: text?.observation.viewArtifactId ?? null,
+        viewDigest: text?.observation.viewDigest ?? null,
+      };
+    });
+    const visiblePath = (path: string) =>
+      retained.some(({ observation, view }) => {
+        const origin = observation.origin;
+        return (
+          origin.kind === "source" &&
+          origin.field === "path" &&
+          origin.snapshotId === job.snapshotId &&
+          view?.text === path &&
+          snapshot.files.some((file) => file.path === path && file.digest === origin.fileDigest)
+        );
+      });
+    const preparedScope = {
+      reviewedPaths: reviewedPaths.filter(visiblePath),
+      unreviewedPaths: unreviewedPaths.filter(visiblePath),
+      exclusions: {
+        state: job.input.exclusions.length ? "withheld" : "none",
+        count: job.input.exclusions.length,
+        references: job.input.exclusions.map((_, exclusionIndex) => ({
+          reviewId: job.id,
+          exclusionIndex,
+        })),
+        limitations: job.input.exclusions.length ? ["capture-exclusions-withheld"] : [],
+      },
+      withheldPathCount: snapshot.files.filter((file) => !visiblePath(file.path)).length,
+      observationIds: retained
+        .filter(
+          ({ observation }) =>
+            observation.origin.kind === "source" && observation.origin.field === "path",
+        )
+        .map(({ observation }) => observation.id),
+    };
     const output = sanitize(
       {
         version: 1,
@@ -432,37 +621,42 @@ const make = Effect.gen(function* () {
         requirementBindings: events
           .filter((event) => event.type === "requirement.bound")
           .map((event) => event.payload),
-        requirements: job.input.requirements.map((ref) => {
-          let expectation = ref.text;
-          const binding = events.find(
-            (event) =>
-              event.type === "requirement.bound" &&
-              event.payload.requirementId === ref.id &&
-              typeof event.payload.path === "string",
-          );
-          try {
-            if (binding && ref.digest === Result.digest(ref.text)) {
-              const document = Policy.decodeRegisteredDocument(Buffer.from(ref.text));
-              if (document.id === ref.id) expectation = document.expectation;
-            }
-          } catch {
-            /* Manual expectations remain literal submitted text. */
-          }
-          return {
-            id: ref.id,
-            source: ref.source,
-            revision: ref.revision,
-            digest: ref.digest,
-            expectation,
-            text: ref.text,
-          };
-        }),
+        ...(prepared ? { secretPreparation } : {}),
+        requirements: prepared
+          ? preparedRequirements
+          : job.input.requirements.map((ref) => {
+              let expectation = ref.text;
+              const binding = events.find(
+                (event) =>
+                  event.type === "requirement.bound" &&
+                  event.payload.requirementId === ref.id &&
+                  typeof event.payload.path === "string",
+              );
+              try {
+                if (binding && ref.digest === Result.digest(ref.text)) {
+                  const document = Policy.decodeRegisteredDocument(Buffer.from(ref.text));
+                  if (document.id === ref.id) expectation = document.expectation;
+                }
+              } catch {
+                /* Manual expectations remain literal submitted text. */
+              }
+              return {
+                id: ref.id,
+                source: ref.source,
+                revision: ref.revision,
+                digest: ref.digest,
+                expectation,
+                text: ref.text,
+              };
+            }),
         limits: Store.effectiveLimits(job),
         requestCount: events.filter((event) => event.type === "model.request-reserved").length,
         repairAttempts: events.filter(
           (event) => event.type === "task.dispatch" && event.payload.purpose === "repair",
         ).length,
-        scope: { reviewedPaths, unreviewedPaths, exclusions: job.input.exclusions },
+        scope: prepared
+          ? preparedScope
+          : { reviewedPaths, unreviewedPaths, exclusions: job.input.exclusions },
         findings,
         checks,
         missingWork,
@@ -513,13 +707,56 @@ const make = Effect.gen(function* () {
         submittedCommit: json.submittedCommit,
         mode: json.mode,
       });
-      writeRecord("Exact reviewed scope and exclusions", publicScope);
+      writeRecord(
+        prepared
+          ? "Recorded reviewed scope and withheld capture exclusions"
+          : "Exact reviewed scope and exclusions",
+        publicScope,
+      );
+      if (json.secretPreparation) {
+        // An unavailable selection still retains its producing trust boundary.
+        const preparationHeading =
+          secretPreparation.summary.mode === "trusted-static-host-v1"
+            ? "## Static secret preparation · trusted host"
+            : "## Recorded secret preparation · managed container";
+        lines.push(
+          preparationHeading,
+          "Rule matches masked; some material withheld. Detection can miss secrets.",
+        );
+        writeRecord("Versioned preparation scope and producing identity", json.secretPreparation);
+      }
       lines.push("## Requirements");
       const publicRequirements = json.requirements as C.JsonObject[];
       const bindings = json.requirementBindings as C.JsonObject[];
       if (publicRequirements.length === 0) lines.push("None recorded.", "");
-      for (const requirement of publicRequirements) {
+      for (const [requirementIndex, requirement] of publicRequirements.entries()) {
         const binding = bindings.find((item) => item.requirementId === requirement.id);
+        if (prepared) {
+          lines.push(`### Prepared requirement ${requirementIndex + 1}`);
+          writeRecord("Prepared requirement identity and scope", {
+            id: requirement.id,
+            source: requirement.source,
+            revision: requirement.revision,
+            originalDigest: requirement.digest,
+            scope: requirement.scope,
+            observationIds: requirement.observationIds,
+            viewArtifactId: requirement.viewArtifactId,
+            viewDigest: requirement.viewDigest,
+          });
+          if (requirement.scope === "prepared-view" && typeof requirement.text === "string")
+            writeRecord(
+              "Prepared requirement text (masked view; original submitted text retained privately)",
+              requirement.text,
+            );
+          else
+            lines.push(
+              "Requirement text withheld or unavailable; this does not establish a fulfilled or reproduced requirement.",
+              "",
+            );
+          if (binding) writeRecord("Recorded publication binding and history limits", binding);
+          else lines.push("No verified historical publication binding is recorded.", "");
+          continue;
+        }
         const form =
           binding && requirement.expectation !== requirement.text
             ? "registered parsed expectation"
@@ -683,6 +920,72 @@ const make = Effect.gen(function* () {
       content,
     };
   });
-  return ReportRenderer.of({ render });
+  const renderPreparedView = Effect.fn("ReportRenderer.renderPreparedView")(function* (
+    requested: C.ReviewJob,
+    format: "json" | "markdown",
+  ) {
+    if (format !== "json" && format !== "markdown")
+      return yield* error("INVALID_FORMAT", "The requested report format is unsupported.");
+    const unavailable = () =>
+      error("REPORT_UNAVAILABLE", "The original producing report is unavailable.");
+    const job = yield* store.get(requested.id);
+    if (!job || Result.canonicalJson(job) !== Result.canonicalJson(requested))
+      return yield* unavailable();
+    const sourceId = C.ArtifactId.make(`review-report-${job.id}`);
+    const source = yield* store.getArtifact(sourceId);
+    if (
+      !source ||
+      source.id !== sourceId ||
+      source.reviewId !== job.id ||
+      source.snapshotId !== job.snapshotId ||
+      source.kind !== "review-report" ||
+      source.content.format !== "json" ||
+      typeof source.content.content !== "string" ||
+      Object.keys(source.content).length !== 2 ||
+      source.digest !== Result.digest(Result.canonicalJson(source.content))
+    )
+      return yield* unavailable();
+    const decoded = yield* Effect.try({
+      try: () => JSON.parse(source.content.content as string) as unknown,
+      catch: unavailable,
+    });
+    if (
+      !isJsonObject(decoded) ||
+      decoded.reviewId !== job.id ||
+      decoded.snapshotId !== job.snapshotId ||
+      decoded.baseSnapshotId !== job.baseSnapshotId ||
+      decoded.repositoryId !== job.input.repositoryId ||
+      decoded.mode !== job.input.mode ||
+      !isJsonObject(decoded.profile) ||
+      decoded.profile.id !== job.profile.id ||
+      decoded.profile.version !== job.profile.version ||
+      decoded.version !== 1
+    )
+      return yield* unavailable();
+    const viewId = `prepared-export-${NodeCrypto.randomUUID()}`;
+    const envelope = {
+      schemaVersion: 2,
+      viewId,
+      sourceReportArtifactId: source.id,
+      sourceReportDigest: source.digest,
+      secretPreparation: yield* preparationSection(job),
+      report: decoded,
+    };
+    const viewDigest = Result.digest(Result.canonicalJson(envelope));
+    const output = { ...envelope, viewDigest };
+    return {
+      format,
+      mediaType: format === "json" ? "application/json" : "text/markdown",
+      filename: `review-${job.id.replace(/[^A-Za-z0-9_.-]/g, "_")}-${viewId}.${format === "json" ? "json" : "md"}`,
+      content:
+        format === "json"
+          ? JSON.stringify(output, null, 2)
+          : [
+              "# Separately identified prepared report view",
+              ...literalBlock(JSON.stringify(output, null, 2), "json"),
+            ].join("\n"),
+    };
+  });
+  return ReportRenderer.of({ render, renderPreparedView });
 });
 export const layer = Layer.effect(ReportRenderer, make);

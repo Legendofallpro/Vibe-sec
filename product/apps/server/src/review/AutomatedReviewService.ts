@@ -20,6 +20,7 @@ import * as Tools from "./runners/ReviewTools.ts";
 import * as Worker from "./worker/ManagedWorker.ts";
 import * as Result from "./worker/VitestResult.ts";
 import * as Input from "./input/ModelInput.ts";
+import * as PreparationStore from "./input/SecretPreparationStore.ts";
 import * as Preparation from "./input/SecretPreparation.ts";
 import type { InputChildSink } from "./input/ScannerProcess.ts";
 
@@ -84,6 +85,10 @@ export class AutomatedReviewService extends Context.Service<
       cursor: string | null,
       limit: number,
     ) => Effect.Effect<C.ReviewPageResult, C.ReviewError>;
+    readonly secretPreparation: (
+      id: C.ReviewId,
+      principal: C.ReviewPrincipal,
+    ) => Effect.Effect<C.SecretPreparationSummaryV1, C.ReviewError>;
     readonly findings: (
       id: C.ReviewId,
       principal: C.ReviewPrincipal,
@@ -112,6 +117,7 @@ export class AutomatedReviewService extends Context.Service<
       id: C.ReviewId,
       principal: C.ReviewPrincipal,
       format: "json" | "markdown",
+      projection?: "original" | "prepared-view-v1",
     ) => Effect.Effect<Reports.ExportArtifact, C.ReviewError>;
     /** Backend lifecycle/testing ports. Transport callers do not control paid dispatch. */
     readonly drain: () => Effect.Effect<void, C.ReviewError>;
@@ -188,6 +194,7 @@ const candidateGroups = (candidates: ReadonlyArray<C.Candidate>) => {
 };
 const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
+  const preparationStore = yield* PreparationStore.SecretPreparationStore;
   const configuration = yield* Effect.serviceOption(Configuration.ReviewConfigurationStore);
   const snapshots = yield* Snapshots.SnapshotService;
   const profiles = yield* Profiles;
@@ -1640,18 +1647,22 @@ const make = Effect.gen(function* () {
     inspect,
     list,
     findings,
+    secretPreparation: (reviewId, principal) =>
+      inspect(reviewId, principal).pipe(Effect.andThen(preparationStore.summary(reviewId))),
     events,
     evidence: evidenceRead,
     prepareRequirements,
     cancel,
     dispatchPending,
     drain: () => Deferred.await(idle),
-    export: (reviewId, principal, format) =>
+    export: (reviewId, principal, format, projection = "original") =>
       Effect.gen(function* () {
         yield* inspect(reviewId, principal);
         const job = yield* store.get(reviewId);
         if (!job) return yield* error("NOT_FOUND", "The review does not exist.");
-        return yield* renderer.render(job, format);
+        return yield* projection === "prepared-view-v1"
+          ? renderer.renderPreparedView(job, format)
+          : renderer.render(job, format);
       }),
   });
 });

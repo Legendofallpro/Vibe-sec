@@ -62,6 +62,9 @@ import * as Containers from "./worker/ContainerController.ts";
 import * as Resolver from "./ReviewRunnerResolver.ts";
 import * as Result from "./worker/VitestResult.ts";
 
+const decodePreparationSettings = Schema.decodeUnknownSync(C.PublicReviewSettingsV2);
+const decodePreparationToken = Schema.decodeUnknownSync(C.IssuedReviewToken);
+const decodePreparationExport = Schema.decodeUnknownSync(C.ReviewExport);
 const decodeSavedHttpProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
 const decodeFixtureHttpConnection = Schema.decodeUnknownSync(
   Configuration.ResponsesConnectionConfiguration,
@@ -305,11 +308,13 @@ const setup = (
         ),
       ),
       Layer.provideMerge(Reports.layer),
+      Layer.provideMerge(SecretPreparationStore.layer),
       Layer.provideMerge(Policy.layer),
       Layer.provideMerge(Policy.requirementVerificationLayer),
       Layer.provideMerge(Source.layer),
       Layer.provideMerge(snapshots),
       Layer.provideMerge(Settings.layer),
+      Layer.provideMerge(PreparationConfiguration.layer),
       Layer.provideMerge(Capabilities.layer),
       Layer.provideMerge(CapabilityStore.layer),
       Layer.provideMerge(nativeSelectionFixtures),
@@ -4660,6 +4665,286 @@ it.live("backend_preparation_loss_overrules_model_complete_scope_in_application"
       expect(fixture.counts().credentialAcquisitions).toBe(0);
       expect(fixture.counts().dockerCalls).toBe(0);
       expect(fixture.counts().requests).toBe(0);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("explicit_preparation_status_projection_is_negotiated", () =>
+  Effect.gen(function* () {
+    const fixture = yield* applicationFixture({ inspectionOnly: true });
+    try {
+      const read = (suffix: string) =>
+        Effect.promise(() =>
+          fixture.routes.handler(
+            get("/api/reviews/settings/status" + suffix, fixture.issued.token),
+            fixture.context,
+          ),
+        );
+      const legacy = yield* read("");
+      expect(legacy.status).toBe(200);
+      const originalLegacyProjection = yield* Effect.promise(() => legacy.text());
+      const before = fixture.counts();
+      const explicit = yield* read("?projection=secret-preparation-v1");
+      expect(explicit.status).toBe(200);
+      const body = decodePreparationSettings(yield* Effect.promise(() => explicit.json()));
+      expect(body.schemaVersion).toBe(2);
+      expect(body.secretPreparation.limits.processMs).toBe(2000);
+      expect(explicit.headers.get("cache-control")).toBe("no-store");
+      const again = yield* read("");
+      expect(yield* Effect.promise(() => again.text())).toBe(originalLegacyProjection);
+      expect(fixture.counts()).toEqual(before);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("preparation_summary_requires_read_and_detail_requires_evidence", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const job = yield* create(fixture);
+      yield* fixture.run(fixture.reviews.drain());
+      const issue = (operations: string[]) =>
+        Effect.promise(() =>
+          fixture.routes.handler(
+            post(
+              "/api/reviews/tokens",
+              {
+                label: "Preparation read",
+                ttlMs: 60000,
+                grants: [{ repositoryId: job.input.repositoryId, operations }],
+              },
+              fixture.owner.token,
+            ),
+            fixture.context,
+          ),
+        ).pipe(
+          Effect.flatMap((response) => Effect.promise(() => response.json())),
+          Effect.map(decodePreparationToken),
+        );
+      const reader = yield* issue(["read"]);
+      const denied = yield* issue(["evidence"]);
+      const read = (suffix: string, token: string) =>
+        Effect.promise(() =>
+          fixture.routes.handler(get(`/api/v1/reviews/${job.id}${suffix}`, token), fixture.context),
+        );
+      const summary = yield* read("/secret-preparation", reader.token);
+      expect(summary.status).toBe(200);
+      expect(yield* Effect.promise(() => summary.json())).toMatchObject({
+        state: "legacy-unprepared",
+        mode: null,
+        policyDigest: null,
+      });
+      expect(summary.headers.get("cache-control")).toBe("no-store");
+      expect((yield* read("/secret-preparation", denied.token)).status).toBe(403);
+      expect((yield* read(`/evidence/review-report-${job.id}`, reader.token)).status).toBe(403);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("legacy_saved_and_rendered_report_identity_is_preserved", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const job = yield* create(fixture);
+      yield* fixture.run(fixture.reviews.drain());
+      const store = yield* fixture.run(Store.ReviewStore);
+      const sourceId = C.ArtifactId.make(`review-report-${job.id}`);
+      const before = yield* fixture.run(store.getArtifact(sourceId));
+      const read = (projection = "") =>
+        Effect.promise(() =>
+          fixture.routes.handler(
+            get(`/api/v1/reviews/${job.id}/export?format=json${projection}`, fixture.owner.token),
+            fixture.context,
+          ),
+        );
+      const original = yield* read();
+      const originalBody = decodePreparationExport(yield* Effect.promise(() => original.json()));
+      expect(JSON.parse(originalBody.content)).not.toHaveProperty("secretPreparation");
+      const explicit = yield* read("&projection=prepared-view-v1");
+      expect(explicit.status).toBe(200);
+      const body = decodePreparationExport(yield* Effect.promise(() => explicit.json()));
+      const envelope = JSON.parse(body.content);
+      expect(envelope).toMatchObject({
+        schemaVersion: 2,
+        sourceReportArtifactId: sourceId,
+        sourceReportDigest: before!.digest,
+        secretPreparation: {
+          summary: {
+            state: "legacy-unprepared",
+            mode: null,
+            executionId: null,
+            policyDigest: null,
+          },
+        },
+      });
+      expect(envelope.viewId).toMatch(/^prepared-export-/);
+      expect(body.filename).not.toBe(originalBody.filename);
+      const { viewDigest, ...unsigned } = envelope;
+      expect(viewDigest).toBe(Result.digest(Result.canonicalJson(unsigned)));
+      expect(envelope.report).toEqual(JSON.parse(before!.content.content as string));
+      const second = yield* read("&projection=prepared-view-v1");
+      expect(
+        JSON.parse(decodePreparationExport(yield* Effect.promise(() => second.json())).content)
+          .viewId,
+      ).not.toBe(envelope.viewId);
+      expect(yield* fixture.run(store.getArtifact(sourceId))).toEqual(before);
+      const after = yield* read();
+      expect(yield* Effect.promise(() => after.json())).toEqual(originalBody);
+      expect(fixture.providerCalls).toBe(2);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("unknown_projection_and_acknowledgment_fail_closed", () =>
+  Effect.gen(function* () {
+    const fixture = yield* applicationFixture({ inspectionOnly: true });
+    try {
+      const before = yield* fixture.run(fixture.configuration.listExecutions());
+      const send = (request: Request) =>
+        Effect.promise(() => fixture.routes.handler(request, fixture.context));
+      const status = yield* send(
+        get("/api/reviews/settings/status?projection=secret-preparation-v1", fixture.issued.token),
+      );
+      const displayed = decodePreparationSettings(yield* Effect.promise(() => status.json()));
+      const good = {
+        schemaVersion: 2,
+        secretPreparation: {
+          ...PreparationRig.execution.secretPreparation,
+          trustAcknowledgement: displayed.secretPreparation.contract,
+        },
+      };
+      const command = {
+        ...good,
+        secretPreparation: {
+          ...good.secretPreparation,
+          trustAcknowledgement: {
+            contractId: displayed.secretPreparation.contract.contractId,
+            contractDigest: "0".repeat(64),
+          },
+        },
+      };
+      for (const request of [
+        get("/api/reviews/settings/status?projection=unknown", fixture.issued.token),
+        get("/api/reviews/settings/status?projection=legacy&raw=true", fixture.issued.token),
+        post("/api/reviews/settings/execution", command, fixture.issued.token),
+        post(
+          "/api/reviews/settings/execution",
+          { ...command, schemaVersion: 3 },
+          fixture.issued.token,
+        ),
+        post("/api/reviews/settings/execution", { extra: true }, fixture.issued.token),
+      ]) {
+        const response = yield* send(request);
+        expect(response.status).toBe(400);
+        expect(response.headers.get("cache-control")).toBe("no-store");
+      }
+      expect(yield* fixture.run(fixture.configuration.listExecutions())).toEqual(before);
+      expect(fixture.counts()).toEqual({
+        sourceReads: 0,
+        credentialAcquisitions: 0,
+        nativeCalls: 0,
+        dockerCalls: 0,
+        requests: 0,
+        preparationCalls: 0,
+      });
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("prepared_owner_origin_and_unauthenticated_failures_are_private", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      const send = (request: Request) =>
+        Effect.promise(() => fixture.routes.handler(request, fixture.context));
+      const unauthenticated = yield* send(
+        new Request(
+          "http://review.test/api/reviews/settings/status?projection=secret-preparation-v1",
+        ),
+      );
+      expect(unauthenticated.status).toBe(401);
+      expect(unauthenticated.headers.get("cache-control")).toBe("no-store");
+      const command = {
+        schemaVersion: 2,
+        secretPreparation: {
+          mode: "trusted-static-host-v1",
+          installationId: "missing",
+          rulesId: "missing",
+          modelInputPolicy: "closed-model-text-v1",
+          trustAcknowledgement: {
+            contractId: "trusted-host-secret-preparation-v1",
+            contractDigest: PreparationConfiguration.trustedHostPreparationContractDigest,
+          },
+        },
+      };
+      const before = yield* fixture.run(fixture.configuration.listExecutions());
+      const denied = yield* send(
+        post("/api/reviews/settings/execution", command, fixture.owner.token, {
+          cookie: "ordinary=present",
+        }),
+      );
+      expect(denied.status).toBe(403);
+      expect(denied.headers.get("cache-control")).toBe("no-store");
+      expect(yield* fixture.run(fixture.configuration.listExecutions())).toEqual(before);
+      const accepted = yield* send(
+        post("/api/reviews/settings/execution", command, fixture.owner.token, {
+          cookie: "ordinary=present",
+          origin: "http://review.test",
+        }),
+      );
+      expect(accepted.status).toBe(200);
+      expect(accepted.headers.get("cache-control")).toBe("no-store");
+      const status = yield* send(
+        get("/api/reviews/settings/status?projection=secret-preparation-v1", fixture.owner.token),
+      );
+      const projected = decodePreparationSettings(yield* Effect.promise(() => status.json()));
+      expect(projected.secretPreparation.installations).toEqual([]);
+      expect(
+        projected.secretPreparation.executions.find(
+          (entry) => entry.selection?.mode === "trusted-static-host-v1",
+        )?.availability.code,
+      ).toBe("PREPARATION_UNAVAILABLE");
+      expect(fixture.providerCalls).toBe(0);
+      expect(fixture.captures).toBe(0);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("recovery_never_rescans_replays_or_rebills_at_application_startup", () =>
+  Effect.gen(function* () {
+    const fixture = yield* applicationFixture({ crash: "start", inspectionOnly: true });
+    try {
+      expect(yield* fixture.run(fixture.reviews.get(fixture.original!.id))).toEqual({
+        ...fixture.original!,
+        state: "interrupted",
+      });
+      yield* fixture.run(fixture.engine.dispatchPending());
+      yield* fixture.run(fixture.engine.drain());
+      expect(
+        yield* fixture.run(fixture.reviews.findReceipt("crash-session", "crash-key")),
+      ).toMatchObject({ reviewId: fixture.original!.id, requestDigest: "original-digest" });
+      expect(fixture.counts()).toEqual({
+        sourceReads: 0,
+        credentialAcquisitions: 0,
+        nativeCalls: 0,
+        dockerCalls: 0,
+        requests: 0,
+        preparationCalls: 0,
+      });
     } finally {
       yield* Effect.promise(() => fixture.dispose());
     }

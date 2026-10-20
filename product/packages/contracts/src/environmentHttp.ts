@@ -1,3 +1,4 @@
+import * as InputPreparation from "./review/inputPreparation.ts";
 import * as Capabilities from "./review/capabilities.ts";
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
@@ -761,7 +762,7 @@ export const ReviewConnectionCommand = Schema.Unknown.pipe(
   ),
 );
 export type ReviewConnectionCommand = typeof ReviewConnectionCommand.Type;
-export const ReviewExecutionCommand = Schema.Struct({
+export const LegacyReviewExecutionCommand = Schema.Struct({
   runtime: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
@@ -776,6 +777,38 @@ export const ReviewExecutionCommand = Schema.Struct({
   ),
   scripts: Schema.optional(Schema.Literal(false)),
 });
+const strictReviewSchema = <
+  S extends Schema.Top & { readonly DecodingServices: never; readonly EncodingServices: never },
+>(
+  schema: S,
+) =>
+  Schema.Unknown.pipe(
+    Schema.decodeTo(
+      schema,
+      SchemaTransformation.transformEffect<S["Encoded"], unknown>({
+        decode: SchemaParser.decodeUnknownEffect(schema, { onExcessProperty: "error" }),
+        encode: (value) => Effect.succeed(value),
+      }),
+    ),
+  );
+export const ReviewExecutionCommandV2 = Schema.Struct({
+  ...LegacyReviewExecutionCommand.fields,
+  schemaVersion: Schema.Literal(2),
+  secretPreparation: InputPreparation.SecretPreparationSelectionV1,
+});
+export type LegacyReviewExecutionCommand = typeof LegacyReviewExecutionCommand.Type;
+export type ReviewExecutionCommandV2 = typeof ReviewExecutionCommandV2.Type;
+export const ReviewExecutionCommand = strictReviewSchema(
+  Schema.Union([ReviewExecutionCommandV2, LegacyReviewExecutionCommand]),
+);
+export const ReviewSettingsQuery = strictReviewSchema(
+  Schema.Struct({
+    projection: Schema.optionalKey(Schema.Literals(["legacy", "secret-preparation-v1"])),
+  }),
+);
+const reviewSettingsResponse = strictReviewSchema(
+  Schema.Union([InputPreparation.PublicReviewSettingsV2, ReviewConfiguration.PublicReviewSettings]),
+);
 export type ReviewExecutionCommand = typeof ReviewExecutionCommand.Type;
 export const ReviewPreparationInput = Schema.Struct({
   repositoryId: ReviewConfiguration.ReviewConfigurationId,
@@ -830,6 +863,7 @@ export const ReviewHttpField = Schema.Literals([
   "ttlMs",
   "capture",
   "storage",
+  "secretPreparation",
 ]);
 export type ReviewHttpField = typeof ReviewHttpField.Type;
 export const ReviewHttpLocator = Schema.Union([
@@ -894,6 +928,13 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
     }),
   )
   .add(
+    HttpApiEndpoint.get("secretPreparation", "/api/v1/reviews/:reviewId/secret-preparation", {
+      ...reviewEndpointOptions,
+      params: reviewParams,
+      success: InputPreparation.SecretPreparationSummaryV1,
+    }),
+  )
+  .add(
     HttpApiEndpoint.get("findings", "/api/v1/reviews/:reviewId/findings", {
       ...reviewEndpointOptions,
       params: reviewParams,
@@ -946,14 +987,20 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
     HttpApiEndpoint.get("export", "/api/v1/reviews/:reviewId/export", {
       ...reviewEndpointOptions,
       params: reviewParams,
-      query: Schema.Struct({ format: Schema.Literals(["json", "markdown"]) }),
+      query: strictReviewSchema(
+        Schema.Struct({
+          format: Schema.Literals(["json", "markdown"]),
+          projection: Schema.optionalKey(Schema.Literals(["original", "prepared-view-v1"])),
+        }),
+      ),
       success: ReviewExport,
     }),
   )
   .add(
     HttpApiEndpoint.get("settings", "/api/reviews/settings/status", {
       ...reviewEndpointOptions,
-      success: ReviewConfiguration.PublicReviewSettings,
+      query: ReviewSettingsQuery,
+      success: reviewSettingsResponse,
     }),
   )
   .add(

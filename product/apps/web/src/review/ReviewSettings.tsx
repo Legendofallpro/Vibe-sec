@@ -83,9 +83,10 @@ export function ReviewSettings({
     () => supplied ?? new ReviewClient(environmentId),
     [environmentId, supplied],
   );
-  const [settings, setSettings] = useState<C.PublicReviewSettings | null>(null);
+  const [settings, setSettings] = useState<C.PublicReviewSettingsV2 | null>(null);
   const [projects, setProjects] = useState<ReadonlyArray<{ id: C.ProjectId; title: string }>>([]);
   const [notice, setNotice] = useState("");
+  const [preparedRevision, setPreparedRevision] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const firstUseShown = useRef(false);
@@ -148,6 +149,7 @@ export function ReviewSettings({
     capabilityGeneration.current++;
     setInspections({});
     setSettings(null);
+    setPreparedRevision(null);
     setProjects([]);
     setEditing(null);
     setIssued(null);
@@ -222,6 +224,71 @@ export function ReviewSettings({
     } finally {
       if (current === generation.current) setBusy(false);
     }
+  };
+  const prepareProfile = (form: HTMLFormElement, retry = false) => {
+    const data = new FormData(form);
+    void save(async (isCurrent) => {
+      if (!settings) throw new Error("Preparation settings are unavailable.");
+      const profile = settings.profiles.find(
+        (record) =>
+          `${record.profile.id}:${record.profile.version}` === value(data, "preparationProfile"),
+      );
+      const installation = settings.secretPreparation.installations.find(
+        (item) =>
+          `${item.installationId}:${item.rulesId}` === value(data, "preparationInstallation"),
+      );
+      if (!profile || (!retry && (!installation || !data.has("preparationTrust"))))
+        throw new Error("Choose and acknowledge explicit preparation.");
+      let executionId = retry ? preparedRevision : null;
+      if (!retry && installation) {
+        const imageId = value(data, "imageId");
+        const result = await client.saveExecution(
+          decodeExecutionCommand({
+            schemaVersion: 2,
+            runtime: imageId
+              ? {
+                  imageId,
+                  dockerPath: value(data, "dockerPath"),
+                  dockerHost: value(data, "dockerHost"),
+                }
+              : null,
+            preparation: {
+              registry: value(data, "registry"),
+              commands: value(data, "commands") ? JSON.parse(value(data, "commands")) : [],
+            },
+            scripts: false,
+            secretPreparation: {
+              mode: "trusted-static-host-v1",
+              installationId: installation.installationId,
+              rulesId: installation.rulesId,
+              modelInputPolicy: "closed-model-text-v1",
+              trustAcknowledgement: {
+                contractId: settings.secretPreparation.contract.contractId,
+                contractDigest: settings.secretPreparation.contract.contractDigest,
+              },
+            },
+          }),
+        );
+        executionId = result.id;
+        if (!isCurrent()) return;
+        setPreparedRevision(executionId);
+      }
+      if (!executionId) throw new Error("No saved preparation revision.");
+      try {
+        const saved = await client.saveProfile({
+          id: profile.profile.id,
+          expectedVersion: profile.profile.version,
+          routes: profile.profile.routes,
+          limits: profile.profile.limits,
+          executionId,
+        });
+        if (isCurrent()) setPreparedRevision(null);
+        return `Saved prepared execution ${executionId}; profile ${saved.id} version ${saved.version}.`;
+      } catch (cause) {
+        if (isCurrent()) await load(generation.current);
+        throw cause;
+      }
+    });
   };
   const submit = (
     event: FormEvent<HTMLFormElement>,
@@ -648,6 +715,106 @@ export function ReviewSettings({
               </label>
               <p>Lifecycle scripts remain disabled. Preparation commands default empty.</p>
             </fieldset>
+            <section id="secretPreparation" aria-label="Explicit secret preparation">
+              <h3>Static secret preparation · trusted host</h3>
+              <p>Rule matches masked; some material withheld. Detection can miss secrets.</p>
+              <p>{settings.secretPreparation.contract.description}</p>
+              <p>
+                Empty runtime fields create a new source-only execution. Enter private runtime and
+                dependency preparation settings afresh; prior execution settings are not copied.
+              </p>
+              {settings.secretPreparation.installations.length === 0 && (
+                <p>
+                  Preparation unavailable: no qualified installation is declared. Setup locator:
+                  secretPreparation.
+                </p>
+              )}
+              <label>
+                Qualified installation and rules
+                <select
+                  name="preparationInstallation"
+                  defaultValue=""
+                  disabled={busy || settings.secretPreparation.installations.length === 0}
+                >
+                  <option value="" disabled>
+                    Select qualified installation
+                  </option>
+                  {settings.secretPreparation.installations.map((item) => (
+                    <option
+                      key={`${item.installationId}:${item.rulesId}`}
+                      value={`${item.installationId}:${item.rulesId}`}
+                    >
+                      {item.installationId} · {item.rulesId} · {item.toolVersion} · {item.platform}/
+                      {item.architecture}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Existing profile for new version
+                <select name="preparationProfile" defaultValue="" disabled={busy}>
+                  <option value="" disabled>
+                    Select profile version
+                  </option>
+                  {settings.profiles
+                    .filter((record) => !record.retired)
+                    .map((record) => (
+                      <option
+                        key={`${record.profile.id}:${record.profile.version}`}
+                        value={`${record.profile.id}:${record.profile.version}`}
+                      >
+                        {record.profile.id} version {record.profile.version}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  name="preparationTrust"
+                  disabled={busy || settings.secretPreparation.installations.length === 0}
+                />
+                I acknowledge this displayed trusted host contract.
+              </label>
+              <Button
+                type="button"
+                disabled={busy || settings.secretPreparation.installations.length === 0}
+                onClick={(event) => {
+                  const form = event.currentTarget.form;
+                  if (form) prepareProfile(form);
+                }}
+              >
+                Create prepared execution and profile version
+              </Button>
+              {preparedRevision && (
+                <div role="status">
+                  <p>
+                    Saved preparation execution {preparedRevision}. The unused execution is retained
+                    if the profile version conflicts. Select the current profile version and retry
+                    explicitly.
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={(event) => {
+                      const form = event.currentTarget.form;
+                      if (form) prepareProfile(form, true);
+                    }}
+                  >
+                    Retry saved preparation revision
+                  </Button>
+                </div>
+              )}
+              <ul>
+                {settings.secretPreparation.executions.map((entry) => (
+                  <li key={entry.executionId}>
+                    {entry.executionId} · {entry.selection?.mode ?? "legacy-unprepared"} ·{" "}
+                    {entry.availability.code}: {entry.availability.message}
+                  </li>
+                ))}
+              </ul>
+            </section>
             <Button type="submit" disabled={busy}>
               Save execution
             </Button>
