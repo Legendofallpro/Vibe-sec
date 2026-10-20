@@ -1,5 +1,6 @@
 import * as PreparationRig from "./testkit/PreparationRig.ts";
 import * as PreparationStore from "./input/SecretPreparationStore.ts";
+import * as PreparationConfiguration from "./input/PreparationConfiguration.ts";
 import * as Capabilities from "../../../../packages/contracts/src/review/capabilities.ts";
 import * as Key from "./ReviewCapabilityKey.ts";
 import * as Projection from "./ReviewCapabilityProjection.ts";
@@ -1016,4 +1017,65 @@ it.effect("fix1_unbound_preparation_policy_does_not_receive_nominal_current_limi
       });
     }),
   ),
+);
+
+const decodeHeadingExecution = Schema.decodeUnknownSync(
+  Configuration.ReviewExecutionConfigurationV2,
+);
+it.effect.each(["managed-container-v1", "trusted-static-host-v1"] as const)(
+  "final_fix_markdown_heading_matches_retained_%s_mode",
+  (mode) =>
+    PreparationRig.directFixture().use(({ job, store, config, preparationStore }) =>
+      Effect.gen(function* () {
+        const execution = decodeHeadingExecution({
+          ...PreparationRig.execution,
+          id: `heading-execution-${mode}`,
+          secretPreparation:
+            mode === "managed-container-v1"
+              ? {
+                  mode,
+                  diagnosticExecutionId: "unavailable-managed-execution",
+                  rulesId: "unavailable-managed-rules",
+                  modelInputPolicy: "closed-model-text-v1",
+                }
+              : PreparationRig.execution.secretPreparation,
+        });
+        yield* config.putExecution(execution);
+        const profile = decodeFixReportProfile({ ...job.profile, id: `heading-profile-${mode}` });
+        yield* config.appendProfile({ profile, executionId: execution.id }, 0);
+        const accepted = decodeFixReportJob({
+          ...job,
+          id: `heading-review-${mode}`,
+          profile,
+          input: { ...job.input, profileId: profile.id },
+        });
+        yield* store.accept(accepted, "owner", `heading-${mode}`, `heading-digest-${mode}`);
+        const summary = yield* preparationStore.summary(accepted.id);
+        const declaration = yield* PreparationConfiguration.PreparationConfiguration.pipe(
+          Effect.provide(PreparationConfiguration.layer),
+        );
+        if (mode === "managed-container-v1")
+          expect((yield* declaration.resolve(execution)).availability).toEqual({
+            state: "unavailable",
+            reason: "managed-preparation-unavailable",
+          });
+        const renderer = yield* fixRenderer;
+        const markdown = (yield* renderer.render(accepted, "markdown")).content;
+        const heading =
+          mode === "trusted-static-host-v1"
+            ? "## Static secret preparation · trusted host"
+            : "## Recorded secret preparation · managed container";
+        expect(markdown).toContain(heading);
+        if (mode === "managed-container-v1")
+          expect(markdown).not.toContain("## Static secret preparation · trusted host");
+        expect(markdown).toContain(`"mode": "${mode}"`);
+        expect(markdown).toContain('"state": "blocked"');
+        expect(markdown).toContain(
+          "Rule matches masked; some material withheld. Detection can miss secrets.",
+        );
+        expect(yield* preparationStore.summary(accepted.id)).toEqual(summary);
+        expect(summary.observationIds).toEqual([]);
+        expect(yield* store.get(accepted.id)).toEqual(accepted);
+      }),
+    ),
 );

@@ -714,8 +714,13 @@ const make = Effect.gen(function* () {
         publicScope,
       );
       if (json.secretPreparation) {
+        // An unavailable selection still retains its producing trust boundary.
+        const preparationHeading =
+          secretPreparation.summary.mode === "trusted-static-host-v1"
+            ? "## Static secret preparation · trusted host"
+            : "## Recorded secret preparation · managed container";
         lines.push(
-          "## Static secret preparation · trusted host",
+          preparationHeading,
           "Rule matches masked; some material withheld. Detection can miss secrets.",
         );
         writeRecord("Versioned preparation scope and producing identity", json.secretPreparation);
