@@ -1,0 +1,13 @@
+# eval(...) and new Function(...). JSON.parse and ordinary functions are not matches.
+rules:
+  - id: vibe-sec.node-eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: eval or the Function constructor runs a string as code.
+    metadata:
+      category: security
+      license: LicenseRef-vibe-sec-rules
+      source: vibe-sec
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)

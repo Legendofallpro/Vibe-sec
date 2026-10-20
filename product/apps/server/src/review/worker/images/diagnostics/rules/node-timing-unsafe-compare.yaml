@@ -1,0 +1,20 @@
+# == or === on a variable named token, secret, signature, or hmac.
+# timingSafeEqual and comparisons of ordinary names are not matches.
+rules:
+  - id: vibe-sec.node-timing-unsafe-compare
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A secret-named value is compared with == or ===. Use crypto.timingSafeEqual.
+    metadata:
+      category: security
+      license: LicenseRef-vibe-sec-rules
+      source: vibe-sec
+    patterns:
+      - pattern-either:
+          - pattern: "$SECRET == $OTHER"
+          - pattern: "$SECRET === $OTHER"
+          - pattern: "$OTHER == $SECRET"
+          - pattern: "$OTHER === $SECRET"
+      - metavariable-regex:
+          metavariable: $SECRET
+          regex: (?i).*(token|secret|signature|hmac).*
