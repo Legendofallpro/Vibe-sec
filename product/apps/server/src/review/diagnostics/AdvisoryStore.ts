@@ -49,6 +49,7 @@ export class AdvisoryStore extends Context.Service<
   }
 >()("t3/review/diagnostics/AdvisoryStore") {}
 
+const isReviewError = Schema.is(C.ReviewError);
 const unavailable = (message: string) =>
   new C.ReviewError({ code: "ADVISORY_UNAVAILABLE", message, field: null, retry: "none" });
 const hash = (bytes: Uint8Array) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
@@ -73,7 +74,7 @@ const make = Effect.gen(function* () {
         };
       const fetched = yield* Effect.result(download.fetch(sourceId));
       if (fetched._tag === "Failure") {
-        const message = Schema.is(C.ReviewError)(fetched.failure)
+        const message = isReviewError(fetched.failure)
           ? fetched.failure.message
           : "Advisory download failed.";
         return {
@@ -148,8 +149,13 @@ export const filesystemCacheLayer = (root: string) =>
               if (sourceId !== OSV_NPM_SOURCE) return { digest: null, refreshedAt: null };
               const raw = await NodeFSP.readFile(metaPath(root), "utf8");
               const parsed = JSON.parse(raw) as { digest?: unknown; refreshedAt?: unknown };
+              const recorded = typeof parsed.digest === "string" ? parsed.digest : null;
+              const bytes = await NodeFSP.readFile(zipPath(root));
+              // The metadata digest is only usable when it matches the zip bytes.
+              if (recorded === null || hash(bytes) !== recorded)
+                return { digest: null, refreshedAt: null };
               return {
-                digest: typeof parsed.digest === "string" ? parsed.digest : null,
+                digest: recorded,
                 refreshedAt: typeof parsed.refreshedAt === "string" ? parsed.refreshedAt : null,
               };
             },
@@ -179,7 +185,7 @@ export const filesystemCacheLayer = (root: string) =>
               return { digest, previousDigest: previous, refreshedAt };
             },
             catch: (cause) =>
-              Schema.is(C.ReviewError)(cause)
+              isReviewError(cause)
                 ? cause
                 : unavailable("The advisory database could not be stored."),
           }),

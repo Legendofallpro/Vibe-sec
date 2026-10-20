@@ -6,7 +6,7 @@ import * as Advisory from "./AdvisoryStore.ts";
 import * as Osv from "./OsvAdapter.ts";
 import * as Semgrep from "./SemgrepAdapter.ts";
 import type { ParsedReport, RawAlert } from "./SemgrepAdapter.ts";
-import { containsKnownSecret, maskKnownText } from "./SecretMask.ts";
+import type { SealText, SealedText } from "./SecretMask.ts";
 
 /**
  * Runs one pinned scanner against one snapshot.
@@ -42,6 +42,21 @@ export interface ContainerResult {
   readonly imageDigest: string;
 }
 
+/**
+ * Production ports are supplied by the owner. They must not add a second
+ * scheduler or a second container allowance.
+ *
+ * DiagnosticContainers borrows one existing ExecutionCapacity lease, mounts the
+ * snapshot, rules and advisory database read-only, sets network to none, and
+ * stops only the container it created. The deadline is the smallest of the
+ * remaining job, task and check budgets, and the abort signal cancels it.
+ * SnapshotFiles lists only files inside the review's snapshot.
+ * DiagnosticPins loads diagnostics.lock.json and rejects a missing digest.
+ * DiagnosticArtifacts stores immutable evidence for that snapshot. A second
+ * put with the same id and different content is a failure, not an overwrite.
+ * AdvisoryCache.read returns a digest only after hashing the database bytes.
+ * Refresh is a separate call and is never made from a scan.
+ */
 /** Starts and stops one container. The service closes only the container this returns. */
 export class DiagnosticContainers extends Context.Service<
   DiagnosticContainers,
@@ -61,16 +76,20 @@ export class SnapshotFiles extends Context.Service<
 >()("t3/review/diagnostics/DiagnosticService/SnapshotFiles") {}
 
 /**
- * Secret strings already found for this review.
- * Production wiring should pass the open SecretPreparation vocabulary.
- * That read method is not exported yet; see the handoff.
+ * Review-bound output seal supplied by the owner from the open preparation session.
+ * Call it after the scanner returns, so it sees secrets discovered during the scan.
+ * Paths and rule ids that contain a secret come back null and must be dropped.
+ * Do not star them: that would name a different file or rule.
  */
-export class KnownSecrets extends Context.Service<
-  KnownSecrets,
+export class DiagnosticOutputSeal extends Context.Service<
+  DiagnosticOutputSeal,
   {
-    readonly list: () => Effect.Effect<ReadonlyArray<string>, C.ReviewError>;
+    readonly seal: (
+      snapshotId: C.SnapshotId,
+      text: SealText,
+    ) => Effect.Effect<SealedText, C.ReviewError>;
   }
->()("t3/review/diagnostics/DiagnosticService/KnownSecrets") {}
+>()("t3/review/diagnostics/DiagnosticService/DiagnosticOutputSeal") {}
 
 /** Image, tool version, and rule digest recorded in diagnostics.lock.json. */
 export class DiagnosticPins extends Context.Service<
@@ -111,6 +130,17 @@ export class DiagnosticService extends Context.Service<
 >()("t3/review/diagnostics/DiagnosticService") {}
 
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
+/** Stable JSON so two equal results hash to the same observation id. */
+const canonical = (value: unknown): string =>
+  JSON.stringify(value, (_key, item: unknown) =>
+    item !== null && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(
+          Object.entries(item as Record<string, unknown>).sort(([left], [right]) =>
+            left.localeCompare(right),
+          ),
+        )
+      : item,
+  );
 const decodeObservation = Schema.decodeUnknownSync(D.DiagnosticObservation);
 const isLockfile = (path: string) => LOCKFILE_NAMES.has(path.split("/").at(-1) ?? "");
 
@@ -165,34 +195,45 @@ const alertsFrom = (
   tool: D.DiagnosticTool,
   parsed: ParsedReport,
   files: ReadonlySet<string>,
-  knownSecrets: readonly string[],
+  sealed: SealedText,
   artifactId: C.ArtifactId,
 ) => {
   const skipped = new Set<string>();
   let rejected = false;
-  const noteSkipped = (raw: string) => {
+  let withheld = false;
+  const noteSkipped = (raw: string | null) => {
+    if (raw === null) {
+      withheld = true;
+      return;
+    }
     const mapped = classifyPath(raw, files);
     if (mapped.kind === "rejected") rejected = true;
     else skipped.add(mapped.path);
   };
-  for (const path of parsed.skippedPaths) noteSkipped(path);
+  sealed.paths.slice(parsed.alerts.length).forEach(noteSkipped);
 
   const alerts: D.DiagnosticAlert[] = [];
-  for (const alert of parsed.alerts) {
-    const mapped = classifyPath(alert.path, files);
+  parsed.alerts.forEach((alert, index) => {
+    const sealedPath = sealed.paths[index] ?? null;
+    const sealedRule = sealed.ruleIds[index] ?? null;
+    if (sealedPath === null || sealedRule === null) {
+      withheld = true;
+      return;
+    }
+    const mapped = classifyPath(sealedPath, files);
     if (mapped.kind !== "mapped") {
       if (mapped.kind === "skipped") skipped.add(mapped.path);
       else rejected = true;
-      continue;
+      return;
     }
-    const message = maskKnownText(alert.message, knownSecrets).slice(0, 8192);
-    if (!message || containsKnownSecret(message, knownSecrets)) {
+    const message = (sealed.messages[index] ?? "").slice(0, 8192);
+    if (message.length === 0) {
       rejected = true;
-      continue;
+      return;
     }
     alerts.push({
       tool,
-      ruleId: alert.ruleId,
+      ruleId: sealedRule,
       path: mapped.path,
       startLine: alert.startLine,
       endLine: alert.endLine,
@@ -201,8 +242,8 @@ const alertsFrom = (
       fingerprint: fingerprintFor(tool, alert, mapped.path),
       rawArtifactId: artifactId,
     });
-  }
-  return { alerts, skipped: [...skipped], rejected };
+  });
+  return { alerts, skipped: [...skipped], rejected, withheld };
 };
 
 /**
@@ -227,13 +268,14 @@ const decideOutcome = (
     if (exitCode !== Osv.OSV_EXIT.clean && exitCode !== Osv.OSV_EXIT.vulnerabilities)
       return "failed";
   }
-  return coverageGap ? "partial" : "completed";
+  const incomplete = coverageGap || parsed.unreadable > 0 || parsed.errors.length > 0;
+  return incomplete ? "partial" : "completed";
 };
 
 const make = Effect.gen(function* () {
   const containers = yield* DiagnosticContainers;
   const snapshots = yield* SnapshotFiles;
-  const secrets = yield* KnownSecrets;
+  const outputSeal = yield* DiagnosticOutputSeal;
   const pins = yield* DiagnosticPins;
   const artifacts = yield* DiagnosticArtifacts;
   const advisories = yield* Advisory.AdvisoryCache;
@@ -249,13 +291,23 @@ const make = Effect.gen(function* () {
     readonly skippedPaths?: readonly string[];
     readonly errors?: readonly string[];
     readonly artifactIds?: readonly C.ArtifactId[];
-    readonly knownSecrets: readonly string[];
   }) => {
-    const errors = (input.errors ?? [])
-      .map((error) => maskKnownText(error, input.knownSecrets))
-      .slice(0, 32);
+    const errors = (input.errors ?? []).slice(0, 32);
     const observation = decodeObservation({
-      id: `diagnostic-${hash(`${input.request.tool}:${input.request.snapshotId}:${input.outcome}:${errors.join("\n")}:${(input.alerts ?? []).length}`)}`,
+      id: `diagnostic-${hash(
+        canonical({
+          request: input.request,
+          outcome: input.outcome,
+          errors,
+          alerts: (input.alerts ?? []).map((alert) => ({
+            fingerprint: alert.fingerprint,
+            path: alert.path,
+            ruleId: alert.ruleId,
+            message: alert.message,
+          })),
+          artifactIds: input.artifactIds ?? [],
+        }),
+      )}`,
       request: input.request,
       toolVersion: input.toolVersion,
       imageDigest: input.imageDigest,
@@ -265,21 +317,7 @@ const make = Effect.gen(function* () {
       errors,
       artifactIds: input.artifactIds ?? [],
     });
-    const visible = JSON.stringify({ observation, model: modelInputText(observation) });
-    if (!containsKnownSecret(visible, input.knownSecrets)) return Effect.succeed(observation);
-    return Effect.succeed(
-      decodeObservation({
-        id: `diagnostic-redacted-${hash(input.request.snapshotId)}`,
-        request: input.request,
-        toolVersion: "redacted",
-        imageDigest: UNPINNED_IMAGE,
-        outcome: "failed",
-        alerts: [],
-        skippedPaths: [],
-        errors: ["Scanner output still contained a known secret after masking."],
-        artifactIds: [],
-      }),
-    );
+    return Effect.succeed(observation);
   };
 
   const stop = (
@@ -287,7 +325,6 @@ const make = Effect.gen(function* () {
     outcome: D.DiagnosticOutcome,
     error: string,
     pin: D.DiagnosticPin | null,
-    knownSecrets: readonly string[],
   ) =>
     publish({
       request,
@@ -295,20 +332,12 @@ const make = Effect.gen(function* () {
       imageDigest: pin?.imageDigest ?? UNPINNED_IMAGE,
       outcome,
       errors: [error],
-      knownSecrets,
     });
 
   const run = (request: D.DiagnosticRequest, remaining: C.ReviewLimits, signal: AbortSignal) =>
     Effect.gen(function* () {
-      const knownSecrets = yield* secrets.list();
       if (signal.aborted) {
-        return yield* stop(
-          request,
-          "cancelled",
-          "The diagnostic run was cancelled.",
-          null,
-          knownSecrets,
-        );
+        return yield* stop(request, "cancelled", "The diagnostic run was cancelled.", null);
       }
 
       const pin = yield* pins.get(request.tool);
@@ -317,7 +346,7 @@ const make = Effect.gen(function* () {
         pin.tool === request.tool &&
         pin.configurationDigest === request.configurationDigest;
       if (!pinMatches) {
-        return yield* stop(request, "failed", "The diagnostic pin is missing.", pin, knownSecrets);
+        return yield* stop(request, "failed", "The diagnostic pin is missing.", pin);
       }
 
       const files = new Set((yield* snapshots.list(request.snapshotId)).map((file) => file.path));
@@ -330,18 +359,11 @@ const make = Effect.gen(function* () {
             "partial",
             "No lockfile was found. package.json alone is not a scan.",
             pin,
-            knownSecrets,
           );
         }
         const cached = yield* advisories.read(Advisory.OSV_NPM_SOURCE);
         if (cached.digest === null) {
-          return yield* stop(
-            request,
-            "failed",
-            "The advisory database is missing.",
-            pin,
-            knownSecrets,
-          );
+          return yield* stop(request, "failed", "The advisory database is missing.", pin);
         }
         if (request.advisoryDigest !== cached.digest) {
           return yield* stop(
@@ -349,7 +371,6 @@ const make = Effect.gen(function* () {
             "failed",
             "The advisory digest does not match the cached database.",
             pin,
-            knownSecrets,
           );
         }
       }
@@ -363,16 +384,10 @@ const make = Effect.gen(function* () {
         signal,
       });
       if (result.termination === "timeout") {
-        return yield* stop(request, "timeout", "The diagnostic run timed out.", pin, knownSecrets);
+        return yield* stop(request, "timeout", "The diagnostic run timed out.", pin);
       }
       if (result.termination === "cancelled" || signal.aborted) {
-        return yield* stop(
-          request,
-          "cancelled",
-          "The diagnostic run was cancelled.",
-          pin,
-          knownSecrets,
-        );
+        return yield* stop(request, "cancelled", "The diagnostic run was cancelled.", pin);
       }
       if (result.imageDigest !== pin.imageDigest || result.toolVersion !== pin.toolVersion) {
         return yield* stop(
@@ -380,7 +395,6 @@ const make = Effect.gen(function* () {
           "failed",
           "The container identity does not match the diagnostic pin.",
           pin,
-          knownSecrets,
         );
       }
 
@@ -394,39 +408,64 @@ const make = Effect.gen(function* () {
           "failed",
           "The scanner version does not match the diagnostic pin.",
           pin,
-          knownSecrets,
         );
       }
 
-      const stdout = maskKnownText(result.stdout, knownSecrets);
-      const stderr = maskKnownText(result.stderr, knownSecrets);
-      const storedText = JSON.stringify({ stdout, stderr });
+      // Seal after the container returns so the preparation session can use
+      // secrets discovered while the scan was running.
+      const sealed = yield* outputSeal.seal(request.snapshotId, {
+        stdout: result.stdout,
+        stderr: result.stderr,
+        messages: parsed.alerts.map((alert) => alert.message),
+        errors: parsed.errors,
+        paths: [...parsed.alerts.map((alert) => alert.path), ...parsed.skippedPaths],
+        ruleIds: parsed.alerts.map((alert) => alert.ruleId),
+      });
       if (
-        containsKnownSecret(storedText, knownSecrets) ||
-        Buffer.byteLength(storedText) > OUTPUT_LIMIT
+        !sealed.clean ||
+        Buffer.byteLength(sealed.stdout) + Buffer.byteLength(sealed.stderr) > OUTPUT_LIMIT
       ) {
         return yield* stop(
           request,
           "failed",
-          "Scanner output could not be stored inside its limit.",
+          sealed.clean
+            ? "Scanner output could not be stored inside its limit."
+            : "Scanner output still contained a known secret after masking.",
           pin,
-          knownSecrets,
         );
       }
-      const artifactId = yield* artifacts.put({
-        id: `diagnostic-raw-${hash(storedText)}`,
-        content: { tool: request.tool, stdout, stderr },
-      });
 
-      const collected = alertsFrom(request.tool, parsed, files, knownSecrets, artifactId);
+      const content = {
+        snapshotId: request.snapshotId,
+        tool: request.tool,
+        configurationDigest: request.configurationDigest,
+        advisoryDigest: request.advisoryDigest,
+        stdout: sealed.stdout,
+        stderr: sealed.stderr,
+      };
+      const artifactKey = `diagnostic-raw-${hash(canonical(content))}`;
+      const brandedId = yield* Schema.decodeUnknownEffect(C.ArtifactId)(artifactKey);
+      const prior = yield* artifacts.read(brandedId);
+      if (prior && canonical(prior) !== canonical(content)) {
+        return yield* stop(
+          request,
+          "failed",
+          "Retained diagnostic evidence does not match this result.",
+          pin,
+        );
+      }
+      const artifactId = yield* artifacts.put({ id: artifactKey, content });
+      const collected = alertsFrom(request.tool, parsed, files, sealed, artifactId);
       const outcome = decideOutcome(
         request.tool,
         result.exitCode,
         parsed,
         collected.alerts.length,
-        collected.skipped.length > 0 || collected.rejected || result.truncated,
+        collected.skipped.length > 0 ||
+          collected.rejected ||
+          collected.withheld ||
+          result.truncated,
       );
-      // A failed parse is not a clean zero-alert report, so its alerts are dropped.
       const keepDetails = outcome !== "failed";
       const errors = [
         ...(outcome === "failed" && result.exitCode !== 0 && result.exitCode !== null
@@ -438,11 +477,17 @@ const make = Effect.gen(function* () {
         ...(outcome === "partial" && result.exitCode === Osv.OSV_EXIT.noPackages
           ? ["OSV-Scanner found no package sources."]
           : []),
-        ...(keepDetails ? parsed.errors : []),
+        ...(keepDetails && parsed.unreadable > 0 ? ["A scanner result could not be read."] : []),
+        ...(keepDetails ? sealed.errors : []),
         ...(keepDetails && collected.rejected
           ? ["A scanner path could not be mapped to the snapshot."]
           : []),
-        ...(keepDetails && stderr.trim().length > 0 ? [stderr.trim().slice(0, 500)] : []),
+        ...(keepDetails && collected.withheld
+          ? ["A scanner identifier was withheld because it contained protected material."]
+          : []),
+        ...(keepDetails && sealed.stderr.trim().length > 0
+          ? [sealed.stderr.trim().slice(0, 500)]
+          : []),
       ];
       return yield* publish({
         request,
@@ -453,7 +498,6 @@ const make = Effect.gen(function* () {
         skippedPaths: keepDetails ? collected.skipped : [],
         errors,
         artifactIds: [artifactId],
-        knownSecrets,
       });
     });
 

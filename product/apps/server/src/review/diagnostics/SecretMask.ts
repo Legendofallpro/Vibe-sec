@@ -33,3 +33,49 @@ export const containsKnownSecret = (text: string, secrets: readonly string[]): b
         (spelling) => spelling.length > 0 && text.includes(spelling),
       ),
   );
+
+export interface SealText {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly messages: readonly string[];
+  readonly errors: readonly string[];
+  readonly paths: readonly string[];
+  readonly ruleIds: readonly string[];
+}
+export interface SealedText {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly messages: readonly string[];
+  readonly errors: readonly string[];
+  /** Null means the identifier contained a secret and must not be rewritten. */
+  readonly paths: readonly (string | null)[];
+  readonly ruleIds: readonly (string | null)[];
+  /** False when a known spelling is still present after masking. */
+  readonly clean: boolean;
+}
+
+/**
+ * Mask prose, but refuse paths and rule ids that contain a secret.
+ * Replacing those with stars would invent a different file or rule.
+ */
+export const sealKnownSpellings = (secrets: readonly string[], text: SealText): SealedText => {
+  const mask = (value: string) => maskKnownText(value, secrets);
+  const identity = (value: string) => (containsKnownSecret(value, secrets) ? null : value);
+  const sealed = {
+    stdout: mask(text.stdout),
+    stderr: mask(text.stderr),
+    messages: text.messages.map(mask),
+    errors: text.errors.map(mask),
+    paths: text.paths.map(identity),
+    ruleIds: text.ruleIds.map(identity),
+  };
+  const visible = [
+    sealed.stdout,
+    sealed.stderr,
+    ...sealed.messages,
+    ...sealed.errors,
+    ...sealed.paths.filter((path) => path !== null),
+    ...sealed.ruleIds.filter((ruleId) => ruleId !== null),
+  ].join("\n");
+  return { ...sealed, clean: !containsKnownSecret(visible, secrets) };
+};

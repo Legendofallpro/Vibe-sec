@@ -1,4 +1,3 @@
-import * as NodeCrypto from "node:crypto";
 import { expect, it } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
 import * as D from "../../../../../packages/contracts/src/review/diagnostics.ts";
@@ -7,9 +6,9 @@ import * as Guard from "../input/CredentialGuard.ts";
 import * as Preparation from "../input/SecretPreparation.ts";
 import * as PreparationRig from "../testkit/PreparationRig.ts";
 import * as Osv from "./OsvAdapter.ts";
+import { sealKnownSpellings } from "./SecretMask.ts";
 import * as Service from "./DiagnosticService.ts";
 
-const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const digest = (value: string) => value.repeat(64).slice(0, 64);
 const imageDigest = `sha256:${digest("b")}`;
 const configurationDigest = digest("c");
@@ -68,6 +67,10 @@ const harness = (input: {
   readonly secrets?: ReadonlyArray<string>;
   readonly pin?: D.DiagnosticPin | null;
   readonly cachedAdvisory?: string | null;
+  readonly configurationDigest?: string;
+  readonly snapshotId?: C.SnapshotId;
+  readonly whenReadingSecrets?: () => void;
+  readonly onRun?: () => void;
   readonly script: Service.ContainerResult;
 }) => {
   const calls: Service.ContainerRequest[] = [];
@@ -79,7 +82,7 @@ const harness = (input: {
           imageDigest,
           toolVersion: input.script.tool === "semgrep-ce" ? "1.181.0" : "2.7.0",
           ruleSetDigest: input.script.tool === "semgrep-ce" ? digest("e") : null,
-          configurationDigest,
+          configurationDigest: input.configurationDigest ?? configurationDigest,
           license: input.script.tool === "semgrep-ce" ? "LGPL-2.1-only" : "Apache-2.0",
           noticePaths: ["worker/images/diagnostics/NOTICE"],
           dataSource: input.script.tool === "osv-scanner" ? "https://osv.dev" : null,
@@ -91,6 +94,7 @@ const harness = (input: {
         Layer.succeed(Service.DiagnosticContainers, {
           run: (request) =>
             Effect.sync(() => {
+              input.onRun?.();
               calls.push(request);
               return input.script;
             }),
@@ -98,8 +102,12 @@ const harness = (input: {
         Layer.succeed(Service.SnapshotFiles, {
           list: () => Effect.succeed(input.files.map((path) => ({ path }))),
         }),
-        Layer.succeed(Service.KnownSecrets, {
-          list: () => Effect.succeed(input.secrets ?? []),
+        Layer.succeed(Service.DiagnosticOutputSeal, {
+          seal: (_snapshotId, text) =>
+            Effect.sync(() => {
+              input.whenReadingSecrets?.();
+              return sealKnownSpellings(input.secrets ?? [], text);
+            }),
         }),
         Layer.succeed(Service.DiagnosticPins, {
           get: (tool) => Effect.succeed(pin && pin.tool === tool ? pin : null),
@@ -135,9 +143,9 @@ const harness = (input: {
       const diagnostics = yield* Service.DiagnosticService;
       return yield* diagnostics.run(
         decodeRequest({
-          snapshotId,
+          snapshotId: input.snapshotId ?? snapshotId,
           tool,
-          configurationDigest,
+          configurationDigest: input.configurationDigest ?? configurationDigest,
           advisoryDigest: advisory,
         }),
         limits,
@@ -559,5 +567,168 @@ it.effect("alerts_never_become_findings_directly", () =>
     expect(observation).not.toHaveProperty("findings");
     expect(Service.modelInputText(observation)).not.toContain("production_defect");
     expect(JSON.stringify(observation)).not.toContain('"findingIds"');
+  }),
+);
+
+it.effect("distinct_scan_results_do_not_share_observation_or_artifact_identity", () =>
+  Effect.gen(function* () {
+    const first = harness({
+      files: ["src/app.ts"],
+      script: script("semgrep-ce", semgrepReport([finding("src/app.ts", 4, "eval(input)")]), 0),
+    });
+    const second = harness({
+      files: ["src/app.ts"],
+      script: script("semgrep-ce", semgrepReport([finding("src/app.ts", 4, "eval(other)")]), 0),
+    });
+    const otherConfiguration = digest("f");
+    const configured = harness({
+      files: ["src/app.ts"],
+      configurationDigest: otherConfiguration,
+      script: script("semgrep-ce", semgrepReport([finding("src/app.ts", 4, "eval(input)")]), 0),
+    });
+    const otherSnapshot = harness({
+      files: ["src/app.ts"],
+      snapshotId: Schema.decodeUnknownSync(C.SnapshotId)("snapshot-2"),
+      script: script("semgrep-ce", semgrepReport([finding("src/app.ts", 4, "eval(input)")]), 0),
+    });
+    const left = yield* first.run("semgrep-ce", null);
+    const right = yield* second.run("semgrep-ce", null);
+    const shifted = yield* configured.run("semgrep-ce", null);
+    const relocated = yield* otherSnapshot.run("semgrep-ce", null);
+    expect(left.id).not.toBe(right.id);
+    expect(left.id).not.toBe(shifted.id);
+    expect(left.artifactIds[0]).not.toBe(right.artifactIds[0]);
+    expect(left.artifactIds[0]).not.toBe(relocated.artifactIds[0]);
+    expect(first.stored.get(left.artifactIds[0]!)).toMatchObject({
+      snapshotId: "snapshot-1",
+      configurationDigest,
+    });
+    expect(otherSnapshot.stored.get(relocated.artifactIds[0]!)).toMatchObject({
+      snapshotId: "snapshot-2",
+    });
+    const kept = first.stored.get(left.artifactIds[0]!);
+    first.stored.set(left.artifactIds[0]!, { tampered: true });
+    const again = yield* first.run("semgrep-ce", null);
+    expect(again.outcome).toBe("failed");
+    expect(first.stored.get(left.artifactIds[0]!)).toEqual({ tampered: true });
+    expect(kept).not.toEqual({ tampered: true });
+  }),
+);
+
+it.effect("malformed_entries_do_not_count_as_full_coverage", () =>
+  Effect.gen(function* () {
+    const mixed = harness({
+      files: ["src/app.ts"],
+      script: script(
+        "semgrep-ce",
+        semgrepReport([
+          finding("src/app.ts", 4, "eval(input)"),
+          { check_id: "", path: "src/app.ts" },
+          "not-a-result",
+        ]),
+        0,
+      ),
+    });
+    const semgrep = yield* mixed.run("semgrep-ce", null);
+    expect(semgrep.outcome).toBe("partial");
+    expect(semgrep.alerts).toHaveLength(1);
+    expect(semgrep.errors.join(" ")).toMatch(/could not be read/i);
+
+    const warning = harness({
+      files: ["src/app.ts"],
+      script: script(
+        "semgrep-ce",
+        semgrepReport([finding("src/app.ts", 2, "eval(input)")], [{ message: "engine warning" }]),
+        0,
+      ),
+    });
+    const warned = yield* warning.run("semgrep-ce", null);
+    expect(warned.outcome).toBe("partial");
+    expect(warned.alerts).toHaveLength(1);
+
+    const truncated = harness({
+      files: ["src/app.ts"],
+      script: script(
+        "semgrep-ce",
+        semgrepReport([finding("src/app.ts", 2, "eval(input)")]),
+        0,
+        "exited",
+        { truncated: true },
+      ),
+    });
+    expect((yield* truncated.run("semgrep-ce", null)).outcome).toBe("partial");
+
+    const shapeless = harness({
+      files: ["src/app.ts"],
+      script: script("semgrep-ce", JSON.stringify({ version: "1.181.0" }), 0),
+    });
+    const invalid = yield* shapeless.run("semgrep-ce", null);
+    expect(invalid.outcome).toBe("failed");
+    expect(invalid.alerts).toEqual([]);
+
+    const osv = harness({
+      files: ["package-lock.json"],
+      script: script(
+        "osv-scanner",
+        JSON.stringify({
+          results: [
+            {
+              source: { path: "/snapshot/package-lock.json", type: "lockfile" },
+              packages: [
+                {
+                  package: { name: "left-pad", version: "1.0.0", ecosystem: "npm" },
+                  vulnerabilities: [
+                    { id: "GHSA-test-1", summary: "real", database_specific: { severity: "HIGH" } },
+                    "not-a-vulnerability",
+                  ],
+                },
+                { package: "bad" },
+              ],
+            },
+          ],
+        }),
+        Osv.OSV_EXIT.vulnerabilities,
+      ),
+    });
+    const packages = yield* osv.run("osv-scanner", advisoryDigest);
+    expect(packages.outcome).toBe("partial");
+    expect(packages.alerts.map((alert) => alert.ruleId)).toEqual(["GHSA-test-1"]);
+    expect(packages.errors.join(" ")).toMatch(/could not be read/i);
+  }),
+);
+
+it.effect("output_seal_runs_after_the_scan_and_refuses_secret_identifiers", () =>
+  Effect.gen(function* () {
+    let scanned = false;
+    const secretPath = `src/${canary}.ts`;
+    const run = harness({
+      files: ["src/app.ts", secretPath],
+      secrets: [canary],
+      onRun: () => {
+        scanned = true;
+      },
+      whenReadingSecrets: () => {
+        expect(scanned).toBe(true);
+      },
+      script: script(
+        "semgrep-ce",
+        semgrepReport([
+          finding("src/app.ts", 1, `token = "${canary}"`, `quoted ${canary}`),
+          finding(secretPath, 2, "eval(input)", "path holds a secret"),
+        ]),
+        0,
+      ),
+    });
+    const observation = yield* run.run("semgrep-ce", null);
+    const visible = JSON.stringify({
+      observation,
+      stored: storedText(run.stored),
+      model: Service.modelInputText(observation),
+    });
+    for (const spelling of Guard.credentialSpellings(canary))
+      expect(visible).not.toContain(spelling);
+    expect(observation.alerts.map((alert) => alert.path)).toEqual(["src/app.ts"]);
+    expect(observation.outcome).toBe("partial");
+    expect(observation.skippedPaths.join(" ")).not.toContain(canary);
   }),
 );

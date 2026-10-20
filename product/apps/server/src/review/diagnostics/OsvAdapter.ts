@@ -49,21 +49,45 @@ export const osvArgv = (lockfiles: readonly string[]): readonly string[] => [
 export const parseOsv = (stdout: string): ParsedReport => {
   const value = parseJson(stdout);
   if (!isRecord(value) || !Array.isArray(value.results))
-    return { ok: false, version: null, alerts: [], skippedPaths: [], errors: [] };
+    return { ok: false, unreadable: 0, version: null, alerts: [], skippedPaths: [], errors: [] };
   const alerts: RawAlert[] = [];
+  let unreadable = 0;
   for (const result of value.results) {
-    if (!isRecord(result)) continue;
+    if (!isRecord(result)) {
+      unreadable += 1;
+      continue;
+    }
     const source = isRecord(result.source) ? result.source : {};
     const path = text(source.path) ?? "";
-    for (const item of Array.isArray(result.packages) ? result.packages : []) {
-      if (!isRecord(item) || !isRecord(item.package)) continue;
+    if (!Array.isArray(result.packages)) {
+      unreadable += 1;
+      continue;
+    }
+    for (const item of result.packages) {
+      if (!isRecord(item) || !isRecord(item.package)) {
+        unreadable += 1;
+        continue;
+      }
       const name = text(item.package.name, 256);
       const version = text(item.package.version, 128);
-      if (!name || !version || path.length === 0) continue;
-      for (const vulnerability of Array.isArray(item.vulnerabilities) ? item.vulnerabilities : []) {
-        if (!isRecord(vulnerability)) continue;
+      if (!name || !version || path.length === 0) {
+        unreadable += 1;
+        continue;
+      }
+      if (!Array.isArray(item.vulnerabilities)) {
+        unreadable += 1;
+        continue;
+      }
+      for (const vulnerability of item.vulnerabilities) {
+        if (!isRecord(vulnerability)) {
+          unreadable += 1;
+          continue;
+        }
         const ruleId = text(vulnerability.id, 256);
-        if (!ruleId) continue;
+        if (!ruleId) {
+          unreadable += 1;
+          continue;
+        }
         const specific = isRecord(vulnerability.database_specific)
           ? vulnerability.database_specific.severity
           : undefined;
@@ -79,5 +103,5 @@ export const parseOsv = (stdout: string): ParsedReport => {
       }
     }
   }
-  return { ok: true, version: null, alerts, skippedPaths: [], errors: [] };
+  return { ok: true, unreadable, version: null, alerts, skippedPaths: [], errors: [] };
 };

@@ -21,6 +21,8 @@ export interface RawAlert {
 }
 export interface ParsedReport {
   readonly ok: boolean;
+  /** Entries that were present but could not be turned into an alert. */
+  readonly unreadable: number;
   readonly version: string | null;
   readonly alerts: readonly RawAlert[];
   readonly skippedPaths: readonly string[];
@@ -151,14 +153,21 @@ const skippedFrom = (value: unknown): string | null => {
 export const parseSemgrep = (stdout: string): ParsedReport => {
   const value = parseJson(stdout);
   if (!isRecord(value) || !Array.isArray(value.results))
-    return { ok: false, version: null, alerts: [], skippedPaths: [], errors: [] };
+    return { ok: false, unreadable: 0, version: null, alerts: [], skippedPaths: [], errors: [] };
   const alerts: RawAlert[] = [];
+  let unreadable = 0;
   for (const result of value.results) {
-    if (!isRecord(result)) continue;
+    if (!isRecord(result)) {
+      unreadable += 1;
+      continue;
+    }
     const ruleId = text(result.check_id, 256);
     const path = text(result.path, 1024);
     const extra = isRecord(result.extra) ? result.extra : {};
-    if (!ruleId || !path) continue;
+    if (!ruleId || !path) {
+      unreadable += 1;
+      continue;
+    }
     const start = isRecord(result.start) ? lineOf(result.start.line) : null;
     const end = isRecord(result.end) ? lineOf(result.end.line) : null;
     alerts.push({
@@ -186,6 +195,7 @@ export const parseSemgrep = (stdout: string): ParsedReport => {
   }
   return {
     ok: true,
+    unreadable,
     version: text(value.version, 64),
     alerts,
     skippedPaths,

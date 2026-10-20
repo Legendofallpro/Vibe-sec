@@ -32,10 +32,11 @@ const LockFile = Schema.Struct({
   "osv-scanner": D.DiagnosticPin,
 });
 export type DiagnosticLock = typeof LockFile.Type;
+const decodeLock = Schema.decodeUnknownSync(LockFile);
 
 /** Reject a lock that is missing either tool. Callers must not invent a digest. */
 export const readDiagnosticLock = (path: string): DiagnosticLock => {
-  const decoded = Schema.decodeUnknownSync(LockFile)(JSON.parse(NodeFS.readFileSync(path, "utf8")));
+  const decoded = decodeLock(JSON.parse(NodeFS.readFileSync(path, "utf8")));
   if (
     decoded["semgrep-ce"].tool !== "semgrep-ce" ||
     decoded["osv-scanner"].tool !== "osv-scanner" ||

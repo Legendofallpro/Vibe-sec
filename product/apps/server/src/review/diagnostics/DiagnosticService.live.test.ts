@@ -3,19 +3,27 @@
  *   DIAGNOSTICS_LIVE=1 pnpm exec vp test run apps/server/src/review/diagnostics/DiagnosticService.live.test.ts
  * Uses the image already recorded in diagnostics.lock.json. It does not pull.
  */
-import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeURL from "node:url";
 import { describe, expect, it } from "@effect/vitest";
+import { readDiagnosticLock } from "./DiagnosticLock.ts";
 
-const root = fileURLToPath(new URL("../worker/images/diagnostics/", import.meta.url));
-const image = "semgrep/semgrep:1.181.0";
+const root = NodeURL.fileURLToPath(new URL("../worker/images/diagnostics/", import.meta.url));
+const lockPath = NodeURL.fileURLToPath(
+  new URL("../worker/images/diagnostics.lock.json", import.meta.url),
+);
+const semgrep = readDiagnosticLock(lockPath)["semgrep-ce"];
+/** Digest form plus `--pull never` so a missing image fails instead of downloading. */
+const image = `semgrep/semgrep@${semgrep.imageDigest}`;
 
 describe.skipIf(process.env.DIAGNOSTICS_LIVE !== "1")("live semgrep fixtures", () => {
   it("positive fixtures match and negative fixtures stay quiet", () => {
-    const stdout = execFileSync(
+    const stdout = NodeChildProcess.execFileSync(
       "docker",
       [
         "run",
+        "--pull",
+        "never",
         "--rm",
         "--network",
         "none",
