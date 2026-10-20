@@ -1,10 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Layer, Schema, Stream } from "effect";
+import { Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect";
 import * as C from "@t3tools/contracts";
 import { makeReviewRig } from "../testkit/ReviewRig.ts";
 import * as Credentials from "../CredentialStore.ts";
 import * as Runner from "./ReviewRunner.ts";
 import * as Responses from "./OpenAIResponsesRunner.ts";
+import * as PreparationRig from "../testkit/PreparationRig.ts";
+import * as Input from "../input/ModelInput.ts";
+import * as Source from "../SourceAccess.ts";
 
 const decodeRoleTask = Schema.decodeUnknownSync(C.RoleTask);
 
@@ -40,6 +43,92 @@ const call = {
   arguments: '{"snapshot":"task","path":"app.ts"}',
   status: "completed",
 };
+it.effect("responses_tool_round_masks_original_fallback_key_in_sent_bytes", () => {
+  const fallback = 'task4-fallback-"canary-秘密';
+  const expectedFallbackSpellings = [
+    ...new Set([
+      fallback,
+      JSON.stringify(fallback).slice(1, -1),
+      Buffer.from(fallback).toString("base64"),
+      Buffer.from(fallback).toString("base64").replace(/=+$/, ""),
+      Buffer.from(fallback).toString("base64url"),
+      Buffer.from(fallback).toString("base64url").replace(/=+$/, ""),
+    ]),
+  ];
+  const rig = PreparationRig.directFixture({ fallbackKey: fallback });
+  return rig.use(({ task, input, connection }) =>
+    Effect.gen(function* () {
+      const secondSend = yield* Deferred.make<void>();
+      const sentBodies: C.JsonObject[] = [];
+      const sentBytes: string[] = [];
+      const reservations: string[] = [];
+      const runner = yield* Runner.ReviewRunner.pipe(
+        Effect.provide(Responses.layer),
+        Effect.provideService(Input.ModelInput, input),
+        Effect.provideService(Runner.Connections, {
+          resolve: () => Effect.succeed(connection as Runner.ResponsesConnection),
+        }),
+        Effect.provideService(Runner.RequestBudget, {
+          reserve: (_task, kind) =>
+            Effect.sync(() => {
+              reservations.push(kind);
+            }),
+        }),
+        Effect.provideService(Credentials.CredentialStore, {
+          put: () => Effect.void,
+          remove: () => Effect.void,
+          resolve: () => Effect.succeed("task4-selected-key"),
+          resolveExact: () => Effect.succeed({ state: "present", value: "task4-selected-key" }),
+        }),
+        Effect.provideService(Responses.ResponsesHttp, {
+          post: (request) =>
+            Effect.gen(function* () {
+              sentBodies.push(structuredClone(request.body));
+              sentBytes.push(request.serializedBody);
+              if (sentBodies.length === 2) yield* Deferred.succeed(secondSend, undefined);
+              return frames([
+                completed(
+                  sentBodies.length === 1
+                    ? [
+                        {
+                          ...final,
+                          content: [
+                            {
+                              type: "output_text",
+                              text: expectedFallbackSpellings.join(" "),
+                              annotations: [],
+                            },
+                          ],
+                        },
+                        call,
+                      ]
+                    : [final],
+                ),
+              ]);
+            }),
+        }),
+      );
+      const run = yield* Effect.forkChild(
+        runner
+          .run(
+            task,
+            { invoke: () => input.source(task, task.snapshotId, "app.ts") },
+            rig.controller.signal,
+          )
+          .pipe(Effect.result),
+      );
+      yield* Deferred.await(secondSend);
+      const outcome = yield* Fiber.join(run);
+      expect(outcome._tag).toBe("Success");
+      expect(reservations).toHaveLength(2);
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[1]?.model).toBe(task.route.model);
+      expect(sentBytes[1]).toBe(JSON.stringify(sentBodies[1]));
+      for (const spelling of expectedFallbackSpellings)
+        expect(sentBytes[1]).not.toContain(spelling);
+    }),
+  );
+});
 const runCase = async (
   rounds: unknown[][],
   options: {
@@ -78,6 +167,14 @@ const runCase = async (
     const layer = Responses.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
+          PreparationRig.legacyInputLayer.pipe(
+            Layer.provide(
+              Layer.succeed(Source.SourceAccess, {
+                read: () => Effect.die("No source fixture"),
+                search: () => Effect.die("No search fixture"),
+              }),
+            ),
+          ),
           Layer.succeed(Runner.Connections, {
             resolve: () =>
               Effect.succeed({

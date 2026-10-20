@@ -1,3 +1,4 @@
+import * as Input from "../input/ModelInput.ts";
 import * as PreparationConfiguration from "../input/PreparationConfiguration.ts";
 import * as PreparationRig from "./PreparationRig.ts";
 import * as CapabilityStore from "../ReviewCapabilityStore.ts";
@@ -160,7 +161,12 @@ interface Options {
   readonly interventions?: number;
 }
 export const fixture = (options: Options = {}) => {
-  const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
+  const requests: Array<{
+    endpoint: string;
+    key: string;
+    body: C.JsonObject;
+    serializedBody: string;
+  }> = [];
   const controller = new AbortController();
   let toolCalls = 0;
   let nativeCalls = 0;
@@ -348,6 +354,13 @@ export const fixture = (options: Options = {}) => {
         digest: "fixture",
       };
       yield* store.putArtifact(source);
+      const modelInput = yield* Input.ModelInput.pipe(
+        Effect.provide(PreparationRig.legacyInputLayer),
+        Effect.provideService(Source.SourceAccess, {
+          read: () => Effect.succeed(source),
+          search: () => Effect.succeed(source),
+        }),
+      );
       const engineTools = yield* Tools.ReviewTools.pipe(
         Effect.provide(Tools.layer.pipe(Layer.provide(PreparationRig.legacyInputLayer))),
         Effect.provideService(Source.SourceAccess, {
@@ -372,7 +385,7 @@ export const fixture = (options: Options = {}) => {
               },
             },
             controller.signal,
-            PreparationRig.legacyInput,
+            modelInput,
           )
           .pipe(
             Effect.provideService(Runner.RequestBudget, {

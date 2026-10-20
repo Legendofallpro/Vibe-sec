@@ -1,7 +1,7 @@
 import * as C from "@t3tools/contracts";
 import { Predicate } from "effect";
 import * as Runner from "./ReviewRunner.ts";
-import * as Tools from "./ReviewTools.ts";
+import * as Tools from "./ReviewToolDefinitions.ts";
 
 const unsupported = () =>
   Runner.error("SCHEMA_UNSUPPORTED", "The assigned review schema is unsupported.");

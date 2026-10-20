@@ -30,6 +30,7 @@ const decodePreparedExecution = Schema.decodeUnknownSync(
   Configuration.ReviewExecutionConfigurationV2,
 );
 const decodePreparedJob = Schema.decodeUnknownSync(C.ReviewJob);
+const decodeConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
 const decodeTrustedNative = Schema.decodeUnknownSync(
   Configuration.NativeTrustedHostConnectionConfiguration,
 );
@@ -111,10 +112,25 @@ const fixture = (
   runTrusted?: NonNullable<Native.NativeProcess["Service"]["runTrusted"]>,
   realPreparation = false,
 ) => {
-  const keys = new Map<string, string>([[connection.id, "fixture-key"]]);
-  const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
-  const messagesRequests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
-  const chatRequests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
+  const keys = new Map<C.ConnectionId, string>([[connection.id, "fixture-key"]]);
+  const requests: Array<{
+    endpoint: string;
+    key: string;
+    body: C.JsonObject;
+    serializedBody: string;
+  }> = [];
+  const messagesRequests: Array<{
+    endpoint: string;
+    key: string;
+    body: C.JsonObject;
+    serializedBody: string;
+  }> = [];
+  const chatRequests: Array<{
+    endpoint: string;
+    key: string;
+    body: C.JsonObject;
+    serializedBody: string;
+  }> = [];
   const builds: Array<{
     configuration: Configuration.ExecutionConfiguration;
     capacity: Containers.ExecutionCapacity["Service"];
@@ -305,7 +321,7 @@ const fixture = (
   );
   const layer = Resolver.layer.pipe(
     Layer.provide(
-      realPreparation ? PreparationRig.sessionLayer(new Map()) : PreparationRig.legacyFactoryLayer,
+      realPreparation ? PreparationRig.sessionLayer(keys) : PreparationRig.legacyFactoryLayer,
     ),
     Layer.provide(
       realPreparation
@@ -380,8 +396,20 @@ const registerTask = (reviews: Reviews.ReviewStore["Service"], task: C.RoleTask)
 const budgetFor = (reviews: Reviews.ReviewStore["Service"]): Runner.RequestBudget["Service"] => ({
   reserve: (task, kind) => reviews.reserveRequest(task, kind).pipe(Effect.asVoid),
 });
+const legacyInputFor = (reviews: Reviews.ReviewStore["Service"]): Input.ModelInput["Service"] => ({
+  ...PreparationRig.legacyInput,
+  context: (task) =>
+    Effect.flatMap(Input.ModelInput, (input) => input.context(task)).pipe(
+      Effect.provide(PreparationRig.legacyInputLayer),
+      Effect.provideService(Reviews.ReviewStore, reviews),
+      Effect.provideService(Source.SourceAccess, {
+        read: () => Effect.die("No fixture read"),
+        search: () => Effect.die("No fixture search"),
+      }),
+    ),
+});
 
-it.effect("prepared_direct_dispatch_is_blocked_until_finalizers", () => {
+it.effect("prepared_direct_dispatch_consumes_required_input_before_reserving", () => {
   const rig = fixture();
   return Effect.gen(function* () {
     const { configuration, reviews } = yield* seed;
@@ -422,15 +450,18 @@ it.effect("prepared_direct_dispatch_is_blocked_until_finalizers", () => {
           .run(preparedTask, tools, new AbortController().signal, {
             ...PreparationRig.legacyInput,
             mode: "closed-model-text-v1",
+            registerSelected: () => Effect.void,
+            preflight: () =>
+              Effect.fail(Runner.error("SYNTHETIC_PREPARATION_DENIED", "Synthetic input refusal.")),
           })
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
       )).code,
-    ).toBe("SECRET_PREPARATION_UNAVAILABLE");
+    ).toBe("SYNTHETIC_PREPARATION_DENIED");
     expect(rig.builds).toHaveLength(1);
     expect(rig.requests).toHaveLength(0);
     expect(rig.messagesRequests).toHaveLength(0);
     expect(rig.chatRequests).toHaveLength(0);
-    expect(rig.credentialAcquisitions()).toBe(0);
+    expect(rig.credentialAcquisitions()).toBe(1);
     expect(
       (yield* reviews.events(preparedJob.id)).filter(
         (event) => event.type === "model.request-reserved",
@@ -731,7 +762,7 @@ it.effect(
       yield* registerTask(reviews, task);
       expect(
         (yield* resolver
-          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
+          .run(task, tools, new AbortController().signal, legacyInputFor(reviews))
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)))).status,
       ).toBe("completed");
       expect(rig.builds).toEqual([]);
@@ -784,7 +815,7 @@ it.effect(
       const task = taskFor(job);
       yield* registerTask(reviews, task);
       const result = yield* resolver
-        .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
+        .run(task, tools, new AbortController().signal, legacyInputFor(reviews))
         .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
       expect(result.actualConnectionId).toBe(connection.id);
       expect(result.actualModel).toBe("provider-reported-model");
@@ -807,19 +838,20 @@ it.effect("an unavailable old credential never substitutes a newly configured co
   return Effect.gen(function* () {
     const { configuration, reviews } = yield* seed;
     const resolver = yield* Resolver.ReviewRunnerResolver;
+    const newConnectionId = decodeConnectionId("direct-new");
     yield* configuration.putConnection({
       ...connection,
-      id: Schema.decodeUnknownSync(C.ConnectionId)("direct-new"),
+      id: newConnectionId,
       identity: "direct-new",
     });
     yield* configuration.retireConnection(connection.id);
     rig.keys.delete(connection.id);
-    rig.keys.set("direct-new", "new-key");
+    rig.keys.set(newConnectionId, "new-key");
     const task = taskFor(job);
     yield* registerTask(reviews, task);
     const failed = yield* Effect.flip(
       resolver
-        .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
+        .run(task, tools, new AbortController().signal, legacyInputFor(reviews))
         .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
     );
     expect(failed.code).toBe("CREDENTIAL_UNAVAILABLE");
@@ -880,7 +912,7 @@ it.effect("persisted task overrides still cannot select a route outside the save
     expect(
       (yield* Effect.flip(
         resolver
-          .run(forged, tools, new AbortController().signal, PreparationRig.legacyInput)
+          .run(forged, tools, new AbortController().signal, legacyInputFor(reviews))
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
       )).code,
     ).toBe("PROFILE_UNAVAILABLE");
@@ -986,7 +1018,7 @@ it.effect(
           ["investigation", "challenge"].includes(role) ? [finding.id] : [],
         );
         const result = yield* resolver
-          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
+          .run(task, tools, new AbortController().signal, legacyInputFor(reviews))
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
         expect(result).toMatchObject({
           status: "completed",
@@ -1032,7 +1064,7 @@ it.effect(
       yield* registerTask(reviews, task);
       const run = (task: C.RoleTask) =>
         resolver
-          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
+          .run(task, tools, new AbortController().signal, legacyInputFor(reviews))
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
       expect((yield* run(task)).actualConnectionId).toBe(messagesConnection.id);
       const fallback = decodeTask({
@@ -1149,7 +1181,7 @@ it.effect(
           ["investigation", "challenge"].includes(role) ? [finding.id] : [],
         );
         const result = yield* resolver
-          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
+          .run(task, tools, new AbortController().signal, legacyInputFor(reviews))
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
         expect(result).toMatchObject({
           status: "completed",
@@ -1230,7 +1262,7 @@ it.effect.each(["openai-strict", "openrouter-strict-v1"] as const)(
       yield* registerTask(reviews, initial);
       const run = (task: C.RoleTask) =>
         resolver
-          .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
+          .run(task, tools, new AbortController().signal, legacyInputFor(reviews))
           .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)));
       expect((yield* run(initial)).actualConnectionId).toBe(chatConnection.id);
       const fallback = decodeTask({
@@ -1697,7 +1729,7 @@ it.effect.each(["exact", "legacy", "noncanonical-mismatch", "ambiguous"] as cons
       }
       const resolver = yield* Resolver.ReviewRunnerResolver;
       const result = yield* resolver
-        .run(task, tools, new AbortController().signal, PreparationRig.legacyInput)
+        .run(task, tools, new AbortController().signal, legacyInputFor(reviews))
         .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews)), Effect.result);
       if (kind === "noncanonical-mismatch" || kind === "ambiguous") {
         expect(result._tag).toBe("Failure");
@@ -1775,6 +1807,108 @@ const seedPrepared = Effect.fnUntraced(function* (
   yield* reviews.accept(selectedJob, "session", "prepared-selection-key", "digest");
   return { configuration, reviews, producing, job: selectedJob, text };
 });
+it.effect(
+  "prepared_direct_resolver_dispatches_only_after_real_body_record_with_no_container",
+  () => {
+    const rig = fixture([], [], true, undefined, true);
+    return Effect.gen(function* () {
+      const seeded = yield* seedPrepared();
+      const resolver = yield* Resolver.ReviewRunnerResolver;
+      const selected = yield* resolver.select(seeded.job, null);
+      const task = taskFor(seeded.job);
+      yield* registerTask(seeded.reviews, task);
+      yield* seeded.reviews.updateJob(seeded.job.id, { state: "running" });
+      yield* seeded.reviews.putAttempt({
+        id: "task4-resolver-attempt",
+        taskId: task.id,
+        state: "running",
+        requestDigest: Result.digest(Result.canonicalJson(task)),
+        remoteStop: "unknown",
+      });
+      for (const event of [
+        {
+          type: "execution.selected",
+          handler: "information" as const,
+          intentId: "execution-selection",
+          payload: { identity: seeded.producing.id },
+        },
+        {
+          type: "review.start",
+          handler: "dispatch" as const,
+          intentId: "review-pipeline",
+          payload: { operation: "review.pipeline", executionIdentity: seeded.producing.id },
+        },
+        {
+          type: "task.dispatch",
+          handler: "dispatch" as const,
+          intentId: `task:${task.id}`,
+          payload: {
+            taskId: task.id,
+            role: task.role,
+            attemptId: "task4-resolver-attempt",
+            deadline: Date.now() + 60000,
+          },
+        },
+      ])
+        yield* seeded.reviews.appendNext(seeded.job.id, { ...event, at: new Date().toISOString() });
+      const deadline = Number(
+        (yield* seeded.reviews.events(seeded.job.id)).find(
+          (event) => event.type === "task.dispatch",
+        )!.payload.deadline,
+      );
+      const accepted = (yield* seeded.reviews.events(seeded.job.id)).find(
+        (event) => event.type === "review.accepted",
+      )!;
+      const jobDeadline = Date.parse(accepted.at) + Reviews.effectiveLimits(seeded.job).jobMs;
+      const source: Source.SourceAccess["Service"] = {
+        read: (snapshotId, path) =>
+          Effect.gen(function* () {
+            const content = { path, text: seeded.text };
+            const value = {
+              id: C.ArtifactId.make("task4-resolver-source"),
+              reviewId: null,
+              snapshotId,
+              kind: "source",
+              content,
+              digest: Result.digest(JSON.stringify(content)),
+            };
+            yield* seeded.reviews.putArtifact(value);
+            return value;
+          }),
+        search: () => Effect.die("No search requested"),
+      };
+      const input = yield* Input.ModelInput.pipe(
+        Effect.provide(
+          Input.layer(task, {
+            taskId: task.id,
+            window: {
+              taskId: task.id,
+              taskDeadline: deadline,
+              jobDeadline,
+              preparationDeadline: deadline - 50000,
+            },
+            signal: new AbortController().signal,
+            inputOwned: { retainUntil: () => Effect.void },
+          }),
+        ),
+        Effect.provideService(Source.SourceAccess, source),
+        Effect.provideService(SecretPreparation.SecretPreparation, selected.secretPreparation),
+      );
+      const result = yield* resolver
+        .run(task, tools, new AbortController().signal, input)
+        .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(seeded.reviews)));
+      expect(result.status).toBe("completed");
+      expect(rig.builds).toEqual([]);
+      expect(rig.requests).toHaveLength(1);
+      expect(rig.requests[0]?.serializedBody).toBe(JSON.stringify(rig.requests[0]?.body));
+      expect(
+        (yield* seeded.reviews.events(seeded.job.id)).filter(
+          (event) => event.type === "secret-preparation.body-finalized",
+        ),
+      ).toHaveLength(1);
+    }).pipe(Effect.provide(rig.layer));
+  },
+);
 it.effect("container_null_host_selection_uses_source_and_no_container_lease", () => {
   const rig = fixture([], [], true, undefined, true);
   return Effect.gen(function* () {

@@ -2,7 +2,7 @@ import * as NodeUtil from "node:util";
 import * as C from "@t3tools/contracts";
 import { Schema } from "effect";
 import * as Runner from "./ReviewRunner.ts";
-import * as Tools from "./ReviewTools.ts";
+import * as Tools from "./ReviewToolDefinitions.ts";
 
 type ReviewToolName = (typeof Tools.toolDefinitions)[number]["name"];
 const unsupported = () =>

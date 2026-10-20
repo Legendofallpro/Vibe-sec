@@ -1299,6 +1299,73 @@ const transientRecord = () => {
   };
   return { record, filteredView: { ...view, origin } };
 };
+it.effect("preparation_provider_namespace_exact_capture_controls", () =>
+  database(
+    Effect.gen(function* () {
+      const { preparation, reviews } = yield* activateTransient;
+      const { record, filteredView } = transientRecord();
+      let index = 0;
+      const recordFor = (field: string) => {
+        const origin = decodeOrigin({ kind: "task-text", taskId: task.id, field });
+        const id = decodeObservationId(`task4-provider-${index++}`);
+        const next = {
+          ...record,
+          id,
+          origin,
+          materialId: decodeConfigurationId(
+            `preparation-material-${hash(canonical({ reviewId: job.id, origin, rawDigest: record.rawDigest }))}`,
+          ),
+          viewArtifactId: decodeArtifactId(`secret-preparation-view-${id}`),
+        };
+        return { record: next, view: { ...filteredView, observationId: id, origin } };
+      };
+      for (const field of [
+        "provider.responses.body.0.unit.0.text",
+        "provider.messages.body.23.unit.255.structure",
+        "provider.openai-strict.body.1.unit.10.text",
+        "provider.deepseek-nonthinking-json-v1.body.9.unit.100.structure",
+        "provider.openrouter-strict-v1.body.20.unit.250.text",
+      ]) {
+        const value = recordFor(field);
+        expect(
+          (yield* Effect.result(
+            preparation.commitTransient(value.record, value.view, Buffer.from(raw + "x")),
+          ))._tag,
+        ).toBe("Failure");
+        const captured = yield* preparation.commitTransient(
+          value.record,
+          value.view,
+          Buffer.from(raw),
+        );
+        expect((yield* preparation.get(job.id, captured.observationId)).view).toEqual(value.view);
+      }
+      for (const field of [
+        "provider.other.body.0.unit.0.text",
+        "provider.responses.body.24.unit.0.text",
+        "provider.responses.body.00.unit.0.text",
+        "provider.responses.body.0.unit.256.text",
+        "provider.responses.body.0.unit.01.text",
+        "provider.responses.body.0.unit.0.raw",
+        "provider.responses.body.-1.unit.0.text",
+        "provider.responses.body.0.unit.call-id.text",
+      ]) {
+        const value = recordFor(field);
+        expect(
+          (yield* Effect.result(
+            preparation.commitTransient(value.record, value.view, Buffer.from(raw)),
+          ))._tag,
+        ).toBe("Failure");
+      }
+      yield* reviews.updateJob(job.id, { state: "partial" });
+      const late = recordFor("provider.responses.body.1.unit.0.text");
+      expect(
+        (yield* Effect.result(
+          preparation.commitTransient(late.record, late.view, Buffer.from(raw)),
+        ))._tag,
+      ).toBe("Failure");
+    }),
+  ),
+);
 const activateTransient = Effect.gen(function* () {
   const seeded = yield* seed;
   yield* seeded.reviews.updateJob(job.id, { state: "running" });

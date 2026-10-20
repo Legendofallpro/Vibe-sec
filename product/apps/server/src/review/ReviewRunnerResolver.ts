@@ -232,11 +232,6 @@ const make = Effect.gen(function* () {
         "The original attempt capability selection does not match this implementation.",
       );
     const connection = yield* resolveConnection(task.route.connectionId);
-    if (modelInput.mode === "closed-model-text-v1" && connection.kind !== "claude-native")
-      return yield* Runner.error(
-        "SECRET_PREPARATION_UNAVAILABLE",
-        "Prepared direct dispatch awaits the required provider finalizers.",
-      );
     const budget = yield* Runner.RequestBudget;
     const common = Layer.mergeAll(
       Layer.succeed(Runner.Connections, connections),

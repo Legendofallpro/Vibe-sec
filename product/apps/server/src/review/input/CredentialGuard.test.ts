@@ -431,3 +431,84 @@ it.effect("native_only_guard_does_not_acquire_credentials", () =>
     }),
   ),
 );
+
+it.effect(
+  "prepared_guard_retains_original_and_replacement_scoped_spellings_after_refresh_and_absence",
+  () =>
+    database(
+      Effect.gen(function* () {
+        yield* seed;
+        let current: string | undefined = "task4-original-key";
+        const reads: string[] = [];
+        yield* guardProgram(
+          Effect.gen(function* () {
+            const guard = yield* (yield* Guard.CredentialGuard).open(job);
+            const original = yield* guard.registerSelected(task, connection.id, current!);
+            current = "task4-replacement-key";
+            expect(
+              (yield* Effect.result(
+                guard.registerSelected(task, connection.id, "task4-unrelated-actual"),
+              ))._tag,
+            ).toBe("Failure");
+            const values = ["task4-original-key", "task4-replacement-key", "task4-fallback-key"];
+            const masked = yield* guard.mask(
+              materialFor([...values, "task4-unrelated-actual"].join(" ")),
+            );
+            const text = Buffer.from(masked.bytes).toString("utf8");
+            for (const value of values) expect(text).not.toContain(value);
+            expect(text).toContain("task4-unrelated-actual");
+            expect(masked.generationId).not.toBe(original.generationId);
+            current = undefined;
+            const absent = yield* guard.mask(materialFor(values.join(" ")));
+            for (const value of values)
+              expect(Buffer.from(absent.bytes).toString("utf8")).not.toContain(value);
+            expect(
+              (yield* Effect.result(
+                guard.finalizeProviderBody(
+                  task,
+                  connection.id,
+                  { input: "ordinary" },
+                  "task4-original-key",
+                ),
+              ))._tag,
+            ).toBe("Failure");
+            expect(new Set(reads)).toEqual(new Set([connection.id, fallbackConnection.id]));
+          }),
+          async (id) => {
+            reads.push(id);
+            return id === connection.id ? current : "task4-fallback-key";
+          },
+        );
+      }),
+    ),
+);
+
+it.effect("prepared_guard_combined_rotation_vocabulary_stays_bounded", () =>
+  database(
+    Effect.gen(function* () {
+      yield* seed;
+      let current = "";
+      yield* guardProgram(
+        Effect.gen(function* () {
+          const guard = yield* (yield* Guard.CredentialGuard).open(job);
+          let completed = 0;
+          let failure: C.ReviewError | undefined;
+          for (let i = 0; i < 40; i++) {
+            current = `task4-${i}-` + "x".repeat(16000);
+            const result = yield* Effect.result(guard.mask(materialFor("ordinary")));
+            if (result._tag === "Failure") {
+              failure = result.failure;
+              break;
+            }
+            completed++;
+          }
+          expect(completed).toBeGreaterThan(1);
+          expect(completed).toBeLessThan(40);
+          expect(failure?.code).toBe("PREPARATION_VOCABULARY_LIMIT");
+          expect(JSON.stringify(failure)).not.toContain(current);
+        }),
+        async (id) => (id === connection.id ? current : undefined),
+      );
+    }),
+  ),
+);

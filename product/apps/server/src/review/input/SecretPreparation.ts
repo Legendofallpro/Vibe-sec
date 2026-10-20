@@ -62,6 +62,13 @@ export class SecretPreparation extends Context.Service<
       body: C.JsonObject,
       actualCredential: string,
     ) => Effect.Effect<FinalizedProviderBody, C.ReviewError>;
+    readonly sealProviderRequest: (
+      task: C.RoleTask,
+      selection: C.DirectPreparationSelection,
+      selectedConnectionId: C.ConnectionId,
+      body: C.JsonObject,
+      actualCredential: string,
+    ) => Effect.Effect<FinalizedProviderBody, C.ReviewError>;
     readonly close: () => Effect.Effect<void>;
   }
 >()("t3/review/input/SecretPreparation") {}
@@ -439,6 +446,18 @@ const make = Effect.gen(function* () {
     if (selected.kind === "legacy-unprepared") {
       if ("schemaVersion" in execution.value || selected.executionId !== execution.value.id)
         return yield* error();
+      const finalize = (_task: C.RoleTask, _id: C.ConnectionId, body: C.JsonObject) =>
+        Effect.gen(function* () {
+          const frozen = Guard.freezeBody(body),
+            serializedBody = JSON.stringify(frozen);
+          if (Buffer.byteLength(serializedBody) > 1024 * 1024) return yield* error();
+          return {
+            body: frozen,
+            serializedBody,
+            bodyDigest: hash(serializedBody),
+            observationIds: [],
+          };
+        });
       return SecretPreparation.of({
         mode: "legacy-unprepared",
         prepare: () => Effect.fail(error()),
@@ -446,18 +465,8 @@ const make = Effect.gen(function* () {
         summary: () => store.summary(job.id),
         registerSelected: () => Effect.fail(error()),
         assertNoKnownValue: () => Effect.void,
-        finalizeProviderBody: (_task, _id, body) =>
-          Effect.gen(function* () {
-            const frozen = Guard.freezeBody(body),
-              serializedBody = JSON.stringify(frozen);
-            if (Buffer.byteLength(serializedBody) > 1024 * 1024) return yield* error();
-            return {
-              body: frozen,
-              serializedBody,
-              bodyDigest: hash(serializedBody),
-              observationIds: [],
-            };
-          }),
+        finalizeProviderBody: finalize,
+        sealProviderRequest: (task, _selection, id, body) => finalize(task, id, body),
         close: () => Effect.void,
       });
     }
@@ -867,6 +876,46 @@ const make = Effect.gen(function* () {
             }
             generation = masked.success.generationId;
             requiresPreparationRefresh = false;
+            const prior = entries.get(material.id);
+            if (
+              prior?.taskId === task.id &&
+              prior.usable &&
+              prior.observation.state === "prepared" &&
+              !revisionPending &&
+              !vocabularyLimited &&
+              Buffer.from(prior.material.bytes).equals(Buffer.from(material.bytes)) &&
+              same(prior.material.origin, material.origin) &&
+              Buffer.from(Guard.maskBytes(material.bytes, prior.observation.spans)).equals(
+                Buffer.from(
+                  Guard.maskBytes(
+                    material.bytes,
+                    Guard.unionSpans([
+                      ...prior.observation.spans,
+                      ...masked.success.spans,
+                      ...propagatedSpans(material.bytes),
+                    ]),
+                  ),
+                ),
+              )
+            ) {
+              yield* admission(prior.window);
+              yield* store.get(job.id, prior.result.observationId);
+              const current = yield* admission(captured);
+              const original = yield* admission(prior.window);
+              if (
+                signal.aborted ||
+                (yield* Clock.currentTimeMillis) >=
+                  Math.min(
+                    deadline,
+                    current.taskDeadline,
+                    current.jobDeadline,
+                    original.taskDeadline,
+                    original.jobDeadline,
+                  )
+              )
+                return yield* error();
+              return structuredClone(prior.result);
+            }
             const availability = frozen.availability;
             if (availability.state !== "qualified-host") return yield* error();
             const scanned = yield* scanner
@@ -1081,6 +1130,145 @@ const make = Effect.gen(function* () {
           return yield* error();
       }
     });
+    const finalizeProtected = (
+      task: C.RoleTask,
+      id: C.ConnectionId,
+      body: C.JsonObject,
+      actual: string,
+    ) =>
+      Effect.gen(function* () {
+        if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
+          return yield* error();
+        const originals = [...entries.values()].filter((entry) => entry.taskId === task.id);
+        for (const entry of originals) {
+          if (entry.observation.state === "prepared" && !entry.usable) return yield* error();
+          const bounds = yield* admission(entry.window);
+          if ((yield* Clock.currentTimeMillis) >= Math.min(bounds.taskDeadline, bounds.jobDeadline))
+            return yield* error();
+          yield* originBytes(entry.observation, job, bounds.task);
+        }
+        const finalized = yield* Effect.result(guard.finalizeProviderBody(task, id, body, actual));
+        if (finalized._tag === "Failure") {
+          if (finalized.failure.code === "PREPARATION_VOCABULARY_LIMIT")
+            yield* latchVocabulary(task.id);
+          return yield* error();
+        }
+        const result = finalized.success;
+        yield* checkVocabulary(result.vocabularyBytes, task.id);
+        if (result.generationId !== generation) {
+          requiresPreparationRefresh = true;
+          generation = result.generationId;
+          yield* invalidate(task.id);
+          return yield* error();
+        }
+        yield* assertNoDetectedValue(result.body, result.serializedBody);
+        if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
+          return yield* error();
+        let deadline = Number.MAX_SAFE_INTEGER;
+        for (const entry of originals) {
+          const current = yield* admission(entry.window);
+          deadline = Math.min(deadline, current.taskDeadline, current.jobDeadline);
+          yield* originBytes(entry.observation, job, current.task);
+        }
+        yield* admitTaskNow(task);
+        if ((yield* Clock.currentTimeMillis) >= deadline) return yield* error();
+        return {
+          body: result.body,
+          serializedBody: result.serializedBody,
+          bodyDigest: result.bodyDigest,
+          observationIds: originals.map((entry) => entry.result.observationId),
+        };
+      });
+    const finalizeProviderBody = (
+      task: C.RoleTask,
+      id: C.ConnectionId,
+      body: C.JsonObject,
+      actual: string,
+    ) =>
+      Effect.gen(function* () {
+        yield* registerSelected(task, id, actual);
+        return yield* mutex.withPermit(finalizeProtected(task, id, body, actual));
+      });
+    const sealProviderRequest = (
+      task: C.RoleTask,
+      selection: C.DirectPreparationSelection,
+      id: C.ConnectionId,
+      body: C.JsonObject,
+      actual: string,
+    ) =>
+      Effect.gen(function* () {
+        yield* registerSelected(task, id, actual);
+        return yield* mutex.withPermit(
+          Effect.gen(function* () {
+            const connection = yield* configuration.getConnection(id);
+            const original = connection?.value;
+            const expected =
+              original?.kind === "openai-responses"
+                ? "responses"
+                : original?.kind === "anthropic-messages"
+                  ? "messages"
+                  : original?.kind === "chat-completions"
+                    ? original.dialect
+                    : null;
+            if (selection !== expected) return yield* error();
+            if (
+              body.model !== task.route.model ||
+              (original?.kind === "chat-completions" &&
+                original.dialect === "openrouter-strict-v1" &&
+                !same(body.provider, {
+                  require_parameters: true,
+                  allow_fallbacks: false,
+                  ...(original.routing.selection === "only"
+                    ? { only: [original.routing.providerSlug] }
+                    : {}),
+                }))
+            )
+              return yield* new C.ReviewError({
+                code: "MODEL_INPUT_STRUCTURE_CONFLICT",
+                message: "The prepared request cannot preserve its required structure.",
+                field: null,
+                retry: "none",
+              });
+            yield* assertNoDetectedValue(body, JSON.stringify(body)).pipe(
+              Effect.mapError(
+                () =>
+                  new C.ReviewError({
+                    code: "MODEL_INPUT_STRUCTURE_CONFLICT",
+                    message: "The prepared request cannot preserve its required structure.",
+                    field: null,
+                    retry: "none",
+                  }),
+              ),
+            );
+            const finalized = yield* finalizeProtected(task, id, body, actual);
+            yield* store.recordProviderBody({
+              schemaVersion: 1,
+              id: artifactId(`secret-preparation-body-${NodeCrypto.randomUUID()}`),
+              reviewId: job.id,
+              taskId: task.id,
+              selection,
+              selectedConnectionId: id,
+              executionId: execution.value.id,
+              configurationDigest: frozen.configurationDigest,
+              policyDigest: frozen.policyDigest,
+              bodyDigest: finalized.bodyDigest,
+              serializedBytes: Buffer.byteLength(finalized.serializedBody),
+              observationIds: finalized.observationIds,
+            });
+            // The information record confers no dispatch authority after an await.
+            yield* admitTaskNow(task);
+            if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
+              return yield* error();
+            const current = yield* finalizeProtected(task, id, finalized.body, actual);
+            if (
+              current.serializedBody !== finalized.serializedBody ||
+              current.bodyDigest !== finalized.bodyDigest
+            )
+              return yield* error();
+            return finalized;
+          }),
+        );
+      });
     return SecretPreparation.of({
       mode: "closed-model-text-v1",
       prepare,
@@ -1089,60 +1277,8 @@ const make = Effect.gen(function* () {
       registerSelected,
       assertNoKnownValue: (task, value) =>
         vocabularyLimited ? Effect.fail(error()) : guard.assertNoKnownValue(task, value),
-      finalizeProviderBody: (task, id, body, actual) =>
-        Effect.gen(function* () {
-          yield* registerSelected(task, id, actual);
-          return yield* mutex.withPermit(
-            Effect.gen(function* () {
-              if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
-                return yield* error();
-              const originals = [...entries.values()].filter((entry) => entry.taskId === task.id);
-              for (const entry of originals) {
-                if (entry.observation.state === "prepared" && !entry.usable) return yield* error();
-                const bounds = yield* admission(entry.window);
-                if (
-                  (yield* Clock.currentTimeMillis) >=
-                  Math.min(bounds.taskDeadline, bounds.jobDeadline)
-                )
-                  return yield* error();
-                yield* originBytes(entry.observation, job, bounds.task);
-              }
-              const finalized = yield* Effect.result(
-                guard.finalizeProviderBody(task, id, body, actual),
-              );
-              if (finalized._tag === "Failure") {
-                if (finalized.failure.code === "PREPARATION_VOCABULARY_LIMIT")
-                  yield* latchVocabulary(task.id);
-                return yield* error();
-              }
-              const result = finalized.success;
-              yield* checkVocabulary(result.vocabularyBytes, task.id);
-              if (result.generationId !== generation) {
-                requiresPreparationRefresh = true;
-                generation = result.generationId;
-                yield* invalidate(task.id);
-                return yield* error();
-              }
-              yield* assertNoDetectedValue(result.body, result.serializedBody);
-              if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
-                return yield* error();
-              let deadline = Number.MAX_SAFE_INTEGER;
-              for (const entry of originals) {
-                const current = yield* admission(entry.window);
-                deadline = Math.min(deadline, current.taskDeadline, current.jobDeadline);
-                yield* originBytes(entry.observation, job, current.task);
-              }
-              yield* admitTaskNow(task);
-              if ((yield* Clock.currentTimeMillis) >= deadline) return yield* error();
-              return {
-                body: result.body,
-                serializedBody: result.serializedBody,
-                bodyDigest: result.bodyDigest,
-                observationIds: originals.map((entry) => entry.result.observationId),
-              };
-            }),
-          );
-        }),
+      finalizeProviderBody,
+      sealProviderRequest,
       close: () =>
         mutex.withPermit(
           Effect.gen(function* () {

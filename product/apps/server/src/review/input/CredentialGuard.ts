@@ -241,7 +241,11 @@ const make = Effect.gen(function* () {
           if (result.state === "present") next.set(id, result.value);
         }
       }
-      const spellings = [...new Set([...next.values()].flatMap(credentialSpellings))];
+      // A job can still hold an earlier selected value in unsent provider/tool history.
+      // Retain only values established through these original scoped references, within one cap.
+      const spellings = [
+        ...new Set([...vocabulary, ...[...next.values()].flatMap(credentialSpellings)]),
+      ];
       if (spellings.reduce((total, value) => total + Buffer.byteLength(value), 0) > 1024 * 1024)
         return yield* vocabularyError();
       if (!same([...values], [...next])) generationId = NodeCrypto.randomUUID();
@@ -271,12 +275,12 @@ const make = Effect.gen(function* () {
       actual: string,
     ) {
       yield* validateTask(task, selected);
-      const previous = { values, vocabulary, generationId };
+      const previous = values;
       yield* refresh();
       if (values.get(selected) !== actual) {
-        values = previous.values;
-        vocabulary = previous.vocabulary;
-        generationId = previous.generationId;
+        values = previous;
+        // The failed caller value grants nothing; successfully resolved scoped spellings
+        // and their changed generation remain a conservative job-private floor.
         return yield* error();
       }
       return {

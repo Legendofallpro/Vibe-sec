@@ -48,6 +48,9 @@ export const preparationDigests = (execution: Configuration.ReviewExecutionConfi
 /** Only fields emitted by the closed transient projector, never user-supplied locator keys. */
 export const transientField = (field: string): boolean =>
   field === "search.query" ||
+  /^provider\.(?:responses|messages|openai-strict|deepseek-nonthinking-json-v1|openrouter-strict-v1)\.body\.(?:[0-9]|1[0-9]|2[0-3])\.unit\.(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.(?:text|structure)$/.test(
+    field,
+  ) ||
   /^(?:candidate\.(?:[0-9]|[1-5][0-9]|6[0-3])|result\.candidate)\.(?:claim|conditions|expected|path|requirementIds\.(?:[0-9]|[1-5][0-9]|6[0-3]))$/.test(
     field,
   ) ||
@@ -933,6 +936,7 @@ const make = Effect.gen(function* () {
             event.payload.taskId === task.id,
         );
         const limits = Reviews.effectiveLimits(job);
+        const now = yield* Clock.currentTimeMillis;
         if (
           job.state !== "running" ||
           job.cancellationReason !== null ||
@@ -956,9 +960,9 @@ const make = Effect.gen(function* () {
           !["planned", "running"].includes(attempt.state) ||
           terminal ||
           !Number.isFinite(Date.parse(accepted.at)) ||
-          Date.now() >= Date.parse(accepted.at) + limits.jobMs ||
+          now >= Date.parse(accepted.at) + limits.jobMs ||
           !Number.isFinite(Reviews.taskDeadline(task, dispatch, limits.taskMs)) ||
-          Date.now() >= Reviews.taskDeadline(task, dispatch, limits.taskMs)
+          now >= Reviews.taskDeadline(task, dispatch, limits.taskMs)
         )
           return yield* error();
         if (!old) yield* reviews.putArtifact(stored);

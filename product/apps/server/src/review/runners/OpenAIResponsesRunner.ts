@@ -3,6 +3,7 @@ import * as C from "@t3tools/contracts";
 import { Context, Effect, Layer, Schema, Stream } from "effect";
 import * as Credentials from "../CredentialStore.ts";
 import * as Store from "../ReviewStore.ts";
+import * as Input from "../input/ModelInput.ts";
 import * as Runner from "./ReviewRunner.ts";
 import * as DirectHttp from "./DirectHttp.ts";
 import * as Tools from "./ReviewTools.ts";
@@ -12,7 +13,12 @@ export class ResponsesHttp extends Context.Service<
   {
     /** Exactly one HTTP dispatch, no redirects or automatic retries. Key is header-only. */
     readonly post: (
-      request: { readonly endpoint: string; readonly key: string; readonly body: C.JsonObject },
+      request: {
+        readonly endpoint: string;
+        readonly key: string;
+        readonly body: C.JsonObject;
+        readonly serializedBody: string;
+      },
       signal: AbortSignal,
     ) => Effect.Effect<Stream.Stream<Uint8Array, C.ReviewError>, C.ReviewError>;
   }
@@ -29,6 +35,7 @@ export const httpLayer = Layer.succeed(ResponsesHttp, {
       {
         endpoint: request.endpoint,
         body: request.body,
+        serializedBody: request.serializedBody,
         headers: {
           "Content-Type": "application/json",
           Accept: "text/event-stream",
@@ -118,6 +125,7 @@ const make = Effect.gen(function* () {
   const credentials = yield* Credentials.CredentialStore;
   const http = yield* ResponsesHttp;
   const store = yield* Store.ReviewStore;
+  const input = yield* Input.ModelInput;
   const run = Effect.fn("OpenAIResponsesRunner.run")(function* (
     task: C.RoleTask,
     tools: Runner.ReviewToolPorts,
@@ -125,7 +133,7 @@ const make = Effect.gen(function* () {
   ) {
     return yield* Runner.attempt(task, signal, (progress, ownedSignal) =>
       Effect.gen(function* () {
-        const job = yield* Runner.authorize(store, task);
+        yield* Runner.authorize(store, task);
         const configured = yield* connections.resolve(task.route.connectionId);
         if (configured.kind !== "openai-responses" || configured.id !== task.route.connectionId)
           return yield* Runner.error(
@@ -134,17 +142,30 @@ const make = Effect.gen(function* () {
           );
         const connection = Object.freeze({ ...configured });
         const endpoint = yield* validateEndpoint(connection.endpoint);
-        const key = yield* credentials.resolve(connection.id);
-        const snapshot = yield* store.getSnapshot(task.snapshotId);
+        const key = yield* Effect.gen(function* () {
+          if (input.mode === "legacy-unprepared") return yield* credentials.resolve(connection.id);
+          const selected = yield* credentials.resolveExact(connection.id);
+          if (selected.state === "present") {
+            yield* input.registerSelected(task, connection.id, selected.value);
+            yield* input.preflight(task);
+            return selected.value;
+          }
+          // Establish useful key-free preparation facts before refusing an unsendable request.
+          yield* input.preflight(task).pipe(Effect.result);
+          return yield* Runner.error(
+            selected.state === "absent" ? "CREDENTIAL_UNAVAILABLE" : "CREDENTIAL_GUARD_UNAVAILABLE",
+            "The selected connection credential is unavailable.",
+          );
+        });
+        const context = yield* input.context(task);
+        const retainReported = (value: string) =>
+          input.mode === "closed-model-text-v1"
+            ? input.assertSafeOutput(task, "role-artifact", { reported: value })
+            : Effect.void;
         const history: C.JsonObject[] = [
           {
             role: "user",
-            content: JSON.stringify({
-              role: task.role,
-              paths: snapshot?.files.map((file) => file.path),
-              requirements: job.input.requirements,
-              contextArtifactIds: task.contextArtifactIds,
-            }),
+            content: JSON.stringify(context),
           },
         ];
         let requestCount = 0;
@@ -178,6 +199,16 @@ const make = Effect.gen(function* () {
             input: history,
           };
           yield* Runner.assertNoPrivateValue(body, key, connection.endpoint);
+          const finalized = yield* input.finalizeProviderBody(
+            task,
+            "responses",
+            connection.id,
+            body,
+            key,
+          );
+          yield* Runner.assertNoPrivateValue(finalized.body, key, connection.endpoint);
+          if (ownedSignal.aborted)
+            return yield* Runner.error("CANCELLED", "The review task was cancelled.");
           yield* Runner.authorize(store, task);
           yield* budget.reserve(task, "responses-request");
           requestCount++;
@@ -191,7 +222,8 @@ const make = Effect.gen(function* () {
             {
               endpoint,
               key,
-              body,
+              body: finalized.body,
+              serializedBody: finalized.serializedBody,
             },
             ownedSignal,
           );
@@ -229,6 +261,7 @@ const make = Effect.gen(function* () {
                   key,
                   connection.endpoint,
                 ).pipe(
+                  Effect.andThen(retainReported(metadata.model)),
                   Effect.as(metadata.model),
                   Effect.catch(() => Effect.succeed("unknown")),
                 );
@@ -238,6 +271,7 @@ const make = Effect.gen(function* () {
                   (item) => item.responseId === metadata.id,
                 );
                 yield* Runner.assertNoPrivateValue(metadata.id, key, connection.endpoint);
+                yield* retainReported(metadata.id);
                 const record = { responseId: metadata.id, usage };
                 if (prior === -1) providerResponses.push(record);
                 else providerResponses[prior] = record;
