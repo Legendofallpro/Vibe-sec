@@ -740,32 +740,40 @@ it.effect("prepared_masked_read_and_search_paths_are_opaque", () =>
     }),
   ),
 );
-it.effect("prepared_preflight_rechecks_current_useful_artifacts", () =>
+it.effect("prepared_preflight_reuses_unchanged_useful_artifacts_and_rechecks_abort", () =>
   database(
     Effect.gen(function* () {
       let withhold = false;
+      let acquisitions = 0;
       const test = yield* fixture({
         unsupported: true,
         empty: true,
         inherited: true,
         scannerIO: {
           acquire: () =>
-            Effect.succeed({
-              writeInput: () => Effect.void,
-              closeInput: () => Effect.void,
-              stdout: Stream.make(Buffer.from(withhold ? "{}" : "[]")),
-              stderr: Stream.empty,
-              terminate: () => Effect.void,
-              kill: () => Effect.void,
-              closed: Effect.succeed({ exitCode: 0 }),
+            Effect.sync(() => {
+              acquisitions++;
+              return {
+                writeInput: () => Effect.void,
+                closeInput: () => Effect.void,
+                stdout: Stream.make(Buffer.from(withhold ? "{}" : "[]")),
+                stderr: Stream.empty,
+                terminate: () => Effect.void,
+                kill: () => Effect.void,
+                closed: Effect.succeed({ exitCode: 0 }),
+              };
             }),
         },
       });
       yield* test.input.preflight(test.task);
+      const preparedAcquisitions = acquisitions;
+      expect(preparedAcquisitions).toBeGreaterThan(0);
       withhold = true;
-      expect((yield* Effect.flip(test.input.preflight(test.task))).code).toBe(
-        "SECRET_PREPARATION_BLOCKED",
-      );
+      yield* test.input.preflight(test.task);
+      expect(acquisitions).toBe(preparedAcquisitions);
+      test.controller.abort();
+      expect((yield* Effect.flip(test.input.preflight(test.task))).code).toBe("TOOL_DENIED");
+      expect(acquisitions).toBe(preparedAcquisitions);
       expect(
         (yield* test.reviews.events(job.id)).some(
           (event) => event.type === "model.request-reserved",

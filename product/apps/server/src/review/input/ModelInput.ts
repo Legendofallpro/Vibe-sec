@@ -8,6 +8,7 @@ import * as Evidence from "../ManagedEvidence.ts";
 import * as Result from "../worker/VitestResult.ts";
 import { readTaskFocus } from "../TaskFocus.ts";
 import * as Preparation from "./SecretPreparation.ts";
+import * as ProviderBody from "./ProviderBody.ts";
 import type { InputChildSink } from "./ScannerProcess.ts";
 const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
 const decodePublicSnapshot = Schema.decodeUnknownEffect(C.PublicSourceSnapshot);
@@ -130,6 +131,13 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
       const source = yield* Source.SourceAccess;
       const preparation = yield* Preparation.SecretPreparation;
       const closed = preparation.mode === "closed-model-text-v1";
+      // Metadata only: never retain returned raw objects or text. Ambiguous identical bytes
+      // cannot upgrade an old history item's authority to a later reference revision.
+      const receipts = new Map<string, ReadonlyArray<C.PreparedMaterial>>();
+      let receiptReferences = 0;
+      let bodyOrdinal = 0;
+      const unavailable = () =>
+        Runner.error("PREPARATION_UNAVAILABLE", "Input preparation is unavailable.");
       const check = Effect.fnUntraced(function* (task: C.RoleTask) {
         if (
           task.id !== captured.taskId ||
@@ -169,7 +177,11 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
           return yield* denied();
         return job;
       });
-      const checked = <A>(task: C.RoleTask, operation: Effect.Effect<A, C.ReviewError>) =>
+      const checked = <A>(
+        task: C.RoleTask,
+        operation: Effect.Effect<A, C.ReviewError, ProjectionReferences>,
+        producer?: ProviderBody.Producer,
+      ) =>
         Effect.gen(function* () {
           const references = new Map<
             string,
@@ -183,6 +195,31 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
           // refuses the whole projection, including its detached strings and provenance.
           for (const { reference } of references.values()) yield* preparation.readView(reference);
           yield* check(task);
+          if (closed && producer) {
+            const key = `${producer}:${hash(JSON.stringify(value))}`;
+            const refs = [
+              ...new Map(
+                [...references.values()].map((entry) => [
+                  entry.reference.observationId,
+                  entry.reference,
+                ]),
+              ).values(),
+            ];
+            const previous = receipts.get(key);
+            if (previous) {
+              if (Result.canonicalJson(previous) !== Result.canonicalJson(refs))
+                return yield* unavailable();
+            } else {
+              if (
+                refs.length > 256 ||
+                receipts.size >= 256 ||
+                receiptReferences + refs.length > 4096
+              )
+                return yield* unavailable();
+              receipts.set(key, structuredClone(refs));
+              receiptReferences += refs.length;
+            }
+          }
           return value;
         });
       const prepare = Effect.fnUntraced(function* (origin: C.PreparationOriginV1, text: string) {
@@ -704,8 +741,8 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
               }),
         registerSelected: (task, id, actual) =>
           checked(task, preparation.registerSelected(task, id, actual)),
-        context: (task) => checked(task, context()),
-        source: (task, id, path) => checked(task, readView(id, path)),
+        context: (task) => checked(task, context(), "context"),
+        source: (task, id, path) => checked(task, readView(id, path), "read"),
         search: (task, id, query) =>
           checked(
             task,
@@ -730,6 +767,7 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                 );
               return response;
             }),
+            "search",
           ),
         projectArtifact: (task, id) =>
           checked(
@@ -746,6 +784,7 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                   if (!object(entry)) return yield* denied();
                   return entry;
                 }),
+            "artifact",
           ),
         projectResult: (task, kind, value) =>
           checked(
@@ -780,6 +819,7 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                   return projected;
                 })
               : Effect.succeed(value),
+            kind === "candidate" ? "candidate" : "check-request",
           ),
         assertSafeOutput: (task, _kind, value) =>
           checked(
@@ -798,8 +838,58 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
               : Effect.void,
           ),
         requireRequirements: (task, ids) => checked(task, requireRequirements(ids)),
-        finalizeProviderBody: (task, _selection, id, body, actual) =>
-          checked(task, preparation.finalizeProviderBody(task, id, body, actual)),
+        finalizeProviderBody: (task, selection, id, body, actual) =>
+          checked(
+            task,
+            Effect.gen(function* () {
+              if (!closed)
+                return yield* preparation.sealProviderRequest(task, selection, id, body, actual);
+              yield* preparation.registerSelected(task, id, actual);
+              if (bodyOrdinal >= 24) return yield* unavailable();
+              const ordinal = bodyOrdinal++;
+              let unit = 0;
+              const references = yield* ProjectionReferences;
+              const projected = yield* ProviderBody.project(task, selection, body, {
+                receipt: (producer, value) =>
+                  Effect.gen(function* () {
+                    const refs = receipts.get(`${producer}:${hash(JSON.stringify(value))}`);
+                    if (!refs) return yield* unavailable();
+                    for (const reference of refs) {
+                      yield* preparation.readView(reference);
+                      references.set(`receipt:${reference.observationId}`, {
+                        reference,
+                        text: null,
+                        provenance: {},
+                      });
+                    }
+                  }),
+                unit: (text, kind) =>
+                  Effect.gen(function* () {
+                    if (unit >= 256) return yield* unavailable();
+                    const view = yield* transient(
+                      `provider.${selection}.body.${ordinal}.unit.${unit++}.${kind}`,
+                      text,
+                    );
+                    if (kind === "structure" && view.text !== text)
+                      return yield* ProviderBody.conflict();
+                    if (view.text === null) return yield* unavailable();
+                    return view.text;
+                  }),
+              });
+              // The send record may only refer to current views after every revising scan.
+              for (const { reference } of references.values())
+                yield* preparation.readView(reference);
+              yield* check(task);
+              yield* preparation
+                .assertNoKnownValue(task, projected)
+                .pipe(
+                  Effect.mapError((cause) =>
+                    cause.code === "KNOWN_SECRET_OUTPUT" ? ProviderBody.conflict() : cause,
+                  ),
+                );
+              return yield* preparation.sealProviderRequest(task, selection, id, projected, actual);
+            }),
+          ),
         preflight: (task) =>
           checked(
             task,

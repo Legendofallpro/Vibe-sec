@@ -2,6 +2,7 @@ import * as C from "@t3tools/contracts";
 import { Context, Effect, Layer, Schema, Stream } from "effect";
 import * as Credentials from "../CredentialStore.ts";
 import * as Store from "../ReviewStore.ts";
+import * as Input from "../input/ModelInput.ts";
 import * as Runner from "./ReviewRunner.ts";
 import * as Tools from "./ReviewTools.ts";
 import * as DeepSeekSchema from "./DeepSeekSchema.ts";
@@ -13,7 +14,12 @@ export class ChatHttp extends Context.Service<
   ChatHttp,
   {
     readonly post: (
-      request: { readonly endpoint: string; readonly key: string; readonly body: C.JsonObject },
+      request: {
+        readonly endpoint: string;
+        readonly key: string;
+        readonly body: C.JsonObject;
+        readonly serializedBody: string;
+      },
       signal: AbortSignal,
     ) => Effect.Effect<Stream.Stream<Uint8Array, C.ReviewError>, C.ReviewError>;
   }
@@ -30,6 +36,7 @@ export const httpLayer = Layer.succeed(ChatHttp, {
       {
         endpoint: request.endpoint,
         body: request.body,
+        serializedBody: request.serializedBody,
         headers: {
           "Content-Type": "application/json",
           Accept: "text/event-stream",
@@ -198,6 +205,7 @@ const make = Effect.gen(function* () {
   const credentials = yield* Credentials.CredentialStore;
   const http = yield* ChatHttp;
   const store = yield* Store.ReviewStore;
+  const input = yield* Input.ModelInput;
   const run = Effect.fn("ChatCompletionsRunner.run")(function* (
     task: C.RoleTask,
     tools: Runner.ReviewToolPorts,
@@ -205,7 +213,7 @@ const make = Effect.gen(function* () {
   ) {
     return yield* Runner.attempt(task, signal, (progress, ownedSignal) =>
       Effect.gen(function* () {
-        const job = yield* Runner.authorize(store, task);
+        yield* Runner.authorize(store, task);
         const configured = yield* connections.resolve(task.route.connectionId);
         if (
           configured.kind !== "chat-completions" ||
@@ -289,8 +297,26 @@ const make = Effect.gen(function* () {
           catch: () =>
             Runner.error("SCHEMA_UNSUPPORTED", "The assigned review schema is unsupported."),
         });
-        const key = yield* credentials.resolve(connection.id);
-        const snapshot = yield* store.getSnapshot(task.snapshotId);
+        const key = yield* Effect.gen(function* () {
+          if (input.mode === "legacy-unprepared") return yield* credentials.resolve(connection.id);
+          const selected = yield* credentials.resolveExact(connection.id);
+          if (selected.state === "present") {
+            yield* input.registerSelected(task, connection.id, selected.value);
+            yield* input.preflight(task);
+            return selected.value;
+          }
+          // Establish useful key-free preparation facts before refusing an unsendable request.
+          yield* input.preflight(task).pipe(Effect.result);
+          return yield* Runner.error(
+            selected.state === "absent" ? "CREDENTIAL_UNAVAILABLE" : "CREDENTIAL_GUARD_UNAVAILABLE",
+            "The selected connection credential is unavailable.",
+          );
+        });
+        const context = yield* input.context(task);
+        const retainReported = (value: string) =>
+          input.mode === "closed-model-text-v1"
+            ? input.assertSafeOutput(task, "role-artifact", { reported: value })
+            : Effect.void;
         const history: C.JsonObject[] = [
           {
             role: "system",
@@ -302,12 +328,7 @@ const make = Effect.gen(function* () {
           },
           {
             role: "user",
-            content: JSON.stringify({
-              role: task.role,
-              paths: snapshot?.files.map((file) => file.path),
-              requirements: job.input.requirements,
-              contextArtifactIds: task.contextArtifactIds,
-            }),
+            content: JSON.stringify(context),
           },
         ];
         const providerMessages: C.JsonObject[] = [];
@@ -361,6 +382,16 @@ const make = Effect.gen(function* () {
             messages: history,
           };
           yield* Runner.assertNoPrivateValue(body, key, connection.endpoint);
+          const finalized = yield* input.finalizeProviderBody(
+            task,
+            connection.dialect,
+            connection.id,
+            body,
+            key,
+          );
+          yield* Runner.assertNoPrivateValue(finalized.body, key, connection.endpoint);
+          if (ownedSignal.aborted)
+            return yield* Runner.error("CANCELLED", "The review task was cancelled.");
           yield* Runner.authorize(store, task);
           yield* budget.reserve(task, "chat-completions-request");
           if (ownedSignal.aborted)
@@ -379,7 +410,8 @@ const make = Effect.gen(function* () {
               {
                 endpoint,
                 key,
-                body,
+                body: finalized.body,
+                serializedBody: finalized.serializedBody,
               },
               ownedSignal,
             )
@@ -427,6 +459,7 @@ const make = Effect.gen(function* () {
               id = event.id;
               completionIds.add(id);
               yield* Runner.assertNoPrivateValue(id, key, connection.endpoint);
+              yield* retainReported(id);
               metadata = {
                 completionId: id,
                 usage: {},
@@ -444,11 +477,15 @@ const make = Effect.gen(function* () {
             if (event.model !== undefined) {
               if (model !== undefined && model !== event.model) return yield* invalid();
               model = event.model;
-              progress.actualModel = openRouter
+              const reported = openRouter
                 ? safeReportedLabel(model, key, connection.endpoint)
                 : safeIdentifier(model, key)
                   ? model
                   : "unknown";
+              progress.actualModel = yield* retainReported(reported).pipe(
+                Effect.as(reported),
+                Effect.catch(() => Effect.succeed("unknown")),
+              );
               if (openRouter && metadata) metadata.reportedModel = progress.actualModel;
               yield* Runner.assertNoPrivateValue(progress.actualModel, key, connection.endpoint);
             }
@@ -458,12 +495,13 @@ const make = Effect.gen(function* () {
               if (typeof event.provider !== "string" && event.provider !== null)
                 return yield* invalid();
               reportedProvider = event.provider;
-              if (metadata)
-                metadata.reportedProvider = safeReportedLabel(
-                  reportedProvider,
-                  key,
-                  connection.endpoint,
+              if (metadata) {
+                const reported = safeReportedLabel(reportedProvider, key, connection.endpoint);
+                metadata.reportedProvider = yield* retainReported(reported).pipe(
+                  Effect.as(reported),
+                  Effect.catch(() => Effect.succeed("unknown")),
                 );
+              }
             }
             if (event.usage !== undefined && event.usage !== null && metadata)
               metadata.usage = usageSnapshot(event.usage, deepSeek);
@@ -567,12 +605,13 @@ const make = Effect.gen(function* () {
               )
                 return yield* invalid();
               nativeFinishReason = choice.native_finish_reason;
-              if (metadata)
-                metadata.nativeFinishReason = safeReportedLabel(
-                  nativeFinishReason,
-                  key,
-                  connection.endpoint,
+              if (metadata) {
+                const reported = safeReportedLabel(nativeFinishReason, key, connection.endpoint);
+                metadata.nativeFinishReason = yield* retainReported(reported).pipe(
+                  Effect.as(reported),
+                  Effect.catch(() => Effect.succeed("unknown")),
                 );
+              }
             }
             if (choice.finish_reason !== null) finish = choice.finish_reason;
           });

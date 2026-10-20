@@ -8,6 +8,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Migrations from "../../persistence/Migrations.ts";
 import * as Configuration from "../ReviewConfigurationStore.ts";
 import * as Reviews from "../ReviewStore.ts";
+import * as Task4Rig from "../testkit/PreparationRig.ts";
 import * as Preparation from "./SecretPreparationStore.ts";
 
 const decodeTaskId = Schema.decodeUnknownSync(C.TaskId);
@@ -2711,3 +2712,70 @@ it.effect.each(["acquisition", "child-close"] as const)(
       }),
     ),
 );
+
+it.effect("prepared_same_task_context_read_and_search_reuse_exact_refs_without_scanning", () => {
+  let scans = 0;
+  const rig = Task4Rig.directFixture({
+    scannerIO: {
+      acquire: () =>
+        Effect.sync(() => {
+          scans++;
+          return {
+            writeInput: () => Effect.void,
+            closeInput: () => Effect.void,
+            stdout: Stream.make(Buffer.from("[]")),
+            stderr: Stream.empty,
+            terminate: () => Effect.void,
+            kill: () => Effect.void,
+            closed: Effect.succeed({ exitCode: 0 }),
+          };
+        }),
+    },
+  });
+  return rig.use(({ task, input, keys, session, preparationStore }) =>
+    Effect.gen(function* () {
+      yield* input.registerSelected(
+        task,
+        task.route.connectionId,
+        keys.get(task.route.connectionId)!,
+      );
+      const context = yield* input.context(task);
+      const contextScans = scans;
+      expect(yield* input.context(task)).toEqual(context);
+      expect(scans).toBe(contextScans);
+      const source = yield* input.source(task, task.snapshotId, "app.ts");
+      const readScans = scans;
+      expect(yield* input.source(task, task.snapshotId, "app.ts")).toEqual(source);
+      expect(scans).toBe(readScans);
+      const search = yield* input.search(task, task.snapshotId, "ordinary");
+      const searchScans = scans;
+      expect(yield* input.search(task, task.snapshotId, "ordinary")).toEqual(search);
+      expect(scans).toBe(searchScans);
+      const old = (yield* preparationStore.list(task.reviewId)).find(
+        (item) => item.origin.kind === "source" && item.origin.field === "text",
+      )!;
+      const ref: C.PreparedMaterial = {
+        observationId: old.id,
+        viewArtifactId: old.viewArtifactId,
+        state: old.state,
+        rawDigest: old.rawDigest,
+        scannerInputDigest: old.scannerInputDigest,
+        viewDigest: old.viewDigest,
+        reasons: old.reasons,
+        limitations: old.limitations,
+      };
+      keys.set(task.route.connectionId, "task4-new-same-ref-key");
+      expect(
+        (yield* Effect.result(
+          input.registerSelected(task, task.route.connectionId, "task4-new-same-ref-key"),
+        ))._tag,
+      ).toBe("Failure");
+      expect((yield* Effect.result(session.readView(ref)))._tag).toBe("Failure");
+      rig.controller.abort();
+      expect((yield* Effect.result(input.source(task, task.snapshotId, "app.ts")))._tag).toBe(
+        "Failure",
+      );
+      expect(scans).toBe(searchScans);
+    }),
+  );
+});

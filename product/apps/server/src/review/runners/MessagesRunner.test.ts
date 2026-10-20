@@ -1,3 +1,4 @@
+import * as Input from "../input/ModelInput.ts";
 import * as PreparationConfiguration from "../input/PreparationConfiguration.ts";
 import * as PreparationRig from "../testkit/PreparationRig.ts";
 import * as CapabilityStore from "../ReviewCapabilityStore.ts";
@@ -152,7 +153,12 @@ interface Options {
   readonly taskMs?: number;
 }
 const fixture = (options: Options = {}) => {
-  const requests: Array<{ endpoint: string; key: string; body: C.JsonObject }> = [];
+  const requests: Array<{
+    endpoint: string;
+    key: string;
+    body: C.JsonObject;
+    serializedBody: string;
+  }> = [];
   const controller = new AbortController();
   let toolCalls = 0;
   let nativeCalls = 0;
@@ -278,6 +284,13 @@ const fixture = (options: Options = {}) => {
         digest: "fixture",
       };
       yield* store.putArtifact(source);
+      const modelInput = yield* Input.ModelInput.pipe(
+        Effect.provide(PreparationRig.legacyInputLayer),
+        Effect.provideService(Source.SourceAccess, {
+          read: () => Effect.succeed(source),
+          search: () => Effect.succeed(source),
+        }),
+      );
       const engineTools = yield* Tools.ReviewTools.pipe(
         Effect.provide(Tools.layer.pipe(Layer.provide(PreparationRig.legacyInputLayer))),
         Effect.provideService(Source.SourceAccess, {
@@ -302,7 +315,7 @@ const fixture = (options: Options = {}) => {
               },
             },
             controller.signal,
-            PreparationRig.legacyInput,
+            modelInput,
           )
           .pipe(
             Effect.provideService(Runner.RequestBudget, {
@@ -633,6 +646,7 @@ it.effect(
               endpoint: connection.endpoint,
               key: "transport-key-canary",
               body: { model: "engine-model", stream: true },
+              serializedBody: '{"model":"engine-model","stream":true}',
             },
             controller.signal,
           ),
@@ -951,6 +965,7 @@ it.effect("Messages HTTP returns bounded stream bytes and never retries failed r
       endpoint: connection.endpoint,
       key: "transport-key-canary",
       body: { model: "engine-model", stream: true },
+      serializedBody: '{"model":"engine-model","stream":true}',
     };
     const fetch = vi.spyOn(globalThis, "fetch");
     try {
