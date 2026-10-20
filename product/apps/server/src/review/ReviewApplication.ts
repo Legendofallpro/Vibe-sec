@@ -250,6 +250,7 @@ export const layer = Layer.mergeAll(
     Layer.provide(Policy.layer.pipe(Layer.provide(Policy.requirementVerificationLayer))),
     Layer.provide(
       Reports.layer.pipe(
+        Layer.provide(Configuration.layer),
         Layer.provide(capabilityStoreLayer),
         Layer.provide(secretPreparationStoreLayer),
       ),

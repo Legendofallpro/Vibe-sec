@@ -21,6 +21,7 @@ import { makeReviewRig } from "./testkit/ReviewRig.ts";
 const reportLayer = Reports.layer.pipe(
   Layer.provide(PreparationRig.legacyReportStoreLayer),
   Layer.provide(CapabilityStore.layer.pipe(Layer.provide(Configuration.layer))),
+  Layer.provide(Configuration.layer),
 );
 const decodeNativeReportJob = Schema.decodeUnknownSync(C.ReviewJob);
 const decodeNativeReportTask = Schema.decodeUnknownSync(C.RoleTask);
@@ -778,4 +779,241 @@ it.effect(
       }),
     );
   },
+);
+
+const decodeFixReportJob = Schema.decodeUnknownSync(C.ReviewJob);
+const decodeFixReportProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
+const fixReportLimits = {
+  unitBytes: 65536,
+  lineBytes: 32768,
+  units: 256,
+  originalBytes: 4194304,
+  findingsPerUnit: 256,
+  spansPerJob: 4096,
+  stdoutBytes: 262144,
+  stderrBytes: 65536,
+  automaticMs: 10000,
+  detailedMs: 30000,
+  processMs: 2000,
+};
+const decodePreparedEnvelope = (artifact: Reports.ExportArtifact) => {
+  if (artifact.format === "json") return JSON.parse(artifact.content);
+  const block = artifact.content.match(/^(`{3,})json\n([\s\S]*)\n\1$/m);
+  expect(block).not.toBeNull();
+  return JSON.parse(block![2]!);
+};
+const fixRenderer = Reports.ReportRenderer.pipe(
+  Effect.provide(Reports.layer),
+  Effect.provide(PreparationStore.layer),
+  Effect.provide(CapabilityStore.layer),
+);
+
+it.effect.each(["json", "markdown"] as const)(
+  "fix1_prepared_capture_exclusions_remain_opaque_in_%s",
+  (format) =>
+    PreparationRig.directFixture().use(({ job, store }) =>
+      Effect.gen(function* () {
+        const excluded = "private-exclusion-canary/**";
+        const accepted = decodeFixReportJob({
+          ...job,
+          id: "excluded-scope-review",
+          input: { ...job.input, exclusions: [excluded] },
+        });
+        yield* store.accept(accepted, "owner", "excluded-scope", "excluded-scope-digest");
+        const snapshot = (yield* store.getSnapshot(job.snapshotId))!;
+        expect(snapshot.files.map((file) => file.path)).toEqual(["app.ts"]);
+        const renderer = yield* fixRenderer;
+        const artifact = yield* renderer.render(accepted, format);
+        if (format === "json")
+          expect(JSON.parse(artifact.content).scope.exclusions).toEqual({
+            state: "withheld",
+            count: 1,
+            references: [{ reviewId: accepted.id, exclusionIndex: 0 }],
+            limitations: ["capture-exclusions-withheld"],
+          });
+        else {
+          expect(artifact.content).toContain('"exclusions": {');
+          expect(artifact.content).toContain('"count": 1');
+          expect(artifact.content).toContain('"exclusionIndex": 0');
+          expect(artifact.content).toContain("capture-exclusions-withheld");
+        }
+        expect(artifact.content).not.toContain(excluded);
+        expect((yield* store.get(accepted.id))!.input.exclusions).toEqual([excluded]);
+      }),
+    ),
+);
+
+it.effect.each(["masked", "structurally-withheld"] as const)(
+  "fix1_prepared_markdown_requirement_%s_preserves_view_identity",
+  (scope) => {
+    const key = scope === "masked" ? "task4-selected-key" : "task4-requirement";
+    return PreparationRig.directFixture({
+      selectedKey: key,
+      requirement: scope === "masked" ? `Keep ${key} private` : "Keep ordinary material",
+    }).use(({ job, store, input, task }) =>
+      Effect.gen(function* () {
+        yield* input.preflight(task);
+        const renderer = yield* fixRenderer;
+        const current = (yield* store.get(job.id))!;
+        const json = JSON.parse((yield* renderer.render(current, "json")).content);
+        const requirement = json.requirements[0];
+        expect(requirement.scope).toBe(scope === "masked" ? "prepared-view" : "withheld");
+        const markdown = (yield* renderer.render(current, "markdown")).content;
+        expect(markdown).toContain("Prepared requirement identity and scope");
+        expect(markdown).toContain(`"originalDigest": "${job.input.requirements[0]!.digest}"`);
+        expect(markdown).toContain(`"scope": "${requirement.scope}"`);
+        expect(markdown).toContain(`"viewArtifactId": "${requirement.viewArtifactId}"`);
+        expect(markdown).toContain(`"viewDigest": "${requirement.viewDigest}"`);
+        for (const id of requirement.observationIds) expect(markdown).toContain(id);
+        if (scope === "masked") {
+          expect(markdown).toContain("Prepared requirement text");
+          expect(markdown).toContain(requirement.text);
+        } else expect(markdown).toContain("Requirement text withheld or unavailable");
+        expect(markdown).not.toContain("literal submitted expectation");
+        expect(markdown).not.toContain("Complete submitted text");
+        expect(markdown).not.toContain(key);
+      }),
+    );
+  },
+);
+
+it.effect.each(["json", "markdown"] as const)(
+  "fix1_preparation_limits_follow_frozen_policy_in_%s_reports_and_saved_envelopes",
+  (format) =>
+    PreparationRig.directFixture().use(({ job, store, config, preparationStore }) =>
+      Effect.gen(function* () {
+        const accepted = decodeFixReportJob({
+          ...job,
+          id: "policy-limits-review",
+          input: { ...job.input, limits: { ...job.profile.limits, preparationMs: 500 } },
+        });
+        yield* store.accept(accepted, "owner", "policy-limits", "policy-limits-digest");
+        const summary = yield* preparationStore.summary(accepted.id);
+        expect(summary.observationIds).toEqual([]);
+        const renderer = yield* fixRenderer;
+        const original = yield* renderer.render(accepted, "json");
+        const json = JSON.parse(original.content);
+        const expected = {
+          schemaVersion: 1,
+          state: "recorded-policy",
+          modelInputPolicy: "closed-model-text-v1",
+          executionId: summary.executionId,
+          policyDigest: summary.policyDigest,
+          nominal: fixReportLimits,
+          effective: {
+            initialSharedAllowanceUpperBoundMs: 500,
+            remainingAllowanceMs: null,
+            deadlineBoundedAllowanceMs: null,
+          },
+        };
+        expect(json.secretPreparation.limits).toMatchObject(expected);
+        if (format === "markdown") {
+          const markdown = (yield* renderer.render(accepted, format)).content;
+          expect(markdown).toContain('"nominal": {');
+          expect(markdown).toContain('"automaticMs": 10000');
+          expect(markdown).toContain('"processMs": 2000');
+          expect(markdown).toContain('"initialSharedAllowanceUpperBoundMs": 500');
+          expect(markdown).toContain(
+            "Historical remaining and deadline-bounded allowances were not recorded",
+          );
+        }
+        const content = { format: "json", content: original.content };
+        const saved = {
+          id: C.ArtifactId.make(`review-report-${accepted.id}`),
+          reviewId: accepted.id,
+          snapshotId: accepted.snapshotId,
+          kind: "review-report",
+          content,
+          digest: Result.digest(Result.canonicalJson(content)),
+        };
+        yield* store.putArtifact(saved);
+        const newer = {
+          ...PreparationRig.execution,
+          id: "newer-policy-execution",
+          secretPreparation: {
+            ...PreparationRig.execution.secretPreparation,
+            installationId: "newer-installation",
+          },
+        };
+        yield* config.putExecution(newer);
+        yield* config.appendProfile(
+          {
+            profile: decodeFixReportProfile({ ...job.profile, version: 2 }),
+            executionId: newer.id,
+          },
+          1,
+        );
+        yield* config.retireExecution(PreparationRig.execution.id);
+        const artifact = yield* renderer.renderPreparedView(accepted, format);
+        const envelope = decodePreparedEnvelope(artifact);
+        expect(envelope.secretPreparation.limits).toMatchObject(expected);
+        expect(envelope.report).toEqual(json);
+        expect(envelope.sourceReportDigest).toBe(saved.digest);
+        const { viewDigest, ...unsigned } = envelope;
+        expect(viewDigest).toBe(Result.digest(Result.canonicalJson(unsigned)));
+        expect(artifact.filename).toContain(envelope.viewId);
+        expect(yield* store.getArtifact(saved.id)).toEqual(saved);
+      }),
+    ),
+);
+
+it.effect("fix1_legacy_reports_retain_original_exclusion_and_requirement_presentation", () =>
+  PreparationRig.directFixture().use(({ job, store, config }) =>
+    Effect.gen(function* () {
+      const execution = {
+        id: "legacy-fix-execution",
+        runtime: null,
+        preparation: { registry: "https://registry.npmjs.org/", commands: [] },
+        scripts: false as const,
+      };
+      yield* config.putExecution(execution);
+      const profile = decodeFixReportProfile({ ...job.profile, id: "legacy-fix-profile" });
+      yield* config.appendProfile({ profile, executionId: execution.id }, 0);
+      const accepted = decodeFixReportJob({
+        ...job,
+        id: "legacy-fix-review",
+        profile,
+        input: { ...job.input, profileId: profile.id, exclusions: ["legacy-excluded/**"] },
+      });
+      yield* store.accept(accepted, "owner", "legacy-fix", "legacy-fix-digest");
+      const renderer = yield* fixRenderer;
+      const json = JSON.parse((yield* renderer.render(accepted, "json")).content);
+      expect(json.scope.exclusions).toEqual(["legacy-excluded/**"]);
+      expect(json).not.toHaveProperty("secretPreparation");
+      const markdown = (yield* renderer.render(accepted, "markdown")).content;
+      expect(markdown).toContain("Exact reviewed scope and exclusions");
+      expect(markdown).toContain("literal submitted expectation");
+      expect(markdown).toContain("Complete submitted text");
+      expect(markdown).toContain("legacy-excluded/**");
+      expect(markdown).not.toContain("Prepared requirement identity and scope");
+    }),
+  ),
+);
+
+it.effect("fix1_unbound_preparation_policy_does_not_receive_nominal_current_limits", () =>
+  PreparationRig.directFixture().use(({ job, store, preparationStore }) =>
+    Effect.gen(function* () {
+      const unavailable = {
+        ...preparationStore,
+        summary: (id: C.ReviewId) =>
+          preparationStore
+            .summary(id)
+            .pipe(Effect.map((summary) => ({ ...summary, policyDigest: "0".repeat(64) }))),
+      };
+      const renderer = yield* Reports.ReportRenderer.pipe(
+        Effect.provide(Reports.layer),
+        Effect.provideService(PreparationStore.SecretPreparationStore, unavailable),
+        Effect.provide(CapabilityStore.layer),
+      );
+      const current = (yield* store.get(job.id))!;
+      const json = JSON.parse((yield* renderer.render(current, "json")).content);
+      expect(json.secretPreparation.limits).toMatchObject({
+        schemaVersion: 1,
+        state: "unavailable",
+        nominal: null,
+        effective: null,
+        limitations: ["producing-policy-unavailable"],
+      });
+    }),
+  ),
 );

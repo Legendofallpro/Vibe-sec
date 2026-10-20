@@ -2267,6 +2267,7 @@ it.live("recovery_never_rescans_replays_or_rebills_and_preserves_prepared_histor
       Layer.provide(preparation),
       Layer.provide(capabilities),
       Layer.provide(Store.layer),
+      Layer.provide(Configuration.layer),
     );
     const domain = Layer.mergeAll(
       Store.layer,

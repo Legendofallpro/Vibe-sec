@@ -646,6 +646,7 @@ describe("evidence meanings", () => {
             }).pipe(
               Effect.provide(
                 Reports.layer.pipe(
+                  Layer.provide(Configuration.layer),
                   Layer.provide(PreparationRig.legacyReportStoreLayer),
                   Layer.provide(CapabilityStore.layer.pipe(Layer.provide(Configuration.layer))),
                 ),
@@ -711,6 +712,7 @@ describe("evidence meanings", () => {
         }).pipe(
           Effect.provide(
             Reports.layer.pipe(
+              Layer.provide(Configuration.layer),
               Layer.provide(PreparationRig.legacyReportStoreLayer),
               Layer.provide(CapabilityStore.layer.pipe(Layer.provide(Configuration.layer))),
             ),

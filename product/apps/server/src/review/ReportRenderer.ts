@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Store from "./ReviewStore.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Capabilities from "./ReviewCapabilityStore.ts";
 import * as Evidence from "./ManagedEvidence.ts";
 import * as Result from "./worker/VitestResult.ts";
@@ -127,10 +128,87 @@ const literalBlock = (text: string, language: "json" | "text") => {
 };
 const error = (code: string, message: string) =>
   new C.ReviewError({ code, message, field: null, retry: "none" });
+/** Historical policy semantics are immutable; a future policy must use a new mapping key. */
+const closedModelTextV1Limits = Object.freeze({
+  unitBytes: 65536,
+  lineBytes: 32768,
+  units: 256,
+  originalBytes: 4194304,
+  findingsPerUnit: 256,
+  spansPerJob: 4096,
+  stdoutBytes: 262144,
+  stderrBytes: 65536,
+  automaticMs: 10000,
+  detailedMs: 30000,
+  processMs: 2000,
+});
+const nominalPreparationLimits = (policy: string) =>
+  policy === "closed-model-text-v1" ? closedModelTextV1Limits : null;
 const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
+  const configuration = yield* Configuration.ReviewConfigurationStore;
   const preparation = yield* PreparationStore.SecretPreparationStore;
   const capabilities = yield* Capabilities.ReviewCapabilityStore;
+  const preparationLimits = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    summary: C.SecretPreparationSummaryV1,
+    observations: ReadonlyArray<C.SecretPreparationObservationV1>,
+  ) {
+    const unavailable = (reason: string) => ({
+      schemaVersion: 1,
+      state: "unavailable",
+      executionId: summary.executionId,
+      policyDigest: summary.policyDigest,
+      nominal: null,
+      effective: null,
+      limitations: [reason],
+    });
+    if (summary.state === "legacy-unprepared") return unavailable("legacy-unprepared");
+    const profile = yield* configuration.getProfile(job.input.profileId, job.input.profileVersion);
+    if (
+      !profile ||
+      Result.canonicalJson(profile.value.profile) !== Result.canonicalJson(job.profile) ||
+      profile.value.executionId !== summary.executionId
+    )
+      return unavailable("producing-policy-unavailable");
+    const saved = yield* configuration.getExecution(profile.value.executionId);
+    if (!saved || !("schemaVersion" in saved.value))
+      return unavailable("producing-policy-unavailable");
+    const execution = saved.value;
+    const digests = PreparationStore.preparationDigests(execution);
+    if (
+      execution.id !== summary.executionId ||
+      execution.secretPreparation.mode !== summary.mode ||
+      digests.policyDigest !== summary.policyDigest ||
+      observations.some(
+        (entry) =>
+          entry.policyDigest !== digests.policyDigest ||
+          entry.configurationDigest !== digests.configurationDigest,
+      )
+    )
+      return unavailable("producing-policy-unavailable");
+    const nominal = nominalPreparationLimits(execution.secretPreparation.modelInputPolicy);
+    if (!nominal) return unavailable("unsupported-producing-policy");
+    return {
+      schemaVersion: 1,
+      state: "recorded-policy",
+      modelInputPolicy: execution.secretPreparation.modelInputPolicy,
+      executionId: execution.id,
+      ...digests,
+      nominal,
+      effective: {
+        initialSharedAllowanceUpperBoundMs: Math.min(
+          job.input.mode === "automatic" ? nominal.automaticMs : nominal.detailedMs,
+          Store.effectiveLimits(job).preparationMs,
+        ),
+        remainingAllowanceMs: null,
+        deadlineBoundedAllowanceMs: null,
+      },
+      limitations: [
+        "Historical remaining and deadline-bounded allowances were not recorded; actual allowance may have been smaller than the initial shared upper bound.",
+      ],
+    };
+  });
   const preparationSection = Effect.fnUntraced(function* (job: C.ReviewJob) {
     const summary = yield* preparation.summary(job.id);
     const observations =
@@ -143,6 +221,7 @@ const make = Effect.gen(function* () {
       schemaVersion: 1,
       summary,
       producingProfile: { id: job.profile.id, version: job.profile.version },
+      limits: yield* preparationLimits(job, summary, observations),
       observations: observations.map((entry) => ({
         id: entry.id,
         rawDigest: entry.rawDigest,
@@ -420,7 +499,15 @@ const make = Effect.gen(function* () {
     const preparedScope = {
       reviewedPaths: reviewedPaths.filter(visiblePath),
       unreviewedPaths: unreviewedPaths.filter(visiblePath),
-      exclusions: [],
+      exclusions: {
+        state: job.input.exclusions.length ? "withheld" : "none",
+        count: job.input.exclusions.length,
+        references: job.input.exclusions.map((_, exclusionIndex) => ({
+          reviewId: job.id,
+          exclusionIndex,
+        })),
+        limitations: job.input.exclusions.length ? ["capture-exclusions-withheld"] : [],
+      },
       withheldPathCount: snapshot.files.filter((file) => !visiblePath(file.path)).length,
       observationIds: retained
         .filter(
@@ -620,7 +707,12 @@ const make = Effect.gen(function* () {
         submittedCommit: json.submittedCommit,
         mode: json.mode,
       });
-      writeRecord("Exact reviewed scope and exclusions", publicScope);
+      writeRecord(
+        prepared
+          ? "Recorded reviewed scope and withheld capture exclusions"
+          : "Exact reviewed scope and exclusions",
+        publicScope,
+      );
       if (json.secretPreparation) {
         lines.push(
           "## Static secret preparation · trusted host",
@@ -632,8 +724,34 @@ const make = Effect.gen(function* () {
       const publicRequirements = json.requirements as C.JsonObject[];
       const bindings = json.requirementBindings as C.JsonObject[];
       if (publicRequirements.length === 0) lines.push("None recorded.", "");
-      for (const requirement of publicRequirements) {
+      for (const [requirementIndex, requirement] of publicRequirements.entries()) {
         const binding = bindings.find((item) => item.requirementId === requirement.id);
+        if (prepared) {
+          lines.push(`### Prepared requirement ${requirementIndex + 1}`);
+          writeRecord("Prepared requirement identity and scope", {
+            id: requirement.id,
+            source: requirement.source,
+            revision: requirement.revision,
+            originalDigest: requirement.digest,
+            scope: requirement.scope,
+            observationIds: requirement.observationIds,
+            viewArtifactId: requirement.viewArtifactId,
+            viewDigest: requirement.viewDigest,
+          });
+          if (requirement.scope === "prepared-view" && typeof requirement.text === "string")
+            writeRecord(
+              "Prepared requirement text (masked view; original submitted text retained privately)",
+              requirement.text,
+            );
+          else
+            lines.push(
+              "Requirement text withheld or unavailable; this does not establish a fulfilled or reproduced requirement.",
+              "",
+            );
+          if (binding) writeRecord("Recorded publication binding and history limits", binding);
+          else lines.push("No verified historical publication binding is recorded.", "");
+          continue;
+        }
         const form =
           binding && requirement.expectation !== requirement.text
             ? "registered parsed expectation"
