@@ -4,6 +4,7 @@ import * as C from "@t3tools/contracts";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import { Context, Effect, FileSystem, Layer, Path, Schema } from "effect";
+import * as PreparationConfiguration from "./input/PreparationConfiguration.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Reviews from "./ReviewStore.ts";
 import type * as Credentials from "./CredentialStore.ts";
@@ -84,18 +85,31 @@ export const TrustedReviewConnection = Schema.Union([
   }),
 ]);
 export type TrustedReviewConnection = typeof TrustedReviewConnection.Type;
-export const TrustedReviewExecution = Schema.Struct({
+export const LegacyTrustedReviewExecution = Schema.Struct({
   runtime: Schema.optional(Configuration.LegacyReviewExecutionConfiguration.fields.runtime),
   preparation: Schema.optional(Configuration.LegacyReviewExecutionConfiguration.fields.preparation),
   scripts: Schema.optional(Schema.Literal(false)),
 });
+export const TrustedReviewExecutionV2 = Schema.Struct({
+  ...LegacyTrustedReviewExecution.fields,
+  schemaVersion: Schema.Literal(2),
+  secretPreparation: C.SecretPreparationSelectionV1,
+});
+export const TrustedReviewExecution = Schema.Union([
+  LegacyTrustedReviewExecution,
+  TrustedReviewExecutionV2,
+]);
+export type LegacyTrustedReviewExecution = typeof LegacyTrustedReviewExecution.Type;
+export type TrustedReviewExecutionV2 = typeof TrustedReviewExecutionV2.Type;
 export type TrustedReviewExecution = typeof TrustedReviewExecution.Type;
 
 export class ReviewSettingsService extends Context.Service<
   ReviewSettingsService,
   {
-    readonly status: () => Effect.Effect<
-      C.PublicReviewSettings,
+    readonly status: (
+      projection?: "legacy" | "secret-preparation-v1",
+    ) => Effect.Effect<
+      C.PublicReviewSettings | C.PublicReviewSettingsV2,
       C.ReviewError,
       C.EnvironmentAuthenticatedPrincipal
     >;
@@ -284,6 +298,7 @@ const validateUrl = (
   });
 const make = Effect.gen(function* () {
   const store = yield* Configuration.ReviewConfigurationStore;
+  const preparationConfiguration = yield* PreparationConfiguration.PreparationConfiguration;
   const reviews = yield* Reviews.ReviewStore;
   const authority = yield* Authority.ReviewAuthority;
   const capabilities = yield* Capabilities.ReviewCapabilityService;
@@ -593,6 +608,18 @@ const make = Effect.gen(function* () {
   ) {
     yield* authority.owner();
     const decoded = yield* strict(TrustedReviewExecution, input);
+    if (
+      "schemaVersion" in decoded &&
+      decoded.secretPreparation.mode === "trusted-static-host-v1" &&
+      decoded.secretPreparation.trustAcknowledgement.contractDigest !==
+        PreparationConfiguration.trustedHostPreparationContractDigest
+    )
+      return yield* new C.ReviewError({
+        code: "PREPARATION_ACKNOWLEDGMENT",
+        message: "Acknowledge the current displayed preparation trust contract.",
+        field: "secretPreparation",
+        retry: "none",
+      });
     const preparation = decoded.preparation ?? {
       registry: "https://registry.npmjs.org/",
       commands: [],
@@ -609,6 +636,9 @@ const make = Effect.gen(function* () {
         );
     const value = yield* strict(Configuration.ExecutionConfiguration, {
       id: `execution-${NodeCrypto.randomUUID()}`,
+      ...("schemaVersion" in decoded
+        ? { schemaVersion: 2, secretPreparation: decoded.secretPreparation }
+        : {}),
       runtime: decoded.runtime ?? null,
       preparation,
       scripts: false,
@@ -690,7 +720,9 @@ const make = Effect.gen(function* () {
         : null;
     },
   );
-  const status = Effect.fn("ReviewSettingsService.status")(function* () {
+  const status = Effect.fn("ReviewSettingsService.status")(function* (
+    projection: "legacy" | "secret-preparation-v1" = "legacy",
+  ) {
     yield* authority.owner();
     const binding = yield* Effect.result(storage());
     const repositories = yield* Effect.forEach(
@@ -793,7 +825,8 @@ const make = Effect.gen(function* () {
               ),
         ),
       );
-    return yield* strict(C.PublicReviewSettings, {
+    const executions = (yield* store.listExecutions()).filter((record) => !record.retired);
+    const legacy = yield* strict(C.PublicReviewSettings, {
       connections: publicConnections,
       retainedConnections,
       repositories,
@@ -809,22 +842,20 @@ const make = Effect.gen(function* () {
               "Storage retains its original pathname. Source support is checked when capture starts.",
               "configured",
             ),
-      execution: (yield* store.listExecutions())
-        .filter((record) => !record.retired)
-        .map((record) => ({
-          id: record.value.id,
-          retired: false,
-          availability:
-            record.value.runtime === null
-              ? availability(
-                  "EXECUTION_NOT_CONFIGURED",
-                  "Source review is available. Configure a managed runtime for executable checks.",
-                )
-              : availability(
-                  "EXECUTION_NOT_CHECKED",
-                  "Container availability is checked at execution. Preparation uses bridge networking with source validation.",
-                ),
-        })),
+      execution: executions.map((record) => ({
+        id: record.value.id,
+        retired: false,
+        availability:
+          record.value.runtime === null
+            ? availability(
+                "EXECUTION_NOT_CONFIGURED",
+                "Source review is available. Configure a managed runtime for executable checks.",
+              )
+            : availability(
+                "EXECUTION_NOT_CHECKED",
+                "Container availability is checked at execution. Preparation uses bridge networking with source validation.",
+              ),
+      })),
       nativeInstances: declaredInstances
         .filter((instance) => instance.driverKind === "claudeAgent")
         .map((instance) => ({
@@ -842,7 +873,70 @@ const make = Effect.gen(function* () {
               ),
         })),
     });
+    if (projection === "legacy") return legacy;
+    const descriptor = PreparationConfiguration.trustedHostPreparationDescriptor;
+    const declarations = yield* preparationConfiguration.declarations();
+    return yield* strict(C.PublicReviewSettingsV2, {
+      ...legacy,
+      schemaVersion: 2,
+      secretPreparation: {
+        contract: {
+          contractId: descriptor.contractId,
+          contractDigest: PreparationConfiguration.trustedHostPreparationContractDigest,
+          description: descriptor.description,
+        },
+        limits: descriptor.limits,
+        installations: declarations.map(({ installation, rules }) => ({
+          installationId: installation.id,
+          rulesId: rules.id,
+          protocolId: installation.protocolId,
+          toolSourceRef: installation.toolSourceRef,
+          toolVersion: installation.actualVersion,
+          platform: installation.platform,
+          architecture: installation.architecture,
+          executableDigest: installation.executable.sha256,
+          rulesDigest: rules.rules.sha256,
+          qualification: "qualified",
+          qualificationEvidenceId: installation.qualificationEvidenceId,
+          declaredClasses: rules.declaredClasses,
+          omissions: rules.omissions,
+          containment: descriptor.containment,
+          network: descriptor.network,
+          trustDescription: descriptor.description,
+        })),
+        executions: yield* Effect.forEach(executions, ({ value }) =>
+          Effect.gen(function* () {
+            if (!("schemaVersion" in value))
+              return {
+                executionId: value.id,
+                selection: null,
+                availability: availability(
+                  "LEGACY_UNPREPARED",
+                  "No secret preparation was selected for this execution.",
+                ),
+              };
+            const resolved = yield* preparationConfiguration.resolve(value);
+            return {
+              executionId: value.id,
+              selection: value.secretPreparation,
+              availability:
+                resolved.availability.state === "qualified-host"
+                  ? availability(
+                      "PREPARATION_CONFIGURED",
+                      "Qualified trusted host preparation is declared; dispatch checks the frozen selection.",
+                      "configured",
+                    )
+                  : availability(
+                      "PREPARATION_UNAVAILABLE",
+                      "The selected preparation is unavailable. Setup: secretPreparation.",
+                    ),
+            };
+          }),
+        ),
+      },
+    });
   });
+
   const ownerMutation = <A>(effect: Effect.Effect<A, C.ReviewError>) =>
     authority.owner().pipe(Effect.flatMap(() => effect));
   return ReviewSettingsService.of({

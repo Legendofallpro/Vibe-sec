@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import * as Capabilities from "./review/capabilities.ts";
-import { EnvironmentHttpApi, ReviewConnectionCommand } from "./environmentHttp.ts";
+import {
+  EnvironmentHttpApi,
+  ReviewConnectionCommand,
+  ReviewExecutionCommand,
+  ReviewSettingsQuery,
+} from "./environmentHttp.ts";
 
 import {
   EnvironmentAuthInvalidError,
@@ -311,4 +316,39 @@ it("capability inspection endpoint carries only the closed current selection and
   expect(() =>
     decode({ model: "vendor/exact-model", role: "challenge", status: "validated" }),
   ).toThrow();
+});
+
+const decodePreparedExecutionCommand = Schema.decodeUnknownSync(ReviewExecutionCommand);
+const encodePreparedExecutionCommand = Schema.encodeSync(ReviewExecutionCommand);
+const decodePreparationSettingsQuery = Schema.decodeUnknownSync(ReviewSettingsQuery);
+it("preparation_commands_and_projection_are_closed_and_preserve_explicit_version", () => {
+  const selection = {
+    mode: "trusted-static-host-v1",
+    installationId: "installation",
+    rulesId: "rules",
+    modelInputPolicy: "closed-model-text-v1",
+    trustAcknowledgement: {
+      contractId: "trusted-host-secret-preparation-v1",
+      contractDigest: "a".repeat(64),
+    },
+  };
+  const command = { schemaVersion: 2, runtime: null, scripts: false, secretPreparation: selection };
+  const decoded = decodePreparedExecutionCommand(command);
+  expect(decoded).toEqual(command);
+  expect(encodePreparedExecutionCommand(decoded)).toEqual(command);
+  expect(decodePreparedExecutionCommand({})).toEqual({});
+  expect(decodePreparationSettingsQuery({})).toEqual({});
+  for (const value of [
+    { ...command, schemaVersion: 3 },
+    { ...command, secretPreparation: { ...selection, raw: true } },
+    { ...command, privatePath: "/host" },
+    { raw: true },
+  ])
+    expect(() => decodePreparedExecutionCommand(value)).toThrow();
+  for (const value of [
+    { projection: "unknown" },
+    { projection: "legacy", extra: true },
+    { projection: ["legacy", "secret-preparation-v1"] },
+  ])
+    expect(() => decodePreparationSettingsQuery(value)).toThrow();
 });

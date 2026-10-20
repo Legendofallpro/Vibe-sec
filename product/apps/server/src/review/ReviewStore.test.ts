@@ -1,3 +1,9 @@
+import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as CapabilityStore from "./ReviewCapabilityStore.ts";
+import * as CapabilityKey from "./ReviewCapabilityKey.ts";
+import * as CapabilityProjection from "./ReviewCapabilityProjection.ts";
+import * as PreparationStore from "./input/SecretPreparationStore.ts";
+import * as Reports from "./ReportRenderer.ts";
 import * as C from "@t3tools/contracts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -2233,3 +2239,209 @@ it("task3_fix1_input_retention_rolls_back_nested_completion_at_final_guard", asy
     await f.rig.dispose();
   }
 });
+
+const decodeReopenedConnection = Schema.decodeUnknownSync(
+  Configuration.ResponsesConnectionConfiguration,
+);
+const decodeReopenedProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
+it.live("recovery_never_rescans_replays_or_rebills_and_preserves_prepared_history_views", () =>
+  Effect.gen(function* () {
+    const directory = yield* Effect.acquireRelease(
+      Effect.sync(() => NodeFS.mkdtempSync("/private/tmp/preparation-history-")),
+      (path) => Effect.sync(() => NodeFS.rmSync(path, { recursive: true, force: true })),
+    );
+    const persistence = Layer.effectDiscard(runMigrations()).pipe(
+      Layer.provideMerge(
+        NodeSqliteClient.layer({ filename: NodePath.join(directory, "state.sqlite") }),
+      ),
+    );
+    const preparation = PreparationStore.layer.pipe(
+      Layer.provide(Configuration.layer),
+      Layer.provide(Store.layer),
+    );
+    const capabilities = CapabilityStore.layer.pipe(
+      Layer.provide(Configuration.layer),
+      Layer.provide(Store.layer),
+    );
+    const renderer = Reports.layer.pipe(
+      Layer.provide(preparation),
+      Layer.provide(capabilities),
+      Layer.provide(Store.layer),
+    );
+    const domain = Layer.mergeAll(
+      Store.layer,
+      Configuration.layer,
+      preparation,
+      capabilities,
+      renderer,
+    ).pipe(Layer.provide(persistence));
+    const connection = decodeReopenedConnection({
+      id: "history-connection",
+      identity: "original-revision",
+      kind: "openai-responses",
+      label: "History fixture",
+      endpoint: "https://history.invalid/responses",
+    });
+    const route = {
+      connectionId: connection.id,
+      model: "original-model",
+      options: {},
+      fallback: null,
+    };
+    const profile = decodeReopenedProfile({
+      id: "history-profile",
+      version: 1,
+      routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+      limits: {
+        jobMs: 90000,
+        taskMs: 60000,
+        checkMs: 60000,
+        preparationMs: 60000,
+        modelRequests: 6,
+        interventionsPerCandidate: 8,
+      },
+    });
+    const snapshot = decodeMixedSnapshot({
+      id: "history-snapshot",
+      repositoryId: "history-repository",
+      root: "/synthetic",
+      baseCommit: "base",
+      headCommit: "head",
+      files: [],
+      requirementsDigest: "requirements",
+      configDigest: "config",
+    });
+    const original = decodeMixedJob({
+      id: "history-review",
+      state: "queued",
+      input: {
+        repositoryId: snapshot.repositoryId,
+        mode: "automatic",
+        input: { kind: "committed", baseRef: "base", headRef: "head" },
+        profileId: profile.id,
+        profileVersion: 1,
+        requirements: [],
+        exclusions: [],
+        limits: null,
+        targetProfileId: null,
+      },
+      snapshotId: snapshot.id,
+      baseSnapshotId: snapshot.id,
+      profile,
+      cancellationReason: null,
+    });
+    const before = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const config = yield* Configuration.ReviewConfigurationStore;
+        const capture = yield* CapabilityStore.ReviewCapabilityStore;
+        const reports = yield* Reports.ReportRenderer;
+        yield* config.putConnection(connection);
+        yield* config.putExecution({
+          id: "history-execution",
+          runtime: null,
+          preparation: { registry: "https://registry.npmjs.org/", commands: [] },
+          scripts: false,
+        });
+        yield* config.appendProfile({ profile, executionId: "history-execution" }, 0);
+        yield* store.putSnapshot(snapshot);
+        yield* store.accept(original, "history-owner", "same-key", "original-create-digest");
+        const task = decodeMixedTask({
+          id: "history-task",
+          reviewId: original.id,
+          snapshotId: snapshot.id,
+          role: "discovery",
+          route,
+          remaining: profile.limits,
+          contextArtifactIds: [],
+        });
+        yield* store.putTask(task);
+        const requestDigest = Result.digest(Result.canonicalJson(task));
+        yield* store.putAttempt({
+          id: "history-attempt",
+          taskId: task.id,
+          state: "planned",
+          requestDigest,
+          remoteStop: "unknown",
+        });
+        const key = yield* CapabilityKey.deriveKey(connection, task.route.model, task.role);
+        const binding = {
+          attemptId: "history-attempt",
+          taskId: task.id,
+          reviewId: original.id,
+          requestDigest,
+          key,
+          keyDigest: CapabilityKey.keyDigest(key),
+          recordedAt: "2026-10-20T00:00:00.000Z",
+          inspection: CapabilityProjection.project(key, CapabilityKey.declaration(connection), []),
+        };
+        yield* capture.bindAttempt(binding);
+        const final = yield* store.updateJob(original.id, { state: "partial" });
+        const report = yield* reports.render(final, "json");
+        const saved = {
+          id: C.ArtifactId.make(`review-report-${final.id}`),
+          reviewId: final.id,
+          snapshotId: final.snapshotId,
+          kind: "review-report",
+          content: { format: "json", content: report.content },
+          digest: Result.digest(Result.canonicalJson({ format: "json", content: report.content })),
+        };
+        yield* store.putArtifact(saved);
+        const unfinished = { ...original, id: C.ReviewId.make("unfinished-history-review") };
+        yield* store.accept(unfinished, "history-owner", "unfinished-key", "unfinished-digest");
+        yield* store.updateJob(unfinished.id, { state: "running" });
+        return {
+          saved,
+          binding,
+          final,
+          receipt: yield* store.findReceipt("history-owner", "same-key"),
+        };
+      }).pipe(Effect.provide(domain)),
+    );
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const config = yield* Configuration.ReviewConfigurationStore;
+        const capture = yield* CapabilityStore.ReviewCapabilityStore;
+        const reports = yield* Reports.ReportRenderer;
+        yield* store.recoverInterrupted();
+        expect((yield* store.get(C.ReviewId.make("unfinished-history-review")))?.state).toBe(
+          "interrupted",
+        );
+        expect(yield* store.getArtifact(before.saved.id)).toEqual(before.saved);
+        expect(yield* store.findReceipt("history-owner", "same-key")).toEqual(before.receipt);
+        expect(yield* capture.getAttemptBinding("history-attempt")).toEqual(before.binding);
+        expect(yield* store.get(original.id)).toEqual(before.final);
+        const same = yield* store.accept(
+          { ...original, id: C.ReviewId.make("unused-proposal") },
+          "history-owner",
+          "same-key",
+          "original-create-digest",
+        );
+        expect(same.id).toBe(original.id);
+        yield* config.retireConnection(connection.id);
+        yield* config.retireExecution("history-execution");
+        const view = JSON.parse((yield* reports.renderPreparedView(before.final, "json")).content);
+        expect(view.sourceReportDigest).toBe(before.saved.digest);
+        expect(view.report.capabilityAttempts).toEqual(
+          JSON.parse(before.saved.content.content).capabilityAttempts,
+        );
+        expect(view.secretPreparation.summary).toMatchObject({
+          state: "legacy-unprepared",
+          executionId: null,
+          mode: null,
+          policyDigest: null,
+        });
+        expect(yield* store.getArtifact(before.saved.id)).toEqual(before.saved);
+        expect(
+          (yield* store.events(original.id)).filter(
+            (entry) =>
+              entry.type === "model.request-reserved" ||
+              entry.type.startsWith("secret-preparation."),
+          ),
+        ).toEqual([]);
+        expect(yield* capture.getAttemptBinding("history-attempt")).toEqual(before.binding);
+      }).pipe(Effect.provide(domain)),
+    );
+  }).pipe(Effect.scoped),
+);

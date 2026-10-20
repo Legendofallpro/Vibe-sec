@@ -1,3 +1,4 @@
+import * as PreparationRig from "./testkit/PreparationRig.ts";
 import * as CapabilityStore from "./ReviewCapabilityStore.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as NodeCrypto from "node:crypto";
@@ -645,6 +646,7 @@ describe("evidence meanings", () => {
             }).pipe(
               Effect.provide(
                 Reports.layer.pipe(
+                  Layer.provide(PreparationRig.legacyReportStoreLayer),
                   Layer.provide(CapabilityStore.layer.pipe(Layer.provide(Configuration.layer))),
                 ),
               ),
@@ -709,6 +711,7 @@ describe("evidence meanings", () => {
         }).pipe(
           Effect.provide(
             Reports.layer.pipe(
+              Layer.provide(PreparationRig.legacyReportStoreLayer),
               Layer.provide(CapabilityStore.layer.pipe(Layer.provide(Configuration.layer))),
             ),
           ),

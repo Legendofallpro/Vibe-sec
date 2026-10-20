@@ -1,3 +1,5 @@
+import * as PreparationRig from "./testkit/PreparationRig.ts";
+import * as PreparationStore from "./input/SecretPreparationStore.ts";
 import * as Capabilities from "../../../../packages/contracts/src/review/capabilities.ts";
 import * as Key from "./ReviewCapabilityKey.ts";
 import * as Projection from "./ReviewCapabilityProjection.ts";
@@ -17,6 +19,7 @@ import * as Reports from "./ReportRenderer.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 
 const reportLayer = Reports.layer.pipe(
+  Layer.provide(PreparationRig.legacyReportStoreLayer),
   Layer.provide(CapabilityStore.layer.pipe(Layer.provide(Configuration.layer))),
 );
 const decodeNativeReportJob = Schema.decodeUnknownSync(C.ReviewJob);
@@ -667,7 +670,7 @@ it("historical snapshots survive later evidence rotation retirement and adapter 
           historical,
         };
       }).pipe(
-        Effect.provide(Reports.layer),
+        Effect.provide(Reports.layer.pipe(Layer.provide(PreparationStore.layer))),
         Effect.provide(CapabilityStore.layer),
         Effect.provide(Configuration.layer),
       ),
@@ -698,3 +701,81 @@ it("historical snapshots survive later evidence rotation retirement and adapter 
     await rig.dispose();
   }
 });
+
+it.effect.each(["missing", "malformed", "foreign", "bad-digest"] as const)(
+  "prepared_export_refuses_%s_producing_report",
+  (kind) => {
+    const rig = PreparationRig.directFixture();
+    return rig.use(({ job, store }) =>
+      Effect.gen(function* () {
+        const current = (yield* store.get(job.id))!;
+        if (kind !== "missing") {
+          const foreign = {
+            ...current,
+            id: C.ReviewId.make("foreign-report-job"),
+            state: "queued" as const,
+          };
+          if (kind === "foreign")
+            yield* store.accept(foreign, "owner", "foreign", "foreign-digest");
+          const content = {
+            format: "json",
+            content:
+              kind === "malformed" ? "{" : JSON.stringify({ version: 1, reviewId: foreign.id }),
+          };
+          yield* store.putArtifact({
+            id: C.ArtifactId.make(`review-report-${current.id}`),
+            reviewId: kind === "foreign" ? foreign.id : current.id,
+            snapshotId: current.snapshotId,
+            kind: "review-report",
+            content,
+            digest:
+              kind === "bad-digest" ? "0".repeat(64) : Result.digest(Result.canonicalJson(content)),
+          });
+        }
+        const renderer = yield* Reports.ReportRenderer.pipe(
+          Effect.provide(Reports.layer),
+          Effect.provide(PreparationStore.layer),
+          Effect.provide(CapabilityStore.layer),
+        );
+        const failure = yield* renderer.renderPreparedView(current, "json").pipe(Effect.flip);
+        expect(failure.code).toBe("REPORT_UNAVAILABLE");
+        expect(failure.message).toBe("The original producing report is unavailable.");
+      }),
+    );
+  },
+);
+
+it.effect(
+  "prepared_report_withholds_structurally_masked_requirements_and_preserves_original_hashes",
+  () => {
+    const rig = PreparationRig.directFixture({ selectedKey: "task4-requirement" });
+    return rig.use(({ job, store, input, task, preparationStore }) =>
+      Effect.gen(function* () {
+        yield* input.preflight(task);
+        const renderer = yield* Reports.ReportRenderer.pipe(
+          Effect.provide(Reports.layer),
+          Effect.provideService(PreparationStore.SecretPreparationStore, preparationStore),
+          Effect.provide(CapabilityStore.layer),
+        );
+        const current = (yield* store.get(job.id))!;
+        const report = JSON.parse((yield* renderer.render(current, "json")).content);
+        expect(report.secretPreparation.summary).toMatchObject({
+          state: "partial",
+          limitations: expect.arrayContaining(["scope-withheld"]),
+        });
+        expect(report.requirements[0]).toMatchObject({
+          id: null,
+          expectation: null,
+          text: null,
+          scope: "withheld",
+          digest: job.input.requirements[0]!.digest,
+        });
+        expect(report.requirements[0].observationIds.length).toBeGreaterThan(0);
+        expect(report.scope.withheldPathCount).toBe(0);
+        expect(report.scope.reviewedPaths).toEqual([]);
+        expect(report.scope.unreviewedPaths).toEqual(["app.ts"]);
+        expect((yield* store.get(job.id))!.input.requirements).toEqual(job.input.requirements);
+      }),
+    );
+  },
+);

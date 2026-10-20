@@ -1,3 +1,6 @@
+import * as ScannerProcess from "./input/ScannerProcess.ts";
+import * as Reports from "./ReportRenderer.ts";
+import * as PreparationStore from "./input/SecretPreparationStore.ts";
 import * as SecretPreparation from "./input/SecretPreparation.ts";
 import * as Source from "./SourceAccess.ts";
 import * as PreparationRig from "./testkit/PreparationRig.ts";
@@ -111,6 +114,8 @@ const fixture = (
   withNativeSettings = true,
   runTrusted?: NonNullable<Native.NativeProcess["Service"]["runTrusted"]>,
   realPreparation = false,
+  responsePost?: Responses.ResponsesHttp["Service"]["post"],
+  scannerIO?: ScannerProcess.ScannerProcessIO["Service"],
 ) => {
   const keys = new Map<C.ConnectionId, string>([[connection.id, "fixture-key"]]);
   const requests: Array<{
@@ -250,9 +255,10 @@ const fixture = (
         }),
     }),
     Layer.succeed(Responses.ResponsesHttp, {
-      post: (request) =>
-        Effect.sync(() => {
+      post: (request, signal) =>
+        Effect.suspend(() => {
           requests.push(request);
+          if (responsePost) return responsePost(request, signal);
           const events = [
             {
               type: "response.created",
@@ -282,8 +288,10 @@ const fixture = (
               },
             },
           ];
-          return Stream.fromIterable(
-            events.map((event) => Buffer.from(`data: ${JSON.stringify(event)}\n\n`)),
+          return Effect.succeed(
+            Stream.fromIterable(
+              events.map((event) => Buffer.from(`data: ${JSON.stringify(event)}\n\n`)),
+            ),
           );
         }),
     }),
@@ -321,7 +329,9 @@ const fixture = (
   );
   const layer = Resolver.layer.pipe(
     Layer.provide(
-      realPreparation ? PreparationRig.sessionLayer(keys) : PreparationRig.legacyFactoryLayer,
+      realPreparation
+        ? PreparationRig.sessionLayer(keys, scannerIO)
+        : PreparationRig.legacyFactoryLayer,
     ),
     Layer.provide(
       realPreparation
@@ -1763,6 +1773,7 @@ it.effect.each(["exact", "legacy", "noncanonical-mismatch", "ambiguous"] as cons
 const seedPrepared = Effect.fnUntraced(function* (
   mode: "host" | "managed" = "host",
   containers = false,
+  sourceText = "export const source = true;",
 ) {
   const { configuration, reviews } = yield* seed;
   const producing = decodePreparedExecution({
@@ -1783,7 +1794,7 @@ const seedPrepared = Effect.fnUntraced(function* (
   const preparedProfile = { ...profile, version: 2 };
   yield* configuration.appendProfile({ profile: preparedProfile, executionId: producing.id }, 1);
   const snapshotId = C.SnapshotId.make("prepared-selection-snapshot");
-  const text = "export const source = true;";
+  const text = sourceText;
   yield* reviews.putSnapshot(
     decodePreparedSnapshot({
       id: snapshotId,
@@ -2018,5 +2029,333 @@ it.effect("review_scope_isolation_and_worker_reacquisition", () => {
     expect(rig.builds).toHaveLength(1);
     yield* reopened.secretPreparation.close();
     yield* second.secretPreparation.close();
+  }).pipe(Effect.provide(rig.layer));
+});
+
+it.live("source_only_prepared_direct_flow_covers_f1_through_f5", () => {
+  const key = "fixture-key";
+  const scannerInputs: string[] = [];
+  const bodies: string[] = [];
+  const io: ScannerProcess.ScannerProcessIO["Service"] = {
+    acquire: () =>
+      Effect.succeed({
+        writeInput: (bytes) =>
+          Effect.sync(() => {
+            scannerInputs.push(Buffer.from(bytes).toString("utf8"));
+          }),
+        closeInput: () => Effect.void,
+        stdout: Stream.make(Buffer.from("[]")),
+        stderr: Stream.empty,
+        terminate: () => Effect.void,
+        kill: () => Effect.void,
+        closed: Effect.succeed({ exitCode: 0 }),
+      }),
+  };
+  const rig = fixture(
+    [],
+    [],
+    true,
+    undefined,
+    true,
+    (request) =>
+      Effect.sync(() => {
+        bodies.push(request.serializedBody);
+        return Stream.make(
+          Buffer.from(
+            `data: ${JSON.stringify({
+              type: "response.completed",
+              response: {
+                id: `prepared-${bodies.length}`,
+                status: "completed",
+                model: "synthetic-model",
+                output:
+                  bodies.length === 1
+                    ? [
+                        {
+                          type: "function_call",
+                          id: "prepared-read",
+                          call_id: "prepared-read",
+                          name: "snapshot_read",
+                          arguments: JSON.stringify({ snapshot: "task", path: "app.ts" }),
+                          status: "completed",
+                        },
+                      ]
+                    : [
+                        {
+                          type: "message",
+                          id: "prepared-finish",
+                          role: "assistant",
+                          status: "completed",
+                          content: [
+                            {
+                              type: "output_text",
+                              text: JSON.stringify({
+                                role: "discovery",
+                                candidates: [],
+                                reviewedPaths: ["app.ts"],
+                                unreviewedPaths: [],
+                              }),
+                              annotations: [],
+                            },
+                          ],
+                        },
+                      ],
+              },
+            })}\n\n`,
+          ),
+        );
+      }),
+    io,
+  );
+  return Effect.gen(function* () {
+    const seeded = yield* seedPrepared("host", false, `export const source = "${key}";`);
+    const resolver = yield* Resolver.ReviewRunnerResolver;
+    const selected = yield* resolver.select(seeded.job, null);
+    const inherited = {
+      role: "reporting",
+      narrative: `Inherited ${key}`,
+      findingIds: [],
+      observationIds: [],
+    };
+    const inheritedId = C.ArtifactId.make("prepared-inherited");
+    yield* seeded.reviews.putArtifact({
+      id: inheritedId,
+      reviewId: seeded.job.id,
+      snapshotId: seeded.job.snapshotId,
+      kind: "role-artifact",
+      content: inherited,
+      digest: Result.digest(Result.canonicalJson(inherited)),
+    });
+    const task = decodeTask({
+      ...taskFor(seeded.job),
+      remaining: { ...seeded.job.profile.limits, modelRequests: 2 },
+      contextArtifactIds: [inheritedId],
+    });
+    yield* registerTask(seeded.reviews, task);
+    yield* seeded.reviews.updateJob(seeded.job.id, { state: "running" });
+    yield* seeded.reviews.putAttempt({
+      id: "prepared-composed-attempt",
+      taskId: task.id,
+      state: "running",
+      requestDigest: Result.digest(Result.canonicalJson(task)),
+      remoteStop: "unknown",
+    });
+    const now = Date.now();
+    for (const event of [
+      {
+        type: "execution.selected",
+        handler: "information" as const,
+        intentId: "execution-selection",
+        payload: { identity: seeded.producing.id },
+      },
+      {
+        type: "review.start",
+        handler: "dispatch" as const,
+        intentId: "review-pipeline",
+        payload: { operation: "review.pipeline", executionIdentity: seeded.producing.id },
+      },
+      {
+        type: "task.dispatch",
+        handler: "dispatch" as const,
+        intentId: `task:${task.id}`,
+        payload: {
+          taskId: task.id,
+          role: task.role,
+          attemptId: "prepared-composed-attempt",
+          deadline: now + 60000,
+        },
+      },
+    ])
+      yield* seeded.reviews.appendNext(seeded.job.id, {
+        ...event,
+        at: new Date(now).toISOString(),
+      });
+    const source: Source.SourceAccess["Service"] = {
+      read: (snapshotId, path) =>
+        Effect.gen(function* () {
+          const content = { path, text: seeded.text };
+          const value = {
+            id: C.ArtifactId.make("prepared-composed-source"),
+            reviewId: null,
+            snapshotId,
+            kind: "source",
+            content,
+            digest: Result.digest(JSON.stringify(content)),
+          };
+          yield* seeded.reviews.putArtifact(value);
+          return value;
+        }),
+      search: (snapshotId, query) =>
+        Effect.gen(function* () {
+          const content = { query, matches: [{ path: "app.ts", line: 1, text: seeded.text }] };
+          const value = {
+            id: C.ArtifactId.make("prepared-composed-search"),
+            reviewId: null,
+            snapshotId,
+            kind: "source",
+            content,
+            digest: Result.digest(JSON.stringify(content)),
+          };
+          yield* seeded.reviews.putArtifact(value);
+          return value;
+        }),
+    };
+    const controller = new AbortController();
+    const input = yield* Input.ModelInput.pipe(
+      Effect.provide(
+        Input.layer(task, {
+          taskId: task.id,
+          window: {
+            taskId: task.id,
+            taskDeadline: now + 60000,
+            jobDeadline:
+              Date.parse((yield* seeded.reviews.events(seeded.job.id))[0]!.at) +
+              Reviews.effectiveLimits(seeded.job).jobMs,
+            preparationDeadline: now + 10000,
+          },
+          signal: controller.signal,
+          inputOwned: { retainUntil: () => Effect.void },
+        }),
+      ),
+      Effect.provideService(Source.SourceAccess, source),
+      Effect.provideService(SecretPreparation.SecretPreparation, selected.secretPreparation),
+    );
+    const common = yield* Tools.ReviewTools.pipe(
+      Effect.provide(Tools.layer),
+      Effect.provideService(Input.ModelInput, input),
+      Effect.provideService(Tools.CheckDispatch, {
+        dispatch: () => Effect.die("Discovery cannot dispatch checks"),
+      }),
+    );
+    const searched = yield* common.invoke(
+      "snapshot.search",
+      { snapshot: "task", query: "source" },
+      task,
+    );
+    expect(JSON.stringify(searched)).not.toContain(key);
+    const rejected = yield* selected.worker
+      .run(
+        {
+          taskId: task.id,
+          snapshotId: task.snapshotId,
+          checkId: "unconfigured",
+          sourceArtifactId: inheritedId,
+          variantArtifactId: null,
+          assertionRequirementIds: [],
+          profile: "vitest",
+          targetId: null,
+        },
+        profile.limits,
+        controller.signal,
+      )
+      .pipe(Effect.flip);
+    expect(rejected.code).toBe("EXECUTION_LIMIT");
+    const result = yield* resolver
+      .run(task, common, controller.signal, input)
+      .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(seeded.reviews)));
+    expect(result.status).toBe("completed");
+    expect(bodies).toHaveLength(2);
+    expect(scannerInputs.length).toBeGreaterThan(0);
+    expect(scannerInputs.join("\n")).not.toContain(key);
+    expect(bodies.join("\n")).not.toContain(key);
+    expect(rig.builds).toEqual([]);
+    expect(rig.nativeProcesses()).toBe(0);
+    const events = yield* seeded.reviews.events(seeded.job.id);
+    expect(events.filter((entry) => entry.type === "model.request-reserved")).toHaveLength(2);
+    expect(
+      events.filter((entry) => entry.type === "secret-preparation.body-finalized"),
+    ).toHaveLength(2);
+    const renderer = yield* Reports.ReportRenderer.pipe(
+      Effect.provide(Reports.layer),
+      Effect.provide(PreparationStore.layer),
+    );
+    const report = yield* renderer.render((yield* seeded.reviews.get(seeded.job.id))!, "json");
+    const saved = {
+      id: C.ArtifactId.make(`review-report-${seeded.job.id}`),
+      reviewId: seeded.job.id,
+      snapshotId: seeded.job.snapshotId,
+      kind: "review-report",
+      content: { format: "json", content: report.content },
+      digest: Result.digest(Result.canonicalJson({ format: "json", content: report.content })),
+    };
+    yield* seeded.reviews.putArtifact(saved);
+    const enriched = JSON.parse(
+      (yield* renderer.renderPreparedView((yield* seeded.reviews.get(seeded.job.id))!, "json"))
+        .content,
+    );
+    expect(enriched.sourceReportDigest).toBe(saved.digest);
+    expect(enriched.report.capabilityAttempts).toEqual(
+      JSON.parse(report.content).capabilityAttempts,
+    );
+    const expiredController = new AbortController();
+    const expiredInput = yield* Input.ModelInput.pipe(
+      Effect.provide(
+        Input.layer(task, {
+          taskId: task.id,
+          window: {
+            taskId: task.id,
+            taskDeadline: Date.now() - 1,
+            jobDeadline: now + 90000,
+            preparationDeadline: now + 10000,
+          },
+          signal: expiredController.signal,
+          inputOwned: { retainUntil: () => Effect.void },
+        }),
+      ),
+      Effect.provideService(Source.SourceAccess, source),
+      Effect.provideService(SecretPreparation.SecretPreparation, selected.secretPreparation),
+    );
+    expect(
+      (yield* resolver
+        .run(task, common, expiredController.signal, expiredInput)
+        .pipe(
+          Effect.provideService(Runner.RequestBudget, budgetFor(seeded.reviews)),
+          Effect.result,
+        ))._tag,
+    ).toBe("Failure");
+    expect(
+      (yield* seeded.reviews.events(seeded.job.id)).filter(
+        (entry) => entry.type === "model.request-reserved",
+      ),
+    ).toHaveLength(2);
+    controller.abort();
+    expect((yield* input.preflight(task).pipe(Effect.result))._tag).toBe("Failure");
+    expect(bodies).toHaveLength(2);
+    expect(yield* seeded.reviews.getArtifact(saved.id)).toEqual(saved);
+    yield* selected.secretPreparation.close();
+  }).pipe(Effect.provide(rig.layer), Effect.scoped);
+});
+
+it.effect("synthetic_preparation_cannot_promote_capability_or_native_support", () => {
+  const rig = fixture([], [], true, undefined, true);
+  return Effect.gen(function* () {
+    const seeded = yield* seedPrepared();
+    const key = yield* CapabilityKey.deriveKey(connection, route.model, "discovery");
+    const capture = yield* CapabilityStore.ReviewCapabilityStore;
+    const declaration = CapabilityKey.declaration(connection);
+    yield* capture.appendEvidence({
+      id: "synthetic-preparation-advisory",
+      key,
+      source: "synthetic",
+      outcome: "passed",
+      recordedAt: "2026-10-20T00:00:00.000Z",
+      advertised: declaration.advertised,
+      observed: declaration.advertised,
+      limitations: [],
+      evidenceArtifactIds: [],
+    });
+    const inspection = Projection.project(
+      key,
+      declaration,
+      yield* capture.listForKey(CapabilityKey.keyDigest(key)),
+    );
+    expect(inspection.status).toBe("unverified");
+    expect(inspection.observed).toEqual([]);
+    expect(Spec.supportedRuntimeDescriptors).toEqual([]);
+    expect(PreparationConfiguration.qualifiedHostInstallations).toEqual([]);
+    expect(PreparationConfiguration.qualifiedRuleBundles).toEqual([]);
+    expect(yield* seeded.reviews.listNativeCompatibility([native.id])).toEqual([]);
+    expect(rig.nativeProcesses()).toBe(0);
+    expect(rig.requests).toEqual([]);
   }).pipe(Effect.provide(rig.layer));
 });

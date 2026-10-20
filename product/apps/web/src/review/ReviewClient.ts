@@ -125,6 +125,13 @@ export class ReviewClient {
       client.list({ headers, query: { ...(cursor === null ? {} : { cursor }), limit } }),
     );
   }
+  secretPreparation(reviewId: C.ReviewId) {
+    return this.request(
+      "GET",
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/secret-preparation`,
+      (client, headers) => client.secretPreparation({ headers, params: { reviewId } }),
+    );
+  }
   findings(reviewId: C.ReviewId) {
     return this.request(
       "GET",
@@ -154,11 +161,16 @@ export class ReviewClient {
       (client, headers) => client.cancel({ headers, params: { reviewId }, payload: { reason } }),
     );
   }
-  export(reviewId: C.ReviewId, format: "json" | "markdown") {
+  export(
+    reviewId: C.ReviewId,
+    format: "json" | "markdown",
+    projection: "original" | "prepared-view-v1" = "original",
+  ) {
     return this.request(
       "GET",
       `/api/v1/reviews/${encodeURIComponent(reviewId)}/export`,
-      (client, headers) => client.export({ headers, params: { reviewId }, query: { format } }),
+      (client, headers) =>
+        client.export({ headers, params: { reviewId }, query: { format, projection } }),
     );
   }
   prepareRequirements(payload: C.ReviewPreparationInput) {
@@ -168,7 +180,19 @@ export class ReviewClient {
   }
   settings() {
     return this.request("GET", "/api/reviews/settings/status", (client, headers) =>
-      client.settings({ headers }),
+      client
+        .settings({ headers, query: { projection: "secret-preparation-v1" } })
+        .pipe(
+          Effect.flatMap((status) =>
+            "schemaVersion" in status && status.schemaVersion === 2
+              ? Effect.succeed(status)
+              : Effect.fail(
+                  new Error(
+                    "The selected environment does not support explicit preparation status.",
+                  ),
+                ),
+          ),
+        ),
     );
   }
   capabilities(id: C.ConnectionId, model: string, role: C.ReviewRole) {

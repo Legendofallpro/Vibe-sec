@@ -636,3 +636,196 @@ export const directFixture = (
     }).pipe(Effect.provide(layer));
   return { use, controller };
 };
+
+/** Real owner settings/auth/SQL/HTTP; execution ports are unavailable in this metadata-only fixture. */
+export const ownerSettingsHttpFixture = Effect.fnUntraced(function* (qualifiedHost = true) {
+  // Delay test-only HTTP composition until invoked; ordinary preparation fixtures keep their original module graph.
+  const [
+    NodeServices,
+    Auth,
+    Secrets,
+    ServerConfig,
+    Environment,
+    ServerSettings,
+    Instances,
+    HostProcess,
+    HttpModule,
+    HttpPlatform,
+    Etag,
+    HttpApiModule,
+    AuthHttp,
+    Http,
+    Engine,
+    Authority,
+    Capabilities,
+    CapabilityStore,
+    PreparationConfiguration,
+  ] = yield* Effect.promise(() =>
+    Promise.all([
+      import("@effect/platform-node/NodeServices"),
+      import("../../auth/EnvironmentAuth.ts"),
+      import("../../auth/ServerSecretStore.ts"),
+      import("../../config.ts"),
+      import("../../environment/ServerEnvironment.ts"),
+      import("../../serverSettings.ts"),
+      import("../../provider/Services/ProviderInstanceRegistry.ts"),
+      import("@t3tools/shared/hostProcess"),
+      import("effect/unstable/http"),
+      import("effect/unstable/http/HttpPlatform"),
+      import("effect/unstable/http/Etag"),
+      import("effect/unstable/httpapi"),
+      import("../../auth/http.ts"),
+      import("../http.ts"),
+      import("../AutomatedReviewService.ts"),
+      import("../ReviewAuthority.ts"),
+      import("../ReviewCapabilityService.ts"),
+      import("../ReviewCapabilityStore.ts"),
+      import("../input/PreparationConfiguration.ts"),
+    ]),
+  );
+  class OwnerSettingsApi extends HttpApiModule.HttpApi.make("environment").add(
+    C.EnvironmentHttpApi.groups.reviews,
+  ) {}
+  const config = ServerConfig.layerTest("/fixture", { prefix: "prepared-owner-dom-" });
+  const auth = Auth.layer.pipe(
+    Layer.provideMerge(Secrets.layer),
+    Layer.provideMerge(SqlitePersistenceMemory),
+    Layer.provideMerge(Environment.identityLayer),
+    Layer.provideMerge(config),
+  );
+  const domain = Layer.mergeAll(Configuration.layer, Reviews.layer).pipe(Layer.provideMerge(auth));
+  const selected = qualified(execution).availability;
+  const declarations =
+    selected.state === "qualified-host"
+      ? [{ installation: selected.installation, rules: selected.rules }]
+      : [];
+  let probes = 0;
+  const blocked = () =>
+    Effect.sync(() => {
+      probes++;
+    }).pipe(Effect.andThen(Effect.die("Metadata cannot acquire an execution port")));
+  const context = yield* Layer.build(
+    Settings.layer.pipe(
+      Layer.provideMerge(Capabilities.layer),
+      Layer.provideMerge(CapabilityStore.layer),
+      Layer.provideMerge(Authority.layer),
+      Layer.provideMerge(domain),
+      Layer.provideMerge(
+        Layer.succeed(PreparationConfiguration.PreparationConfiguration, {
+          resolve: (record) =>
+            qualifiedHost
+              ? Effect.succeed(qualified(record))
+              : PreparationConfiguration.PreparationConfiguration.pipe(
+                  Effect.provide(PreparationConfiguration.layer),
+                  Effect.flatMap((service) => service.resolve(record)),
+                ),
+          declarations: () => Effect.succeed(qualifiedHost ? declarations : []),
+        }),
+      ),
+      Layer.provideMerge(
+        Layer.succeed(Settings.ActiveProjects, { get: () => Effect.succeed(null) }),
+      ),
+      Layer.provideMerge(Layer.succeed(Settings.CredentialAccess, { get: blocked })),
+      Layer.provideMerge(ServerSettings.layerTest({ providerInstances: {} })),
+      Layer.provideMerge(
+        Layer.mock(Instances.ProviderInstanceRegistry)({
+          listInstances: Effect.succeed([]),
+          getInstance: () => Effect.succeed(undefined),
+        }),
+      ),
+      Layer.provideMerge(Layer.succeed(HostProcess.HostProcessPlatform, "darwin")),
+      Layer.provideMerge(
+        Layer.succeed(HostProcess.HostProcessEnvironment, {
+          HOME: "/synthetic",
+          PATH: "/synthetic",
+        }),
+      ),
+      Layer.provideMerge(NodeServices.layer),
+    ),
+  );
+  const run = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+    operation.pipe(Effect.provide(context));
+  const authentication = yield* run(Auth.EnvironmentAuth);
+  const issued = yield* run(
+    authentication.issueSession({ subject: "owner", scopes: ["access:write"] }),
+  );
+  const settings = yield* run(Settings.ReviewSettingsService);
+  const configuration = yield* run(Configuration.ReviewConfigurationStore);
+  const asOwner = <A, E>(operation: Effect.Effect<A, E, C.EnvironmentAuthenticatedPrincipal>) =>
+    run(
+      operation.pipe(
+        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, {
+          sessionId: issued.sessionId,
+          subject: "owner",
+          method: "bearer-access-token",
+          scopes: new Set<C.AuthEnvironmentScope>(["access:write"]),
+        }),
+      ),
+    );
+  const routes = HttpModule.HttpRouter.toWebHandler(
+    HttpApiModule.HttpApiBuilder.layer(OwnerSettingsApi).pipe(
+      Layer.provide(Http.reviewHttpApiLayer),
+      Layer.provide(AuthHttp.environmentAuthenticatedAuthLayer),
+      Layer.provide(Layer.mock(Engine.AutomatedReviewService)({})),
+      Layer.provide(Layer.succeedContext(context)),
+      Layer.provide(
+        HttpPlatform.layer.pipe(
+          Layer.provideMerge(Etag.layerWeak),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    ),
+    { disableLogger: true },
+  );
+  yield* Effect.addFinalizer(() => Effect.promise(() => routes.dispose()));
+  return { context, routes, settings, configuration, asOwner, issued, run, probes: () => probes };
+});
+
+const decodeLegacyReportProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
+/** Legacy test jobs must retain the same immutable configuration rows as the real acceptance producer. */
+export const legacyReportStoreLayer = Layer.effect(
+  PreparationStore.SecretPreparationStore,
+  Effect.gen(function* () {
+    const configuration = yield* Configuration.ReviewConfigurationStore;
+    const reviews = yield* Reviews.ReviewStore;
+    for (const job of (yield* reviews.listJobs({ limit: 200 })).jobs) {
+      if (yield* configuration.getProfile(job.profile.id, job.profile.version)) continue;
+      for (const route of Object.values(job.profile.routes).flatMap((route) => [
+        route,
+        ...(route.fallback ? [route.fallback] : []),
+      ])) {
+        if (yield* configuration.getConnection(route.connectionId)) continue;
+        yield* configuration.putConnection(
+          decodeResponsesConnection({
+            id: route.connectionId,
+            identity: route.connectionId,
+            label: "Original synthetic route",
+            kind: "openai-responses",
+            endpoint: "https://fixture.invalid/responses",
+          }),
+        );
+      }
+      const id = `legacy-report-${job.profile.id}`;
+      if (!(yield* configuration.getExecution(id)))
+        yield* configuration.putExecution({
+          id,
+          runtime: null,
+          preparation: { registry: "https://registry.npmjs.org/", commands: [] },
+          scripts: false,
+        });
+      for (let version = 1; version <= job.profile.version; version++) {
+        if (!(yield* configuration.getProfile(job.profile.id, version)))
+          yield* configuration.appendProfile(
+            {
+              profile: decodeLegacyReportProfile({ ...job.profile, version }),
+              executionId: id,
+            },
+            version - 1,
+          );
+      }
+    }
+    return yield* PreparationStore.SecretPreparationStore.pipe(
+      Effect.provide(PreparationStore.layer),
+    );
+  }),
+).pipe(Layer.provide(Configuration.layer));
