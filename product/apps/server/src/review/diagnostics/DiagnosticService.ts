@@ -444,7 +444,17 @@ const make = Effect.gen(function* () {
         stderr: sealed.stderr,
       };
       const artifactKey = `diagnostic-raw-${hash(canonical(content))}`;
-      const brandedId = yield* Schema.decodeUnknownEffect(C.ArtifactId)(artifactKey);
+      const brandedId = yield* Schema.decodeUnknownEffect(C.ArtifactId)(artifactKey).pipe(
+        Effect.mapError(
+          () =>
+            new C.ReviewError({
+              code: "DIAGNOSTIC_ARTIFACT",
+              message: "The diagnostic artifact id is not valid.",
+              field: null,
+              retry: "none",
+            }),
+        ),
+      );
       const prior = yield* artifacts.read(brandedId);
       if (prior && canonical(prior) !== canonical(content)) {
         return yield* stop(
