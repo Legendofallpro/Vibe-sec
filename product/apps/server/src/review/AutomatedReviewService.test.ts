@@ -1,3 +1,4 @@
+import * as PreparationStore from "./input/SecretPreparationStore.ts";
 import * as ModelInput from "./input/ModelInput.ts";
 import * as ScannerProcess from "./input/ScannerProcess.ts";
 import * as PreparationConfiguration from "./input/PreparationConfiguration.ts";
@@ -55,6 +56,7 @@ const decodeResponsesConnection = Schema.decodeUnknownSync(
 );
 const decodeConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
 const decodeNativeIdentifier = Schema.decodeUnknownSync(C.NativeSafeIdentifier);
+const decodeSavedPreparationProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
 const decodeReviewProfile = Schema.decodeUnknownSync(C.ReviewProfile);
 const decodeConfigurationId = Schema.decodeUnknownSync(C.ReviewConfigurationId);
 const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
@@ -250,20 +252,22 @@ const setup = Effect.fnUntraced(function* (
         return yield* rig.store.getSnapshot(id);
       }),
   };
-  const preparationContext = options.preparedContext
-    ? yield* Effect.promise(() =>
-        rig.run(
-          Layer.buildWithScope(
-            PreparationRig.sessionLayer(
-              new Map([[decodeConnectionId("fallback"), options.preparedContext!.key]]),
-              options.preparationIO,
-            ),
-            scope,
+  const preparationContext = yield* Effect.promise(() =>
+    rig.run(
+      Layer.buildWithScope(
+        PreparationRig.sessionLayer(
+          new Map(
+            options.preparedContext
+              ? [[decodeConnectionId("fallback"), options.preparedContext.key]]
+              : [],
           ),
+          options.preparationIO,
         ),
-      )
-    : null;
-  if (preparationContext)
+        scope,
+      ),
+    ),
+  );
+  if (options.preparedContext)
     yield* Effect.gen(function* () {
       const configuration = yield* Configuration.ReviewConfigurationStore;
       for (const id of ["connection", "fallback"])
@@ -278,6 +282,35 @@ const setup = Effect.fnUntraced(function* (
         );
       yield* configuration.putExecution(PreparationRig.execution);
       yield* configuration.appendProfile({ profile, executionId: PreparationRig.execution.id }, 0);
+    }).pipe(Effect.provide(preparationContext));
+  if (!options.preparedContext)
+    yield* Effect.gen(function* () {
+      const configuration = yield* Configuration.ReviewConfigurationStore;
+      for (const route of Object.values(profile.routes).flatMap((route) => [
+        route,
+        ...(route.fallback ? [route.fallback] : []),
+      ])) {
+        if (!(yield* configuration.getConnection(route.connectionId)))
+          yield* configuration.putConnection(
+            decodeResponsesConnection({
+              id: route.connectionId,
+              identity: route.connectionId,
+              label: "Original fixture route",
+              kind: "openai-responses",
+              endpoint: "https://fixture.invalid/responses",
+            }),
+          );
+      }
+      yield* configuration.putExecution({
+        id: "legacy-engine-fixture",
+        runtime: null,
+        preparation: { registry: "https://registry.npmjs.org/", commands: [] },
+        scripts: false,
+      });
+      yield* configuration.appendProfile(
+        { profile: decodeSavedPreparationProfile(profile), executionId: "legacy-engine-fixture" },
+        0,
+      );
     }).pipe(Effect.provide(preparationContext));
   let captures = 0;
   let calls = 0;
@@ -310,7 +343,7 @@ const setup = Effect.fnUntraced(function* (
     Layer.succeed(Engine.ExecutionSelection, {
       select: (job) =>
         Effect.gen(function* () {
-          const secretPreparation = preparationContext
+          const secretPreparation = options.preparedContext
             ? yield* Context.get(
                 preparationContext,
                 SecretPreparation.SecretPreparationFactory,
@@ -536,6 +569,7 @@ const setup = Effect.fnUntraced(function* (
   const context = yield* Layer.buildWithScope(
     Engine.layer.pipe(
       Layer.provideMerge(Reports.layer),
+      Layer.provideMerge(Layer.succeedContext(preparationContext)),
       Layer.provideMerge(Policy.layer),
       Layer.provideMerge(Policy.requirementVerificationLayer),
       Layer.provideMerge(external),
@@ -1045,6 +1079,7 @@ const nativeSetup = Effect.fnUntraced(function* (
   const engineLayer = Engine.layer.pipe(
     Layer.provideMerge(bindingLayer),
     Layer.provideMerge(Reports.layer),
+    Layer.provideMerge(PreparationStore.layer),
     Layer.provideMerge(Policy.layer),
     Layer.provideMerge(Policy.requirementVerificationLayer),
     Layer.provideMerge(ports),

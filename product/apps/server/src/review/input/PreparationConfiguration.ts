@@ -1,8 +1,35 @@
 import * as C from "@t3tools/contracts";
 import * as NodeCrypto from "node:crypto";
 import { Context, Effect, Layer, Schema } from "effect";
+import * as Result from "../worker/VitestResult.ts";
 import { preparationDigests } from "./SecretPreparationStore.ts";
 import type * as Configuration from "../ReviewConfigurationStore.ts";
+
+/** One displayed revision governs new owner acknowledgments; it makes no isolation claim. */
+export const trustedHostPreparationDescriptor = Object.freeze({
+  contractId: "trusted-host-secret-preparation-v1" as const,
+  description:
+    "Trusted local scanner/software and host/admin settings. No hard host, filesystem, network, CPU or RAM sandbox and no secure-erasure promise. Rule matches can miss secrets; some material can be withheld.",
+  modelInputPolicy: "closed-model-text-v1" as const,
+  containment: "trusted-host-unconfined" as const,
+  network: "not-requested-not-enforced" as const,
+  limits: Object.freeze({
+    unitBytes: 65536,
+    lineBytes: 32768,
+    units: 256,
+    originalBytes: 4194304,
+    findingsPerUnit: 256,
+    spansPerJob: 4096,
+    stdoutBytes: 262144,
+    stderrBytes: 65536,
+    automaticMs: 10000,
+    detailedMs: 30000,
+    processMs: 2000,
+  } as const),
+});
+export const trustedHostPreparationContractDigest = NodeCrypto.createHash("sha256")
+  .update(Result.canonicalJson(trustedHostPreparationDescriptor))
+  .digest("hex");
 
 export interface OwnedPreparationFile {
   readonly path: string;

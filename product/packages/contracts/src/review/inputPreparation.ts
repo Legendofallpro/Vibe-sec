@@ -1,6 +1,10 @@
 import { Effect, Schema, SchemaParser, SchemaTransformation } from "effect";
 import * as R from "./contracts.ts";
-import { ReviewConfigurationId } from "./configuration.ts";
+import {
+  PublicReviewSettings,
+  ReviewAvailability,
+  ReviewConfigurationId,
+} from "./configuration.ts";
 
 const strict = <
   S extends Schema.Top & { readonly DecodingServices: never; readonly EncodingServices: never },
@@ -257,3 +261,78 @@ export const ProviderBodyViewV1 = strict(
   }).check(jsonBound(512 * 1024)),
 );
 export type ProviderBodyViewV1 = typeof ProviderBodyViewV1.Type;
+
+const publicText = (maximum: number) =>
+  Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(maximum),
+    Schema.makeFilter(
+      (value) =>
+        new TextDecoder().decode(new TextEncoder().encode(value)) === value &&
+        Array.from(value).every((character) => {
+          const code = character.charCodeAt(0);
+          return code >= 32 && (code < 127 || code > 159);
+        }),
+    ),
+  );
+const publicMetadataText = publicText(256);
+const publicDescription = publicText(4096);
+export const PublicPreparationLimits = strict(
+  Schema.Struct({
+    unitBytes: Schema.Literal(65536),
+    lineBytes: Schema.Literal(32768),
+    units: Schema.Literal(256),
+    originalBytes: Schema.Literal(4194304),
+    findingsPerUnit: Schema.Literal(256),
+    spansPerJob: Schema.Literal(4096),
+    stdoutBytes: Schema.Literal(262144),
+    stderrBytes: Schema.Literal(65536),
+    automaticMs: Schema.Literal(10000),
+    detailedMs: Schema.Literal(30000),
+    processMs: Schema.Literal(2000),
+  }),
+);
+export const PublicPreparationInstallation = strict(
+  Schema.Struct({
+    installationId: ReviewConfigurationId,
+    rulesId: ReviewConfigurationId,
+    protocolId: Schema.Literal("gitleaks-stdin-unredacted-v1"),
+    toolSourceRef: publicMetadataText,
+    toolVersion: publicMetadataText,
+    platform: publicMetadataText,
+    architecture: publicMetadataText,
+    executableDigest: digest,
+    rulesDigest: digest,
+    qualification: Schema.Literal("qualified"),
+    qualificationEvidenceId: ReviewConfigurationId,
+    declaredClasses: Schema.Array(publicMetadataText).check(Schema.isMaxLength(32)),
+    omissions: Schema.Array(publicMetadataText).check(Schema.isMaxLength(32)),
+    containment: Schema.Literal("trusted-host-unconfined"),
+    network: Schema.Literal("not-requested-not-enforced"),
+    trustDescription: publicDescription,
+  }),
+);
+export type PublicPreparationInstallation = typeof PublicPreparationInstallation.Type;
+export const PublicReviewSettingsV2 = strict(
+  Schema.Struct({
+    ...PublicReviewSettings.fields,
+    schemaVersion: Schema.Literal(2),
+    secretPreparation: Schema.Struct({
+      contract: Schema.Struct({
+        contractId: Schema.Literal("trusted-host-secret-preparation-v1"),
+        contractDigest: digest,
+        description: publicDescription,
+      }),
+      limits: PublicPreparationLimits,
+      installations: Schema.Array(PublicPreparationInstallation),
+      executions: Schema.Array(
+        Schema.Struct({
+          executionId: ReviewConfigurationId,
+          selection: Schema.NullOr(SecretPreparationSelectionV1),
+          availability: ReviewAvailability,
+        }),
+      ),
+    }),
+  }),
+);
+export type PublicReviewSettingsV2 = typeof PublicReviewSettingsV2.Type;

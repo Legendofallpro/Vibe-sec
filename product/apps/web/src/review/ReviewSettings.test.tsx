@@ -40,6 +40,31 @@ const availability = {
   message: "Source-only; executable checks unavailable.",
 };
 
+const preparationMetadata = {
+  schemaVersion: 2 as const,
+  secretPreparation: {
+    contract: {
+      contractId: "trusted-host-secret-preparation-v1" as const,
+      contractDigest: "a".repeat(64),
+      description: "Synthetic trusted host declaration.",
+    },
+    limits: {
+      unitBytes: 65536 as const,
+      lineBytes: 32768 as const,
+      units: 256 as const,
+      originalBytes: 4194304 as const,
+      findingsPerUnit: 256 as const,
+      spansPerJob: 4096 as const,
+      stdoutBytes: 262144 as const,
+      stderrBytes: 65536 as const,
+      automaticMs: 10000 as const,
+      detailedMs: 30000 as const,
+      processMs: 2000 as const,
+    },
+    installations: [],
+    executions: [],
+  },
+};
 const fixture = Effect.fn(function* (
   options: {
     capabilities?: (url: URL) => Promise<Response>;
@@ -119,6 +144,7 @@ const fixture = Effect.fn(function* (
         );
         response = {
           ...settings,
+          ...preparationMetadata,
           retainedConnections: retiredConnections
             .filter((connection) => referenced.has(connection.id))
             .map((connection) => ({
@@ -1227,4 +1253,44 @@ it.live.each([200, 500])(
         }
       });
     }).pipe(Effect.scoped),
+);
+
+it.live("prepared_action_unavailable_without_qualified_installation_has_setup_locator", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture();
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />);
+        });
+        await act(async () => {
+          await transport.synchronize();
+        });
+        expect(container.textContent).toContain("Setup locator: secretPreparation");
+        expect(button(container, "Create prepared execution and profile version").disabled).toBe(
+          true,
+        );
+        expect(
+          (
+            form(container, "Save execution configuration").elements.namedItem(
+              "preparationInstallation",
+            ) as HTMLSelectElement
+          ).options,
+        ).toHaveLength(1);
+        expect(
+          transport.calls.filter(
+            (call) =>
+              call.url.pathname.endsWith("/execution") ||
+              call.url.pathname.endsWith("/capabilities"),
+          ),
+        ).toEqual([]);
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
 );

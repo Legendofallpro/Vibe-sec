@@ -41,6 +41,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     setSelected(reviewId ?? null);
   }, [reviewId]);
   const [job, setJob] = useState<C.ReviewJob | null>(null);
+  const [preparation, setPreparation] = useState<C.SecretPreparationSummaryV1 | null>(null);
   const [findings, setFindings] = useState<ReadonlyArray<C.FindingDecision>>([]);
   const [events, setEvents] = useState<ReadonlyArray<C.ReviewEvent>>([]);
   const [report, setReport] = useState<C.ReviewExport | null>(null);
@@ -91,10 +92,11 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
       const view = viewGeneration.current;
       const connection = connectionGeneration.current;
       try {
-        const [inspected, decisions, exported] = await Promise.all([
+        const [inspected, decisions, exported, prepared] = await Promise.all([
           client.inspect(id),
           client.findings(id),
           client.export(id, "json"),
+          client.secretPreparation(id),
         ]);
         if (
           current !== generation.current ||
@@ -105,6 +107,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
         setJob(inspected);
         setFindings(decisions);
         setReport(exported);
+        setPreparation(prepared);
       } catch (cause) {
         reportError(cause, view, connection);
       }
@@ -117,6 +120,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     setEvents([]);
     setArtifact(null);
     setJob(null);
+    setPreparation(null);
     setReport(null);
     setFindings([]);
     setError("");
@@ -281,12 +285,15 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
       reportError(cause, view, connection);
     }
   };
-  const download = async (format: "json" | "markdown") => {
+  const download = async (
+    format: "json" | "markdown",
+    projection: "original" | "prepared-view-v1" = "original",
+  ) => {
     if (!selected) return;
     const view = viewGeneration.current;
     const connection = connectionGeneration.current;
     try {
-      const exported = await client.export(selected, format);
+      const exported = await client.export(selected, format, projection);
       if (view !== viewGeneration.current || connection !== connectionGeneration.current) return;
       setReport(exported);
       const url = URL.createObjectURL(new Blob([exported.content], { type: exported.mediaType }));
@@ -530,6 +537,50 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
                 Frozen profile {job.profile.id} version {job.profile.version}; repository{" "}
                 {job.input.repositoryId}.
               </p>
+              {preparation && (
+                <section aria-label="Recorded secret preparation">
+                  <h3>
+                    {preparation.mode === "trusted-static-host-v1"
+                      ? "Static secret preparation · trusted host"
+                      : "Recorded secret preparation"}
+                  </h3>
+                  <p>Rule matches masked; some material withheld. Detection can miss secrets.</p>
+                  <p>
+                    {preparation.state === "legacy-unprepared"
+                      ? "Legacy-unprepared: no preparation was selected for this producing review."
+                      : preparation.observationIds.length === 0
+                        ? "No preparation has been recorded. This does not establish a scanner failure."
+                        : `Recorded state: ${preparation.state}. Prepared units: ${preparation.preparedUnits}; withheld units: ${preparation.withheldUnits}.`}
+                  </p>
+                  <p>
+                    Producing profile: {job.profile.id} version {job.profile.version}; execution:{" "}
+                    {preparation.executionId ?? "not recorded"}; policy:{" "}
+                    {preparation.policyDigest ?? "not recorded"}.
+                  </p>
+                  <p>
+                    Recorded size, format, budget and other scope limits:{" "}
+                    {preparation.limitations.join(", ") ||
+                      "See recorded observations; no additional facts recorded."}
+                  </p>
+                  {preparation.observationIds.map((id) => (
+                    <div key={id}>
+                      <span>{id}</span>
+                      <Button
+                        variant="outline"
+                        onClick={() => void showEvidence(`secret-preparation-observation-${id}`)}
+                      >
+                        Read preparation observation {id}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        onClick={() => void showEvidence(`secret-preparation-view-${id}`)}
+                      >
+                        Read prepared view {id}
+                      </Button>
+                    </div>
+                  ))}
+                </section>
+              )}
               <details>
                 <summary>Accepted routes, limits and submitted expectations</summary>
                 <pre>{JSON.stringify({ profile: job.profile, input: job.input }, null, 2)}</pre>
@@ -598,6 +649,12 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
             <pre aria-label="Authorized evidence">{JSON.stringify(artifact, null, 2)}</pre>
           )}
           <div className="flex gap-2">
+            <Button variant="outline" onClick={() => void download("json", "prepared-view-v1")}>
+              Export prepared view JSON
+            </Button>
+            <Button variant="outline" onClick={() => void download("markdown", "prepared-view-v1")}>
+              Export prepared view Markdown
+            </Button>
             <Button variant="outline" onClick={() => void download("json")}>
               Export JSON
             </Button>

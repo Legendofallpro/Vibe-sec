@@ -84,6 +84,31 @@ const event = (sequence: number, type: string) => ({
   payload: {},
   at: "2026-10-14T00:00:00Z",
 });
+const preparationMetadata = {
+  schemaVersion: 2 as const,
+  secretPreparation: {
+    contract: {
+      contractId: "trusted-host-secret-preparation-v1" as const,
+      contractDigest: "a".repeat(64),
+      description: "Synthetic trusted host declaration.",
+    },
+    limits: {
+      unitBytes: 65536 as const,
+      lineBytes: 32768 as const,
+      units: 256 as const,
+      originalBytes: 4194304 as const,
+      findingsPerUnit: 256 as const,
+      spansPerJob: 4096 as const,
+      stdoutBytes: 262144 as const,
+      stderrBytes: 65536 as const,
+      automaticMs: 10000 as const,
+      detailedMs: 30000 as const,
+      processMs: 2000 as const,
+    },
+    installations: [],
+    executions: [],
+  },
+};
 const fixture = Effect.fn(function* (
   options: {
     rejectCreateOnce?: boolean;
@@ -92,6 +117,7 @@ const fixture = Effect.fn(function* (
     selectedEnvironmentId?: C.EnvironmentId;
     initialJob?: boolean;
     savedProfile?: C.SavedReviewProfile;
+    preparation?: C.SecretPreparationSummaryV1;
   } = {},
 ) {
   const calls: { url: URL; method: string; authorization: string | null; body: unknown }[] = [];
@@ -136,6 +162,7 @@ const fixture = Effect.fn(function* (
       let response: unknown;
       if (url.pathname.endsWith("/settings/status"))
         response = {
+          ...preparationMetadata,
           connections: [],
           repositories: [],
           sources: [],
@@ -144,6 +171,19 @@ const fixture = Effect.fn(function* (
           profiles: options.savedProfile
             ? [{ profile: options.savedProfile, executionId: "execution", retired: false }]
             : [],
+        };
+      else if (url.pathname.endsWith("/secret-preparation"))
+        response = options.preparation ?? {
+          schemaVersion: 1,
+          reviewId: sampleJob.id,
+          state: "legacy-unprepared",
+          mode: null,
+          executionId: null,
+          policyDigest: null,
+          observationIds: [],
+          preparedUnits: 0,
+          withheldUnits: 0,
+          limitations: ["legacy-unprepared"],
         };
       else if (url.pathname === "/api/v1/reviews/requirements/prepare")
         response = {
@@ -867,6 +907,7 @@ it.live(
             if (url.pathname.endsWith("/events/replay")) return Response.json([]);
             if (url.pathname.endsWith("/settings/status"))
               return Response.json({
+                ...preparationMetadata,
                 connections: [],
                 execution: [],
                 profiles: [],
@@ -1501,4 +1542,46 @@ it.live(
         }
       });
     }).pipe(Effect.scoped),
+);
+
+it.live("preparation_history_distinguishes_no_record_from_withheld_scope", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture({
+      initialJob: true,
+      preparation: {
+        schemaVersion: 1,
+        reviewId: sampleJob.id,
+        state: "blocked",
+        mode: "trusted-static-host-v1",
+        executionId: "producing-execution",
+        policyDigest: "b".repeat(64),
+        observationIds: [],
+        preparedUnits: 0,
+        withheldUnits: 0,
+        limitations: [],
+      },
+    });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(<ReviewPage client={transport.client} reviewId={sampleJob.id} />);
+        });
+        await act(async () => {
+          await transport.synchronize();
+        });
+        expect(container.textContent).toContain("No preparation has been recorded");
+        expect(container.textContent).toContain("producing-execution");
+        expect(container.textContent).not.toContain("Scanner failed");
+        expect(
+          transport.calls.some((call) => call.url.pathname.endsWith("/secret-preparation")),
+        ).toBe(true);
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
 );

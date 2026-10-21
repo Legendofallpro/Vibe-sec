@@ -17,6 +17,7 @@ import * as Authority from "./ReviewAuthority.ts";
 import * as Reviews from "./ReviewStore.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Credentials from "./CredentialStore.ts";
+import * as PreparationConfiguration from "./input/PreparationConfiguration.ts";
 import * as Settings from "./ReviewSettingsService.ts";
 import * as Capabilities from "./ReviewCapabilityService.ts";
 import * as CapabilityStore from "./ReviewCapabilityStore.ts";
@@ -111,6 +112,7 @@ const makeFixture = Effect.fnUntraced(function* (platform: NodeJS.Platform = "da
     Layer.provideMerge(authLayer),
   );
   const layer = Settings.layer.pipe(
+    Layer.provideMerge(PreparationConfiguration.layer),
     Layer.provideMerge(Capabilities.layer),
     Layer.provideMerge(CapabilityStore.layer),
     Layer.provideMerge(Authority.layer),

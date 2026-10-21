@@ -140,7 +140,18 @@ const capabilityLayer = Capabilities.layer.pipe(
   Layer.provide(Configuration.layer),
   Layer.provide(authorityLayer),
 );
+const preparationConfigurationLayer = Layer.effect(
+  PreparationConfiguration.PreparationConfiguration,
+  Effect.gen(function* () {
+    const supplied = yield* Effect.serviceOption(PreparationConfiguration.PreparationConfiguration);
+    if (Option.isSome(supplied)) return supplied.value;
+    return yield* PreparationConfiguration.PreparationConfiguration.pipe(
+      Effect.provide(PreparationConfiguration.layer),
+    );
+  }),
+);
 const settingsLayer = Settings.layer.pipe(
+  Layer.provide(preparationConfigurationLayer),
   Layer.provide(capabilityLayer),
   Layer.provide(recoveredStoreLayer),
   Layer.provide(authorityLayer),
@@ -193,16 +204,6 @@ const scannerIOLayer = Layer.effect(
     return yield* ScannerProcess.ScannerProcessIO.pipe(Effect.provide(ScannerProcess.nodeIOLayer));
   }),
 );
-const preparationConfigurationLayer = Layer.effect(
-  PreparationConfiguration.PreparationConfiguration,
-  Effect.gen(function* () {
-    const supplied = yield* Effect.serviceOption(PreparationConfiguration.PreparationConfiguration);
-    if (Option.isSome(supplied)) return supplied.value;
-    return yield* PreparationConfiguration.PreparationConfiguration.pipe(
-      Effect.provide(PreparationConfiguration.layer),
-    );
-  }),
-);
 const secretPreparationLayer = SecretPreparation.layer.pipe(
   Layer.provide(CredentialGuard.layer),
   Layer.provide(
@@ -244,9 +245,16 @@ const enginePortsLayer = Layer.mergeAll(
 export const layer = Layer.mergeAll(
   Engine.layer.pipe(
     Layer.provide(Configuration.layer),
+    Layer.provide(secretPreparationStoreLayer),
     Layer.provide(enginePortsLayer),
     Layer.provide(Policy.layer.pipe(Layer.provide(Policy.requirementVerificationLayer))),
-    Layer.provide(Reports.layer.pipe(Layer.provide(capabilityStoreLayer))),
+    Layer.provide(
+      Reports.layer.pipe(
+        Layer.provide(Configuration.layer),
+        Layer.provide(capabilityStoreLayer),
+        Layer.provide(secretPreparationStoreLayer),
+      ),
+    ),
     Layer.provide(recoveredStoreLayer),
   ),
   settingsLayer,

@@ -1,5 +1,6 @@
 import * as C from "@t3tools/contracts";
-import { Cause, Clock, Effect, Option, Schema, Stream } from "effect";
+import { EnvironmentAuthenticatedAuth } from "@t3tools/contracts";
+import { Cause, Clock, Effect, Layer, Option, Schema, Stream } from "effect";
 import { HttpEffect, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { HttpApiBuilder } from "effect/unstable/httpapi";
 import * as Config from "../config.ts";
@@ -11,6 +12,8 @@ import * as Settings from "./ReviewSettingsService.ts";
 const publicField = Schema.is(C.ReviewHttpField);
 const publicFailure = Schema.is(Schema.Union([C.ReviewHttpError, C.ReviewHttpForbiddenError]));
 const fieldByCode: Readonly<Record<string, C.ReviewHttpField>> = {
+  PREPARATION_ACKNOWLEDGMENT: "secretPreparation",
+  PREPARATION_UNAVAILABLE: "secretPreparation",
   LIMITS_EXCEEDED: "limits",
   PROFILE_INVALID: "profileId",
   PROFILE_UNAVAILABLE: "profileId",
@@ -232,6 +235,15 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
             .pipe(Effect.flatMap((principal) => reviews.inspect(params.reviewId, principal))),
         ),
       )
+      .handle("secretPreparation", ({ params }) =>
+        read(
+          authority
+            .forJob(params.reviewId, "read")
+            .pipe(
+              Effect.flatMap((principal) => reviews.secretPreparation(params.reviewId, principal)),
+            ),
+        ),
+      )
       .handle("findings", ({ params }) =>
         read(
           authority
@@ -283,12 +295,12 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
             .forJob(params.reviewId, "read")
             .pipe(
               Effect.flatMap((principal) =>
-                reviews.export(params.reviewId, principal, query.format),
+                reviews.export(params.reviewId, principal, query.format, query.projection),
               ),
             ),
         ),
       )
-      .handle("settings", () => read(settings.status()))
+      .handle("settings", ({ query }) => read(settings.status(query.projection)))
       .handle("connectionCapabilities", ({ params, query }) =>
         read(settings.capabilities(connectionId(params.id), query.model, query.role)),
       )
@@ -341,4 +353,15 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
         mutation(authority.revokeToken(payload.sessionId).pipe(Effect.as(ok))),
       );
   }),
+).pipe(
+  Layer.provide(
+    Layer.effect(
+      EnvironmentAuthenticatedAuth,
+      Effect.map(
+        EnvironmentAuthenticatedAuth,
+        (authenticate) => (operation, options) =>
+          privateResponse.pipe(Effect.andThen(authenticate(operation, options))),
+      ),
+    ),
+  ),
 );

@@ -179,3 +179,101 @@ it("preparation observation and text contracts enforce serialized bounds and omi
   expect(() => decodeView({ ...textView, text: "界".repeat(21846) })).toThrow();
   expect(() => decodeView({ ...textView, exception: "raw" })).toThrow();
 });
+
+const decodePublicPreparation = Schema.decodeUnknownSync(P.PublicReviewSettingsV2);
+it("preparation_public_metadata_is_closed_bounded_and_contains_no_private_descriptor", () => {
+  const metadata = {
+    schemaVersion: 2,
+    connections: [],
+    repositories: [],
+    profiles: [],
+    sources: [],
+    execution: [],
+    storage: { status: "limited", code: "SOURCE_NOT_ACTIVATED", message: "Configure storage." },
+    retainedConnections: [],
+    nativeInstances: [],
+    secretPreparation: {
+      contract: {
+        contractId: "trusted-host-secret-preparation-v1",
+        contractDigest: "a".repeat(64),
+        description: "Trusted local software; detection may miss secrets.",
+      },
+      limits: {
+        unitBytes: 65536,
+        lineBytes: 32768,
+        units: 256,
+        originalBytes: 4194304,
+        findingsPerUnit: 256,
+        spansPerJob: 4096,
+        stdoutBytes: 262144,
+        stderrBytes: 65536,
+        automaticMs: 10000,
+        detailedMs: 30000,
+        processMs: 2000,
+      },
+      installations: [
+        {
+          installationId: "synthetic-installation",
+          rulesId: "synthetic-rules",
+          protocolId: "gitleaks-stdin-unredacted-v1",
+          toolSourceRef: "synthetic",
+          toolVersion: "fixture",
+          platform: "fixture",
+          architecture: "fixture",
+          executableDigest: "b".repeat(64),
+          rulesDigest: "c".repeat(64),
+          qualification: "qualified",
+          qualificationEvidenceId: "synthetic-evidence",
+          declaredClasses: ["fixture"],
+          omissions: [],
+          containment: "trusted-host-unconfined",
+          network: "not-requested-not-enforced",
+          trustDescription: "Trusted local software.",
+        },
+      ],
+      executions: [],
+    },
+  };
+  expect(decodePublicPreparation(metadata)).toEqual(metadata);
+  const secretPreparation = metadata.secretPreparation;
+  for (const value of [
+    { ...metadata, schemaVersion: 3 },
+    { ...metadata, raw: true },
+    {
+      ...metadata,
+      secretPreparation: {
+        ...secretPreparation,
+        installations: [{ ...secretPreparation.installations[0], toolVersion: "\ud800" }],
+      },
+    },
+    {
+      ...metadata,
+      secretPreparation: {
+        ...secretPreparation,
+        limits: { ...secretPreparation.limits, processMs: 2001 },
+      },
+    },
+    {
+      ...metadata,
+      secretPreparation: {
+        ...secretPreparation,
+        installations: [{ ...secretPreparation.installations[0], executable: "/private/scanner" }],
+      },
+    },
+    {
+      ...metadata,
+      secretPreparation: {
+        ...secretPreparation,
+        installations: [{ ...secretPreparation.installations[0], toolVersion: "x".repeat(257) }],
+      },
+    },
+    {
+      ...metadata,
+      secretPreparation: {
+        ...secretPreparation,
+        contract: { ...secretPreparation.contract, description: "x".repeat(4097) },
+      },
+    },
+  ])
+    expect(() => decodePublicPreparation(value)).toThrow();
+});
