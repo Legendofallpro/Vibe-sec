@@ -336,6 +336,20 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                 return yield* denied();
               content = Runner.json(yield* Runner.decode(C.RoleArtifact, artifact.content));
               break;
+            case "diagnostic-leads": {
+              // Leads are granted context, not findings. Unknown extra fields are rejected.
+              if (artifact.digest !== Result.digest(Result.canonicalJson(artifact.content)))
+                return yield* denied();
+              const leads = yield* Runner.decode(
+                Schema.Struct({
+                  observationId: C.ObservationId,
+                  leads: Schema.Array(C.DiagnosticLead),
+                }),
+                artifact.content,
+              );
+              content = Runner.json(leads);
+              break;
+            }
             case "check-result": {
               const observation = observations.find(
                 (item) => item.resultArtifactId === artifact.id,
@@ -539,6 +553,16 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
             break;
           case "role-artifact":
             value = yield* Runner.decode(C.RoleArtifact, artifact.content);
+            break;
+          case "diagnostic-leads":
+            // The closed projection masks every string. Leads stay leads.
+            value = yield* Runner.decode(
+              Schema.Struct({
+                observationId: C.ObservationId,
+                leads: Schema.Array(C.DiagnosticLead),
+              }),
+              artifact.content,
+            );
             break;
           case "check-result": {
             const observation = (yield* store.listObservations(job.id)).find(

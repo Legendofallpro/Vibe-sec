@@ -175,6 +175,7 @@ export const legacySession: Preparation.SecretPreparation["Service"] = {
   summary: unavailable,
   registerSelected: unavailable,
   assertNoKnownValue: () => Effect.void,
+  sealOutput: () => unavailable(),
   finalizeProviderBody: (_task, _id, body) =>
     Effect.succeed({
       body,

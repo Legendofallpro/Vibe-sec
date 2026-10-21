@@ -1,0 +1,530 @@
+import * as NodeFS from "node:fs";
+import * as NodeURL from "node:url";
+import { expect, it } from "@effect/vitest";
+import * as C from "@t3tools/contracts";
+import { Deferred, Effect, Fiber, Schema, Stream } from "effect";
+import * as Guard from "../input/CredentialGuard.ts";
+import * as ModelInput from "../input/ModelInput.ts";
+import * as Preparation from "../input/SecretPreparation.ts";
+import * as Source from "../SourceAccess.ts";
+import * as PreparationRig from "../testkit/PreparationRig.ts";
+import { bindTaskFocus } from "../TaskFocus.ts";
+import * as Containers from "../worker/ContainerController.ts";
+import * as Result from "../worker/VitestResult.ts";
+import * as Store from "../ReviewStore.ts";
+import * as Advisory from "./AdvisoryStore.ts";
+import { readDiagnosticLock } from "./DiagnosticLock.ts";
+import { coverageWasLimited, diagnoseReview, dockerContainers } from "./DiagnosticRuntime.ts";
+import * as Diagnostics from "./DiagnosticService.ts";
+
+const lockPath = NodeURL.fileURLToPath(
+  new URL("../worker/images/diagnostics.lock.json", import.meta.url),
+);
+const canary = "vibe-sec-canary-9f3a";
+const secretText = `secret=${canary}`;
+const emptyAdvisories = Advisory.AdvisoryCache.of({
+  read: () => Effect.succeed({ digest: null, refreshedAt: null }),
+  commit: () => Effect.die("scans do not refresh advisories"),
+});
+
+const semgrepReport = (results: ReadonlyArray<unknown>) =>
+  JSON.stringify({
+    version: "1.181.0",
+    results,
+    errors: [],
+    paths: { scanned: [] },
+  });
+const finding = (path: string, message: string, lines = "eval(input)") => ({
+  check_id: "vibe-sec.node-eval",
+  path,
+  start: { line: 1, col: 1 },
+  end: { line: 1, col: 8 },
+  extra: { message, severity: "ERROR", lines },
+});
+
+const blank = { data: new Uint8Array(), bytes: 0, truncated: false };
+const windowFor = (task: C.RoleTask): Preparation.PreparationWindow => ({
+  taskId: task.id,
+  taskDeadline: Date.now() + 20_000,
+  jobDeadline: Date.now() + 40_000,
+  preparationDeadline: Date.now() + 10_000,
+});
+
+/** Run both scanners through the real store and the open preparation session. */
+const scan = (
+  fields: {
+    readonly job: C.ReviewJob;
+    readonly session: Preparation.SecretPreparation["Service"];
+    readonly store: Store.ReviewStore["Service"];
+  },
+  containers: Diagnostics.DiagnosticContainers["Service"],
+  extra: {
+    readonly signal?: AbortSignal;
+    readonly advisories?: Advisory.AdvisoryCache["Service"];
+    readonly pins?: null;
+    readonly job?: C.ReviewJob;
+  } = {},
+) =>
+  diagnoseReview({
+    job: extra.job ?? fields.job,
+    session: fields.session,
+    signal: extra.signal ?? new AbortController().signal,
+    store: fields.store,
+    containers,
+    advisories: extra.advisories ?? emptyAdvisories,
+    ...(extra.pins === null ? { pins: null } : {}),
+  });
+
+const container = (
+  onRun: (request: Diagnostics.ContainerRequest) => Diagnostics.ContainerResult,
+) => {
+  const calls: Diagnostics.ContainerRequest[] = [];
+  const service = Diagnostics.DiagnosticContainers.of({
+    run: (request) =>
+      Effect.sync(() => {
+        calls.push(request);
+        return onRun(request);
+      }),
+  });
+  return { calls, service };
+};
+
+const echoed = (
+  request: Diagnostics.ContainerRequest,
+  stdout: string,
+  exitCode = 0,
+): Diagnostics.ContainerResult => ({
+  tool: request.tool,
+  exitCode,
+  termination: "exited",
+  stdout,
+  stderr: "",
+  truncated: false,
+  toolVersion: request.toolVersion,
+  imageDigest: request.imageDigest,
+});
+
+const visibleSpellings = (secret: string, text: string) =>
+  Guard.credentialSpellings(secret).filter(
+    (spelling) => spelling.length > 0 && text.includes(spelling),
+  );
+
+it.effect("a secret learned during the scan is masked before retention and investigation", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let scans = 0;
+    const report = JSON.stringify([{ RuleID: "fixture-rule", Match: secretText, Secret: canary }]);
+    const rig = PreparationRig.directFixture({
+      sourceText: secretText,
+      scannerIO: {
+        acquire: (invocation) =>
+          Effect.gen(function* () {
+            const hit = Buffer.from(invocation.input).toString("utf8").includes(canary);
+            scans += 1;
+            if (scans === 1) {
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(release);
+            }
+            return {
+              writeInput: () => Effect.void,
+              closeInput: () => Effect.void,
+              stdout: Stream.make(Buffer.from(hit ? report : "[]")),
+              stderr: Stream.empty,
+              terminate: () => Effect.void,
+              kill: () => Effect.void,
+              closed: Effect.succeed({ exitCode: hit ? 10 : 0 }),
+            };
+          }),
+      },
+    });
+    yield* rig.use(({ job, session, store, task }) =>
+      Effect.gen(function* () {
+        const before = yield* session.sealOutput({
+          stdout: canary,
+          stderr: "",
+          messages: [],
+          errors: [],
+          paths: [],
+          ruleIds: [],
+        });
+        // The scanner has not returned yet, so this value is still unknown.
+        expect(before.stdout).toContain(canary);
+        const material = yield* Preparation.materialFromString(
+          job.id,
+          { kind: "requirement", requirementIndex: 0, field: "text" },
+          secretText,
+        );
+        const learning = yield* Effect.forkChild(
+          session.prepare(material, windowFor(task), new AbortController().signal, {
+            retainUntil: () => Effect.void,
+          }),
+        );
+        const semgrep = container((request) =>
+          echoed(request, semgrepReport([finding("app.ts", `quoted ${canary}`, secretText)])),
+        );
+        const held = yield* Effect.forkChild(
+          scan(rigFields(job, session, store), {
+            ...semgrep.service,
+            run: (request) =>
+              Effect.gen(function* () {
+                yield* Deferred.await(entered);
+                yield* Deferred.succeed(release, undefined);
+                yield* Fiber.join(learning);
+                return yield* semgrep.service.run(request);
+              }),
+          }),
+        );
+        const diagnosed = yield* Fiber.join(held);
+        const code = diagnosed.observations.find((item) => item.request.tool === "semgrep-ce");
+        expect(code?.outcome).toBe("completed");
+        expect(code?.alerts).toHaveLength(1);
+        const retained = JSON.stringify({
+          observation: code,
+          raw: yield* store.getArtifact(code!.artifactIds[0]!),
+          leads: yield* store.getArtifact(
+            Schema.decodeUnknownSync(C.ArtifactId)(`diagnostic-leads-${code!.id}`),
+          ),
+        });
+        expect(visibleSpellings(canary, retained)).toEqual([]);
+        const leadsId = Schema.decodeUnknownSync(C.ArtifactId)(`diagnostic-leads-${code!.id}`);
+        const investigation = Schema.decodeUnknownSync(C.RoleTask)({
+          id: "diagnostic-investigation",
+          reviewId: job.id,
+          role: "investigation",
+          snapshotId: job.snapshotId,
+          route: task.route,
+          remaining: task.remaining,
+          contextArtifactIds: [leadsId],
+        });
+        yield* store.putTask(investigation);
+        yield* bindTaskFocus(store, investigation, []);
+        yield* store.appendNext(job.id, {
+          type: "task.dispatch",
+          handler: "dispatch",
+          intentId: `task:${investigation.id}`,
+          at: new Date().toISOString(),
+          payload: {
+            taskId: investigation.id,
+            role: investigation.role,
+            attemptId: `model-attempt-${investigation.id}`,
+            deadline: Date.now() + 60_000,
+          },
+        });
+        yield* store.putAttempt({
+          id: `model-attempt-${investigation.id}`,
+          taskId: investigation.id,
+          state: "planned",
+          requestDigest: Result.digest(Result.canonicalJson(investigation)),
+          remoteStop: "confirmed",
+        });
+        const input = yield* ModelInput.ModelInput.pipe(
+          Effect.provide(
+            ModelInput.layer(investigation, {
+              taskId: investigation.id,
+              window: windowFor(investigation),
+              signal: new AbortController().signal,
+              inputOwned: { retainUntil: () => Effect.void },
+            }),
+          ),
+          Effect.provideService(Preparation.SecretPreparation, session),
+          Effect.provideService(Source.SourceAccess, {
+            read: () => Effect.die("The lead projection does not read source text."),
+            search: () => Effect.die("The lead projection does not search source text."),
+          }),
+        );
+        const projected = JSON.stringify(yield* input.context(investigation));
+        expect(projected).toContain("scanner-lead");
+        expect(projected).toContain("vibe-sec.node-eval");
+        expect(visibleSpellings(canary, projected)).toEqual([]);
+        expect(yield* store.listCandidates(job.id)).toEqual([]);
+      }),
+    );
+  }),
+);
+
+const rigFields = (
+  job: C.ReviewJob,
+  session: Preparation.SecretPreparation["Service"],
+  store: Store.ReviewStore["Service"],
+) => ({ job, session, store });
+
+it.effect("unsafe identifiers are withheld and a missing pin or database is not a clean scan", () =>
+  Effect.gen(function* () {
+    const rig = PreparationRig.directFixture({
+      sourceText: secretText,
+      extraPath: "package-lock.json",
+      scannerIO: {
+        acquire: () =>
+          Effect.succeed({
+            writeInput: () => Effect.void,
+            closeInput: () => Effect.void,
+            stdout: Stream.make(
+              Buffer.from(
+                JSON.stringify([{ RuleID: "fixture-rule", Match: secretText, Secret: canary }]),
+              ),
+            ),
+            stderr: Stream.empty,
+            terminate: () => Effect.void,
+            kill: () => Effect.void,
+            closed: Effect.succeed({ exitCode: 10 }),
+          }),
+      },
+    });
+    yield* rig.use(({ job, session, store, task }) =>
+      Effect.gen(function* () {
+        const material = yield* Preparation.materialFromString(
+          job.id,
+          { kind: "requirement", requirementIndex: 0, field: "text" },
+          secretText,
+        );
+        expect(
+          (yield* session.prepare(material, windowFor(task), new AbortController().signal, {
+            retainUntil: () => Effect.void,
+          })).state,
+        ).toBe("prepared");
+        const unsafe = container((request) =>
+          echoed(request, semgrepReport([finding(canary, "matched")])),
+        );
+        const withheld = yield* scan(rigFields(job, session, store), unsafe.service);
+        const semgrep = withheld.observations.find((item) => item.request.tool === "semgrep-ce");
+        expect(semgrep?.outcome).toBe("partial");
+        expect(semgrep?.alerts).toEqual([]);
+        expect(semgrep?.errors.join(" ")).toMatch(/withheld/i);
+        expect(coverageWasLimited(semgrep!)).toBe(true);
+        const coverage = yield* store.getArtifact(
+          Schema.decodeUnknownSync(C.ArtifactId)(`diagnostic-coverage-${semgrep!.id}`),
+        );
+        expect(JSON.stringify(coverage)).not.toContain(canary);
+        expect(JSON.stringify(yield* store.getArtifact(semgrep!.artifactIds[0]!))).not.toContain(
+          canary,
+        );
+
+        const missingPin = container((request) => echoed(request, semgrepReport([])));
+        const unpinned = yield* scan(rigFields(job, session, store), missingPin.service, {
+          pins: null,
+        });
+        expect(unpinned.observations.map((item) => item.outcome)).toEqual(["failed", "failed"]);
+        expect(unpinned.partial).toBe(false);
+        expect(missingPin.calls).toEqual([]);
+        expect(
+          unpinned.observations.every((item) => /pin is missing/i.test(item.errors.join(" "))),
+        ).toBe(true);
+
+        const missingDb = container((request) => echoed(request, semgrepReport([])));
+        const database = yield* scan(rigFields(job, session, store), missingDb.service);
+        const packages = database.observations.find((item) => item.request.tool === "osv-scanner");
+        expect(packages?.outcome).toBe("failed");
+        expect(packages?.alerts).toEqual([]);
+        expect(packages?.errors.join(" ")).toMatch(/advisory database is missing/i);
+        expect(database.partial).toBe(false);
+        expect(missingDb.calls.map((call) => call.tool)).toEqual(["semgrep-ce"]);
+      }),
+    );
+  }),
+);
+
+it.effect("malformed output, cancellation and the check deadline stay explicit", () =>
+  Effect.gen(function* () {
+    const rig = PreparationRig.directFixture();
+    yield* rig.use(({ job, session, store }) =>
+      Effect.gen(function* () {
+        const malformed = container((request) => echoed(request, "{"));
+        const broken = yield* scan(rigFields(job, session, store), malformed.service);
+        const semgrep = broken.observations.find((item) => item.request.tool === "semgrep-ce");
+        expect(semgrep?.outcome).toBe("failed");
+        expect(semgrep?.alerts).toEqual([]);
+        expect(semgrep?.errors.join(" ")).toMatch(/JSON report/i);
+        expect(broken.partial).toBe(true);
+        expect(
+          (yield* store.events(job.id)).some((event) => event.type === "diagnostic.leads"),
+        ).toBe(false);
+
+        const mixed = container((request) =>
+          echoed(
+            request,
+            semgrepReport([finding("app.ts", "matched"), { check_id: "", path: "app.ts" }]),
+          ),
+        );
+        const partial = yield* scan(rigFields(job, session, store), mixed.service);
+        const mixedResult = partial.observations.find((item) => item.request.tool === "semgrep-ce");
+        expect(mixedResult?.outcome).toBe("partial");
+        expect(mixedResult?.alerts).toHaveLength(1);
+        expect(partial.partial).toBe(true);
+
+        const cancelled = container((request) => echoed(request, semgrepReport([])));
+        const controller = new AbortController();
+        controller.abort();
+        const stopped = yield* scan(rigFields(job, session, store), cancelled.service, {
+          signal: controller.signal,
+        });
+        expect(stopped.observations.map((item) => item.outcome)).toEqual([
+          "cancelled",
+          "cancelled",
+        ]);
+        expect(cancelled.calls).toEqual([]);
+
+        const timed = container((request) => echoed(request, semgrepReport([])));
+        yield* scan(rigFields(job, session, store), timed.service, {
+          job: {
+            ...job,
+            profile: {
+              ...job.profile,
+              limits: { ...job.profile.limits, jobMs: 9_000, taskMs: 8_000, checkMs: 1_234 },
+            },
+          },
+        });
+        expect(timed.calls[0]?.timeoutMs).toBe(1_234);
+        expect(timed.calls[0]?.network).toBe("none");
+      }),
+    );
+  }),
+);
+
+it.effect("repeated results keep one artifact and a legacy session stores nothing", () =>
+  Effect.gen(function* () {
+    const rig = PreparationRig.directFixture();
+    yield* rig.use(({ job, session, store }) =>
+      Effect.gen(function* () {
+        const report = semgrepReport([finding("app.ts", "matched eval")]);
+        const firstContainers = container((request) => echoed(request, report));
+        const first = yield* scan(rigFields(job, session, store), firstContainers.service);
+        const againContainers = container((request) => echoed(request, report));
+        const again = yield* scan(rigFields(job, session, store), againContainers.service);
+        const left = first.observations.find((item) => item.request.tool === "semgrep-ce");
+        const right = again.observations.find((item) => item.request.tool === "semgrep-ce");
+        expect(left?.id).toBe(right?.id);
+        expect(left?.artifactIds).toEqual(right?.artifactIds);
+        const kept = yield* store.getArtifact(left!.artifactIds[0]!);
+        const replayed = yield* store.getArtifact(right!.artifactIds[0]!);
+        expect(replayed).toEqual(kept);
+        const other = container((request) =>
+          echoed(request, semgrepReport([finding("app.ts", "matched other")])),
+        );
+        const changed = yield* scan(rigFields(job, session, store), other.service);
+        const shifted = changed.observations.find((item) => item.request.tool === "semgrep-ce");
+        expect(shifted?.id).not.toBe(left?.id);
+        expect(shifted?.artifactIds[0]).not.toBe(left?.artifactIds[0]);
+        const conflict = yield* store
+          .putArtifact({ ...kept!, content: { tampered: true }, digest: "tampered" })
+          .pipe(Effect.flip);
+        expect(conflict.code).toBe("conflict");
+        expect(yield* store.getArtifact(kept!.id)).toEqual(kept);
+
+        const untouched = yield* store.events(job.id);
+        const legacy = yield* diagnoseReview({
+          job,
+          session: PreparationRig.legacySession,
+          signal: new AbortController().signal,
+          store,
+          containers: other.service,
+          advisories: emptyAdvisories,
+        });
+        expect(legacy.observations).toEqual([]);
+        expect(yield* store.events(job.id)).toEqual(untouched);
+      }),
+    );
+  }),
+);
+
+it.effect("diagnostic containers borrow the shared allowance and always release it", () =>
+  Effect.gen(function* () {
+    const lock = readDiagnosticLock(lockPath);
+    const calls: string[][] = [];
+    const entered = yield* Deferred.make<void>();
+    const releaseRun = yield* Deferred.make<void>();
+    const docker = Containers.DockerCommands.of({
+      run: (args) =>
+        Effect.gen(function* () {
+          calls.push([...args]);
+          if (args[0] === "rm")
+            return { exitCode: 0, termination: "exited" as const, stdout: blank, stderr: blank };
+          yield* Deferred.succeed(entered, undefined);
+          yield* Deferred.await(releaseRun);
+          return {
+            exitCode: 0,
+            termination: "exited" as const,
+            stdout: { data: Buffer.from("{}"), bytes: 2, truncated: false },
+            stderr: blank,
+          };
+        }),
+    });
+    const capacity = yield* Containers.ExecutionCapacity.pipe(
+      Effect.provide(Containers.capacityLayer),
+    );
+    const containers = dockerContainers(
+      docker,
+      capacity,
+      "/tmp/synthetic-snapshot",
+      "/tmp/synthetic-advisory",
+    );
+    const request: Diagnostics.ContainerRequest = {
+      tool: "semgrep-ce",
+      imageDigest: lock["semgrep-ce"].imageDigest,
+      toolVersion: lock["semgrep-ce"].toolVersion,
+      argv: ["semgrep", "--json", "--config", "/rules", "/snapshot"],
+      network: "none",
+      timeoutMs: 1_234,
+      signal: new AbortController().signal,
+    };
+    const first = yield* capacity.acquireContainer();
+    const second = yield* capacity.acquireContainer();
+    const fiber = yield* Effect.forkChild(containers.run(request));
+    for (let step = 0; step < 5; step++) yield* Effect.yieldNow;
+    expect(calls).toEqual([]);
+    yield* capacity.releaseContainer(first);
+    yield* Deferred.await(entered);
+    const started = calls[0] ?? [];
+    expect(started).toContain("--network");
+    expect(started).toContain("none");
+    expect(started).toContain("--read-only");
+    expect(started).toContain("--pull");
+    expect(started).toContain("never");
+    expect(started).toContain("--entrypoint");
+    expect(started).toContain("semgrep");
+    const raw = JSON.parse(NodeFS.readFileSync(lockPath, "utf8")) as {
+      "semgrep-ce": { image: string };
+    };
+    expect(started).toContain(`${raw["semgrep-ce"].image}@${lock["semgrep-ce"].imageDigest}`);
+    expect(started).toContain("--mount");
+    expect(started.some((arg) => arg.includes("/snapshot,readonly"))).toBe(true);
+    yield* Deferred.succeed(releaseRun, undefined);
+    const result = yield* Fiber.join(fiber);
+    expect(result.toolVersion).toBe(lock["semgrep-ce"].toolVersion);
+    expect(calls.some((args) => args[0] === "rm" && args[1] === "-f")).toBe(true);
+    // The diagnostic lease is back, and the second test lease is still held.
+    const returned = yield* capacity.acquireContainer();
+    yield* capacity.releaseContainer(returned);
+    yield* capacity.releaseContainer(second);
+
+    const failing = Containers.DockerCommands.of({
+      run: (args) =>
+        args[0] === "rm"
+          ? Effect.succeed({
+              exitCode: 0,
+              termination: "exited" as const,
+              stdout: blank,
+              stderr: blank,
+            })
+          : Effect.fail(
+              new C.ReviewError({
+                code: "WORKER_UNAVAILABLE",
+                message: "Synthetic docker failure.",
+                field: null,
+                retry: "none",
+              }),
+            ),
+    });
+    const failed = yield* dockerContainers(
+      failing,
+      capacity,
+      "/tmp/synthetic-snapshot",
+      "/tmp/synthetic-advisory",
+    ).run(request);
+    expect(failed.toolVersion).toBe("unavailable");
+    const left = yield* capacity.acquireContainer();
+    const right = yield* capacity.acquireContainer();
+    yield* capacity.releaseContainer(left);
+    yield* capacity.releaseContainer(right);
+  }),
+);

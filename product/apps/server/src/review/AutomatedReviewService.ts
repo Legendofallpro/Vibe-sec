@@ -57,6 +57,13 @@ export interface FrozenExecution {
   readonly identity: string;
   readonly worker: Worker.ManagedWorker["Service"];
   readonly secretPreparation: Preparation.SecretPreparation["Service"];
+  /**
+   * Present only when this execution has a container runtime.
+   * Uses that runtime's capacity. Omitted means diagnostics are not configured.
+   */
+  readonly diagnose?: (
+    signal: AbortSignal,
+  ) => Effect.Effect<{ readonly partial: boolean }, C.ReviewError>;
 }
 /** Selection must freeze settings/runtime and resolve an original saved identity on recovery. */
 export class ExecutionSelection extends Context.Service<
@@ -286,6 +293,12 @@ const make = Effect.gen(function* () {
       if (
         event.type === "task.completed" &&
         applicableTasks.includes(event.payload.taskId as C.TaskId) &&
+        typeof event.payload.artifactId === "string"
+      )
+        grants.push(artifactId(event.payload.artifactId));
+      if (
+        event.type === "diagnostic.leads" &&
+        findingIds.length > 0 &&
         typeof event.payload.artifactId === "string"
       )
         grants.push(artifactId(event.payload.artifactId));
@@ -1033,6 +1046,23 @@ const make = Effect.gen(function* () {
     const timer =
       time._tag === "Success" ? setTimeout(() => controller.abort(), time.success.jobMs) : null;
     yield* Effect.gen(function* () {
+      if (frozen.diagnose && frozen.secretPreparation.mode === "closed-model-text-v1") {
+        const diagnosed = yield* frozen.diagnose(controller.signal).pipe(Effect.result);
+        if (diagnosed._tag === "Failure") {
+          partial = true;
+          yield* record(job, "review.limited", {
+            code: "DIAGNOSTIC_FAILED",
+            reason: diagnosed.failure.message,
+          });
+        } else if (diagnosed.success.partial) {
+          // A real scanner report was incomplete. An unavailable tool is not this case.
+          partial = true;
+          yield* record(job, "review.limited", {
+            code: "DIAGNOSTIC_PARTIAL",
+            reason: "A diagnostic scanner returned partial coverage.",
+          });
+        }
+      }
       yield* attemptRole("discovery", []);
       yield* foldPreparation;
       const groups = candidateGroups(yield* store.listCandidates(job.id));

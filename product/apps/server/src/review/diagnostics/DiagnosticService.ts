@@ -24,6 +24,8 @@ export interface ContainerRequest {
   readonly tool: D.DiagnosticTool;
   /** Image the caller must start. A mismatch with the pin fails the run. */
   readonly imageDigest: string;
+  /** Version recorded for that image. The result must report this same version. */
+  readonly toolVersion: string;
   /** Program and arguments. The first item is the executable. */
   readonly argv: readonly string[];
   /** Scans never get a network. Advisory refresh is a separate step. */
@@ -378,6 +380,7 @@ const make = Effect.gen(function* () {
       const result = yield* containers.run({
         tool: request.tool,
         imageDigest: pin.imageDigest,
+        toolVersion: pin.toolVersion,
         argv: request.tool === "semgrep-ce" ? Semgrep.semgrepArgv() : Osv.osvArgv(lockfiles),
         network: "none",
         timeoutMs: Math.min(remaining.jobMs, remaining.taskMs, remaining.checkMs),

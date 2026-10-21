@@ -18,6 +18,7 @@ import * as Input from "./input/ModelInput.ts";
 import * as Preparation from "./input/SecretPreparation.ts";
 import * as PreparationConfiguration from "./input/PreparationConfiguration.ts";
 import * as Containers from "./worker/ContainerController.ts";
+import { diagnoseReview } from "./diagnostics/DiagnosticRuntime.ts";
 
 /** The application factory freezes these values and uses this one shared capacity for every graph. */
 export class ExecutionFactory extends Context.Service<
@@ -88,6 +89,7 @@ const make = Effect.gen(function* () {
   const nativeProcess = yield* Native.NativeProcess;
   const factory = yield* ExecutionFactory;
   const capacity = yield* Containers.ExecutionCapacity;
+  const scope = yield* Effect.scope;
   const selection = yield* Semaphore.make(1);
   const preparationConfiguration = yield* PreparationConfiguration.PreparationConfiguration;
   const preparationFactory = yield* Preparation.SecretPreparationFactory;
@@ -99,6 +101,8 @@ const make = Effect.gen(function* () {
       readonly configuration:
         | PreparationConfiguration.LegacyPreparationConfiguration
         | PreparationConfiguration.FrozenPreparationConfiguration;
+      readonly runtime: Containers.ContainerRuntime["Service"] | null;
+      readonly docker: Containers.DockerCommands["Service"] | null;
     }
   >();
   const sessions = new Map<C.ReviewId, Engine.FrozenExecution>();
@@ -318,6 +322,34 @@ const make = Effect.gen(function* () {
       return yield* (yield* Runner.ReviewRunner).run(task, tools, signal);
     }).pipe(Effect.provide(runnerLayer));
   });
+  const dockerFor = (runtime: Containers.ContainerRuntime["Service"]) =>
+    Effect.gen(function* () {
+      const supplied = yield* Effect.serviceOption(Containers.DockerCommands);
+      if (Option.isSome(supplied)) return supplied.value;
+      const context = yield* Layer.buildWithScope(
+        Containers.nodeCommandsLayer.pipe(
+          Layer.provide(Layer.succeed(Containers.ContainerRuntime, runtime)),
+        ),
+        scope,
+      );
+      return Context.get(context, Containers.DockerCommands);
+    });
+  const diagnoseFor = (
+    job: C.ReviewJob,
+    session: Preparation.SecretPreparation["Service"],
+    docker: Containers.DockerCommands["Service"] | null,
+  ): Engine.FrozenExecution["diagnose"] =>
+    docker === null
+      ? undefined
+      : (signal) =>
+          diagnoseReview({
+            job,
+            session,
+            signal,
+            store: reviews,
+            capacity,
+            docker,
+          });
   const select = (job: C.ReviewJob, recordedIdentity: string | null) =>
     selection.withPermit(
       Effect.gen(function* () {
@@ -353,9 +385,11 @@ const make = Effect.gen(function* () {
             yield* opened.close();
             return yield* executionUnavailable();
           }
+          const diagnose = diagnoseFor(job, opened, old.docker);
           const frozen: Engine.FrozenExecution = {
             identity: old.identity,
             worker: old.worker,
+            ...(diagnose ? { diagnose } : {}),
             secretPreparation: Preparation.SecretPreparation.of({
               ...opened,
               close: () =>
@@ -390,10 +424,16 @@ const make = Effect.gen(function* () {
           "schemaVersion" in producing
             ? yield* preparationConfiguration.resolve(producing)
             : { kind: "legacy-unprepared" as const, executionId: producing.id };
+        const docker =
+          producing.runtime === null
+            ? null
+            : yield* dockerFor(producing.runtime).pipe(Effect.mapError(executionUnavailable));
         const immutable = Object.freeze({
           identity: producing.id,
           worker: Object.freeze(worker),
           configuration: preparation,
+          runtime: producing.runtime,
+          docker,
         });
         selected.set(producing.id, immutable);
         const opened = yield* preparationFactory.open(job, preparation);
@@ -401,9 +441,11 @@ const make = Effect.gen(function* () {
           yield* opened.close();
           return yield* executionUnavailable();
         }
+        const diagnose = diagnoseFor(job, opened, immutable.docker);
         const frozen: Engine.FrozenExecution = {
           identity: immutable.identity,
           worker: immutable.worker,
+          ...(diagnose ? { diagnose } : {}),
           secretPreparation: Preparation.SecretPreparation.of({
             ...opened,
             close: () =>
