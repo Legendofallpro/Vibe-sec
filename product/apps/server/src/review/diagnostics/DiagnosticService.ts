@@ -114,6 +114,17 @@ export class DiagnosticArtifacts extends Context.Service<
   }
 >()("t3/review/diagnostics/DiagnosticService/DiagnosticArtifacts") {}
 
+/**
+ * Stores the observation and its leads or coverage.
+ * The service calls this inside the preparation permit, before that permit drops.
+ */
+export class DiagnosticPublication extends Context.Service<
+  DiagnosticPublication,
+  {
+    readonly record: (observation: D.DiagnosticObservation) => Effect.Effect<void, C.ReviewError>;
+  }
+>()("t3/review/diagnostics/DiagnosticService/DiagnosticPublication") {}
+
 export { AdvisoryCache } from "./AdvisoryStore.ts";
 
 const LOCKFILE_NAMES = new Set(["package-lock.json", "pnpm-lock.yaml", "yarn.lock"]);
@@ -283,6 +294,7 @@ const make = Effect.gen(function* () {
   const pins = yield* DiagnosticPins;
   const artifacts = yield* DiagnosticArtifacts;
   const advisories = yield* Advisory.AdvisoryCache;
+  const publication = yield* Effect.serviceOption(DiagnosticPublication);
 
   // Every stored string is masked first. If a known spelling is still present,
   // the observation is replaced with a short failure and no tool text.
@@ -334,8 +346,13 @@ const make = Effect.gen(function* () {
         artifactIds: input.artifactIds ?? [],
       };
       const decoded = yield* decodeObservation(observation).pipe(Effect.option);
-      if (Option.isSome(decoded)) return decoded.value;
-      return yield* decodeObservation({
+      const commit = (value: D.DiagnosticObservation) =>
+        Option.isSome(publication) ? publication.value.record(value) : Effect.void;
+      if (Option.isSome(decoded)) {
+        yield* commit(decoded.value);
+        return decoded.value;
+      }
+      const failed = yield* decodeObservation({
         id: `diagnostic-${hash(canonical({ request: input.request, outcome: "failed" }))}`,
         request: input.request,
         toolVersion: input.toolVersion,
@@ -356,6 +373,8 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
+      yield* commit(failed);
+      return failed;
     });
 
   const stop = (

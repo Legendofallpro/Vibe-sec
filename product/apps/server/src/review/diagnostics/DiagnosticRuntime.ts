@@ -232,6 +232,78 @@ export const runReviewDiagnostics = (input: {
         : Diagnostics.DiagnosticContainers.of({
             run: (request) => Effect.succeed(unavailableResult(request)),
           }));
+    const recordPublished = (observation: D.DiagnosticObservation) =>
+      Effect.gen(function* () {
+        const advisory = observation.request.advisoryDigest ?? "none";
+        const intentId = `diagnostic-run:${observation.request.snapshotId}:${observation.request.tool}:${observation.request.configurationDigest}:${advisory}`;
+        const alreadyRetained = (yield* input.store.events(input.job.id)).some(
+          (event) => event.type === "diagnostic.retained" && event.payload.intentId === intentId,
+        );
+        if (alreadyRetained) return;
+        const at = DateTime.formatIso(yield* DateTime.now);
+        const retainedContent = yield* decodeJson(observation);
+        const retainedId = yield* decodeArtifact(`diagnostic-observation-${observation.id}`);
+        yield* input.store.putArtifact({
+          id: retainedId,
+          reviewId: input.job.id,
+          snapshotId: input.job.snapshotId,
+          kind: "diagnostic-observation",
+          content: retainedContent,
+          digest: Result.digest(Result.canonicalJson(retainedContent)),
+        });
+        if (observation.alerts.length > 0) {
+          const leads = leadsForInvestigation(observation);
+          const content = yield* decodeJson({ observationId: observation.id, leads });
+          const id = yield* decodeArtifact(`diagnostic-leads-${observation.id}`);
+          yield* input.store.putArtifact({
+            id,
+            reviewId: input.job.id,
+            snapshotId: input.job.snapshotId,
+            kind: "diagnostic-leads",
+            content,
+            digest: Result.digest(Result.canonicalJson(content)),
+          });
+          yield* input.store.appendNext(input.job.id, {
+            type: "diagnostic.leads",
+            handler: "information",
+            intentId: `diagnostic:${observation.id}`,
+            at,
+            payload: {
+              observationId: observation.id,
+              artifactId: id,
+              outcome: observation.outcome,
+            },
+          });
+        } else if (coverageWasLimited(observation)) {
+          const content = yield* decodeJson({
+            observationId: observation.id,
+            outcome: observation.outcome,
+            errors: observation.errors,
+          });
+          yield* input.store.putArtifact({
+            id: yield* decodeArtifact(`diagnostic-coverage-${observation.id}`),
+            reviewId: input.job.id,
+            snapshotId: input.job.snapshotId,
+            kind: "diagnostic-coverage",
+            content,
+            digest: Result.digest(Result.canonicalJson(content)),
+          });
+        }
+        // After the leads or coverage, and still inside the preparation permit.
+        yield* input.store.appendNext(input.job.id, {
+          type: "diagnostic.retained",
+          handler: "information",
+          intentId,
+          at,
+          payload: {
+            artifactId: retainedId,
+            tool: observation.request.tool,
+            snapshotId: observation.request.snapshotId,
+            configurationDigest: observation.request.configurationDigest,
+            advisoryDigest: observation.request.advisoryDigest,
+          },
+        });
+      });
     const diagnostics = yield* Diagnostics.DiagnosticService.pipe(
       Effect.provide(
         Diagnostics.layer.pipe(
@@ -280,6 +352,7 @@ export const runReviewDiagnostics = (input: {
               }),
               Layer.succeed(Advisory.AdvisoryCache, advisories),
               Layer.succeed(Diagnostics.DiagnosticContainers, containers),
+              Layer.succeed(Diagnostics.DiagnosticPublication, { record: recordPublished }),
             ),
           ),
         ),
@@ -344,81 +417,6 @@ export const runReviewDiagnostics = (input: {
         input.signal,
       );
       observations.push(observation);
-      const at = DateTime.formatIso(yield* DateTime.now);
-      const retainedContent = yield* decodeJson(observation);
-      const retainedId = yield* decodeArtifact(`diagnostic-observation-${observation.id}`);
-      yield* input.store.putArtifact({
-        id: retainedId,
-        reviewId: input.job.id,
-        snapshotId: input.job.snapshotId,
-        kind: "diagnostic-observation",
-        content: retainedContent,
-        digest: Result.digest(Result.canonicalJson(retainedContent)),
-      });
-      if (observation.alerts.length === 0 && !coverageWasLimited(observation)) {
-        yield* input.store.appendNext(input.job.id, {
-          type: "diagnostic.retained",
-          handler: "information",
-          intentId,
-          at,
-          payload: {
-            artifactId: retainedId,
-            tool,
-            snapshotId: input.job.snapshotId,
-            configurationDigest,
-            advisoryDigest: advisory,
-          },
-        });
-        continue;
-      }
-      if (observation.alerts.length > 0) {
-        const leads = leadsForInvestigation(observation);
-        const content = yield* decodeJson({ observationId: observation.id, leads });
-        const id = yield* decodeArtifact(`diagnostic-leads-${observation.id}`);
-        yield* input.store.putArtifact({
-          id,
-          reviewId: input.job.id,
-          snapshotId: input.job.snapshotId,
-          kind: "diagnostic-leads",
-          content,
-          digest: Result.digest(Result.canonicalJson(content)),
-        });
-        yield* input.store.appendNext(input.job.id, {
-          type: "diagnostic.leads",
-          handler: "information",
-          intentId: `diagnostic:${observation.id}`,
-          at,
-          payload: { observationId: observation.id, artifactId: id, outcome: observation.outcome },
-        });
-      } else {
-        const content = yield* decodeJson({
-          observationId: observation.id,
-          outcome: observation.outcome,
-          errors: observation.errors,
-        });
-        yield* input.store.putArtifact({
-          id: yield* decodeArtifact(`diagnostic-coverage-${observation.id}`),
-          reviewId: input.job.id,
-          snapshotId: input.job.snapshotId,
-          kind: "diagnostic-coverage",
-          content,
-          digest: Result.digest(Result.canonicalJson(content)),
-        });
-      }
-      // Remember the run only after its leads or coverage exist, so a failed put is retried.
-      yield* input.store.appendNext(input.job.id, {
-        type: "diagnostic.retained",
-        handler: "information",
-        intentId,
-        at,
-        payload: {
-          artifactId: retainedId,
-          tool,
-          snapshotId: input.job.snapshotId,
-          configurationDigest,
-          advisoryDigest: advisory,
-        },
-      });
     }
     return observations;
   });
