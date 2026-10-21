@@ -49,7 +49,7 @@ export const osvArgv = (lockfiles: readonly string[]): readonly string[] => [
 export const parseOsv = (stdout: string): ParsedReport => {
   const value = parseJson(stdout);
   if (!isRecord(value) || !Array.isArray(value.results))
-    return { ok: false, unreadable: 0, version: null, alerts: [], skippedPaths: [], errors: [] };
+    return { ok: false, unreadable: 0, version: null, alerts: [], skippedPaths: [], scannedPaths: [], errors: [] };
   const alerts: RawAlert[] = [];
   let unreadable = 0;
   for (const result of value.results) {
@@ -103,5 +103,5 @@ export const parseOsv = (stdout: string): ParsedReport => {
       }
     }
   }
-  return { ok: true, unreadable, version: null, alerts, skippedPaths: [], errors: [] };
+  return { ok: true, unreadable, version: null, alerts, skippedPaths: [], scannedPaths: [], errors: [] };
 };

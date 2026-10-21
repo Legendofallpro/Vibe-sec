@@ -15,7 +15,7 @@ import * as Result from "../worker/VitestResult.ts";
 import * as Store from "../ReviewStore.ts";
 import * as Advisory from "./AdvisoryStore.ts";
 import { readDiagnosticLock } from "./DiagnosticLock.ts";
-import { coverageWasLimited, diagnoseReview, dockerContainers } from "./DiagnosticRuntime.ts";
+import { coverageWasLimited, diagnoseReview, dockerContainers, advisoryCacheRoot } from "./DiagnosticRuntime.ts";
 import * as Diagnostics from "./DiagnosticService.ts";
 
 const lockPath = NodeURL.fileURLToPath(
@@ -674,6 +674,79 @@ it.effect("diagnostic containers borrow the shared allowance and always release 
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("production containers use the qualified scanner invocation", () =>
+  Effect.gen(function* () {
+    const calls: string[][] = [];
+    const text = (value: string) => ({
+      data: Buffer.from(value),
+      bytes: Buffer.byteLength(value),
+      truncated: false,
+    });
+    const docker = Containers.DockerCommands.of({
+      run: (args) =>
+        Effect.sync(() => {
+          calls.push([...args]);
+          if (args[0] === "rm")
+            return { exitCode: 0, termination: "exited" as const, stdout: blank, stderr: blank };
+          const entrypoint = args[args.indexOf("--entrypoint") + 1];
+          const stdout =
+            entrypoint === "/osv-scanner"
+              ? '{"results":[]}'
+              : '{"version":"1.181.0","results":[],"errors":[],"paths":{"scanned":["/snapshot/app.ts"]}}';
+          return { exitCode: 0, termination: "exited" as const, stdout: text(stdout), stderr: blank };
+        }),
+    });
+    const digest = "ab".repeat(32);
+    const advisories = Advisory.AdvisoryCache.of({
+      read: () => Effect.succeed({ digest, refreshedAt: "2026-10-21T00:00:00.000Z" }),
+      commit: () => Effect.die("This test does not refresh advisories."),
+    });
+    const rig = PreparationRig.directFixture({ extraPath: "package-lock.json" });
+    yield* rig.use(({ job, session, store }) =>
+      Effect.gen(function* () {
+        const capacity = yield* Containers.ExecutionCapacity.pipe(
+          Effect.provide(Containers.capacityLayer),
+        );
+        yield* diagnoseReview({
+          job,
+          session,
+          signal: openSignal,
+          store,
+          docker,
+          capacity,
+          advisories,
+        });
+        const runs = calls.filter((args) => args[0] === "run");
+        const semgrep = runs.find((args) => args[args.indexOf("--entrypoint") + 1] === "semgrep");
+        const osv = runs.find((args) => args[args.indexOf("--entrypoint") + 1] === "/osv-scanner");
+        expect(semgrep).toBeDefined();
+        expect(osv).toBeDefined();
+        for (const args of [semgrep!, osv!]) {
+          expect(args).toContain("--tmpfs");
+          expect(args).toContain("/tmp");
+          expect(args).toContain("--read-only");
+          expect(args).toContain("--pull");
+          expect(args).toContain("never");
+          expect(args).toContain("none");
+          expect(args.some((arg) => arg.includes("/snapshot,readonly"))).toBe(true);
+          expect(args.some((arg) => arg.includes("/rules,readonly"))).toBe(true);
+        }
+        expect(semgrep).toContain("HOME=/tmp");
+        expect(semgrep!.join(" ")).not.toContain("--error");
+        expect(osv).toContain("HOME=/osv-home");
+        expect(osv).toContain("--offline");
+        expect(osv).toContain("--offline-vulnerabilities");
+        expect(osv).toContain("--lockfile");
+        expect(osv).toContain("/snapshot/package-lock.json");
+        expect(osv).not.toContain("--local-db-path");
+        expect(osv).toContain(
+          `type=bind,source=${advisoryCacheRoot}/osv-scanner,target=/osv-home/.cache/osv-scalibr,readonly`,
+        );
+      }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("cancelling a diagnostic container releases only that lease", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -681,11 +754,15 @@ it.effect("cancelling a diagnostic container releases only that lease", () =>
     const lock = readDiagnosticLock(lockText);
     const removed: string[] = [];
     const started = yield* Deferred.make<void>();
+    const removalStarted = yield* Deferred.make<void>();
+    const removalFinished = yield* Deferred.make<void>();
     const docker = Containers.DockerCommands.of({
       run: (args, _input, _timeout, signal) =>
         Effect.gen(function* () {
           if (args[0] === "rm") {
             removed.push(args[2] ?? "");
+            yield* Deferred.succeed(removalStarted, undefined);
+            yield* Deferred.await(removalFinished);
             return { exitCode: 0, termination: "exited" as const, stdout: blank, stderr: blank };
           }
           yield* Deferred.succeed(started, undefined);
@@ -730,10 +807,22 @@ it.effect("cancelling a diagnostic container releases only that lease", () =>
     yield* Deferred.await(started);
     const unrelated = yield* capacity.acquireContainer();
     controller.abort();
+    yield* Deferred.await(removalStarted);
+    const acquiredDuringRemoval = yield* Deferred.make<void>();
+    const blocked = yield* Effect.forkChild(
+      capacity.acquireContainer().pipe(
+        Effect.tap(() => Deferred.succeed(acquiredDuringRemoval, undefined)),
+      ),
+    );
+    for (let step = 0; step < 5; step++) yield* Effect.yieldNow;
+    // The diagnostic lease stays held until `rm -f` of that container finishes.
+    expect(yield* Deferred.isDone(acquiredDuringRemoval)).toBe(false);
+    expect(removed).toEqual([expect.stringMatching(/^review-diagnostic-semgrep-ce-/)]);
+    yield* Deferred.succeed(removalFinished, undefined);
     const result = yield* Fiber.join(fiber);
     expect(result.termination).toBe("cancelled");
-    expect(removed.every((name) => name.startsWith("review-diagnostic-"))).toBe(true);
-    expect(removed).not.toContain("review-container-other");
+    const returned = yield* Fiber.join(blocked);
+    yield* capacity.releaseContainer(returned);
     yield* capacity.releaseContainer(unrelated);
     const first = yield* capacity.acquireContainer();
     const second = yield* capacity.acquireContainer();

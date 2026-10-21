@@ -31,6 +31,8 @@ const semgrepReport = (
   errors: ReadonlyArray<unknown> = [],
   version = "1.181.0",
 ) => JSON.stringify({ version, results, errors, paths: { scanned: [], skipped: [] } });
+const semgrepWithScanned = (results: ReadonlyArray<unknown>, scanned: readonly string[]) =>
+  JSON.stringify({ version: "1.181.0", results, errors: [], paths: { scanned, skipped: [] } });
 const finding = (path: string, line: number, lines: string, message = "matched") => ({
   check_id: "vibe-sec.node-eval",
   path,
@@ -412,6 +414,33 @@ it.effect("positive_negative_and_partial_reports_remain_distinct", () =>
     expect(rejected.outcome).toBe("failed");
     expect(rejected.errors.join(" ")).toMatch(/pin/i);
     expect(unpinned.calls).toEqual([]);
+  }),
+);
+
+it.effect("files outside JavaScript and TypeScript stay an explicit scope limit", () =>
+  Effect.gen(function* () {
+    const binary = harness({
+      files: ["app.ts", "blob.bin"],
+      script: script("semgrep-ce", semgrepReport([finding("app.ts", 1, "eval(1)")]), 0),
+    });
+    const limited = yield* binary.run("semgrep-ce", null);
+    expect(limited.alerts).toHaveLength(1);
+    expect(limited.outcome).toBe("partial");
+    expect(limited.errors.join(" ")).toMatch(/JavaScript and TypeScript only/);
+    expect(limited.skippedPaths).not.toContain("blob.bin");
+
+    const omitted = harness({
+      files: ["app.ts", "other.ts"],
+      script: script(
+        "semgrep-ce",
+        semgrepWithScanned([finding("app.ts", 1, "eval(1)")], ["/snapshot/app.ts"]),
+        0,
+      ),
+    });
+    const gap = yield* omitted.run("semgrep-ce", null);
+    expect(gap.outcome).toBe("partial");
+    expect(gap.skippedPaths).toContain("other.ts");
+    expect(gap.errors.join(" ")).toMatch(/not in the Semgrep scan/);
   }),
 );
 

@@ -26,6 +26,8 @@ export interface ParsedReport {
   readonly version: string | null;
   readonly alerts: readonly RawAlert[];
   readonly skippedPaths: readonly string[];
+  /** Paths Semgrep lists in `paths.scanned`. Empty when the report omits that list. */
+  readonly scannedPaths: readonly string[];
   readonly errors: readonly string[];
 }
 
@@ -153,7 +155,7 @@ const skippedFrom = (value: unknown): string | null => {
 export const parseSemgrep = (stdout: string): ParsedReport => {
   const value = parseJson(stdout);
   if (!isRecord(value) || !Array.isArray(value.results))
-    return { ok: false, unreadable: 0, version: null, alerts: [], skippedPaths: [], errors: [] };
+    return { ok: false, unreadable: 0, version: null, alerts: [], skippedPaths: [], scannedPaths: [], errors: [] };
   const alerts: RawAlert[] = [];
   let unreadable = 0;
   for (const result of value.results) {
@@ -193,12 +195,55 @@ export const parseSemgrep = (stdout: string): ParsedReport => {
     const path = skippedFrom(entry);
     if (path) skippedPaths.push(path);
   }
+  const scannedPaths: string[] = [];
+  for (const entry of Array.isArray(paths.scanned) ? paths.scanned : []) {
+    const path = skippedFrom(entry);
+    if (path) scannedPaths.push(path);
+  }
   return {
     ok: true,
     unreadable,
     version: text(value.version, 64),
     alerts,
     skippedPaths,
+    scannedPaths,
     errors,
   };
+};
+
+/** Rules in this review cover these languages only. Other snapshot files are outside that scope. */
+const SUPPORTED_EXTENSIONS = new Set(["cjs", "cts", "js", "jsx", "mjs", "mts", "ts", "tsx"]);
+
+const relativeSnapshotPath = (raw: string): string | null => {
+  const path = raw.replaceAll("\\", "/");
+  const relative = path.startsWith("/snapshot/") ? path.slice("/snapshot/".length) : path;
+  return relative.startsWith("/") ? null : relative;
+};
+
+/**
+ * Files Semgrep did not report. A non-empty `paths.scanned` list is the
+ * scanner's own account of supported files. Other extensions are never
+ * treated as scanned just because they are absent from that list.
+ */
+export const scopeLimitation = (
+  snapshotFiles: Iterable<string>,
+  report: Pick<ParsedReport, "alerts" | "scannedPaths" | "skippedPaths">,
+): { readonly outsideScope: readonly string[]; readonly supportedUnscanned: readonly string[] } => {
+  const covered = new Set<string>();
+  for (const path of [
+    ...report.scannedPaths,
+    ...report.skippedPaths,
+    ...report.alerts.map((alert) => alert.path),
+  ]) {
+    const relative = relativeSnapshotPath(path);
+    if (relative) covered.add(relative);
+  }
+  const outsideScope: string[] = [];
+  const supportedUnscanned: string[] = [];
+  for (const file of snapshotFiles) {
+    const extension = file.includes(".") ? file.slice(file.lastIndexOf(".") + 1).toLowerCase() : "";
+    if (!SUPPORTED_EXTENSIONS.has(extension)) outsideScope.push(file);
+    else if (report.scannedPaths.length > 0 && !covered.has(file)) supportedUnscanned.push(file);
+  }
+  return { outsideScope, supportedUnscanned };
 };

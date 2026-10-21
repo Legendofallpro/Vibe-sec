@@ -528,6 +528,10 @@ const make = Effect.gen(function* () {
             }
             const artifactId = yield* artifacts.put({ id: artifactKey, content });
             const collected = alertsFrom(request.tool, parsed, files, sealed, artifactId);
+            const scope =
+              request.tool === "semgrep-ce"
+                ? Semgrep.scopeLimitation(files, parsed)
+                : { outsideScope: [] as readonly string[], supportedUnscanned: [] as readonly string[] };
             const outcome = decideOutcome(
               request.tool,
               result.exitCode,
@@ -536,7 +540,9 @@ const make = Effect.gen(function* () {
               collected.skipped.length > 0 ||
                 collected.rejected ||
                 collected.withheld ||
-                result.truncated,
+                result.truncated ||
+                scope.outsideScope.length > 0 ||
+                scope.supportedUnscanned.length > 0,
             );
             const keepDetails = outcome !== "failed";
             const errors = [
@@ -559,6 +565,14 @@ const make = Effect.gen(function* () {
               ...(keepDetails && collected.withheld
                 ? ["A scanner identifier was withheld because it contained protected material."]
                 : []),
+              ...(keepDetails && scope.outsideScope.length > 0
+                ? [
+                    "Semgrep rules cover JavaScript and TypeScript only. Other snapshot files are outside that scope.",
+                  ]
+                : []),
+              ...(keepDetails && scope.supportedUnscanned.length > 0
+                ? ["A JavaScript or TypeScript file was not in the Semgrep scan."]
+                : []),
               ...(keepDetails && sealed.stderr.trim().length > 0
                 ? [sealed.stderr.trim().slice(0, 500)]
                 : []),
@@ -569,7 +583,9 @@ const make = Effect.gen(function* () {
               imageDigest: pin.imageDigest,
               outcome,
               alerts: keepDetails ? collected.alerts : [],
-              skippedPaths: keepDetails ? collected.skipped : [],
+              skippedPaths: keepDetails
+                ? [...collected.skipped, ...scope.supportedUnscanned].slice(0, 1000)
+                : [],
               errors,
               artifactIds: [artifactId],
             });

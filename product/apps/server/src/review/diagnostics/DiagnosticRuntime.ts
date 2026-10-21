@@ -52,7 +52,7 @@ const parentDirectory = (path: string) => {
 const joinPath = (root: string, ...parts: readonly string[]) =>
   [root.replace(/\/$/, ""), ...parts].join("/");
 /** Advisory bytes live outside the repository. A scan never downloads them. */
-const advisoryRoot = joinPath(NodeOS.tmpdir(), "vibe-sec-osv-advisory");
+export const advisoryCacheRoot = joinPath(NodeOS.tmpdir(), "vibe-sec-osv-advisory");
 
 const unavailableResult = (request: Diagnostics.ContainerRequest): Diagnostics.ContainerResult => ({
   tool: request.tool,
@@ -235,12 +235,12 @@ export const runReviewDiagnostics = (input: {
     const advisories =
       input.advisories ??
       (yield* Advisory.AdvisoryCache.pipe(
-        Effect.provide(Advisory.filesystemCacheLayer(advisoryRoot)),
+        Effect.provide(Advisory.filesystemCacheLayer(advisoryCacheRoot)),
       ));
     const containers =
       input.containers ??
       (input.docker && input.capacity
-        ? dockerContainers(input.docker, input.capacity, snapshot.root, advisoryRoot)
+        ? dockerContainers(input.docker, input.capacity, snapshot.root, advisoryCacheRoot)
         : Diagnostics.DiagnosticContainers.of({
             run: (request) => Effect.succeed(unavailableResult(request)),
           }));
