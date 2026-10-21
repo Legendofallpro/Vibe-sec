@@ -4195,26 +4195,45 @@ it.effect(
     }),
 );
 
+const semgrepEvalReport = (message: string) =>
+  JSON.stringify({
+    version: "1.181.0",
+    results: [
+      {
+        check_id: "vibe-sec.node-eval",
+        path: "app.ts",
+        start: { line: 1, col: 1 },
+        end: { line: 1, col: 8 },
+        extra: { message, severity: "ERROR", lines: "eval(input)" },
+      },
+    ],
+    errors: [],
+    paths: { scanned: ["app.ts"] },
+  });
+const textOf = (value: unknown): string => {
+  const parts: string[] = [];
+  const visit = (item: unknown): void => {
+    if (typeof item === "string") parts.push(item);
+    else if (Array.isArray(item)) for (const entry of item) visit(entry);
+    else if (item !== null && typeof item === "object") {
+      for (const [key, entry] of Object.entries(item)) {
+        parts.push(key);
+        visit(entry);
+      }
+    }
+  };
+  visit(value);
+  return parts.join("\n");
+};
+const decodeSubmittedCandidate = Schema.decodeUnknownSync(C.Candidate);
+
 it.effect("diagnostic leads reach investigation and do not become findings", () =>
   Effect.gen(function* () {
     const key = "engine-diagnostic-key";
     const report = yield* Deferred.make<void>();
     const seen: { role: C.ReviewRole; ids: readonly string[]; context: string }[] = [];
     let findingId: C.FindingId | null = null;
-    const semgrep = JSON.stringify({
-      version: "1.181.0",
-      results: [
-        {
-          check_id: "vibe-sec.node-eval",
-          path: "app.ts",
-          start: { line: 1, col: 1 },
-          end: { line: 1, col: 8 },
-          extra: { message: `matched ${key}`, severity: "ERROR", lines: "eval(input)" },
-        },
-      ],
-      errors: [],
-      paths: { scanned: ["app.ts"] },
-    });
+    const semgrep = semgrepEvalReport(`matched ${key}`);
     const completed = (artifact: C.RoleArtifact, task: C.RoleTask): C.RunnerResult => ({
       status: "completed",
       artifact,
@@ -4258,7 +4277,7 @@ it.effect("diagnostic leads reach investigation and do not become findings", () 
           seen.push({
             role: task.role,
             ids: task.contextArtifactIds,
-            context: JSON.stringify(context),
+            context: textOf(context),
           });
           if (task.role === "discovery") {
             const source = yield* tools.invoke(
@@ -4266,13 +4285,13 @@ it.effect("diagnostic leads reach investigation and do not become findings", () 
               { snapshot: "task", path: "app.ts" },
               task,
             );
-            const candidate = Schema.decodeUnknownSync(C.Candidate)(
+            const candidate = decodeSubmittedCandidate(
               yield* tools.invoke(
                 "finding.submit",
                 {
                   ...candidateProposal,
                   path: "app.ts",
-                  sourceArtifactIds: [Schema.decodeUnknownSync(C.ArtifactId)(source.artifactId)],
+                  sourceArtifactIds: [decodeArtifactId(source.artifactId)],
                 },
                 task,
               ),
@@ -4327,17 +4346,15 @@ it.effect("diagnostic leads reach investigation and do not become findings", () 
         expect(investigation?.context).not.toContain(spelling);
       const candidates = yield* test.run(test.rig.store.listCandidates(job.id));
       expect(candidates).toHaveLength(1);
-      expect(JSON.stringify(candidates)).not.toContain("scanner-lead");
-      expect(JSON.stringify(candidates)).not.toContain(key);
+      expect(textOf(candidates)).not.toContain("scanner-lead");
+      expect(textOf(candidates)).not.toContain(key);
       const retained = yield* test.run(
         Effect.gen(function* () {
           const artifacts = [];
           for (const id of investigation?.ids ?? []) {
-            const artifact = yield* test.rig.store.getArtifact(
-              Schema.decodeUnknownSync(C.ArtifactId)(id),
-            );
+            const artifact = yield* test.rig.store.getArtifact(decodeArtifactId(id));
             if (artifact?.kind === "diagnostic-leads" || artifact?.kind === "diagnostic-raw")
-              artifacts.push(JSON.stringify(artifact));
+              artifacts.push(textOf(artifact));
           }
           return artifacts.join("\n");
         }),
@@ -4378,20 +4395,7 @@ it.effect("a scanner lead reaches investigation without a discovery candidate", 
   Effect.gen(function* () {
     const report = yield* Deferred.make<void>();
     const seen: { role: C.ReviewRole; context: string }[] = [];
-    const semgrep = JSON.stringify({
-      version: "1.181.0",
-      results: [
-        {
-          check_id: "vibe-sec.node-eval",
-          path: "app.ts",
-          start: { line: 1, col: 1 },
-          end: { line: 1, col: 8 },
-          extra: { message: "matched eval", severity: "ERROR", lines: "eval(input)" },
-        },
-      ],
-      errors: [],
-      paths: { scanned: ["app.ts"] },
-    });
+    const semgrep = semgrepEvalReport("matched eval");
     const test = yield* setup({
       sourceFilename: "app.ts",
       preparedContext: {
@@ -4423,7 +4427,7 @@ it.effect("a scanner lead reaches investigation without a discovery candidate", 
         }),
       dispatch: (task, _tools, input) =>
         Effect.gen(function* () {
-          const context = JSON.stringify(yield* input.context(task));
+          const context = textOf(yield* input.context(task));
           seen.push({ role: task.role, context });
           if (task.role === "discovery")
             return {

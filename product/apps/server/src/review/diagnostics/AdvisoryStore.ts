@@ -1,9 +1,11 @@
 import * as NodeCrypto from "node:crypto";
-import * as NodeFSP from "node:fs/promises";
-import * as NodePath from "node:path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as C from "@t3tools/contracts";
-import { Context, Effect, Layer, Schema } from "effect";
+import { Context, Effect, Layer, Option, Schema } from "effect";
 import * as DateTime from "effect/DateTime";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http";
 import type * as D from "../../../../../packages/contracts/src/review/diagnostics.ts";
 
 export const OSV_NPM_SOURCE = "osv-npm";
@@ -135,76 +137,83 @@ export const memoryCacheLayer = Layer.effect(
   }),
 );
 
-const metaPath = (root: string) => NodePath.join(root, "osv-npm.json");
-const zipPath = (root: string) => NodePath.join(root, "osv-scanner", "npm", "all.zip");
+const MetaFile = Schema.Struct({
+  sourceId: Schema.optionalKey(Schema.String),
+  digest: Schema.optionalKey(Schema.String),
+  refreshedAt: Schema.optionalKey(Schema.String),
+});
+const decodeMeta = Schema.decodeUnknownEffect(Schema.fromJsonString(MetaFile));
+const encodeMeta = Schema.encodeSync(Schema.fromJsonString(MetaFile));
+
 /** Layout OSV-Scanner reads when `--local-db-path` points at `root`. */
 export const filesystemCacheLayer = (root: string) =>
   Layer.effect(
     AdvisoryCache,
-    Effect.sync(() =>
-      AdvisoryCache.of({
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const meta = path.join(root, "osv-npm.json");
+      const zip = path.join(root, "osv-scanner", "npm", "all.zip");
+      const recordedDigest = Effect.gen(function* () {
+        const parsed = yield* decodeMeta(yield* fs.readFileString(meta)).pipe(Effect.option);
+        return Option.isSome(parsed) && typeof parsed.value.digest === "string"
+          ? parsed.value.digest
+          : null;
+      }).pipe(Effect.orElseSucceed(() => null));
+      return AdvisoryCache.of({
         read: (sourceId) =>
-          Effect.tryPromise({
-            try: async () => {
-              if (sourceId !== OSV_NPM_SOURCE) return { digest: null, refreshedAt: null };
-              const raw = await NodeFSP.readFile(metaPath(root), "utf8");
-              const parsed = JSON.parse(raw) as { digest?: unknown; refreshedAt?: unknown };
-              const recorded = typeof parsed.digest === "string" ? parsed.digest : null;
-              const bytes = await NodeFSP.readFile(zipPath(root));
-              // The metadata digest is only usable when it matches the zip bytes.
-              if (recorded === null || hash(bytes) !== recorded)
-                return { digest: null, refreshedAt: null };
-              return {
-                digest: recorded,
-                refreshedAt: typeof parsed.refreshedAt === "string" ? parsed.refreshedAt : null,
-              };
-            },
-            catch: () => unavailable("The advisory database is missing."),
+          Effect.gen(function* () {
+            if (sourceId !== OSV_NPM_SOURCE) return { digest: null, refreshedAt: null };
+            const parsed = yield* decodeMeta(yield* fs.readFileString(meta));
+            const bytes = yield* fs.readFile(zip);
+            // The metadata digest is only usable when it matches the zip bytes.
+            if (parsed.digest === undefined || hash(bytes) !== parsed.digest)
+              return { digest: null, refreshedAt: null };
+            return { digest: parsed.digest, refreshedAt: parsed.refreshedAt ?? null };
           }).pipe(Effect.orElseSucceed(() => ({ digest: null, refreshedAt: null }))),
         commit: (sourceId, bytes, refreshedAt) =>
-          Effect.tryPromise({
-            try: async () => {
-              if (sourceId !== OSV_NPM_SOURCE) throw unavailable("Unsupported advisory source.");
-              const destination = zipPath(root);
-              await NodeFSP.mkdir(NodePath.dirname(destination), { recursive: true });
-              const previous = await NodeFSP.readFile(metaPath(root), "utf8").then(
-                (raw) => {
-                  const parsed = JSON.parse(raw) as { digest?: unknown };
-                  return typeof parsed.digest === "string" ? parsed.digest : null;
-                },
-                () => null,
-              );
-              const digest = hash(bytes);
-              const temporary = `${destination}.${digest}.partial`;
-              await NodeFSP.writeFile(temporary, bytes);
-              await NodeFSP.rename(temporary, destination);
-              await NodeFSP.writeFile(
-                metaPath(root),
-                JSON.stringify({ sourceId, digest, refreshedAt }),
-              );
-              return { digest, previousDigest: previous, refreshedAt };
-            },
-            catch: (cause) =>
-              isReviewError(cause)
-                ? cause
-                : unavailable("The advisory database could not be stored."),
-          }),
-      }),
-    ),
-  );
-
-const downloadNpmDatabase = async (sourceId: string): Promise<Uint8Array> => {
-  if (sourceId !== OSV_NPM_SOURCE) throw new Error("Unsupported advisory source.");
-  const response = await fetch(OSV_NPM_DATABASE_URL);
-  if (!response.ok) throw new Error(`Advisory download failed: ${response.status}`);
-  return new Uint8Array(await response.arrayBuffer());
-};
-/** Network is allowed here and nowhere in a scan. */
-export const npmDatabaseDownloadLayer = Layer.succeed(AdvisoryDownload, {
-  fetch: (sourceId) =>
-    Effect.tryPromise({
-      try: () => downloadNpmDatabase(sourceId),
-      catch: (cause) =>
-        unavailable(cause instanceof Error ? cause.message : "Advisory download failed."),
+          Effect.gen(function* () {
+            if (sourceId !== OSV_NPM_SOURCE) return yield* unavailable("Unsupported advisory source.");
+            const previousDigest = yield* recordedDigest;
+            const digest = hash(bytes);
+            const temporary = `${zip}.${digest}.partial`;
+            yield* fs.makeDirectory(path.dirname(zip), { recursive: true });
+            yield* fs.writeFile(temporary, bytes);
+            yield* fs.rename(temporary, zip);
+            yield* fs.writeFileString(
+              meta,
+              encodeMeta({ sourceId, digest, refreshedAt }),
+            );
+            return { digest, previousDigest, refreshedAt };
+          }).pipe(
+            Effect.mapError((cause) =>
+              isReviewError(cause) ? cause : unavailable("The advisory database could not be stored."),
+            ),
+          ),
+      });
     }),
-});
+  ).pipe(Layer.provide(NodeServices.layer));
+
+/** Network is allowed here and nowhere in a scan. */
+export const npmDatabaseDownloadLayer = Layer.effect(
+  AdvisoryDownload,
+  Effect.gen(function* () {
+    const http = yield* HttpClient.HttpClient;
+    return AdvisoryDownload.of({
+      fetch: (sourceId) =>
+        Effect.gen(function* () {
+          if (sourceId !== OSV_NPM_SOURCE) return yield* unavailable("Unsupported advisory source.");
+          const response = yield* http
+            .execute(HttpClientRequest.get(OSV_NPM_DATABASE_URL))
+            .pipe(
+              Effect.flatMap(HttpClientResponse.filterStatusOk),
+              Effect.mapError(() => unavailable("Advisory download failed.")),
+            );
+          const bytes = yield* response.arrayBuffer.pipe(
+            Effect.mapError(() => unavailable("Advisory download failed.")),
+          );
+          return new Uint8Array(bytes);
+        }),
+    });
+  }),
+).pipe(Layer.provide(FetchHttpClient.layer));

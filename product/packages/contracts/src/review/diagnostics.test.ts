@@ -54,7 +54,7 @@ describe("diagnostic contracts", () => {
       decodeObservation({ ...observation, outcome: "clean", alerts: [], errors: [] }),
     ).toThrow();
     expect(() =>
-      Schema.decodeUnknownSync(Diagnostics.AdvisoryRefreshResult, { onExcessProperty: "error" })({
+      Schema.decodeSync(Diagnostics.AdvisoryRefreshResult, { onExcessProperty: "error" })({
         digest: null,
         refreshedAt: null,
         error: "download failed",

@@ -1,13 +1,21 @@
 import * as NodeCrypto from "node:crypto";
-import * as NodeFSP from "node:fs/promises";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
-import { Deferred, Effect, Fiber, Layer } from "effect";
+import { Deferred, Effect, Fiber, Layer, Schema } from "effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Advisory from "./AdvisoryStore.ts";
 
 const hash = (bytes: Uint8Array) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+const encodeMeta = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      digest: Schema.String,
+      refreshedAt: Schema.String,
+    }),
+  ),
+);
 
 it.effect("new_advisory_digest_emits_input_event", () => {
   let payload: Uint8Array | null = Buffer.from("advisory-database-v1");
@@ -90,79 +98,69 @@ it.effect("new_advisory_digest_emits_input_event", () => {
   );
 });
 
-const disposableRoot = () => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "vibe-sec-advisory-"));
-
 it.effect("corrupt_advisory_bytes_are_not_a_usable_digest", () =>
-  Effect.promise(() => disposableRoot()).pipe(
-    Effect.flatMap((root) =>
-      Effect.gen(function* () {
-        const zip = NodePath.join(root, "osv-scanner", "npm", "all.zip");
-        yield* Effect.promise(() => NodeFSP.mkdir(NodePath.dirname(zip), { recursive: true }));
-        yield* Effect.promise(() => NodeFSP.writeFile(zip, Buffer.from("actual-bytes")));
-        yield* Effect.promise(() =>
-          NodeFSP.writeFile(
-            NodePath.join(root, "osv-npm.json"),
-            JSON.stringify({
-              digest: "a".repeat(64),
-              refreshedAt: "2026-10-20T00:00:00.000Z",
-            }),
-          ),
-        );
-        const read = yield* (yield* Advisory.AdvisoryCache).read(Advisory.OSV_NPM_SOURCE);
-        expect(read.digest).toBeNull();
-      }).pipe(
-        Effect.provide(Advisory.filesystemCacheLayer(root)),
-        Effect.ensuring(Effect.promise(() => NodeFSP.rm(root, { recursive: true, force: true }))),
-      ),
-    ),
-  ),
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "vibe-sec-advisory-" });
+    const zip = path.join(root, "osv-scanner", "npm", "all.zip");
+    yield* fs.makeDirectory(path.dirname(zip), { recursive: true });
+    yield* fs.writeFile(zip, Buffer.from("actual-bytes"));
+    yield* fs.writeFileString(
+      path.join(root, "osv-npm.json"),
+      encodeMeta({ digest: "a".repeat(64), refreshedAt: "2026-10-20T00:00:00.000Z" }),
+    );
+    const read = yield* Effect.gen(function* () {
+      return yield* (yield* Advisory.AdvisoryCache).read(Advisory.OSV_NPM_SOURCE);
+    }).pipe(Effect.provide(Advisory.filesystemCacheLayer(root)));
+    expect(read.digest).toBeNull();
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("failed_refresh_keeps_the_previous_advisory_generation", () =>
-  Effect.promise(() => disposableRoot()).pipe(
-    Effect.flatMap((root) => {
-      let payload: Uint8Array | null = Buffer.from("generation-one");
-      return Effect.gen(function* () {
-        const store = yield* Advisory.AdvisoryStore;
-        const first = yield* store.refresh(Advisory.OSV_NPM_SOURCE);
-        const firstDigest = hash(Buffer.from("generation-one"));
-        expect(first.digest).toBe(firstDigest);
-        expect(first.event?.digest).toBe(firstDigest);
-        payload = null;
-        const failed = yield* store.refresh(Advisory.OSV_NPM_SOURCE);
-        expect(failed.digest).toBe(firstDigest);
-        expect(failed.event).toBeNull();
-        expect(failed.error).toMatch(/download/i);
-        const zip = NodePath.join(root, "osv-scanner", "npm", "all.zip");
-        const bytes = yield* Effect.promise(() => NodeFSP.readFile(zip));
-        expect(hash(bytes)).toBe(firstDigest);
-      }).pipe(
-        Effect.provide(
-          Advisory.layer.pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                Advisory.filesystemCacheLayer(root),
-                Layer.succeed(Advisory.AdvisoryDownload, {
-                  fetch: () =>
-                    payload
-                      ? Effect.succeed(payload)
-                      : Effect.fail(
-                          new C.ReviewError({
-                            code: "ADVISORY_DOWNLOAD",
-                            message: "Advisory download failed.",
-                            field: null,
-                            retry: "none",
-                          }),
-                        ),
-                }),
-              ),
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "vibe-sec-advisory-" });
+    let payload: Uint8Array | null = Buffer.from("generation-one");
+    return yield* Effect.gen(function* () {
+      const store = yield* Advisory.AdvisoryStore;
+      const first = yield* store.refresh(Advisory.OSV_NPM_SOURCE);
+      const firstDigest = hash(Buffer.from("generation-one"));
+      expect(first.digest).toBe(firstDigest);
+      expect(first.event?.digest).toBe(firstDigest);
+      payload = null;
+      const failed = yield* store.refresh(Advisory.OSV_NPM_SOURCE);
+      expect(failed.digest).toBe(firstDigest);
+      expect(failed.event).toBeNull();
+      expect(failed.error).toMatch(/download/i);
+      const bytes = yield* fs.readFile(path.join(root, "osv-scanner", "npm", "all.zip"));
+      expect(hash(bytes)).toBe(firstDigest);
+    }).pipe(
+      Effect.provide(
+        Advisory.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Advisory.filesystemCacheLayer(root),
+              Layer.succeed(Advisory.AdvisoryDownload, {
+                fetch: () =>
+                  payload
+                    ? Effect.succeed(payload)
+                    : Effect.fail(
+                        new C.ReviewError({
+                          code: "ADVISORY_DOWNLOAD",
+                          message: "Advisory download failed.",
+                          field: null,
+                          retry: "none",
+                        }),
+                      ),
+              }),
             ),
           ),
         ),
-        Effect.ensuring(Effect.promise(() => NodeFSP.rm(root, { recursive: true, force: true }))),
-      );
-    }),
-  ),
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("advisory_read_during_refresh_sees_the_previous_generation", () =>

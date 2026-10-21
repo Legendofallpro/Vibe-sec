@@ -1,6 +1,4 @@
 import * as NodeCrypto from "node:crypto";
-import * as NodeFS from "node:fs";
-import * as NodePath from "node:path";
 import * as Schema from "effect/Schema";
 import * as D from "../../../../../packages/contracts/src/review/diagnostics.ts";
 
@@ -32,11 +30,11 @@ const LockFile = Schema.Struct({
   "osv-scanner": D.DiagnosticPin,
 });
 export type DiagnosticLock = typeof LockFile.Type;
-const decodeLock = Schema.decodeUnknownSync(LockFile);
+const decodeLock = Schema.decodeSync(Schema.fromJsonString(LockFile));
 
-/** Reject a lock that is missing either tool. Callers must not invent a digest. */
-export const readDiagnosticLock = (path: string): DiagnosticLock => {
-  const decoded = decodeLock(JSON.parse(NodeFS.readFileSync(path, "utf8")));
+/** Reject a lock that is missing either tool. Callers pass the file text, not a path. */
+export const readDiagnosticLock = (text: string): DiagnosticLock => {
+  const decoded = decodeLock(text);
   if (
     decoded["semgrep-ce"].tool !== "semgrep-ce" ||
     decoded["osv-scanner"].tool !== "osv-scanner" ||
@@ -47,5 +45,10 @@ export const readDiagnosticLock = (path: string): DiagnosticLock => {
   return decoded;
 };
 
+const parentDirectory = (path: string) => {
+  const slash = path.lastIndexOf("/");
+  return slash <= 0 ? path : path.slice(0, slash);
+};
+
 export const rulesBesideLock = (lockPath: string): string =>
-  NodePath.join(NodePath.dirname(lockPath), "diagnostics", "rules");
+  `${parentDirectory(lockPath)}/diagnostics/rules`;

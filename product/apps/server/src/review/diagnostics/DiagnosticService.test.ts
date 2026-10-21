@@ -14,7 +14,8 @@ const imageDigest = `sha256:${digest("b")}`;
 const configurationDigest = digest("c");
 const advisoryDigest = digest("d");
 const canary = "vibe-sec-canary-9f3a";
-const limits = Schema.decodeUnknownSync(C.ReviewLimits)({
+const decodePin = Schema.decodeSync(D.DiagnosticPin);
+const limits = Schema.decodeSync(C.ReviewLimits)({
   jobMs: 90_000,
   taskMs: 60_000,
   checkMs: 15_000,
@@ -22,8 +23,8 @@ const limits = Schema.decodeUnknownSync(C.ReviewLimits)({
   modelRequests: 6,
   interventionsPerCandidate: 8,
 });
-const snapshotId = Schema.decodeUnknownSync(C.SnapshotId)("snapshot-1");
-const decodeRequest = Schema.decodeUnknownSync(D.DiagnosticRequest);
+const snapshotId = Schema.decodeSync(C.SnapshotId)("snapshot-1");
+const decodeRequest = Schema.decodeSync(D.DiagnosticRequest);
 
 const semgrepReport = (
   results: ReadonlyArray<unknown>,
@@ -77,7 +78,7 @@ const harness = (input: {
   const stored = new Map<string, C.JsonObject>();
   const pin =
     input.pin === undefined
-      ? Schema.decodeUnknownSync(D.DiagnosticPin)({
+      ? decodePin({
           tool: input.script.tool,
           imageDigest,
           toolVersion: input.script.tool === "semgrep-ce" ? "1.181.0" : "2.7.0",
@@ -128,10 +129,18 @@ const harness = (input: {
         }),
         Layer.succeed(Service.DiagnosticArtifacts, {
           put: (artifact) =>
-            Effect.sync(() => {
-              stored.set(artifact.id, artifact.content);
-              return Schema.decodeUnknownSync(C.ArtifactId)(artifact.id);
-            }),
+            decodeStoredArtifact(artifact.id).pipe(
+              Effect.mapError(
+                () =>
+                  new C.ReviewError({
+                    code: "DIAGNOSTIC_ARTIFACT",
+                    message: "The diagnostic artifact id is not valid.",
+                    field: null,
+                    retry: "none",
+                  }),
+              ),
+              Effect.tap(() => Effect.sync(() => stored.set(artifact.id, artifact.content))),
+            ),
           read: (id) => Effect.sync(() => stored.get(id) ?? null),
         }),
       ),
@@ -140,7 +149,7 @@ const harness = (input: {
   const run = (
     tool: D.DiagnosticTool,
     advisory: string | null,
-    signal = new AbortController().signal,
+    signal = openSignal,
   ) =>
     Effect.gen(function* () {
       const diagnostics = yield* Service.DiagnosticService;
@@ -178,6 +187,71 @@ const script = (
 
 const storedText = (stored: ReadonlyMap<string, C.JsonObject>) =>
   JSON.stringify([...stored.values()]);
+const textOf = (value: unknown): string => {
+  const parts: string[] = [];
+  const visit = (item: unknown): void => {
+    if (typeof item === "string") parts.push(item);
+    else if (Array.isArray(item)) for (const entry of item) visit(entry);
+    else if (item !== null && typeof item === "object") {
+      for (const [key, entry] of Object.entries(item)) {
+        parts.push(`"${key}"`);
+        visit(entry);
+      }
+    }
+  };
+  visit(value);
+  return parts.join("\n");
+};
+const gitleaksFixture = (match: string, secret: string) =>
+  JSON.stringify([{ RuleID: "fixture-rule", Match: match, Secret: secret }]);
+const osvAtVersion = (version: string) =>
+  JSON.stringify({
+    results: [
+      {
+        source: { path: "package-lock.json", type: "lockfile" },
+        packages: [
+          {
+            package: { name: "left-pad", version, ecosystem: "npm" },
+            vulnerabilities: [
+              {
+                id: "GHSA-test-1",
+                summary: "first summary",
+                database_specific: { severity: "HIGH" },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+const shapelessSemgrep = JSON.stringify({ version: "1.181.0" });
+const partialOsv = JSON.stringify({
+  results: [
+    {
+      source: { path: "/snapshot/package-lock.json", type: "lockfile" },
+      packages: [
+        {
+          package: { name: "left-pad", version: "1.0.0", ecosystem: "npm" },
+          vulnerabilities: [
+            { id: "GHSA-test-1", summary: "real", database_specific: { severity: "HIGH" } },
+            "not-a-vulnerability",
+          ],
+        },
+        { package: "bad" },
+      ],
+    },
+  ],
+});
+const snapshotTwo = Schema.decodeSync(C.SnapshotId)("snapshot-2");
+const decodeStoredArtifact = Schema.decodeUnknownEffect(C.ArtifactId);
+const decodeCandidateUnknown = Schema.decodeUnknownSync(C.Candidate);
+const decodeLeadUnknown = Schema.decodeUnknownSync(D.DiagnosticLead);
+const rejectCandidate = (value: unknown) => {
+  decodeCandidateUnknown(value);
+};
+const acceptLead = (value: unknown) => decodeLeadUnknown(value);
+/** Stays open. A test that cancels a scan builds its own controller. */
+const openSignal = new AbortController().signal;
 
 it.effect("positive_negative_and_partial_reports_remain_distinct", () =>
   Effect.gen(function* () {
@@ -307,6 +381,7 @@ it.effect("positive_negative_and_partial_reports_remain_distinct", () =>
       script: script("semgrep-ce", "", null, "timeout"),
     });
     expect((yield* timedOut.run("semgrep-ce", null)).outcome).toBe("timeout");
+    // Aborted before the scan. The asserting fiber stays alive, so this is not its signal.
     const aborted = new AbortController();
     aborted.abort();
     const cancelled = harness({
@@ -349,7 +424,7 @@ it.effect("scanner_path_must_map_to_snapshot", () =>
     expect(result.skippedPaths).toContain("missing.ts");
     expect(result.skippedPaths.join(" ")).not.toContain("..");
     expect(result.outcome).toBe("partial");
-    expect(JSON.stringify(result)).not.toContain("/etc/passwd");
+    expect(textOf(result)).not.toContain("/etc/passwd");
   }),
 );
 
@@ -377,7 +452,7 @@ it.effect("raw_secret_is_sanitized_before_storage", () =>
     };
     expect(result.storedOutputContainsCanary).toBe(false);
     expect(result.modelInputContainsCanary).toBe(false);
-    const visible = JSON.stringify({ observation, stored, modelInput });
+    const visible = textOf({ observation, stored, modelInput });
     for (const spelling of spellings) expect(visible).not.toContain(spelling);
     expect(observation.outcome).toBe("completed");
     expect(observation.artifactIds.length).toBeGreaterThan(0);
@@ -447,25 +522,7 @@ it.effect("fingerprint_survives_unrelated_line_shift", () =>
       files: ["package-lock.json"],
       script: script(
         "osv-scanner",
-        JSON.stringify({
-          results: [
-            {
-              source: { path: "package-lock.json", type: "lockfile" },
-              packages: [
-                {
-                  package: { name: "left-pad", version: "1.0.1", ecosystem: "npm" },
-                  vulnerabilities: [
-                    {
-                      id: "GHSA-test-1",
-                      summary: "first summary",
-                      database_specific: { severity: "HIGH" },
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        }),
+        osvAtVersion("1.0.1"),
         1,
       ),
     });
@@ -489,7 +546,7 @@ it.effect("secret_masked_in_all_tool_outputs", () =>
             closeInput: () => Effect.void,
             stdout: Stream.make(
               Buffer.from(
-                JSON.stringify([{ RuleID: "fixture-rule", Match: source, Secret: canary }]),
+                gitleaksFixture(source, canary),
               ),
             ),
             stderr: Stream.empty,
@@ -501,7 +558,7 @@ it.effect("secret_masked_in_all_tool_outputs", () =>
     });
     const view = yield* rig.use(({ session, job, task }) =>
       Effect.gen(function* () {
-        const now = Date.now();
+        const now = 20_000;
         const material = yield* Preparation.materialFromString(
           job.id,
           { kind: "requirement", requirementIndex: 0, field: "text" },
@@ -515,7 +572,7 @@ it.effect("secret_masked_in_all_tool_outputs", () =>
             jobDeadline: now + 40_000,
             preparationDeadline: now + 10_000,
           },
-          new AbortController().signal,
+          openSignal,
           { retainUntil: () => Effect.void },
         );
         expect(prepared.state).toBe("prepared");
@@ -541,7 +598,7 @@ it.effect("secret_masked_in_all_tool_outputs", () =>
     });
     const code = yield* semgrep.run("semgrep-ce", null);
     const packages = yield* osv.run("osv-scanner", advisoryDigest);
-    const visible = JSON.stringify({
+    const visible = textOf({
       code,
       packages,
       semgrepStored: storedText(semgrep.stored),
@@ -565,11 +622,11 @@ it.effect("alerts_never_become_findings_directly", () =>
     const observation = yield* run.run("semgrep-ce", null);
     const leads = Service.leadsForInvestigation(observation);
     expect(leads.map((lead) => lead.kind)).toEqual(["scanner-lead"]);
-    expect(() => Schema.decodeUnknownSync(C.Candidate)(leads[0])).toThrow();
-    expect(Schema.decodeUnknownSync(D.DiagnosticLead)(leads[0])).toEqual(leads[0]);
+    expect(() => rejectCandidate(leads[0])).toThrow();
+    expect(acceptLead(leads[0])).toEqual(leads[0]);
     expect(observation).not.toHaveProperty("findings");
     expect(Service.modelInputText(observation)).not.toContain("production_defect");
-    expect(JSON.stringify(observation)).not.toContain('"findingIds"');
+    expect(textOf(observation)).not.toContain('"findingIds"');
   }),
 );
 
@@ -591,7 +648,7 @@ it.effect("distinct_scan_results_do_not_share_observation_or_artifact_identity",
     });
     const otherSnapshot = harness({
       files: ["src/app.ts"],
-      snapshotId: Schema.decodeUnknownSync(C.SnapshotId)("snapshot-2"),
+      snapshotId: snapshotTwo,
       script: script("semgrep-ce", semgrepReport([finding("src/app.ts", 4, "eval(input)")]), 0),
     });
     const left = yield* first.run("semgrep-ce", null);
@@ -663,7 +720,7 @@ it.effect("malformed_entries_do_not_count_as_full_coverage", () =>
 
     const shapeless = harness({
       files: ["src/app.ts"],
-      script: script("semgrep-ce", JSON.stringify({ version: "1.181.0" }), 0),
+      script: script("semgrep-ce", shapelessSemgrep, 0),
     });
     const invalid = yield* shapeless.run("semgrep-ce", null);
     expect(invalid.outcome).toBe("failed");
@@ -673,23 +730,7 @@ it.effect("malformed_entries_do_not_count_as_full_coverage", () =>
       files: ["package-lock.json"],
       script: script(
         "osv-scanner",
-        JSON.stringify({
-          results: [
-            {
-              source: { path: "/snapshot/package-lock.json", type: "lockfile" },
-              packages: [
-                {
-                  package: { name: "left-pad", version: "1.0.0", ecosystem: "npm" },
-                  vulnerabilities: [
-                    { id: "GHSA-test-1", summary: "real", database_specific: { severity: "HIGH" } },
-                    "not-a-vulnerability",
-                  ],
-                },
-                { package: "bad" },
-              ],
-            },
-          ],
-        }),
+        partialOsv,
         Osv.OSV_EXIT.vulnerabilities,
       ),
     });
@@ -723,7 +764,7 @@ it.effect("output_seal_runs_after_the_scan_and_refuses_secret_identifiers", () =
       ),
     });
     const observation = yield* run.run("semgrep-ce", null);
-    const visible = JSON.stringify({
+    const visible = textOf({
       observation,
       stored: storedText(run.stored),
       model: Service.modelInputText(observation),

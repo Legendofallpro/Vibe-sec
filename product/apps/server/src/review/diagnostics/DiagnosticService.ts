@@ -145,6 +145,7 @@ const canonical = (value: unknown): string =>
       : item,
   );
 const decodeObservation = Schema.decodeUnknownSync(D.DiagnosticObservation);
+const decodeArtifactId = Schema.decodeUnknownEffect(C.ArtifactId);
 const isLockfile = (path: string) => LOCKFILE_NAMES.has(path.split("/").at(-1) ?? "");
 
 type MappedPath =
@@ -452,7 +453,7 @@ const make = Effect.gen(function* () {
               stderr: sealed.stderr,
             };
             const artifactKey = `diagnostic-raw-${hash(canonical(content))}`;
-            const brandedId = yield* Schema.decodeUnknownEffect(C.ArtifactId)(artifactKey).pipe(
+            const brandedId = yield* decodeArtifactId(artifactKey).pipe(
               Effect.mapError(
                 () =>
                   new C.ReviewError({

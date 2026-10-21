@@ -1,10 +1,10 @@
-import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as C from "@t3tools/contracts";
 import { Effect, Layer, Option, Schema } from "effect";
 import * as DateTime from "effect/DateTime";
+import * as FileSystem from "effect/FileSystem";
 import * as Result from "../worker/VitestResult.ts";
 import * as Containers from "../worker/ContainerController.ts";
 import type * as Preparation from "../input/SecretPreparation.ts";
@@ -15,13 +15,44 @@ import { readDiagnosticLock, type DiagnosticLock } from "./DiagnosticLock.ts";
 import * as Advisory from "./AdvisoryStore.ts";
 import type * as D from "../../../../../packages/contracts/src/review/diagnostics.ts";
 
-const decodeArtifact = Schema.decodeUnknownSync(C.ArtifactId);
-const asJson = Schema.decodeUnknownSync(C.JsonObject);
+const decodeArtifactId = Schema.decodeEffect(C.ArtifactId);
+const decodeArtifact = (value: string) =>
+  decodeArtifactId(value).pipe(
+    Effect.mapError(
+      () =>
+        new C.ReviewError({
+          code: "DIAGNOSTIC_ARTIFACT",
+          message: "A diagnostic artifact id could not be read.",
+          field: null,
+          retry: "none",
+        }),
+    ),
+  );
+const decodeObservation = Schema.decodeUnknownEffect(C.DiagnosticObservation);
+const decodeJsonObject = Schema.decodeUnknownEffect(C.JsonObject);
+const decodeJson = (value: unknown) =>
+  decodeJsonObject(value).pipe(
+    Effect.mapError(
+      () =>
+        new C.ReviewError({
+          code: "DIAGNOSTIC_ARTIFACT",
+          message: "A diagnostic observation could not be stored.",
+          field: null,
+          retry: "none",
+        }),
+    ),
+  );
 const lockPath = NodeURL.fileURLToPath(
   new URL("../worker/images/diagnostics.lock.json", import.meta.url),
 );
+const parentDirectory = (path: string) => {
+  const slash = path.lastIndexOf("/");
+  return slash <= 0 ? path : path.slice(0, slash);
+};
+const joinPath = (root: string, ...parts: readonly string[]) =>
+  [root.replace(/\/$/, ""), ...parts].join("/");
 /** Advisory bytes live outside the repository. A scan never downloads them. */
-const advisoryRoot = NodePath.join(NodeOS.tmpdir(), "vibe-sec-osv-advisory");
+const advisoryRoot = joinPath(NodeOS.tmpdir(), "vibe-sec-osv-advisory");
 
 const unavailableResult = (request: Diagnostics.ContainerRequest): Diagnostics.ContainerResult => ({
   tool: request.tool,
@@ -34,25 +65,24 @@ const unavailableResult = (request: Diagnostics.ContainerRequest): Diagnostics.C
   imageDigest: request.imageDigest,
 });
 
-const readPins = (override: DiagnosticLock | null | undefined): DiagnosticLock | null => {
+const readPins = (override: DiagnosticLock | null | undefined, text: string | null) => {
   if (override !== undefined) return override;
+  if (text === null) return null;
   try {
-    return readDiagnosticLock(lockPath);
+    return readDiagnosticLock(text);
   } catch {
     return null;
   }
 };
 
-const imageReference = (tool: D.DiagnosticTool, digest: string) => {
+const imageReference = (text: string | null, tool: D.DiagnosticTool, digest: string) => {
+  if (text === null) return digest;
   try {
-    const raw = JSON.parse(NodeFS.readFileSync(lockPath, "utf8")) as Record<
-      string,
-      { image?: unknown }
-    >;
+    const raw = JSON.parse(text) as Record<string, { image?: unknown }>;
     const name = raw[tool]?.image;
     if (typeof name === "string" && name.length > 0) return `${name}@${digest}`;
   } catch {
-    // The digest still identifies the image when the lock cannot be read here.
+    // The digest still identifies the image when the lock text cannot be read.
   }
   return digest;
 };
@@ -82,7 +112,12 @@ export const dockerContainers = (
                 Effect.andThen(capacity.releaseContainer(lease).pipe(Effect.ignore)),
               ),
           );
-          const rules = NodePath.join(NodePath.dirname(lockPath), "diagnostics", "rules");
+          const rules = joinPath(parentDirectory(lockPath), "diagnostics", "rules");
+          const lockText = yield* FileSystem.FileSystem.pipe(
+            Effect.flatMap((fs) => fs.readFileString(lockPath)),
+            Effect.provide(NodeServices.layer),
+            Effect.option,
+          );
           const mounts = [
             "--mount",
             `type=bind,source=${snapshotRoot},target=/snapshot,readonly`,
@@ -109,7 +144,11 @@ export const dockerContainers = (
                   "--entrypoint",
                   request.argv[0] ?? request.tool,
                   ...mounts,
-                  imageReference(request.tool, request.imageDigest),
+                  imageReference(
+                    Option.isSome(lockText) ? lockText.value : null,
+                    request.tool,
+                    request.imageDigest,
+                  ),
                   ...request.argv.slice(1),
                 ],
                 undefined,
@@ -169,7 +208,18 @@ export const runReviewDiagnostics = (input: {
     if (input.session.mode !== "closed-model-text-v1") return [];
     const snapshot = yield* input.store.getSnapshot(input.job.snapshotId);
     if (!snapshot) return [];
-    let pins = readPins(input.pins);
+    const lockText =
+      input.pins !== undefined
+        ? null
+        : yield* FileSystem.FileSystem.pipe(
+            Effect.flatMap((fs) => fs.readFileString(lockPath)),
+            Effect.provide(NodeServices.layer),
+            Effect.option,
+          );
+    const pins = readPins(
+      input.pins,
+      lockText !== null && Option.isSome(lockText) ? lockText.value : null,
+    );
     const advisories =
       input.advisories ??
       (yield* Advisory.AdvisoryCache.pipe(
@@ -210,7 +260,7 @@ export const runReviewDiagnostics = (input: {
               Layer.succeed(Diagnostics.DiagnosticArtifacts, {
                 put: (artifact) =>
                   Effect.gen(function* () {
-                    const id = decodeArtifact(artifact.id);
+                    const id = yield* decodeArtifact(artifact.id);
                     yield* input.store.putArtifact({
                       id,
                       reviewId: input.job.id,
@@ -262,15 +312,15 @@ export const runReviewDiagnostics = (input: {
         (event) => event.type === "diagnostic.retained" && event.payload.intentId === intentId,
       );
       if (retained && typeof retained.payload.artifactId === "string") {
-        const found = yield* input.store.getArtifact(decodeArtifact(retained.payload.artifactId));
+        const found = yield* input.store.getArtifact(
+          yield* decodeArtifact(String(retained.payload.artifactId)),
+        );
         const decoded =
           found &&
           found.reviewId === input.job.id &&
           found.snapshotId === input.job.snapshotId &&
           found.kind === "diagnostic-observation"
-            ? yield* Schema.decodeUnknownEffect(C.DiagnosticObservation)(found.content).pipe(
-                Effect.option,
-              )
+            ? yield* decodeObservation(found.content).pipe(Effect.option)
             : Option.none();
         if (
           Option.isSome(decoded) &&
@@ -295,8 +345,8 @@ export const runReviewDiagnostics = (input: {
       );
       observations.push(observation);
       const at = DateTime.formatIso(yield* DateTime.now);
-      const retainedContent = asJson(observation);
-      const retainedId = decodeArtifact(`diagnostic-observation-${observation.id}`);
+      const retainedContent = yield* decodeJson(observation);
+      const retainedId = yield* decodeArtifact(`diagnostic-observation-${observation.id}`);
       yield* input.store.putArtifact({
         id: retainedId,
         reviewId: input.job.id,
@@ -321,8 +371,8 @@ export const runReviewDiagnostics = (input: {
       if (observation.alerts.length === 0 && !coverageWasLimited(observation)) continue;
       if (observation.alerts.length > 0) {
         const leads = leadsForInvestigation(observation);
-        const content = asJson({ observationId: observation.id, leads });
-        const id = decodeArtifact(`diagnostic-leads-${observation.id}`);
+        const content = yield* decodeJson({ observationId: observation.id, leads });
+        const id = yield* decodeArtifact(`diagnostic-leads-${observation.id}`);
         yield* input.store.putArtifact({
           id,
           reviewId: input.job.id,
@@ -339,13 +389,13 @@ export const runReviewDiagnostics = (input: {
           payload: { observationId: observation.id, artifactId: id, outcome: observation.outcome },
         });
       } else {
-        const content = asJson({
+        const content = yield* decodeJson({
           observationId: observation.id,
           outcome: observation.outcome,
           errors: observation.errors,
         });
         yield* input.store.putArtifact({
-          id: decodeArtifact(`diagnostic-coverage-${observation.id}`),
+          id: yield* decodeArtifact(`diagnostic-coverage-${observation.id}`),
           reviewId: input.job.id,
           snapshotId: input.job.snapshotId,
           kind: "diagnostic-coverage",

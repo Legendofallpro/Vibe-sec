@@ -1,8 +1,9 @@
-import * as NodeFS from "node:fs";
 import * as NodeURL from "node:url";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
 import { Deferred, Effect, Fiber, Schema, Stream } from "effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Guard from "../input/CredentialGuard.ts";
 import * as ModelInput from "../input/ModelInput.ts";
 import * as Preparation from "../input/SecretPreparation.ts";
@@ -43,12 +44,39 @@ const finding = (path: string, message: string, lines = "eval(input)") => ({
 });
 
 const blank = { data: new Uint8Array(), bytes: 0, truncated: false };
+const decodeArtifact = Schema.decodeUnknownEffect(C.ArtifactId);
+const decodeTask = Schema.decodeUnknownEffect(C.RoleTask);
+const decodeSemgrepImage = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({ "semgrep-ce": Schema.Struct({ image: Schema.String }) }),
+  ),
+);
+/** Stays open. A test that cancels a scan builds its own controller. */
+const openSignal = new AbortController().signal;
+/**
+ * Inside the fixture's 90s job. Far-future deadlines are rejected because they
+ * extend the accepted cutoff.
+ */
 const windowFor = (task: C.RoleTask): Preparation.PreparationWindow => ({
   taskId: task.id,
-  taskDeadline: Date.now() + 20_000,
-  jobDeadline: Date.now() + 40_000,
-  preparationDeadline: Date.now() + 10_000,
+  taskDeadline: 20_000,
+  jobDeadline: 40_000,
+  preparationDeadline: 10_000,
 });
+const gitleaksReport = (match: string, secret: string) =>
+  JSON.stringify([{ RuleID: "fixture-rule", Match: match, Secret: secret }]);
+const textOf = (value: unknown): string => {
+  const parts: string[] = [];
+  const visit = (item: unknown): void => {
+    if (typeof item === "string") parts.push(item);
+    else if (Array.isArray(item)) for (const entry of item) visit(entry);
+    else if (item !== null && typeof item === "object") {
+      for (const entry of Object.values(item)) visit(entry);
+    }
+  };
+  visit(value);
+  return parts.join("\n");
+};
 
 /** Run both scanners through the real store and the open preparation session. */
 const scan = (
@@ -69,7 +97,7 @@ const scan = (
   diagnoseReview({
     job: extra.job ?? fields.job,
     session: fields.session,
-    signal: extra.signal ?? new AbortController().signal,
+    signal: extra.signal ?? openSignal,
     store: fields.store,
     containers,
     advisories: extra.advisories ?? emptyAdvisories,
@@ -116,7 +144,7 @@ it.effect("a secret learned during the scan is masked before retention and inves
     const entered = yield* Deferred.make<void>();
     const release = yield* Deferred.make<void>();
     let scans = 0;
-    const report = JSON.stringify([{ RuleID: "fixture-rule", Match: secretText, Secret: canary }]);
+    const report = gitleaksReport(secretText, canary);
     const rig = PreparationRig.directFixture({
       sourceText: secretText,
       scannerIO: {
@@ -161,7 +189,7 @@ it.effect("a secret learned during the scan is masked before retention and inves
           secretText,
         );
         const learning = yield* Effect.forkChild(
-          session.prepare(material, windowFor(task), new AbortController().signal, {
+          session.prepare(material, windowFor(task), openSignal, {
             retainUntil: () => Effect.void,
           }),
         );
@@ -184,16 +212,14 @@ it.effect("a secret learned during the scan is masked before retention and inves
         const code = diagnosed.observations.find((item) => item.request.tool === "semgrep-ce");
         expect(code?.outcome).toBe("completed");
         expect(code?.alerts).toHaveLength(1);
-        const retained = JSON.stringify({
+        const leadsId = yield* decodeArtifact(`diagnostic-leads-${code!.id}`);
+        const retained = textOf({
           observation: code,
           raw: yield* store.getArtifact(code!.artifactIds[0]!),
-          leads: yield* store.getArtifact(
-            Schema.decodeUnknownSync(C.ArtifactId)(`diagnostic-leads-${code!.id}`),
-          ),
+          leads: yield* store.getArtifact(leadsId),
         });
         expect(visibleSpellings(canary, retained)).toEqual([]);
-        const leadsId = Schema.decodeUnknownSync(C.ArtifactId)(`diagnostic-leads-${code!.id}`);
-        const investigation = Schema.decodeUnknownSync(C.RoleTask)({
+        const investigation = yield* decodeTask({
           id: "diagnostic-investigation",
           reviewId: job.id,
           role: "investigation",
@@ -208,12 +234,12 @@ it.effect("a secret learned during the scan is masked before retention and inves
           type: "task.dispatch",
           handler: "dispatch",
           intentId: `task:${investigation.id}`,
-          at: new Date().toISOString(),
+          at: "2100-01-01T00:00:00.000Z",
           payload: {
             taskId: investigation.id,
             role: investigation.role,
             attemptId: `model-attempt-${investigation.id}`,
-            deadline: Date.now() + 60_000,
+            deadline: 60_000,
           },
         });
         yield* store.putAttempt({
@@ -228,7 +254,7 @@ it.effect("a secret learned during the scan is masked before retention and inves
             ModelInput.layer(investigation, {
               taskId: investigation.id,
               window: windowFor(investigation),
-              signal: new AbortController().signal,
+              signal: openSignal,
               inputOwned: { retainUntil: () => Effect.void },
             }),
           ),
@@ -238,7 +264,7 @@ it.effect("a secret learned during the scan is masked before retention and inves
             search: () => Effect.die("The lead projection does not search source text."),
           }),
         );
-        const projected = JSON.stringify(yield* input.context(investigation));
+        const projected = textOf(yield* input.context(investigation));
         expect(projected).toContain("scanner-lead");
         expect(projected).toContain("vibe-sec.node-eval");
         expect(visibleSpellings(canary, projected)).toEqual([]);
@@ -266,7 +292,7 @@ it.effect("unsafe identifiers are withheld and a missing pin or database is not 
             closeInput: () => Effect.void,
             stdout: Stream.make(
               Buffer.from(
-                JSON.stringify([{ RuleID: "fixture-rule", Match: secretText, Secret: canary }]),
+                gitleaksReport(secretText, canary),
               ),
             ),
             stderr: Stream.empty,
@@ -284,7 +310,7 @@ it.effect("unsafe identifiers are withheld and a missing pin or database is not 
           secretText,
         );
         expect(
-          (yield* session.prepare(material, windowFor(task), new AbortController().signal, {
+          (yield* session.prepare(material, windowFor(task), openSignal, {
             retainUntil: () => Effect.void,
           })).state,
         ).toBe("prepared");
@@ -298,12 +324,10 @@ it.effect("unsafe identifiers are withheld and a missing pin or database is not 
         expect(semgrep?.errors.join(" ")).toMatch(/withheld/i);
         expect(coverageWasLimited(semgrep!)).toBe(true);
         const coverage = yield* store.getArtifact(
-          Schema.decodeUnknownSync(C.ArtifactId)(`diagnostic-coverage-${semgrep!.id}`),
+          yield* decodeArtifact(`diagnostic-coverage-${semgrep!.id}`),
         );
-        expect(JSON.stringify(coverage)).not.toContain(canary);
-        expect(JSON.stringify(yield* store.getArtifact(semgrep!.artifactIds[0]!))).not.toContain(
-          canary,
-        );
+        expect(textOf(coverage)).not.toContain(canary);
+        expect(textOf(yield* store.getArtifact(semgrep!.artifactIds[0]!))).not.toContain(canary);
 
         const missingPin = container((request) => echoed(request, semgrepReport([])));
         const unpinned = yield* scan(rigFields(job, session, store), missingPin.service, {
@@ -347,6 +371,7 @@ it.effect("malformed output, cancellation and the check deadline stay explicit",
         ).toBe(false);
 
         const cancelled = container((request) => echoed(request, semgrepReport([])));
+        // Aborted before the scan. The asserting fiber stays alive, so this is not its signal.
         const controller = new AbortController();
         controller.abort();
         const stopped = yield* scan(rigFields(job, session, store), cancelled.service, {
@@ -373,7 +398,7 @@ it.effect("malformed output, cancellation and the check deadline stay explicit",
         expect(mixedResult?.outcome).toBe("partial");
         expect(mixedResult?.alerts).toHaveLength(1);
         expect(partial.partial).toBe(true);
-        expect(JSON.stringify(mixedResult?.alerts)).not.toContain("***");
+        expect(textOf(mixedResult?.alerts)).not.toContain("***");
       }),
     );
     const timedRig = PreparationRig.directFixture();
@@ -434,7 +459,7 @@ it.effect("repeated results keep one artifact and a legacy session stores nothin
         const legacy = yield* diagnoseReview({
           job,
           session: PreparationRig.legacySession,
-          signal: new AbortController().signal,
+          signal: openSignal,
           store,
           containers: other.service,
           advisories: emptyAdvisories,
@@ -460,7 +485,7 @@ it.effect("publication waits for the preparation permit before another secret ca
             stdout: Stream.make(
               Buffer.from(
                 Buffer.from(invocation.input).includes(canary)
-                  ? JSON.stringify([{ RuleID: "fixture-rule", Match: secretText, Secret: canary }])
+                  ? gitleaksReport(secretText, canary)
                   : "[]",
               ),
             ),
@@ -487,7 +512,7 @@ it.effect("publication waits for the preparation permit before another secret ca
               if (artifact.kind === "diagnostic-raw" && waiter === null) {
                 waiter = yield* Effect.forkChild(
                   session
-                    .prepare(material, windowFor(task), new AbortController().signal, {
+                    .prepare(material, windowFor(task), openSignal, {
                       retainUntil: () => Effect.void,
                     })
                     .pipe(Effect.tap(() => Deferred.succeed(learned, undefined))),
@@ -498,7 +523,7 @@ it.effect("publication waits for the preparation permit before another secret ca
                 expect(yield* Deferred.isDone(learned)).toBe(false);
                 const stored = yield* store.putArtifact(artifact);
                 expect(yield* Deferred.isDone(learned)).toBe(false);
-                expect(JSON.stringify(artifact.content)).toContain(canary);
+                expect(textOf(artifact.content)).toContain(canary);
                 return stored;
               }
               return yield* store.putArtifact(artifact);
@@ -529,7 +554,9 @@ it.effect("publication waits for the preparation permit before another secret ca
 
 it.effect("diagnostic containers borrow the shared allowance and always release it", () =>
   Effect.gen(function* () {
-    const lock = readDiagnosticLock(lockPath);
+    const fs = yield* FileSystem.FileSystem;
+    const lockText = yield* fs.readFileString(lockPath);
+    const lock = readDiagnosticLock(lockText);
     const calls: string[][] = [];
     const entered = yield* Deferred.make<void>();
     const releaseRun = yield* Deferred.make<void>();
@@ -565,7 +592,7 @@ it.effect("diagnostic containers borrow the shared allowance and always release 
       argv: ["semgrep", "--json", "--config", "/rules", "/snapshot"],
       network: "none",
       timeoutMs: 1_234,
-      signal: new AbortController().signal,
+      signal: openSignal,
     };
     const first = yield* capacity.acquireContainer();
     const second = yield* capacity.acquireContainer();
@@ -582,10 +609,8 @@ it.effect("diagnostic containers borrow the shared allowance and always release 
     expect(started).toContain("never");
     expect(started).toContain("--entrypoint");
     expect(started).toContain("semgrep");
-    const raw = JSON.parse(NodeFS.readFileSync(lockPath, "utf8")) as {
-      "semgrep-ce": { image: string };
-    };
-    expect(started).toContain(`${raw["semgrep-ce"].image}@${lock["semgrep-ce"].imageDigest}`);
+    const image = yield* decodeSemgrepImage(lockText);
+    expect(started).toContain(`${image["semgrep-ce"].image}@${lock["semgrep-ce"].imageDigest}`);
     expect(started).toContain("--mount");
     expect(started.some((arg) => arg.includes("/snapshot,readonly"))).toBe(true);
     yield* Deferred.succeed(releaseRun, undefined);
@@ -626,12 +651,14 @@ it.effect("diagnostic containers borrow the shared allowance and always release 
     const right = yield* capacity.acquireContainer();
     yield* capacity.releaseContainer(left);
     yield* capacity.releaseContainer(right);
-  }),
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("cancelling a diagnostic container releases only that lease", () =>
   Effect.gen(function* () {
-    const lock = readDiagnosticLock(lockPath);
+    const fs = yield* FileSystem.FileSystem;
+    const lockText = yield* fs.readFileString(lockPath);
+    const lock = readDiagnosticLock(lockText);
     const removed: string[] = [];
     const started = yield* Deferred.make<void>();
     const docker = Containers.DockerCommands.of({
@@ -667,6 +694,7 @@ it.effect("cancelling a diagnostic container releases only that lease", () =>
       "/tmp/synthetic-snapshot",
       "/tmp/synthetic-advisory",
     );
+    // Aborted while the container is held. The asserting fiber stays alive, so this is not its signal.
     const controller = new AbortController();
     const fiber = yield* Effect.forkChild(
       containers.run({
@@ -691,5 +719,5 @@ it.effect("cancelling a diagnostic container releases only that lease", () =>
     const second = yield* capacity.acquireContainer();
     yield* capacity.releaseContainer(first);
     yield* capacity.releaseContainer(second);
-  }),
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
