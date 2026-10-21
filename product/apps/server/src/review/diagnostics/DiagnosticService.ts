@@ -86,10 +86,11 @@ export class SnapshotFiles extends Context.Service<
 export class DiagnosticOutputSeal extends Context.Service<
   DiagnosticOutputSeal,
   {
-    readonly seal: (
+    readonly seal: <A>(
       snapshotId: C.SnapshotId,
       text: SealText,
-    ) => Effect.Effect<SealedText, C.ReviewError>;
+      admit: (sealed: SealedText) => Effect.Effect<A, C.ReviewError>,
+    ) => Effect.Effect<A, C.ReviewError>;
   }
 >()("t3/review/diagnostics/DiagnosticService/DiagnosticOutputSeal") {}
 
@@ -414,104 +415,112 @@ const make = Effect.gen(function* () {
         );
       }
 
-      // Seal after the container returns so the preparation session can use
-      // secrets discovered while the scan was running.
-      const sealed = yield* outputSeal.seal(request.snapshotId, {
-        stdout: result.stdout,
-        stderr: result.stderr,
-        messages: parsed.alerts.map((alert) => alert.message),
-        errors: parsed.errors,
-        paths: [...parsed.alerts.map((alert) => alert.path), ...parsed.skippedPaths],
-        ruleIds: parsed.alerts.map((alert) => alert.ruleId),
-      });
-      if (
-        !sealed.clean ||
-        Buffer.byteLength(sealed.stdout) + Buffer.byteLength(sealed.stderr) > OUTPUT_LIMIT
-      ) {
-        return yield* stop(
-          request,
-          "failed",
-          sealed.clean
-            ? "Scanner output could not be stored inside its limit."
-            : "Scanner output still contained a known secret after masking.",
-          pin,
-        );
-      }
+      // Seal and store before releasing the preparation permit. A secret learned
+      // by another fiber waits until this publication has finished.
+      return yield* outputSeal.seal(
+        request.snapshotId,
+        {
+          stdout: result.stdout,
+          stderr: result.stderr,
+          messages: parsed.alerts.map((alert) => alert.message),
+          errors: parsed.errors,
+          paths: [...parsed.alerts.map((alert) => alert.path), ...parsed.skippedPaths],
+          ruleIds: parsed.alerts.map((alert) => alert.ruleId),
+        },
+        (sealed) =>
+          Effect.gen(function* () {
+            if (
+              !sealed.clean ||
+              Buffer.byteLength(sealed.stdout) + Buffer.byteLength(sealed.stderr) > OUTPUT_LIMIT
+            ) {
+              return yield* stop(
+                request,
+                "failed",
+                sealed.clean
+                  ? "Scanner output could not be stored inside its limit."
+                  : "Scanner output still contained a known secret after masking.",
+                pin,
+              );
+            }
 
-      const content = {
-        snapshotId: request.snapshotId,
-        tool: request.tool,
-        configurationDigest: request.configurationDigest,
-        advisoryDigest: request.advisoryDigest,
-        stdout: sealed.stdout,
-        stderr: sealed.stderr,
-      };
-      const artifactKey = `diagnostic-raw-${hash(canonical(content))}`;
-      const brandedId = yield* Schema.decodeUnknownEffect(C.ArtifactId)(artifactKey).pipe(
-        Effect.mapError(
-          () =>
-            new C.ReviewError({
-              code: "DIAGNOSTIC_ARTIFACT",
-              message: "The diagnostic artifact id is not valid.",
-              field: null,
-              retry: "none",
-            }),
-        ),
+            const content = {
+              snapshotId: request.snapshotId,
+              tool: request.tool,
+              configurationDigest: request.configurationDigest,
+              advisoryDigest: request.advisoryDigest,
+              stdout: sealed.stdout,
+              stderr: sealed.stderr,
+            };
+            const artifactKey = `diagnostic-raw-${hash(canonical(content))}`;
+            const brandedId = yield* Schema.decodeUnknownEffect(C.ArtifactId)(artifactKey).pipe(
+              Effect.mapError(
+                () =>
+                  new C.ReviewError({
+                    code: "DIAGNOSTIC_ARTIFACT",
+                    message: "The diagnostic artifact id is not valid.",
+                    field: null,
+                    retry: "none",
+                  }),
+              ),
+            );
+            const prior = yield* artifacts.read(brandedId);
+            if (prior && canonical(prior) !== canonical(content)) {
+              return yield* stop(
+                request,
+                "failed",
+                "Retained diagnostic evidence does not match this result.",
+                pin,
+              );
+            }
+            const artifactId = yield* artifacts.put({ id: artifactKey, content });
+            const collected = alertsFrom(request.tool, parsed, files, sealed, artifactId);
+            const outcome = decideOutcome(
+              request.tool,
+              result.exitCode,
+              parsed,
+              collected.alerts.length,
+              collected.skipped.length > 0 ||
+                collected.rejected ||
+                collected.withheld ||
+                result.truncated,
+            );
+            const keepDetails = outcome !== "failed";
+            const errors = [
+              ...(outcome === "failed" && result.exitCode !== 0 && result.exitCode !== null
+                ? [`The scanner exited with code ${result.exitCode}.`]
+                : []),
+              ...(outcome === "failed" && !parsed.ok
+                ? ["The scanner did not return a JSON report."]
+                : []),
+              ...(outcome === "partial" && result.exitCode === Osv.OSV_EXIT.noPackages
+                ? ["OSV-Scanner found no package sources."]
+                : []),
+              ...(keepDetails && parsed.unreadable > 0
+                ? ["A scanner result could not be read."]
+                : []),
+              ...(keepDetails ? sealed.errors : []),
+              ...(keepDetails && collected.rejected
+                ? ["A scanner path could not be mapped to the snapshot."]
+                : []),
+              ...(keepDetails && collected.withheld
+                ? ["A scanner identifier was withheld because it contained protected material."]
+                : []),
+              ...(keepDetails && sealed.stderr.trim().length > 0
+                ? [sealed.stderr.trim().slice(0, 500)]
+                : []),
+            ];
+            return yield* publish({
+              request,
+              toolVersion: pin.toolVersion,
+              imageDigest: pin.imageDigest,
+              outcome,
+              alerts: keepDetails ? collected.alerts : [],
+              skippedPaths: keepDetails ? collected.skipped : [],
+              errors,
+              artifactIds: [artifactId],
+            });
+          }),
       );
-      const prior = yield* artifacts.read(brandedId);
-      if (prior && canonical(prior) !== canonical(content)) {
-        return yield* stop(
-          request,
-          "failed",
-          "Retained diagnostic evidence does not match this result.",
-          pin,
-        );
-      }
-      const artifactId = yield* artifacts.put({ id: artifactKey, content });
-      const collected = alertsFrom(request.tool, parsed, files, sealed, artifactId);
-      const outcome = decideOutcome(
-        request.tool,
-        result.exitCode,
-        parsed,
-        collected.alerts.length,
-        collected.skipped.length > 0 ||
-          collected.rejected ||
-          collected.withheld ||
-          result.truncated,
-      );
-      const keepDetails = outcome !== "failed";
-      const errors = [
-        ...(outcome === "failed" && result.exitCode !== 0 && result.exitCode !== null
-          ? [`The scanner exited with code ${result.exitCode}.`]
-          : []),
-        ...(outcome === "failed" && !parsed.ok
-          ? ["The scanner did not return a JSON report."]
-          : []),
-        ...(outcome === "partial" && result.exitCode === Osv.OSV_EXIT.noPackages
-          ? ["OSV-Scanner found no package sources."]
-          : []),
-        ...(keepDetails && parsed.unreadable > 0 ? ["A scanner result could not be read."] : []),
-        ...(keepDetails ? sealed.errors : []),
-        ...(keepDetails && collected.rejected
-          ? ["A scanner path could not be mapped to the snapshot."]
-          : []),
-        ...(keepDetails && collected.withheld
-          ? ["A scanner identifier was withheld because it contained protected material."]
-          : []),
-        ...(keepDetails && sealed.stderr.trim().length > 0
-          ? [sealed.stderr.trim().slice(0, 500)]
-          : []),
-      ];
-      return yield* publish({
-        request,
-        toolVersion: pin.toolVersion,
-        imageDigest: pin.imageDigest,
-        outcome,
-        alerts: keepDetails ? collected.alerts : [],
-        skippedPaths: keepDetails ? collected.skipped : [],
-        errors,
-        artifactIds: [artifactId],
-      });
     });
 
   return DiagnosticService.of({ run });

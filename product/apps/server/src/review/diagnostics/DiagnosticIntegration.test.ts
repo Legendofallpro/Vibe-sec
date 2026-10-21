@@ -63,6 +63,7 @@ const scan = (
     readonly advisories?: Advisory.AdvisoryCache["Service"];
     readonly pins?: null;
     readonly job?: C.ReviewJob;
+    readonly limits?: C.ReviewLimits;
   } = {},
 ) =>
   diagnoseReview({
@@ -73,6 +74,7 @@ const scan = (
     containers,
     advisories: extra.advisories ?? emptyAdvisories,
     ...(extra.pins === null ? { pins: null } : {}),
+    ...(extra.limits ? { limits: extra.limits } : {}),
   });
 
 const container = (
@@ -140,14 +142,17 @@ it.effect("a secret learned during the scan is masked before retention and inves
     });
     yield* rig.use(({ job, session, store, task }) =>
       Effect.gen(function* () {
-        const before = yield* session.sealOutput({
-          stdout: canary,
-          stderr: "",
-          messages: [],
-          errors: [],
-          paths: [],
-          ruleIds: [],
-        });
+        const before = yield* session.sealOutput(
+          {
+            stdout: canary,
+            stderr: "",
+            messages: [],
+            errors: [],
+            paths: [],
+            ruleIds: [],
+          },
+          (sealed) => Effect.succeed(sealed),
+        );
         // The scanner has not returned yet, so this value is still unknown.
         expect(before.stdout).toContain(canary);
         const material = yield* Preparation.materialFromString(
@@ -317,8 +322,9 @@ it.effect("unsafe identifiers are withheld and a missing pin or database is not 
         expect(packages?.outcome).toBe("failed");
         expect(packages?.alerts).toEqual([]);
         expect(packages?.errors.join(" ")).toMatch(/advisory database is missing/i);
-        expect(database.partial).toBe(false);
-        expect(missingDb.calls.map((call) => call.tool)).toEqual(["semgrep-ce"]);
+        // The withheld Semgrep result is already retained for this review.
+        expect(database.partial).toBe(true);
+        expect(missingDb.calls).toEqual([]);
       }),
     );
   }),
@@ -340,18 +346,6 @@ it.effect("malformed output, cancellation and the check deadline stay explicit",
           (yield* store.events(job.id)).some((event) => event.type === "diagnostic.leads"),
         ).toBe(false);
 
-        const mixed = container((request) =>
-          echoed(
-            request,
-            semgrepReport([finding("app.ts", "matched"), { check_id: "", path: "app.ts" }]),
-          ),
-        );
-        const partial = yield* scan(rigFields(job, session, store), mixed.service);
-        const mixedResult = partial.observations.find((item) => item.request.tool === "semgrep-ce");
-        expect(mixedResult?.outcome).toBe("partial");
-        expect(mixedResult?.alerts).toHaveLength(1);
-        expect(partial.partial).toBe(true);
-
         const cancelled = container((request) => echoed(request, semgrepReport([])));
         const controller = new AbortController();
         controller.abort();
@@ -363,19 +357,42 @@ it.effect("malformed output, cancellation and the check deadline stay explicit",
           "cancelled",
         ]);
         expect(cancelled.calls).toEqual([]);
-
+      }),
+    );
+    const mixedRig = PreparationRig.directFixture();
+    yield* mixedRig.use(({ job, session, store }) =>
+      Effect.gen(function* () {
+        const mixed = container((request) =>
+          echoed(
+            request,
+            semgrepReport([finding("app.ts", "matched"), { check_id: "", path: "app.ts" }]),
+          ),
+        );
+        const partial = yield* scan(rigFields(job, session, store), mixed.service);
+        const mixedResult = partial.observations.find((item) => item.request.tool === "semgrep-ce");
+        expect(mixedResult?.outcome).toBe("partial");
+        expect(mixedResult?.alerts).toHaveLength(1);
+        expect(partial.partial).toBe(true);
+        expect(JSON.stringify(mixedResult?.alerts)).not.toContain("***");
+      }),
+    );
+    const timedRig = PreparationRig.directFixture();
+    yield* timedRig.use(({ job, session, store }) =>
+      Effect.gen(function* () {
         const timed = container((request) => echoed(request, semgrepReport([])));
-        yield* scan(rigFields(job, session, store), timed.service, {
-          job: {
-            ...job,
-            profile: {
-              ...job.profile,
-              limits: { ...job.profile.limits, jobMs: 9_000, taskMs: 8_000, checkMs: 1_234 },
-            },
-          },
+        const first = yield* scan(rigFields(job, session, store), timed.service, {
+          limits: { ...job.profile.limits, jobMs: 2_000, taskMs: 8_000, checkMs: 9_000 },
         });
-        expect(timed.calls[0]?.timeoutMs).toBe(1_234);
+        expect(timed.calls[0]?.timeoutMs).toBe(2_000);
         expect(timed.calls[0]?.network).toBe("none");
+        const again = container((request) =>
+          echoed(request, semgrepReport([finding("app.ts", "later")])),
+        );
+        const repeated = yield* scan(rigFields(job, session, store), again.service);
+        expect(again.calls).toEqual([]);
+        expect(repeated.observations.find((item) => item.request.tool === "semgrep-ce")?.id).toBe(
+          first.observations.find((item) => item.request.tool === "semgrep-ce")?.id,
+        );
       }),
     );
   }),
@@ -393,6 +410,7 @@ it.effect("repeated results keep one artifact and a legacy session stores nothin
         const again = yield* scan(rigFields(job, session, store), againContainers.service);
         const left = first.observations.find((item) => item.request.tool === "semgrep-ce");
         const right = again.observations.find((item) => item.request.tool === "semgrep-ce");
+        expect(againContainers.calls).toEqual([]);
         expect(left?.id).toBe(right?.id);
         expect(left?.artifactIds).toEqual(right?.artifactIds);
         const kept = yield* store.getArtifact(left!.artifactIds[0]!);
@@ -402,9 +420,10 @@ it.effect("repeated results keep one artifact and a legacy session stores nothin
           echoed(request, semgrepReport([finding("app.ts", "matched other")])),
         );
         const changed = yield* scan(rigFields(job, session, store), other.service);
-        const shifted = changed.observations.find((item) => item.request.tool === "semgrep-ce");
-        expect(shifted?.id).not.toBe(left?.id);
-        expect(shifted?.artifactIds[0]).not.toBe(left?.artifactIds[0]);
+        expect(other.calls).toEqual([]);
+        expect(changed.observations.find((item) => item.request.tool === "semgrep-ce")?.id).toBe(
+          left?.id,
+        );
         const conflict = yield* store
           .putArtifact({ ...kept!, content: { tampered: true }, digest: "tampered" })
           .pipe(Effect.flip);
@@ -422,6 +441,87 @@ it.effect("repeated results keep one artifact and a legacy session stores nothin
         });
         expect(legacy.observations).toEqual([]);
         expect(yield* store.events(job.id)).toEqual(untouched);
+      }),
+    );
+  }),
+);
+
+it.effect("publication waits for the preparation permit before another secret can change it", () =>
+  Effect.gen(function* () {
+    const learned = yield* Deferred.make<void>();
+    let waiter: Fiber.Fiber<C.PreparedMaterial, C.ReviewError> | null = null;
+    const rig = PreparationRig.directFixture({
+      sourceText: secretText,
+      scannerIO: {
+        acquire: (invocation) =>
+          Effect.succeed({
+            writeInput: () => Effect.void,
+            closeInput: () => Effect.void,
+            stdout: Stream.make(
+              Buffer.from(
+                Buffer.from(invocation.input).includes(canary)
+                  ? JSON.stringify([{ RuleID: "fixture-rule", Match: secretText, Secret: canary }])
+                  : "[]",
+              ),
+            ),
+            stderr: Stream.empty,
+            terminate: () => Effect.void,
+            kill: () => Effect.void,
+            closed: Effect.succeed({
+              exitCode: Buffer.from(invocation.input).includes(canary) ? 10 : 0,
+            }),
+          }),
+      },
+    });
+    yield* rig.use(({ job, session, store, task }) =>
+      Effect.gen(function* () {
+        const material = yield* Preparation.materialFromString(
+          job.id,
+          { kind: "requirement", requirementIndex: 0, field: "text" },
+          secretText,
+        );
+        const recording = {
+          ...store,
+          putArtifact: (artifact: Store.StoredArtifact) =>
+            Effect.gen(function* () {
+              if (artifact.kind === "diagnostic-raw" && waiter === null) {
+                waiter = yield* Effect.forkChild(
+                  session
+                    .prepare(material, windowFor(task), new AbortController().signal, {
+                      retainUntil: () => Effect.void,
+                    })
+                    .pipe(Effect.tap(() => Deferred.succeed(learned, undefined))),
+                );
+                yield* Effect.yieldNow;
+                yield* Effect.yieldNow;
+                // The seal still holds the preparation permit, so this scan cannot commit yet.
+                expect(yield* Deferred.isDone(learned)).toBe(false);
+                const stored = yield* store.putArtifact(artifact);
+                expect(yield* Deferred.isDone(learned)).toBe(false);
+                expect(JSON.stringify(artifact.content)).toContain(canary);
+                return stored;
+              }
+              return yield* store.putArtifact(artifact);
+            }),
+        };
+        const semgrep = container((request) =>
+          echoed(request, semgrepReport([finding("app.ts", `quoted ${canary}`, secretText)])),
+        );
+        yield* scan(rigFields(job, session, recording), semgrep.service);
+        if (waiter) yield* Fiber.join(waiter);
+        const reread = yield* session.sealOutput(
+          {
+            stdout: secretText,
+            stderr: "",
+            messages: [],
+            errors: [],
+            paths: ["app.ts"],
+            ruleIds: ["vibe-sec.node-eval"],
+          },
+          (sealed) => Effect.succeed(sealed),
+        );
+        expect(reread.stdout).not.toContain(canary);
+        expect(reread.clean).toBe(true);
       }),
     );
   }),
@@ -526,5 +626,70 @@ it.effect("diagnostic containers borrow the shared allowance and always release 
     const right = yield* capacity.acquireContainer();
     yield* capacity.releaseContainer(left);
     yield* capacity.releaseContainer(right);
+  }),
+);
+
+it.effect("cancelling a diagnostic container releases only that lease", () =>
+  Effect.gen(function* () {
+    const lock = readDiagnosticLock(lockPath);
+    const removed: string[] = [];
+    const started = yield* Deferred.make<void>();
+    const docker = Containers.DockerCommands.of({
+      run: (args, _input, _timeout, signal) =>
+        Effect.gen(function* () {
+          if (args[0] === "rm") {
+            removed.push(args[2] ?? "");
+            return { exitCode: 0, termination: "exited" as const, stdout: blank, stderr: blank };
+          }
+          yield* Deferred.succeed(started, undefined);
+          return yield* Effect.callback<Containers.DockerCommandResult, never>((resume) => {
+            const finish = () =>
+              resume(
+                Effect.succeed({
+                  exitCode: null,
+                  termination: "cancelled",
+                  stdout: blank,
+                  stderr: blank,
+                }),
+              );
+            if (signal?.aborted) finish();
+            else signal?.addEventListener("abort", finish, { once: true });
+            return Effect.sync(() => signal?.removeEventListener("abort", finish));
+          });
+        }),
+    });
+    const capacity = yield* Containers.ExecutionCapacity.pipe(
+      Effect.provide(Containers.capacityLayer),
+    );
+    const containers = dockerContainers(
+      docker,
+      capacity,
+      "/tmp/synthetic-snapshot",
+      "/tmp/synthetic-advisory",
+    );
+    const controller = new AbortController();
+    const fiber = yield* Effect.forkChild(
+      containers.run({
+        tool: "semgrep-ce",
+        imageDigest: lock["semgrep-ce"].imageDigest,
+        toolVersion: lock["semgrep-ce"].toolVersion,
+        argv: ["semgrep", "--json"],
+        network: "none",
+        timeoutMs: 5_000,
+        signal: controller.signal,
+      }),
+    );
+    yield* Deferred.await(started);
+    const unrelated = yield* capacity.acquireContainer();
+    controller.abort();
+    const result = yield* Fiber.join(fiber);
+    expect(result.termination).toBe("cancelled");
+    expect(removed.every((name) => name.startsWith("review-diagnostic-"))).toBe(true);
+    expect(removed).not.toContain("review-container-other");
+    yield* capacity.releaseContainer(unrelated);
+    const first = yield* capacity.acquireContainer();
+    const second = yield* capacity.acquireContainer();
+    yield* capacity.releaseContainer(first);
+    yield* capacity.releaseContainer(second);
   }),
 );

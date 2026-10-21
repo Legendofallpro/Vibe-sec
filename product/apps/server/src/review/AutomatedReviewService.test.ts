@@ -122,6 +122,7 @@ const setup = Effect.fnUntraced(function* (
       session: SecretPreparation.SecretPreparation["Service"],
       signal: AbortSignal,
       store: Store.ReviewStore["Service"],
+      limits: C.ReviewLimits,
     ) => Effect.Effect<{ readonly partial: boolean }, C.ReviewError>;
     submitDuring?: C.ReviewRole;
     duplicateSubmission?: boolean;
@@ -374,7 +375,8 @@ const setup = Effect.fnUntraced(function* (
             : PreparationRig.legacySession;
           const diagnose =
             options.diagnose && secretPreparation
-              ? (signal: AbortSignal) => options.diagnose!(job, session, signal, store)
+              ? (signal: AbortSignal, limits: C.ReviewLimits) =>
+                  options.diagnose!(job, session, signal, store, limits)
               : undefined;
           return {
             secretPreparation: session,
@@ -4221,27 +4223,32 @@ it.effect("diagnostic leads reach investigation and do not become findings", () 
       usage: { controllableRequests: 1 },
       remoteStop: "confirmed",
     });
+    const timeouts: number[] = [];
     const test = yield* setup({
       sourceFilename: "app.ts",
       preparedContext: { key, binary: "YmluYXJ5", received: () => Effect.void },
       onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
-      diagnose: (job, session, signal, store) =>
+      diagnose: (job, session, signal, store, limits) =>
         diagnoseReview({
           job,
           session,
           signal,
           store,
+          limits,
           containers: Diagnostics.DiagnosticContainers.of({
             run: (request) =>
-              Effect.succeed({
-                tool: request.tool,
-                exitCode: request.tool === "semgrep-ce" ? 0 : 1,
-                termination: "exited",
-                stdout: request.tool === "semgrep-ce" ? semgrep : "",
-                stderr: "",
-                truncated: false,
-                toolVersion: request.toolVersion,
-                imageDigest: request.imageDigest,
+              Effect.sync(() => {
+                timeouts.push(request.timeoutMs);
+                return {
+                  tool: request.tool,
+                  exitCode: request.tool === "semgrep-ce" ? 0 : 1,
+                  termination: "exited" as const,
+                  stdout: request.tool === "semgrep-ce" ? semgrep : "",
+                  stderr: "",
+                  truncated: false,
+                  toolVersion: request.toolVersion,
+                  imageDigest: request.imageDigest,
+                };
               }),
           }),
         }),
@@ -4339,6 +4346,8 @@ it.effect("diagnostic leads reach investigation and do not become findings", () 
         expect(retained).not.toContain(spelling);
       const decisions = yield* test.service.findings(job.id, principal);
       expect(decisions.every((decision) => decision.findingId === findingId)).toBe(true);
+      expect(timeouts.some((timeout) => timeout > 0 && timeout <= 60_000)).toBe(true);
+      expect(timeouts.some((timeout) => timeout >= 900_000)).toBe(false);
     } finally {
       yield* test.dispose();
     }
@@ -4359,6 +4368,108 @@ it.effect("a review without the diagnostic stage keeps its previous result", () 
       expect(events.some((event) => event.type.startsWith("diagnostic."))).toBe(false);
       const finished = yield* test.service.inspect(job.id, principal);
       expect(finished.state).toBe("completed");
+    } finally {
+      yield* test.dispose();
+    }
+  }),
+);
+
+it.effect("a scanner lead reaches investigation without a discovery candidate", () =>
+  Effect.gen(function* () {
+    const report = yield* Deferred.make<void>();
+    const seen: { role: C.ReviewRole; context: string }[] = [];
+    const semgrep = JSON.stringify({
+      version: "1.181.0",
+      results: [
+        {
+          check_id: "vibe-sec.node-eval",
+          path: "app.ts",
+          start: { line: 1, col: 1 },
+          end: { line: 1, col: 8 },
+          extra: { message: "matched eval", severity: "ERROR", lines: "eval(input)" },
+        },
+      ],
+      errors: [],
+      paths: { scanned: ["app.ts"] },
+    });
+    const test = yield* setup({
+      sourceFilename: "app.ts",
+      preparedContext: {
+        key: "engine-lead-only",
+        binary: "YmluYXJ5",
+        received: () => Effect.void,
+      },
+      onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
+      diagnose: (job, session, signal, store, limits) =>
+        diagnoseReview({
+          job,
+          session,
+          signal,
+          store,
+          limits,
+          containers: Diagnostics.DiagnosticContainers.of({
+            run: (request) =>
+              Effect.succeed({
+                tool: request.tool,
+                exitCode: request.tool === "semgrep-ce" ? 0 : 1,
+                termination: "exited",
+                stdout: request.tool === "semgrep-ce" ? semgrep : "",
+                stderr: "",
+                truncated: false,
+                toolVersion: request.toolVersion,
+                imageDigest: request.imageDigest,
+              }),
+          }),
+        }),
+      dispatch: (task, _tools, input) =>
+        Effect.gen(function* () {
+          const context = JSON.stringify(yield* input.context(task));
+          seen.push({ role: task.role, context });
+          if (task.role === "discovery")
+            return {
+              status: "completed" as const,
+              artifact: {
+                role: "discovery" as const,
+                candidates: [],
+                reviewedPaths: ["app.ts", "binary.dat"],
+                unreviewedPaths: [],
+              },
+              actualConnectionId: task.route.connectionId,
+              actualModel: "observed-model",
+              usage: { controllableRequests: 1 },
+              remoteStop: "confirmed" as const,
+            };
+          if (task.role === "investigation")
+            return yield* Runner.error(
+              "SYNTHETIC_STOP",
+              "The lead was visible and no candidate was submitted.",
+            );
+          return {
+            status: "completed" as const,
+            artifact: {
+              role: "reporting" as const,
+              narrative: "No finding was established from the scanner lead.",
+              findingIds: [],
+              observationIds: [],
+            },
+            actualConnectionId: task.route.connectionId,
+            actualModel: "observed-model",
+            usage: { controllableRequests: 1 },
+            remoteStop: "confirmed" as const,
+          };
+        }),
+    });
+    try {
+      const job = yield* test.service.create(test.input, principal, "diagnostic-lead-only");
+      yield* Deferred.await(report);
+      const discovery = seen.find((item) => item.role === "discovery");
+      const investigation = seen.find((item) => item.role === "investigation");
+      expect(discovery?.context).not.toContain("scanner-lead");
+      expect(investigation?.context).toContain("scanner-lead");
+      expect(investigation?.context).toContain("vibe-sec.node-eval");
+      expect(yield* test.run(test.rig.store.listCandidates(job.id))).toEqual([]);
+      expect(yield* test.service.findings(job.id, principal)).toEqual([]);
+      expect((yield* test.service.inspect(job.id, principal)).state).toBe("partial");
     } finally {
       yield* test.dispose();
     }

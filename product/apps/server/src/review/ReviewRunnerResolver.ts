@@ -341,7 +341,7 @@ const make = Effect.gen(function* () {
   ): Engine.FrozenExecution["diagnose"] =>
     docker === null
       ? undefined
-      : (signal) =>
+      : (signal, limits) =>
           diagnoseReview({
             job,
             session,
@@ -349,6 +349,7 @@ const make = Effect.gen(function* () {
             store: reviews,
             capacity,
             docker,
+            limits,
           });
   const select = (job: C.ReviewJob, recordedIdentity: string | null) =>
     selection.withPermit(

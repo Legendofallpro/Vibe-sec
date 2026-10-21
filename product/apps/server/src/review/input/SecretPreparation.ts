@@ -62,7 +62,14 @@ export class SecretPreparation extends Context.Service<
      * Mask scanner prose with the secrets known at this moment.
      * Paths and rule ids that contain a secret are null, not starred.
      */
-    readonly sealOutput: (text: SealText) => Effect.Effect<SealedText, C.ReviewError>;
+    /**
+     * Seal and publish in one permit. A secret learned by another fiber cannot
+     * land between the mask and the store write.
+     */
+    readonly sealOutput: <A>(
+      text: SealText,
+      admit: (sealed: SealedText) => Effect.Effect<A, C.ReviewError>,
+    ) => Effect.Effect<A, C.ReviewError>;
     readonly finalizeProviderBody: (
       task: C.RoleTask,
       selectedConnectionId: C.ConnectionId,
@@ -1296,7 +1303,7 @@ const make = Effect.gen(function* () {
       registerSelected,
       assertNoKnownValue: (task, value) =>
         vocabularyLimited ? Effect.fail(error()) : guard.assertNoKnownValue(task, value),
-      sealOutput: (text) =>
+      sealOutput: (text, admit) =>
         mutex.withPermit(
           Effect.gen(function* () {
             if (closed || vocabularyLimited) return yield* error();
@@ -1361,7 +1368,7 @@ const make = Effect.gen(function* () {
               ...paths.filter((path) => path !== null),
               ...ruleIds.filter((ruleId) => ruleId !== null),
             ].join("\n");
-            return {
+            const sealed = {
               stdout,
               stderr,
               messages,
@@ -1370,6 +1377,8 @@ const make = Effect.gen(function* () {
               ruleIds,
               clean: !containsKnownSecret(visible, detected),
             } satisfies SealedText;
+            // Still holding the preparation permit, so this write sees the same secrets.
+            return yield* admit(sealed);
           }),
         ),
       finalizeProviderBody,

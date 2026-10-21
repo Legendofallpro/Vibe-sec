@@ -63,6 +63,7 @@ export interface FrozenExecution {
    */
   readonly diagnose?: (
     signal: AbortSignal,
+    limits: C.ReviewLimits,
   ) => Effect.Effect<{ readonly partial: boolean }, C.ReviewError>;
 }
 /** Selection must freeze settings/runtime and resolve an original saved identity on recovery. */
@@ -278,6 +279,7 @@ const make = Effect.gen(function* () {
   const contextGrants = Effect.fnUntraced(function* (
     job: C.ReviewJob,
     findingIds: ReadonlyArray<C.FindingId>,
+    role: C.ReviewRole,
   ) {
     const grants: C.ArtifactId[] = [];
     for (const candidate of yield* store.listCandidates(job.id))
@@ -297,8 +299,8 @@ const make = Effect.gen(function* () {
       )
         grants.push(artifactId(event.payload.artifactId));
       if (
+        role === "investigation" &&
         event.type === "diagnostic.leads" &&
-        findingIds.length > 0 &&
         typeof event.payload.artifactId === "string"
       )
         grants.push(artifactId(event.payload.artifactId));
@@ -417,7 +419,7 @@ const make = Effect.gen(function* () {
       snapshotId: job.snapshotId,
       route,
       remaining: limits,
-      contextArtifactIds: yield* contextGrants(job, findingIds),
+      contextArtifactIds: yield* contextGrants(job, findingIds, role),
     });
     yield* store.putTask(task);
     yield* Tools.bindTaskFocus(store, task, findingIds);
@@ -1047,7 +1049,8 @@ const make = Effect.gen(function* () {
       time._tag === "Success" ? setTimeout(() => controller.abort(), time.success.jobMs) : null;
     yield* Effect.gen(function* () {
       if (frozen.diagnose && frozen.secretPreparation.mode === "closed-model-text-v1") {
-        const diagnosed = yield* frozen.diagnose(controller.signal).pipe(Effect.result);
+        const limits = time._tag === "Success" ? time.success : job.profile.limits;
+        const diagnosed = yield* frozen.diagnose(controller.signal, limits).pipe(Effect.result);
         if (diagnosed._tag === "Failure") {
           partial = true;
           yield* record(job, "review.limited", {
@@ -1066,6 +1069,15 @@ const make = Effect.gen(function* () {
       yield* attemptRole("discovery", []);
       yield* foldPreparation;
       const groups = candidateGroups(yield* store.listCandidates(job.id));
+      if (
+        groups.length === 0 &&
+        (yield* store.events(job.id)).some((event) => event.type === "diagnostic.leads")
+      ) {
+        // The lead is investigation input. It still has to be submitted as a candidate
+        // before challenge or evidence will accept it.
+        yield* attemptRole("investigation", []);
+        yield* foldPreparation;
+      }
       const primaryIds: C.FindingId[] = [];
       for (const group of groups) {
         const candidate = group[0]!;

@@ -103,11 +103,14 @@ const harness = (input: {
           list: () => Effect.succeed(input.files.map((path) => ({ path }))),
         }),
         Layer.succeed(Service.DiagnosticOutputSeal, {
-          seal: (_snapshotId, text) =>
-            Effect.sync(() => {
-              input.whenReadingSecrets?.();
-              return sealKnownSpellings(input.secrets ?? [], text);
-            }),
+          seal: (_snapshotId, text, admit) =>
+            Effect.flatMap(
+              Effect.sync(() => {
+                input.whenReadingSecrets?.();
+                return sealKnownSpellings(input.secrets ?? [], text);
+              }),
+              admit,
+            ),
         }),
         Layer.succeed(Service.DiagnosticPins, {
           get: (tool) => Effect.succeed(pin && pin.tool === tool ? pin : null),

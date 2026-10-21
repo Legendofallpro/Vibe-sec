@@ -3,7 +3,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as C from "@t3tools/contracts";
-import { Effect, Layer, Schema } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 import * as DateTime from "effect/DateTime";
 import * as Result from "../worker/VitestResult.ts";
 import * as Containers from "../worker/ContainerController.ts";
@@ -34,6 +34,15 @@ const unavailableResult = (request: Diagnostics.ContainerRequest): Diagnostics.C
   imageDigest: request.imageDigest,
 });
 
+const readPins = (override: DiagnosticLock | null | undefined): DiagnosticLock | null => {
+  if (override !== undefined) return override;
+  try {
+    return readDiagnosticLock(lockPath);
+  } catch {
+    return null;
+  }
+};
+
 const imageReference = (tool: D.DiagnosticTool, digest: string) => {
   try {
     const raw = JSON.parse(NodeFS.readFileSync(lockPath, "utf8")) as Record<
@@ -61,63 +70,68 @@ export const dockerContainers = (
 ): Diagnostics.DiagnosticContainers["Service"] =>
   Diagnostics.DiagnosticContainers.of({
     run: (request) =>
-      Effect.gen(function* () {
-        const lease = yield* capacity.acquireContainer();
-        const name = `review-diagnostic-${request.tool}-${lease.slice(0, 8)}`;
-        const rules = NodePath.join(NodePath.dirname(lockPath), "diagnostics", "rules");
-        const mounts = [
-          "--mount",
-          `type=bind,source=${snapshotRoot},target=/snapshot,readonly`,
-          "--mount",
-          `type=bind,source=${rules},target=/rules,readonly`,
-        ];
-        if (request.tool === "osv-scanner") {
-          mounts.push("--mount", `type=bind,source=${databaseRoot},target=/advisory,readonly`);
-        }
-        const outcome = yield* Effect.ensuring(
-          docker
-            .run(
-              [
-                "run",
-                "--name",
-                name,
-                "--network",
-                "none",
-                "--read-only",
-                "--pull",
-                "never",
-                "--cap-drop",
-                "ALL",
-                "--entrypoint",
-                request.argv[0] ?? request.tool,
-                ...mounts,
-                imageReference(request.tool, request.imageDigest),
-                ...request.argv.slice(1),
-              ],
-              undefined,
-              request.timeoutMs,
-              request.signal,
-            )
-            .pipe(Effect.result),
-          docker
-            .run(["rm", "-f", name], undefined, 5000)
-            .pipe(
-              Effect.ignore,
-              Effect.andThen(capacity.releaseContainer(lease).pipe(Effect.ignore)),
-            ),
-        );
-        if (outcome._tag === "Failure") return unavailableResult(request);
-        return {
-          tool: request.tool,
-          exitCode: outcome.success.exitCode,
-          termination: outcome.success.termination,
-          stdout: Buffer.from(outcome.success.stdout.data).toString("utf8"),
-          stderr: Buffer.from(outcome.success.stderr.data).toString("utf8"),
-          truncated: outcome.success.stdout.truncated || outcome.success.stderr.truncated,
-          toolVersion: request.toolVersion,
-          imageDigest: request.imageDigest,
-        };
-      }).pipe(Effect.orElseSucceed(() => unavailableResult(request))),
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const lease = yield* restore(capacity.acquireContainer());
+          const name = `review-diagnostic-${request.tool}-${lease.slice(0, 8)}`;
+          const release = Effect.uninterruptible(
+            docker
+              .run(["rm", "-f", name], undefined, 5000)
+              .pipe(
+                Effect.ignore,
+                Effect.andThen(capacity.releaseContainer(lease).pipe(Effect.ignore)),
+              ),
+          );
+          const rules = NodePath.join(NodePath.dirname(lockPath), "diagnostics", "rules");
+          const mounts = [
+            "--mount",
+            `type=bind,source=${snapshotRoot},target=/snapshot,readonly`,
+            "--mount",
+            `type=bind,source=${rules},target=/rules,readonly`,
+          ];
+          if (request.tool === "osv-scanner") {
+            mounts.push("--mount", `type=bind,source=${databaseRoot},target=/advisory,readonly`);
+          }
+          const outcome = yield* Effect.ensuring(
+            restore(
+              docker.run(
+                [
+                  "run",
+                  "--name",
+                  name,
+                  "--network",
+                  "none",
+                  "--read-only",
+                  "--pull",
+                  "never",
+                  "--cap-drop",
+                  "ALL",
+                  "--entrypoint",
+                  request.argv[0] ?? request.tool,
+                  ...mounts,
+                  imageReference(request.tool, request.imageDigest),
+                  ...request.argv.slice(1),
+                ],
+                undefined,
+                request.timeoutMs,
+                request.signal,
+              ),
+            ).pipe(Effect.result),
+            release,
+          );
+          if (outcome._tag === "Failure") return unavailableResult(request);
+          return {
+            tool: request.tool,
+            exitCode: outcome.success.exitCode,
+            termination: outcome.success.termination,
+            stdout: Buffer.from(outcome.success.stdout.data).toString("utf8"),
+            stderr: Buffer.from(outcome.success.stderr.data).toString("utf8"),
+            truncated: outcome.success.stdout.truncated || outcome.success.stderr.truncated,
+            toolVersion: request.toolVersion,
+            imageDigest: request.imageDigest,
+          };
+        }),
+      ).pipe(Effect.orElseSucceed(() => unavailableResult(request))),
   });
 
 /** A missing tool or database is recorded on the observation. It does not by itself limit the review. */
@@ -131,7 +145,8 @@ export const coverageWasLimited = (observation: D.DiagnosticObservation) => {
   );
 };
 
-const limitsFor = (job: C.ReviewJob): C.ReviewLimits => ({ ...job.profile.limits });
+const limitsFor = (job: C.ReviewJob, supplied?: C.ReviewLimits): C.ReviewLimits =>
+  supplied ?? job.profile.limits;
 
 /**
  * Run both pinned scanners for one accepted review and store sealed leads.
@@ -147,19 +162,14 @@ export const runReviewDiagnostics = (input: {
   readonly pins?: DiagnosticLock | null;
   readonly capacity?: Containers.ExecutionCapacity["Service"];
   readonly docker?: Containers.DockerCommands["Service"];
+  /** Remaining review budget. The pipeline passes the original deadline, not a fresh one. */
+  readonly limits?: C.ReviewLimits;
 }) =>
   Effect.gen(function* () {
     if (input.session.mode !== "closed-model-text-v1") return [];
     const snapshot = yield* input.store.getSnapshot(input.job.snapshotId);
     if (!snapshot) return [];
-    let pins: DiagnosticLock | null = null;
-    if (input.pins === undefined) {
-      try {
-        pins = readDiagnosticLock(lockPath);
-      } catch {
-        pins = null;
-      }
-    } else pins = input.pins;
+    let pins = readPins(input.pins);
     const advisories =
       input.advisories ??
       (yield* Advisory.AdvisoryCache.pipe(
@@ -178,7 +188,7 @@ export const runReviewDiagnostics = (input: {
           Layer.provide(
             Layer.mergeAll(
               Layer.succeed(Diagnostics.DiagnosticOutputSeal, {
-                seal: (_snapshotId, text) => input.session.sealOutput(text),
+                seal: (_snapshotId, text, admit) => input.session.sealOutput(text, admit),
               }),
               Layer.succeed(Diagnostics.SnapshotFiles, {
                 list: (id) =>
@@ -225,24 +235,90 @@ export const runReviewDiagnostics = (input: {
         ),
       ),
     );
+    const events = yield* input.store.events(input.job.id);
     const observations = [];
     for (const tool of ["semgrep-ce", "osv-scanner"] as const) {
       const pin = pins?.[tool];
       const advisory =
         tool === "osv-scanner" ? (yield* advisories.read(Advisory.OSV_NPM_SOURCE)).digest : null;
+      const configurationDigest = pin?.configurationDigest ?? "0".repeat(64);
+      const intentId = `diagnostic-run:${input.job.snapshotId}:${tool}:${configurationDigest}:${advisory ?? "none"}`;
+      if (input.signal.aborted) {
+        observations.push(
+          yield* diagnostics.run(
+            {
+              snapshotId: input.job.snapshotId,
+              tool,
+              configurationDigest,
+              advisoryDigest: advisory,
+            },
+            limitsFor(input.job, input.limits),
+            input.signal,
+          ),
+        );
+        continue;
+      }
+      const retained = events.find(
+        (event) => event.type === "diagnostic.retained" && event.payload.intentId === intentId,
+      );
+      if (retained && typeof retained.payload.artifactId === "string") {
+        const found = yield* input.store.getArtifact(decodeArtifact(retained.payload.artifactId));
+        const decoded =
+          found &&
+          found.reviewId === input.job.id &&
+          found.snapshotId === input.job.snapshotId &&
+          found.kind === "diagnostic-observation"
+            ? yield* Schema.decodeUnknownEffect(C.DiagnosticObservation)(found.content).pipe(
+                Effect.option,
+              )
+            : Option.none();
+        if (
+          Option.isSome(decoded) &&
+          decoded.value.request.snapshotId === input.job.snapshotId &&
+          decoded.value.request.tool === tool &&
+          decoded.value.request.configurationDigest === configurationDigest &&
+          decoded.value.request.advisoryDigest === advisory
+        ) {
+          observations.push(decoded.value);
+          continue;
+        }
+      }
       const observation = yield* diagnostics.run(
         {
           snapshotId: input.job.snapshotId,
           tool,
-          configurationDigest: pin?.configurationDigest ?? "0".repeat(64),
+          configurationDigest,
           advisoryDigest: advisory,
         },
-        limitsFor(input.job),
+        limitsFor(input.job, input.limits),
         input.signal,
       );
       observations.push(observation);
-      if (observation.alerts.length === 0 && !coverageWasLimited(observation)) continue;
       const at = DateTime.formatIso(yield* DateTime.now);
+      const retainedContent = asJson(observation);
+      const retainedId = decodeArtifact(`diagnostic-observation-${observation.id}`);
+      yield* input.store.putArtifact({
+        id: retainedId,
+        reviewId: input.job.id,
+        snapshotId: input.job.snapshotId,
+        kind: "diagnostic-observation",
+        content: retainedContent,
+        digest: Result.digest(Result.canonicalJson(retainedContent)),
+      });
+      yield* input.store.appendNext(input.job.id, {
+        type: "diagnostic.retained",
+        handler: "information",
+        intentId,
+        at,
+        payload: {
+          artifactId: retainedId,
+          tool,
+          snapshotId: input.job.snapshotId,
+          configurationDigest,
+          advisoryDigest: advisory,
+        },
+      });
+      if (observation.alerts.length === 0 && !coverageWasLimited(observation)) continue;
       if (observation.alerts.length > 0) {
         const leads = leadsForInvestigation(observation);
         const content = asJson({ observationId: observation.id, leads });
