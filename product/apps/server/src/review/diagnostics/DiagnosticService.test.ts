@@ -776,3 +776,19 @@ it.effect("output_seal_runs_after_the_scan_and_refuses_secret_identifiers", () =
     expect(observation.skippedPaths.join(" ")).not.toContain(canary);
   }),
 );
+
+it.effect("an oversized report is stored as partial instead of escaping the effect", () =>
+  Effect.gen(function* () {
+    const results = Array.from({ length: 1001 }, (_, index) =>
+      finding("src/app.ts", index + 1, `eval(${index})`, `matched ${index}`),
+    );
+    const run = harness({
+      files: ["src/app.ts"],
+      script: script("semgrep-ce", semgrepReport(results), 0),
+    });
+    const observation = yield* run.run("semgrep-ce", null);
+    expect(observation.alerts).toHaveLength(1000);
+    expect(observation.outcome).toBe("partial");
+    expect(observation.errors.join(" ")).toMatch(/truncated/i);
+  }),
+);

@@ -4479,3 +4479,39 @@ it.effect("a scanner lead reaches investigation without a discovery candidate", 
     }
   }),
 );
+
+it.effect("diagnostics receive the time still left", () =>
+  Effect.gen(function* () {
+    const report = yield* Deferred.make<void>();
+    const seen: C.ReviewLimits[] = [];
+    const test = yield* setup({
+      sourceFilename: "app.ts",
+      preparedContext: {
+        key: "budget-key",
+        binary: "YmluYXJ5",
+        received: () => Effect.void,
+      },
+      profile: (profile) =>
+        decodeReviewProfile({
+          ...profile,
+          limits: { ...profile.limits, jobMs: 20000, taskMs: 300000, checkMs: 60000 },
+        }),
+      onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
+      diagnose: (_job, _session, _signal, _store, limits) =>
+        Effect.sync(() => {
+          seen.push(limits);
+          return { partial: false };
+        }),
+    });
+    try {
+      yield* test.service.create(test.input, principal, "remaining-diagnostic-budget");
+      yield* Deferred.await(report);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.jobMs).toBeGreaterThan(0);
+      expect(seen[0]?.jobMs).toBeLessThanOrEqual(20000);
+      expect(seen[0]?.checkMs).toBeLessThanOrEqual(60000);
+    } finally {
+      yield* test.dispose();
+    }
+  }),
+);

@@ -1044,26 +1044,36 @@ const make = Effect.gen(function* () {
         );
       }
     });
-    const time = yield* remaining(job).pipe(Effect.result);
+    const time = yield* remaining(job, undefined, false).pipe(Effect.result);
     const timer =
       time._tag === "Success" ? setTimeout(() => controller.abort(), time.success.jobMs) : null;
     yield* Effect.gen(function* () {
       if (frozen.diagnose && frozen.secretPreparation.mode === "closed-model-text-v1") {
-        const limits = time._tag === "Success" ? time.success : job.profile.limits;
-        const diagnosed = yield* frozen.diagnose(controller.signal, limits).pipe(Effect.result);
-        if (diagnosed._tag === "Failure") {
+        if (time._tag === "Failure") {
+          // The accepted cutoff is already spent. Do not open a fresh full window.
           partial = true;
           yield* record(job, "review.limited", {
             code: "DIAGNOSTIC_FAILED",
-            reason: diagnosed.failure.message,
+            reason: time.failure.message,
           });
-        } else if (diagnosed.success.partial) {
-          // A real scanner report was incomplete. An unavailable tool is not this case.
-          partial = true;
-          yield* record(job, "review.limited", {
-            code: "DIAGNOSTIC_PARTIAL",
-            reason: "A diagnostic scanner returned partial coverage.",
-          });
+        } else {
+          const diagnosed = yield* frozen
+            .diagnose(controller.signal, time.success)
+            .pipe(Effect.result);
+          if (diagnosed._tag === "Failure") {
+            partial = true;
+            yield* record(job, "review.limited", {
+              code: "DIAGNOSTIC_FAILED",
+              reason: diagnosed.failure.message,
+            });
+          } else if (diagnosed.success.partial) {
+            // A real scanner report was incomplete. An unavailable tool is not this case.
+            partial = true;
+            yield* record(job, "review.limited", {
+              code: "DIAGNOSTIC_PARTIAL",
+              reason: "A diagnostic scanner returned partial coverage.",
+            });
+          }
         }
       }
       yield* attemptRole("discovery", []);

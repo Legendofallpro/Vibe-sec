@@ -1,6 +1,6 @@
 import * as NodeCrypto from "node:crypto";
 import * as C from "@t3tools/contracts";
-import { Context, Effect, Layer, Schema } from "effect";
+import { Context, Effect, Layer, Option, Schema } from "effect";
 import * as D from "../../../../../packages/contracts/src/review/diagnostics.ts";
 import * as Advisory from "./AdvisoryStore.ts";
 import * as Osv from "./OsvAdapter.ts";
@@ -144,7 +144,7 @@ const canonical = (value: unknown): string =>
         )
       : item,
   );
-const decodeObservation = Schema.decodeUnknownSync(D.DiagnosticObservation);
+const decodeObservation = Schema.decodeUnknownEffect(D.DiagnosticObservation);
 const decodeArtifactId = Schema.decodeUnknownEffect(C.ArtifactId);
 const isLockfile = (path: string) => LOCKFILE_NAMES.has(path.split("/").at(-1) ?? "");
 
@@ -295,34 +295,68 @@ const make = Effect.gen(function* () {
     readonly skippedPaths?: readonly string[];
     readonly errors?: readonly string[];
     readonly artifactIds?: readonly C.ArtifactId[];
-  }) => {
-    const errors = (input.errors ?? []).slice(0, 32);
-    const observation = decodeObservation({
-      id: `diagnostic-${hash(
-        canonical({
-          request: input.request,
-          outcome: input.outcome,
-          errors,
-          alerts: (input.alerts ?? []).map((alert) => ({
-            fingerprint: alert.fingerprint,
-            path: alert.path,
-            ruleId: alert.ruleId,
-            message: alert.message,
-          })),
-          artifactIds: input.artifactIds ?? [],
-        }),
-      )}`,
-      request: input.request,
-      toolVersion: input.toolVersion,
-      imageDigest: input.imageDigest,
-      outcome: input.outcome,
-      alerts: input.alerts ?? [],
-      skippedPaths: input.skippedPaths ?? [],
-      errors,
-      artifactIds: input.artifactIds ?? [],
+  }) =>
+    Effect.gen(function* () {
+      const alertList = input.alerts ?? [];
+      const skippedList = input.skippedPaths ?? [];
+      // The contract stores at most 1000 of each. A larger report is partial, not a defect.
+      const alerts = alertList.slice(0, 1000);
+      const skippedPaths = skippedList.slice(0, 1000);
+      const truncated =
+        alerts.length !== alertList.length || skippedPaths.length !== skippedList.length;
+      const errors = [
+        ...(input.errors ?? []),
+        ...(truncated ? ["Scanner results were truncated to the observation limit."] : []),
+      ].slice(0, 32);
+      const outcome = truncated && input.outcome === "completed" ? "partial" : input.outcome;
+      const observation = {
+        id: `diagnostic-${hash(
+          canonical({
+            request: input.request,
+            outcome,
+            errors,
+            alerts: alerts.map((alert) => ({
+              fingerprint: alert.fingerprint,
+              path: alert.path,
+              ruleId: alert.ruleId,
+              message: alert.message,
+            })),
+            artifactIds: input.artifactIds ?? [],
+          }),
+        )}`,
+        request: input.request,
+        toolVersion: input.toolVersion,
+        imageDigest: input.imageDigest,
+        outcome,
+        alerts,
+        skippedPaths,
+        errors,
+        artifactIds: input.artifactIds ?? [],
+      };
+      const decoded = yield* decodeObservation(observation).pipe(Effect.option);
+      if (Option.isSome(decoded)) return decoded.value;
+      return yield* decodeObservation({
+        id: `diagnostic-${hash(canonical({ request: input.request, outcome: "failed" }))}`,
+        request: input.request,
+        toolVersion: input.toolVersion,
+        imageDigest: input.imageDigest,
+        outcome: "failed",
+        alerts: [],
+        skippedPaths: [],
+        errors: ["Scanner output could not be stored."],
+        artifactIds: [],
+      }).pipe(
+        Effect.mapError(
+          () =>
+            new C.ReviewError({
+              code: "DIAGNOSTIC_ARTIFACT",
+              message: "The diagnostic observation could not be stored.",
+              field: null,
+              retry: "none",
+            }),
+        ),
+      );
     });
-    return Effect.succeed(observation);
-  };
 
   const stop = (
     request: D.DiagnosticRequest,

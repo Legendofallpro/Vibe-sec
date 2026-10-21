@@ -354,6 +354,23 @@ it.effect("unsafe identifiers are withheld and a missing pin or database is not 
   }),
 );
 
+it.effect("a missing lockfile keeps the review partial and does not call osv", () =>
+  Effect.gen(function* () {
+    const rig = PreparationRig.directFixture();
+    yield* rig.use(({ job, session, store }) =>
+      Effect.gen(function* () {
+        const ran = container((request) => echoed(request, semgrepReport([])));
+        const diagnosed = yield* scan(rigFields(job, session, store), ran.service);
+        const packages = diagnosed.observations.find((item) => item.request.tool === "osv-scanner");
+        expect(packages?.outcome).toBe("partial");
+        expect(packages?.errors.join(" ")).toMatch(/lockfile/i);
+        expect(diagnosed.partial).toBe(true);
+        expect(ran.calls.map((call) => call.tool)).toEqual(["semgrep-ce"]);
+      }),
+    );
+  }),
+);
+
 it.effect("malformed output, cancellation and the check deadline stay explicit", () =>
   Effect.gen(function* () {
     const rig = PreparationRig.directFixture();

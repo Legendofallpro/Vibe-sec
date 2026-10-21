@@ -173,10 +173,10 @@ export const dockerContainers = (
       ).pipe(Effect.orElseSucceed(() => unavailableResult(request))),
   });
 
-/** A missing tool or database is recorded on the observation. It does not by itself limit the review. */
+/** Partial and timed-out scans limit the review. A missing pin or database is recorded and does not. */
 export const coverageWasLimited = (observation: D.DiagnosticObservation) => {
   if (observation.outcome === "completed" || observation.outcome === "cancelled") return false;
-  if (observation.outcome === "timeout") return true;
+  if (observation.outcome === "partial" || observation.outcome === "timeout") return true;
   return observation.errors.some((error) =>
     /withheld|could not be read|could not be mapped|known secret|could not be stored|JSON report|exited with code|no package sources/i.test(
       error,
@@ -355,20 +355,22 @@ export const runReviewDiagnostics = (input: {
         content: retainedContent,
         digest: Result.digest(Result.canonicalJson(retainedContent)),
       });
-      yield* input.store.appendNext(input.job.id, {
-        type: "diagnostic.retained",
-        handler: "information",
-        intentId,
-        at,
-        payload: {
-          artifactId: retainedId,
-          tool,
-          snapshotId: input.job.snapshotId,
-          configurationDigest,
-          advisoryDigest: advisory,
-        },
-      });
-      if (observation.alerts.length === 0 && !coverageWasLimited(observation)) continue;
+      if (observation.alerts.length === 0 && !coverageWasLimited(observation)) {
+        yield* input.store.appendNext(input.job.id, {
+          type: "diagnostic.retained",
+          handler: "information",
+          intentId,
+          at,
+          payload: {
+            artifactId: retainedId,
+            tool,
+            snapshotId: input.job.snapshotId,
+            configurationDigest,
+            advisoryDigest: advisory,
+          },
+        });
+        continue;
+      }
       if (observation.alerts.length > 0) {
         const leads = leadsForInvestigation(observation);
         const content = yield* decodeJson({ observationId: observation.id, leads });
@@ -403,6 +405,20 @@ export const runReviewDiagnostics = (input: {
           digest: Result.digest(Result.canonicalJson(content)),
         });
       }
+      // Remember the run only after its leads or coverage exist, so a failed put is retried.
+      yield* input.store.appendNext(input.job.id, {
+        type: "diagnostic.retained",
+        handler: "information",
+        intentId,
+        at,
+        payload: {
+          artifactId: retainedId,
+          tool,
+          snapshotId: input.job.snapshotId,
+          configurationDigest,
+          advisoryDigest: advisory,
+        },
+      });
     }
     return observations;
   });
