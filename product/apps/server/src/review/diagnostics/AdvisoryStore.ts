@@ -145,7 +145,7 @@ const MetaFile = Schema.Struct({
 const decodeMeta = Schema.decodeUnknownEffect(Schema.fromJsonString(MetaFile));
 const encodeMeta = Schema.encodeSync(Schema.fromJsonString(MetaFile));
 
-/** Layout OSV-Scanner reads when `--local-db-path` points at `root`. */
+/** On disk the zip is `osv-scanner/npm/all.zip`. The container mounts that directory at `$HOME/.cache/osv-scalibr`. */
 export const filesystemCacheLayer = (root: string) =>
   Layer.effect(
     AdvisoryCache,

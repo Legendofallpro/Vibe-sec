@@ -125,8 +125,16 @@ export const dockerContainers = (
             `type=bind,source=${rules},target=/rules,readonly`,
           ];
           if (request.tool === "osv-scanner") {
-            mounts.push("--mount", `type=bind,source=${databaseRoot},target=/advisory,readonly`);
+            // The pinned image reads the zip at $HOME/.cache/osv-scalibr/npm/all.zip.
+            // The cache directory on disk stays osv-scanner/npm/all.zip.
+            mounts.push(
+              "--mount",
+              `type=bind,source=${joinPath(databaseRoot, "osv-scanner")},target=/osv-home/.cache/osv-scalibr,readonly`,
+            );
           }
+          // Semgrep writes its settings under HOME, and Python needs /tmp.
+          // The snapshot, rules, and advisory zip stay read-only.
+          const home = request.tool === "osv-scanner" ? "/osv-home" : "/tmp";
           const outcome = yield* Effect.ensuring(
             restore(
               docker.run(
@@ -137,6 +145,10 @@ export const dockerContainers = (
                   "--network",
                   "none",
                   "--read-only",
+                  "--tmpfs",
+                  "/tmp",
+                  "-e",
+                  `HOME=${home}`,
                   "--pull",
                   "never",
                   "--cap-drop",

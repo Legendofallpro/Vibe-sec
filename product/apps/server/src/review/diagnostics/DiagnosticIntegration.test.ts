@@ -622,6 +622,9 @@ it.effect("diagnostic containers borrow the shared allowance and always release 
     expect(started).toContain("--network");
     expect(started).toContain("none");
     expect(started).toContain("--read-only");
+    expect(started).toContain("--tmpfs");
+    expect(started).toContain("/tmp");
+    expect(started).toContain("HOME=/tmp");
     expect(started).toContain("--pull");
     expect(started).toContain("never");
     expect(started).toContain("--entrypoint");

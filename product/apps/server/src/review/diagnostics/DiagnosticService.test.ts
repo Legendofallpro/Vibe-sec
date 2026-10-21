@@ -263,6 +263,17 @@ it.effect("positive_negative_and_partial_reports_remain_distinct", () =>
       apiFailed: 129,
       invalidConfig: 130,
     });
+    expect(Osv.osvArgv(["package-lock.json"])).toEqual([
+      "/osv-scanner",
+      "scan",
+      "source",
+      "--offline",
+      "--offline-vulnerabilities",
+      "--format",
+      "json",
+      "--lockfile",
+      "/snapshot/package-lock.json",
+    ]);
     const positive = harness({
       files: ["src/app.ts"],
       script: script("semgrep-ce", semgrepReport([finding("src/app.ts", 4, "eval(input)")]), 0),

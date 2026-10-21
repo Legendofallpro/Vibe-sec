@@ -30,18 +30,18 @@ const text = (value: unknown, maximum = 1024): string | null =>
 
 /**
  * Offline scan of the lockfiles we were given.
- * `--offline` blocks advisory downloads. `--local-db-path /advisory` is the
- * cached database mounted read-only. package.json is never passed here.
+ * The binary is `/osv-scanner` in the pinned image; it is not on `PATH`.
+ * `--offline-vulnerabilities` reads `$HOME/.cache/osv-scalibr`. The container
+ * mounts our zip there and has no network. package.json is never passed here.
  */
 export const osvArgv = (lockfiles: readonly string[]): readonly string[] => [
-  "osv-scanner",
+  "/osv-scanner",
   "scan",
   "source",
   "--offline",
+  "--offline-vulnerabilities",
   "--format",
   "json",
-  "--local-db-path",
-  "/advisory",
   ...lockfiles.flatMap((path) => ["--lockfile", `/snapshot/${path}`]),
 ];
 
