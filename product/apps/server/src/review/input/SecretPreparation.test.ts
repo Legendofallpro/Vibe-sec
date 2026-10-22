@@ -17,6 +17,8 @@ const decodeReviewId = Schema.decodeUnknownSync(C.ReviewId);
 const decodeConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
 const decodeProfileId = Schema.decodeUnknownSync(C.ProfileId);
 const decodeSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot);
+const decodeConfigurationId = Schema.decodeUnknownSync(C.ReviewConfigurationId);
+const decodeExecution = Schema.decodeUnknownSync(Configuration.ReviewExecutionConfigurationV2);
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 // Independent fixture encoding: expected JSON bytes are sorted here, never by production helpers.
 const canonical = (value: unknown): string =>
@@ -119,6 +121,7 @@ const seedFor = (
   mode: "automatic" | "detailed" = "automatic",
   requirements?: C.ReviewJob["input"]["requirements"],
   producingProfile: C.SavedReviewProfile = profile,
+  producingExecution: Configuration.ReviewExecutionConfigurationV2 = execution,
 ) =>
   Effect.gen(function* () {
     const fixtureProfile =
@@ -153,8 +156,11 @@ const seedFor = (
     const configuration = yield* Configuration.ReviewConfigurationStore;
     const reviews = yield* Reviews.ReviewStore;
     yield* configuration.putConnection(connection);
-    yield* configuration.putExecution(execution);
-    yield* configuration.appendProfile({ profile: fixtureProfile, executionId: execution.id }, 0);
+    yield* configuration.putExecution(producingExecution);
+    yield* configuration.appendProfile(
+      { profile: fixtureProfile, executionId: producingExecution.id },
+      0,
+    );
     yield* reviews.putSnapshot(
       decodeSnapshot({
         id: job.snapshotId,
@@ -217,9 +223,11 @@ import * as Settings from "../ReviewSettingsService.ts";
 import * as Containers from "../worker/ContainerController.ts";
 import * as Session from "./SecretPreparation.ts";
 import * as Process from "./ScannerProcess.ts";
-import type { FrozenPreparationConfiguration } from "./PreparationConfiguration.ts";
+import * as PreparationConfiguration from "./PreparationConfiguration.ts";
+import * as Catalog from "./PreparationCatalog.ts";
+import * as Rules from "./StandaloneSecretRules.ts";
 
-const qualified: FrozenPreparationConfiguration = {
+const qualified: PreparationConfiguration.FrozenPreparationConfiguration = {
   kind: "closed-model-text-v1",
   selection: execution.secretPreparation,
   ...Preparation.preparationDigests(execution),
@@ -515,6 +523,127 @@ it.effect("ordinary_identifier_is_not_a_secret", () =>
     expect(observation.scannerInputDigest).toBe(hash(text));
   }),
 );
+it.effect.each(["exact-catalog", "unrelated-evidence"] as const)(
+  "synthetic_session_projects_catalog_qualification_limits %s",
+  (identity) =>
+    database(
+      Effect.gen(function* () {
+        // Synthetic projection coverage only: the scanner IO never executes the pinned binary.
+        const pair = Catalog.sourceReviewPreparationPair;
+        const producingExecution = decodeExecution({
+          ...execution,
+          id: "catalog-projection-execution",
+          secretPreparation: {
+            mode: "trusted-static-host-v1",
+            installationId: pair.installationId,
+            rulesId: pair.rulesId,
+            modelInputPolicy: "closed-model-text-v1",
+            trustAcknowledgement: {
+              contractId: PreparationConfiguration.trustedHostPreparationDescriptor.contractId,
+              contractDigest: PreparationConfiguration.trustedHostPreparationContractDigest,
+            },
+          },
+        });
+        const evidenceId = decodeConfigurationId(
+          identity === "exact-catalog" ? pair.evidenceId : "synthetic-unrelated-qualification",
+        );
+        const selected: PreparationConfiguration.FrozenPreparationConfiguration = {
+          kind: "closed-model-text-v1",
+          selection: producingExecution.secretPreparation,
+          ...Preparation.preparationDigests(producingExecution),
+          availability: {
+            state: "qualified-host",
+            installation: {
+              id: decodeConfigurationId(pair.installationId),
+              executable: {
+                path: "/synthetic/catalog-scanner",
+                device: "synthetic-device",
+                inode: "synthetic-scanner",
+                sha256: pair.binarySha256,
+                sizeBytes: pair.binarySizeBytes,
+              },
+              actualVersion: pair.actualVersion,
+              platform: pair.platform,
+              architecture: pair.architecture,
+              protocolId: pair.protocolId,
+              toolSourceRef: pair.toolSourceRef,
+              qualificationEvidenceId: evidenceId,
+            },
+            rules: {
+              id: decodeConfigurationId(pair.rulesId),
+              rules: {
+                path: "/synthetic/catalog-rules",
+                device: "synthetic-device",
+                inode: "synthetic-rules",
+                sha256: pair.rulesSha256,
+                sizeBytes: pair.rulesSizeBytes,
+              },
+              emptyIgnore: {
+                path: "/synthetic/catalog-ignore",
+                device: "synthetic-device",
+                inode: "synthetic-ignore",
+                sha256: pair.emptyIgnoreSha256,
+                sizeBytes: pair.emptyIgnoreSizeBytes,
+              },
+              descriptors: Rules.sourceReviewSecretPatterns.descriptors,
+              declaredClasses: Rules.sourceReviewSecretPatterns.declaredClasses,
+              omissions: Rules.sourceReviewSecretPatterns.omissions,
+              qualificationEvidenceId: evidenceId,
+            },
+          },
+        };
+        const text = "ordinary synthetic projection text";
+        const seeded = yield* seedFor(text, "automatic", undefined, profile, producingExecution);
+        let scans = 0;
+        yield* sessionProgram(
+          Effect.gen(function* () {
+            const session = yield* (yield* Session.SecretPreparationFactory).open(
+              seeded.job,
+              selected,
+            );
+            try {
+              const material = yield* Session.materialFromString(
+                seeded.job.id,
+                { kind: "requirement", requirementIndex: 0, field: "text" },
+                text,
+              );
+              const result = yield* session.prepare(
+                material,
+                defaultWindow,
+                yield* Effect.abortSignal,
+                sink,
+              );
+              expect(result.state).toBe("prepared");
+              expect(scans).toBe(1);
+              const { observation } = yield* seeded.preparation.get(
+                seeded.job.id,
+                result.observationId,
+              );
+              expect(observation.limitations).toEqual(result.limitations);
+              expect(observation.limitations.includes("physical-qualification-unverified")).toBe(
+                identity === "unrelated-evidence",
+              );
+              for (const limitation of [
+                "detection-may-miss-secrets",
+                "trusted-host-unconfined",
+                "network-not-enforced",
+              ])
+                expect(observation.limitations).toContain(limitation);
+            } finally {
+              yield* session.close();
+            }
+          }).pipe(Effect.scoped),
+          {
+            acquire: () =>
+              Effect.sync(() => {
+                scans++;
+                return childFor(Buffer.from("[]"), 0);
+              }),
+          },
+        );
+      }),
+    ),
+);
 it.effect("exact_multiline_unicode_crlf_and_repeat_mapping", () =>
   Effect.gen(function* () {
     const match = "秘密😀\r\nvalue",
@@ -754,10 +883,17 @@ it.effect("detected_values_invalidate_still_unsent_view_revisions", () =>
     }),
   ),
 );
+// Each real scan round needs its own admitted original; a repeated material reuses its view.
+const allowanceRequirements = (count: number) =>
+  Array.from({ length: count }, (_, index) => {
+    const text = `safe allowance unit ${index}`;
+    return { ...job.input.requirements[0]!, id: `allowance-${index}`, text, digest: hash(text) };
+  });
 it.effect("preparation_allowance_survives_idle_review_time_without_reset", () =>
   database(
     Effect.gen(function* () {
-      const seeded = yield* seedFor("safe", "detailed");
+      const requirements = allowanceRequirements(21);
+      const seeded = yield* seedFor(requirements[0]!.text, "detailed", requirements);
       let gate: { started: Deferred.Deferred<void>; close: Deferred.Deferred<void> } | undefined;
       let calls = 0;
       yield* sessionProgram(
@@ -766,89 +902,121 @@ it.effect("preparation_allowance_survives_idle_review_time_without_reset", () =>
             seeded.job,
             qualified,
           );
-          const material = yield* Session.materialFromString(
-            job.id,
-            { kind: "requirement", requirementIndex: 0, field: "text" },
-            "safe",
-          );
-          const step = Effect.fnUntraced(function* (window: Session.PreparationWindow) {
-            gate = { started: yield* Deferred.make<void>(), close: yield* Deferred.make<void>() };
+          const step = Effect.fnUntraced(function* (
+            requirementIndex: number,
+            window: Session.PreparationWindow,
+          ) {
+            const material = yield* Session.materialFromString(
+              seeded.job.id,
+              { kind: "requirement", requirementIndex, field: "text" },
+              requirements[requirementIndex]!.text,
+            );
+            const current = {
+              started: yield* Deferred.make<void>(),
+              close: yield* Deferred.make<void>(),
+            };
+            gate = current;
             const running = yield* Effect.forkChild(
               session.prepare(material, window, new AbortController().signal, sink),
             );
-            expect(
-              yield* Effect.raceFirst(
-                Deferred.await(gate.started).pipe(Effect.as("started")),
-                Fiber.await(running).pipe(Effect.as("ended")),
-              ),
-            ).toBe("started");
-            yield* TestClock.adjust(1500);
-            yield* Deferred.succeed(gate.close, undefined);
-            return yield* Fiber.join(running);
+            try {
+              expect(
+                yield* Effect.raceFirst(
+                  Deferred.await(current.started).pipe(Effect.as("started")),
+                  Fiber.await(running).pipe(Effect.as("ended")),
+                ),
+              ).toBe("started");
+              yield* TestClock.adjust(1500);
+              yield* Deferred.succeed(current.close, undefined);
+              return yield* Fiber.join(running);
+            } finally {
+              // Release owned close even when an assertion fails before the normal release.
+              yield* Deferred.succeed(current.close, undefined);
+              yield* Fiber.await(running);
+            }
           });
-          expect(
-            (yield* step({
+          try {
+            const firstWindow = {
               taskId: task.id,
               taskDeadline: 300000,
               jobDeadline: 900000,
               preparationDeadline: 30000,
-            })).state,
-          ).toBe("prepared");
-          yield* seeded.reviews.appendNext(job.id, {
-            type: "task.completed",
-            handler: "information",
-            at: new Date(1500).toISOString(),
-            payload: { taskId: task.id },
-          });
-          yield* TestClock.adjust(310000);
-          const now = yield* Clock.currentTimeMillis;
-          const later = { ...seeded.task, id: decodeTaskId("later-task") };
-          yield* seeded.reviews.putTask(later);
-          yield* seeded.reviews.putAttempt({
-            id: "later-attempt",
-            taskId: later.id,
-            state: "planned",
-            requestDigest: hash(canonical(later)),
-            remoteStop: "unknown",
-          });
-          yield* seeded.reviews.appendNext(job.id, {
-            type: "task.dispatch",
-            handler: "dispatch",
-            intentId: `task:${later.id}`,
-            at: new Date(now).toISOString(),
-            payload: {
-              taskId: later.id,
-              role: later.role,
-              attemptId: "later-attempt",
-              deadline: now + 300000,
-            },
-          });
-          for (let index = 1; index < 20; index++) {
-            const current = yield* Clock.currentTimeMillis;
-            const result = yield* step({
-              taskId: later.id,
-              taskDeadline: now + 300000,
-              jobDeadline: 900000,
-              preparationDeadline: current + 30000,
+            };
+            const first = yield* step(0, firstWindow);
+            expect(first.state).toBe("prepared");
+            const repeated = yield* Session.materialFromString(
+              seeded.job.id,
+              { kind: "requirement", requirementIndex: 0, field: "text" },
+              requirements[0]!.text,
+            );
+            expect(
+              yield* session.prepare(repeated, firstWindow, yield* Effect.abortSignal, sink),
+            ).toEqual(first);
+            expect(calls).toBe(1);
+            expect(yield* seeded.preparation.list(job.id)).toHaveLength(1);
+            yield* seeded.reviews.appendNext(job.id, {
+              type: "task.completed",
+              handler: "information",
+              at: new Date(1500).toISOString(),
+              payload: { taskId: task.id },
             });
-            expect(result.state).toBe(index === 19 ? "withheld" : "prepared");
-            if (index === 19) expect(result.reasons).toContain("time-limit");
-          }
-          const exhausted = yield* session.prepare(
-            material,
-            {
+            yield* TestClock.adjust(310000);
+            const now = yield* Clock.currentTimeMillis;
+            const later = { ...seeded.task, id: decodeTaskId("later-task") };
+            yield* seeded.reviews.putTask(later);
+            yield* seeded.reviews.putAttempt({
+              id: "later-attempt",
               taskId: later.id,
-              taskDeadline: now + 300000,
-              jobDeadline: 900000,
-              preparationDeadline: 900000,
-            },
-            new AbortController().signal,
-            sink,
-          );
-          expect(exhausted.reasons).toContain("time-limit");
-          expect(calls).toBe(20);
-          yield* session.close();
-        }),
+              state: "planned",
+              requestDigest: hash(canonical(later)),
+              remoteStop: "unknown",
+            });
+            yield* seeded.reviews.appendNext(job.id, {
+              type: "task.dispatch",
+              handler: "dispatch",
+              intentId: `task:${later.id}`,
+              at: new Date(now).toISOString(),
+              payload: {
+                taskId: later.id,
+                role: later.role,
+                attemptId: "later-attempt",
+                deadline: now + 300000,
+              },
+            });
+            for (let index = 1; index < 20; index++) {
+              const current = yield* Clock.currentTimeMillis;
+              const result = yield* step(index, {
+                taskId: later.id,
+                taskDeadline: now + 300000,
+                jobDeadline: 900000,
+                preparationDeadline: current + 30000,
+              });
+              expect(result.state).toBe(index === 19 ? "withheld" : "prepared");
+              if (index === 19) expect(result.reasons).toContain("time-limit");
+            }
+            const fresh = yield* Session.materialFromString(
+              seeded.job.id,
+              { kind: "requirement", requirementIndex: 20, field: "text" },
+              requirements[20]!.text,
+            );
+            const exhausted = yield* session.prepare(
+              fresh,
+              {
+                taskId: later.id,
+                taskDeadline: now + 300000,
+                jobDeadline: 900000,
+                preparationDeadline: 900000,
+              },
+              new AbortController().signal,
+              sink,
+            );
+            expect(exhausted.state).toBe("withheld");
+            expect(exhausted.reasons).toContain("time-limit");
+            expect(calls).toBe(20);
+          } finally {
+            yield* session.close();
+          }
+        }).pipe(Effect.scoped),
         {
           acquire: () =>
             Effect.gen(function* () {
@@ -868,7 +1036,8 @@ it.effect("preparation_allowance_survives_idle_review_time_without_reset", () =>
 it.effect("automatic_allowance_is_shared_across_every_round", () =>
   database(
     Effect.gen(function* () {
-      const seeded = yield* seedFor("safe");
+      const requirements = allowanceRequirements(8);
+      const seeded = yield* seedFor(requirements[0]!.text, "automatic", requirements);
       let gate: { started: Deferred.Deferred<void>; close: Deferred.Deferred<void> } | undefined,
         calls = 0;
       yield* sessionProgram(
@@ -877,38 +1046,61 @@ it.effect("automatic_allowance_is_shared_across_every_round", () =>
             seeded.job,
             qualified,
           );
-          const material = yield* Session.materialFromString(
-            job.id,
-            { kind: "requirement", requirementIndex: 0, field: "text" },
-            "safe",
-          );
-          for (let index = 0; index < 7; index++) {
-            gate = { started: yield* Deferred.make<void>(), close: yield* Deferred.make<void>() };
-            const now = yield* Clock.currentTimeMillis;
-            const running = yield* Effect.forkChild(
-              session.prepare(
-                material,
-                { ...defaultWindow, preparationDeadline: now + 10000 },
+          try {
+            for (let index = 0; index < 7; index++) {
+              const material = yield* Session.materialFromString(
+                seeded.job.id,
+                { kind: "requirement", requirementIndex: index, field: "text" },
+                requirements[index]!.text,
+              );
+              const current = {
+                started: yield* Deferred.make<void>(),
+                close: yield* Deferred.make<void>(),
+              };
+              gate = current;
+              const now = yield* Clock.currentTimeMillis;
+              const running = yield* Effect.forkChild(
+                session.prepare(
+                  material,
+                  { ...defaultWindow, preparationDeadline: now + 10000 },
+                  new AbortController().signal,
+                  sink,
+                ),
+              );
+              try {
+                expect(
+                  yield* Effect.raceFirst(
+                    Deferred.await(current.started).pipe(Effect.as("started")),
+                    Fiber.await(running).pipe(Effect.as("ended")),
+                  ),
+                ).toBe("started");
+                yield* TestClock.adjust(1500);
+                yield* Deferred.succeed(current.close, undefined);
+                const result = yield* Fiber.join(running);
+                expect(result.state).toBe(index === 6 ? "withheld" : "prepared");
+                if (index === 6) expect(result.reasons).toContain("time-limit");
+              } finally {
+                yield* Deferred.succeed(current.close, undefined);
+                yield* Fiber.await(running);
+              }
+            }
+            const fresh = yield* Session.materialFromString(
+              seeded.job.id,
+              { kind: "requirement", requirementIndex: 7, field: "text" },
+              requirements[7]!.text,
+            );
+            expect(
+              (yield* session.prepare(
+                fresh,
+                { ...defaultWindow, preparationDeadline: 90000 },
                 new AbortController().signal,
                 sink,
-              ),
-            );
-            yield* Deferred.await(gate.started);
-            yield* TestClock.adjust(1500);
-            yield* Deferred.succeed(gate.close, undefined);
-            const result = yield* Fiber.join(running);
-            expect(result.state).toBe(index === 6 ? "withheld" : "prepared");
+              )).reasons,
+            ).toContain("time-limit");
+            expect(calls).toBe(7);
+          } finally {
+            yield* session.close();
           }
-          expect(
-            (yield* session.prepare(
-              material,
-              { ...defaultWindow, preparationDeadline: 90000 },
-              new AbortController().signal,
-              sink,
-            )).reasons,
-          ).toContain("time-limit");
-          expect(calls).toBe(7);
-          yield* session.close();
         }),
         {
           acquire: () =>
