@@ -39,6 +39,7 @@ export interface NativeConnection {
   readonly runtimeVersion: string;
   readonly executableDigest: string;
 }
+export type T3ProviderConnection = C.T3ProviderConnectionConfiguration;
 export interface NativeTrustedHostConnection {
   readonly kind: "claude-native";
   readonly nativeContract: "native-trusted-host-v1";
@@ -89,6 +90,7 @@ export class Connections extends Context.Service<
       id: C.ConnectionId,
     ) => Effect.Effect<
       | NativeConnection
+      | T3ProviderConnection
       | NativeTrustedHostConnection
       | ResponsesConnection
       | MessagesConnection

@@ -13,7 +13,9 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  type ProviderSessionId,
+  ProviderSessionId,
+  ReviewId,
+  TaskId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -54,6 +56,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import type * as ProviderReview from "./ProviderReview.ts";
 
 const TestDatabaseLayer = SqlitePersistenceMemory;
 const TestStoresLayer = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
@@ -364,24 +367,43 @@ function makeTestLayer(input: {
   readonly beforeUnload?: Effect.Effect<void>;
   readonly serverSettingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly projectServiceLayer?: Layer.Layer<ProjectService.ProjectService>;
+  readonly adapter?: ProviderAdapterV2Shape;
+  readonly mcpIssued?: Ref.Ref<number>;
 }) {
+  const mcpRegistryLayer =
+    input.mcpIssued === undefined
+      ? TestMcpRegistryLayer
+      : Layer.effect(
+          McpSessionRegistry.McpSessionRegistry,
+          Effect.gen(function* () {
+            const delegate = yield* McpSessionRegistry.McpSessionRegistry;
+            return {
+              ...delegate,
+              issue: (request: McpSessionRegistry.McpCredentialRequest) =>
+                Ref.update(input.mcpIssued!, (count) => count + 1).pipe(
+                  Effect.andThen(delegate.issue(request)),
+                ),
+            };
+          }),
+        ).pipe(Layer.provide(TestMcpRegistryLayer));
   const configuredEventSinkLayer = input.failReleaseEventWrites
     ? FailingReleaseEventSinkLayer
     : TestEventSinkLayer;
   const registryLayer = ProviderAdapterRegistry.makeSingleLayer(
-    makeProviderAdapter(input.state, {
-      failEventStream: input.failEventStream ?? false,
-      ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
-      ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
-      ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
-      ...(input.hasPendingBackgroundWork === undefined
-        ? {}
-        : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
-      ...(input.hangSessionScopeClose === undefined
-        ? {}
-        : { hangSessionScopeClose: input.hangSessionScopeClose }),
-      ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
-    }),
+    input.adapter ??
+      makeProviderAdapter(input.state, {
+        failEventStream: input.failEventStream ?? false,
+        ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
+        ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
+        ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
+        ...(input.hasPendingBackgroundWork === undefined
+          ? {}
+          : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
+        ...(input.hangSessionScopeClose === undefined
+          ? {}
+          : { hangSessionScopeClose: input.hangSessionScopeClose }),
+        ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
+      }),
   );
   const providerEventIngestorTestLayer = ProviderEventIngestor.layer.pipe(
     Layer.provide(
@@ -397,7 +419,7 @@ function makeTestLayer(input: {
     TestStoresLayer,
     configuredEventSinkLayer,
     IdAllocator.layer,
-    TestMcpRegistryLayer,
+    mcpRegistryLayer,
     ProviderSessionManager.layerWithOptions({
       idleTimeoutMs: input.idleTimeoutMs,
       ...(input.maxIdlePinMs === undefined ? {} : { maxIdlePinMs: input.maxIdlePinMs }),
@@ -408,7 +430,7 @@ function makeTestLayer(input: {
           configuredEventSinkLayer,
           IdAllocator.layer,
           providerEventIngestorTestLayer,
-          TestMcpRegistryLayer,
+          mcpRegistryLayer,
           TestStoresLayer,
           ...(input.serverSettingsLayer === undefined ? [] : [input.serverSettingsLayer]),
           ...(input.projectServiceLayer === undefined ? [] : [input.projectServiceLayer]),
@@ -3133,4 +3155,289 @@ it.effect(
       });
       assert.isFalse(denied?.capabilities?.has("device"));
     }),
+);
+
+const reviewInput = (suffix = "one"): ProviderReview.ProviderReviewOpenInput => ({
+  owner: {
+    kind: "review",
+    reviewId: ReviewId.make("review-one"),
+    taskId: TaskId.make(`task-${suffix}`),
+    attemptId: `attempt-${suffix}`,
+  },
+  providerSessionId: ProviderSessionId.make(`review-session-${suffix}`),
+  modelSelection: { ...modelSelection, model: "opencode-go/model-id" },
+  bindingIdentity: "a".repeat(64),
+  profileId: "profile-v1",
+  location: "/prepared/review-location",
+  tools: {
+    endpoint: "http://127.0.0.1:43123/review",
+    authorizationHeader: "Bearer private-canary",
+    inventoryDigest: "b".repeat(64),
+  },
+});
+const stoppedReview = {
+  ownedSession: "stopped",
+  pendingOwnedWork: "none",
+  remoteStop: "unknown",
+  descendants: "unknown",
+} as const;
+
+it.effect.each(["codex", "opencode"])(
+  "%s review purpose uses the real manager without chat events or MCP grants",
+  (driverName) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const chatMcpIssued = yield* Ref.make(0);
+      const opened: ProviderReview.ProviderReviewOpenInput[] = [];
+      const sent: string[] = [];
+      let closed = 0;
+      let scopeClosed = 0;
+      const adapter: ProviderAdapterV2Shape = {
+        ...makeProviderAdapter(state),
+        driver: ProviderDriverKind.make(driverName),
+        review: {
+          open: (input) =>
+            Effect.gen(function* () {
+              opened.push(input);
+              yield* Effect.addFinalizer(() =>
+                Effect.sync(() => {
+                  scopeClosed++;
+                }),
+              );
+              return {
+                ready: Effect.succeed({
+                  runtimeVersion: "2.0.1",
+                  actualModel: input.modelSelection.model,
+                  profileId: input.profileId,
+                  inventoryDigest: input.tools.inventoryDigest,
+                  policy: "accepted",
+                }),
+                send: ({ text }) =>
+                  Effect.sync(() => {
+                    sent.push(text);
+                  }),
+                events: Stream.make(
+                  { type: "output", text: "bounded output" },
+                  { type: "usage", inputTokens: 10, outputTokens: null },
+                  { type: "terminal", reason: "completed" },
+                ),
+                stop: Effect.succeed(stoppedReview),
+                close: Effect.sync(() => {
+                  closed++;
+                  return stoppedReview;
+                }),
+              } satisfies ProviderReview.ProviderReviewRuntime;
+            }),
+        },
+      };
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const events = yield* EventStore.EventStoreV2;
+        const input = reviewInput();
+        assert.isFunction(manager.openReview);
+        const runtime = yield* manager.openReview(input);
+        assert.strictEqual(yield* manager.openReview(input), runtime);
+        assert.equal(opened.length, 1);
+        assert.equal((yield* runtime.ready).actualModel, input.modelSelection.model);
+        yield* runtime.send({ text: "prepared role", outputSchema: {} });
+        assert.deepEqual(sent, ["prepared role"]);
+        assert.lengthOf(yield* Stream.runCollect(runtime.events), 3);
+        assert.deepEqual(yield* Stream.runCollect(events.read()), []);
+        assert.equal(yield* Ref.get(chatMcpIssued), 0);
+        assert.equal((yield* Ref.get(state)).openCount, 0);
+        assert.isTrue(Option.isNone(yield* manager.get(input.providerSessionId)));
+        const foreign = yield* manager
+          .openReview({ ...input, owner: reviewInput("other").owner })
+          .pipe(Effect.exit);
+        assert.equal(foreign._tag, "Failure");
+        const duplicateOwner = yield* manager
+          .openReview({ ...input, providerSessionId: reviewInput("other").providerSessionId })
+          .pipe(Effect.exit);
+        assert.equal(duplicateOwner._tag, "Failure");
+        const chat = yield* manager
+          .open({
+            threadId: ThreadId.make("foreign-chat"),
+            providerSessionId: input.providerSessionId,
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(Effect.exit);
+        assert.equal(chat._tag, "Failure");
+        assert.deepEqual(yield* runtime.close, stoppedReview);
+        assert.deepEqual(yield* runtime.close, stoppedReview);
+        assert.equal(closed, 1);
+        assert.equal(scopeClosed, 1);
+        assert.equal(
+          (yield* runtime.send({ text: "late", outputSchema: {} }).pipe(Effect.exit))._tag,
+          "Failure",
+        );
+        yield* manager.shutdown;
+        assert.equal(closed, 1);
+      }).pipe(
+        Effect.provide(
+          makeTestLayer({ state, idleTimeoutMs: 60000, adapter, mcpIssued: chatMcpIssued }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "unsupported review adapters reject admission before dispatching or issuing chat credentials",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        assert.isFunction(manager.openReview);
+        assert.equal((yield* manager.openReview(reviewInput()).pipe(Effect.exit))._tag, "Failure");
+        assert.equal((yield* Ref.get(state)).openCount, 0);
+      }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000 })));
+    }),
+);
+
+it.effect("review policy must be accepted before role text reaches the transport", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    let sent = 0;
+    const adapter: ProviderAdapterV2Shape = {
+      ...makeProviderAdapter(state),
+      review: {
+        open: (input) =>
+          Effect.succeed({
+            ready: Effect.succeed({
+              runtimeVersion: "2.0.1",
+              actualModel: input.modelSelection.model,
+              profileId: input.profileId,
+              inventoryDigest: input.tools.inventoryDigest,
+              policy: "unsupported",
+            }),
+            send: () => {
+              sent++;
+              return Effect.void;
+            },
+            events: Stream.empty,
+            stop: Effect.succeed(stoppedReview),
+            close: Effect.succeed(stoppedReview),
+          }),
+      },
+    };
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const runtime = yield* manager.openReview(reviewInput());
+      assert.equal(
+        (yield* runtime.send({ text: "prepared private role", outputSchema: {} }).pipe(Effect.exit))
+          ._tag,
+        "Failure",
+      );
+      assert.equal(sent, 0);
+    }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+  }),
+);
+
+it.effect.each(["instance", "shutdown"] as const)(
+  "%s cleanup seals review operations and interrupts pending owned work",
+  (reason) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const sendStarted = yield* Deferred.make<void>();
+      const sendStopped = yield* Deferred.make<void>();
+      let closes = 0;
+      const adapter: ProviderAdapterV2Shape = {
+        ...makeProviderAdapter(state),
+        review: {
+          open: (input) =>
+            Effect.succeed({
+              ready: Effect.succeed({
+                runtimeVersion: "2.0.1",
+                actualModel: input.modelSelection.model,
+                profileId: input.profileId,
+                inventoryDigest: input.tools.inventoryDigest,
+                policy: "accepted",
+              }),
+              send: () =>
+                Deferred.succeed(sendStarted, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.ensuring(Deferred.succeed(sendStopped, undefined)),
+                ),
+              events: Stream.never,
+              stop: Effect.succeed(stoppedReview),
+              close: Effect.sync(() => {
+                closes++;
+                return stoppedReview;
+              }),
+            }),
+        },
+      };
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const runtime = yield* manager.openReview(reviewInput());
+        const pending = yield* runtime
+          .send({ text: "prepared role", outputSchema: {} })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(sendStarted);
+        const events = yield* Stream.runCollect(runtime.events).pipe(Effect.forkScoped);
+        if (reason === "instance") yield* manager.closeInstance(modelSelection.instanceId);
+        else yield* manager.shutdown;
+        yield* Deferred.await(sendStopped);
+        assert.equal((yield* Fiber.await(pending))._tag, "Failure");
+        assert.deepEqual(yield* Fiber.join(events), []);
+        assert.equal(
+          (yield* runtime.send({ text: "late", outputSchema: {} }).pipe(Effect.exit))._tag,
+          "Failure",
+        );
+        assert.equal(closes, 1);
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+      }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+    }),
+);
+
+it.effect("review closure stays unknown when an owned operation misses its drain deadline", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const started = yield* Deferred.make<void>();
+    const finish = yield* Deferred.make<void>();
+    const finished = yield* Deferred.make<void>();
+    yield* Effect.addFinalizer(() => Deferred.succeed(finish, undefined));
+    const adapter: ProviderAdapterV2Shape = {
+      ...makeProviderAdapter(state),
+      review: {
+        open: (input) =>
+          Effect.succeed({
+            ready: Effect.succeed({
+              runtimeVersion: "2.0.1",
+              actualModel: input.modelSelection.model,
+              profileId: input.profileId,
+              inventoryDigest: input.tools.inventoryDigest,
+              policy: "accepted",
+            }),
+            send: () =>
+              Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(finish)),
+                Effect.uninterruptible,
+                Effect.ensuring(Deferred.succeed(finished, undefined)),
+              ),
+            events: Stream.empty,
+            stop: Effect.succeed(stoppedReview),
+            close: Effect.succeed(stoppedReview),
+          }),
+      },
+    };
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const runtime = yield* manager.openReview(reviewInput());
+      yield* runtime.send({ text: "prepared", outputSchema: {} }).pipe(Effect.forkScoped);
+      yield* Deferred.await(started);
+      const closing = yield* runtime.close.pipe(Effect.forkScoped);
+      yield* TestClock.adjust("30 seconds");
+      const result = closing.pollUnsafe();
+      // Always release the synthetic operation before asserting, including a RED run.
+      yield* Deferred.succeed(finish, undefined);
+      yield* Deferred.await(finished);
+      assert.isDefined(result);
+      if (result === undefined || result._tag !== "Success") return;
+      assert.equal(result.value.ownedSession, "unknown");
+      assert.equal(result.value.pendingOwnedWork, "unknown");
+      assert.equal(result.value.remoteStop, "unknown");
+    }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+  }),
 );

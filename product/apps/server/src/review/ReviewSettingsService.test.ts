@@ -1,3 +1,4 @@
+import * as Result from "./worker/VitestResult.ts";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -22,6 +23,10 @@ import * as Settings from "./ReviewSettingsService.ts";
 import * as Capabilities from "./ReviewCapabilityService.ts";
 import * as CapabilityStore from "./ReviewCapabilityStore.ts";
 import * as CapabilityKey from "./ReviewCapabilityKey.ts";
+const decodeOwnerConnection = Schema.decodeUnknownEffect(Settings.TrustedReviewConnection);
+const decodeT3Connection = Schema.decodeUnknownEffect(
+  Configuration.T3ProviderConnectionConfiguration,
+);
 const decodeCapabilityRecord = Schema.decodeUnknownSync(C.CapabilityRecord);
 const decodeTrustedConnection = Schema.decodeUnknownSync(Settings.TrustedReviewConnection);
 
@@ -1436,3 +1441,38 @@ it.layer(NodeServices.layer)("capability inspection saved revisions", (it) => {
       }),
   );
 });
+
+it.effect("retained T3 settings project unavailable without enabling an owner save input", () =>
+  Effect.gen(function* () {
+    const rig = yield* fixture;
+    yield* Effect.gen(function* () {
+      const store = yield* Configuration.ReviewConfigurationStore;
+      const settings = yield* Settings.ReviewSettingsService;
+      const saved = yield* decodeT3Connection({
+        id: "t3-review",
+        identity: "t3-revision",
+        label: "T3 provider",
+        kind: "t3-provider",
+        nativeContract: "native-trusted-host-v1",
+        providerInstanceId: "opencode-work",
+        bindingIdentity: "a".repeat(64),
+        reviewProfileId: "profile-v1",
+        bridgeVersion: "t3-review-bridge-v1",
+      });
+      yield* store.putConnection(saved);
+      const publicSettings = yield* settings.status();
+      expect(
+        publicSettings.connections.find((connection) => connection.id === saved.id),
+      ).toMatchObject({
+        kind: "t3-provider",
+        availability: { code: "T3_PROVIDER_UNAVAILABLE", status: "limited" },
+      });
+      expect(Result.canonicalJson(publicSettings)).not.toContain(saved.bindingIdentity);
+      expect((yield* decodeOwnerConnection(saved).pipe(Effect.exit))._tag).toBe("Failure");
+      expect(rig.credentialAcquisitions()).toBe(0);
+    }).pipe(
+      Effect.provide(rig.layer),
+      Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

@@ -84,7 +84,7 @@ it.effect("derives all saved discriminators exactly without URL or model guessin
       expect(key.configurationIdentity).toBe(connection.identity);
       expect(key.optionsDigest).toBe(Result.digest("{}"));
       expect(key.endpointDigest).toBe(
-        connection.kind === "claude-native" ? null : Result.digest(connection.endpoint),
+        "endpoint" in connection ? Result.digest(connection.endpoint) : null,
       );
       expect(key.routingDigest).toBe(
         connection.kind === "chat-completions" && connection.dialect === "openrouter-strict-v1"
@@ -202,4 +202,33 @@ it.effect("native policy digest retains every original policy and selection fiel
       ),
     ).not.toBe(Key.keyDigest(yield* Key.deriveKey(router, "m", "discovery")));
   }),
+);
+
+it.effect(
+  "derives the unavailable T3 route as native accounting with an exact private binding digest",
+  () =>
+    Effect.gen(function* () {
+      const connection = decodeConnection({
+        ...base,
+        kind: "t3-provider",
+        nativeContract: "native-trusted-host-v1",
+        providerInstanceId: "opencode-work",
+        bindingIdentity: "a".repeat(64),
+        reviewProfileId: "profile-v1",
+        bridgeVersion: "t3-review-bridge-v1",
+      });
+      const key = yield* Key.deriveKey(connection, "opencode-go/model-id", "discovery");
+      expect(key).toMatchObject({
+        protocol: "native",
+        dialect: "t3-provider-v1",
+        mode: "native-trusted-host-v1",
+        adapterVersion: "t3-review-bridge-v1",
+        endpointDigest: null,
+      });
+      expect(key.runtimePolicyDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(Key.declaration(connection).advertised).toContain("native-dispatch-accounting-v1");
+      expect(Key.declaration(connection).advertised).not.toContain(
+        "per-http-request-accounting-v1",
+      );
+    }),
 );

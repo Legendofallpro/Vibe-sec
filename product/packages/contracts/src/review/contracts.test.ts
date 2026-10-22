@@ -4,6 +4,55 @@ import * as Contracts from "./contracts.ts";
 const decodeRunnerResult = Schema.decodeUnknownSync(Contracts.RunnerResult);
 const encodeNativeFacts = Schema.encodeSync(Contracts.NativeExecutionFacts);
 
+it("keeps T3 execution facts distinct, closed and conservative", () => {
+  const facts = {
+    schemaVersion: 1,
+    contract: "native-trusted-host-v1",
+    taskId: "task-1",
+    attemptId: "attempt-1",
+    connectionId: "t3-review",
+    connectionIdentity: "revision-1",
+    providerInstanceId: "opencode-work",
+    driver: "opencode",
+    bindingIdentity: "a".repeat(64),
+    reviewProfileId: "profile-v1",
+    bridgeVersion: "t3-review-bridge-v1",
+    actualModel: "opencode-go/model-id",
+    observedRuntimeVersion: null,
+    qualificationEvidenceId: null,
+    dispatchCount: 0,
+    reservationSequence: null,
+    initialization: "not-observed",
+    terminal: "not-observed",
+    internalRequests: "unknown",
+    cost: "unknown",
+    inputTokens: null,
+    outputTokens: null,
+    ownedSession: "unknown",
+    pendingOwnedWork: "unknown",
+    remoteStop: "unknown",
+    descendants: "unknown",
+    toolAdmission: "unknown",
+    toolsDrained: "unknown",
+    limitations: [],
+  };
+  expect(Contracts.T3ProviderExecutionFacts).toBeDefined();
+  const decode = Schema.decodeUnknownSync(Contracts.T3ProviderExecutionFacts);
+  expect(decode(facts)).toEqual(facts);
+  for (const change of [
+    { actualModel: "/private/model" },
+    { actualModel: "https://example/model" },
+    { actualModel: "model\ncontrol" },
+    { inputTokens: -1 },
+    { outputTokens: 0.5 },
+    { outputTokens: Number.MAX_SAFE_INTEGER + 1 },
+    { remoteStop: "confirmed" },
+    { measuredExecutableDigest: "b".repeat(64) },
+    { dispatchCount: 2 },
+  ])
+    expect(() => decode({ ...facts, ...change })).toThrow();
+});
+
 const nativeFacts = {
   schemaVersion: 1,
   contract: "native-trusted-host-v1",

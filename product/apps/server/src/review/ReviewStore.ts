@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -64,6 +65,7 @@ export const StoredAttempt = Schema.Struct({
   requestDigest: Schema.String,
   remoteStop: Schema.Literals(["confirmed", "unknown"]),
   native: Schema.optionalKey(C.NativeExecutionFacts),
+  providerReview: Schema.optionalKey(C.T3ProviderExecutionFacts),
   nativePrivate: Schema.optionalKey(NativePrivateFacts),
 });
 export type StoredAttempt = typeof StoredAttempt.Type;
@@ -118,6 +120,61 @@ export const NativeProgress = Schema.Union([
   }),
 ]);
 export type NativeProgress = typeof NativeProgress.Type;
+const t3Qualification = Schema.Struct({
+  runtimeVersion: C.T3ProviderRuntimeVersion,
+  model: C.T3ProviderReviewModel,
+  role: C.ReviewRole,
+  profileId: C.ReviewConfigurationId,
+  evidenceId: C.ReviewConfigurationId,
+});
+/** Server-owned facts only; a provider cannot report a bridge tool listener's admission or drain. */
+export const T3ProviderProgress = Schema.Union([
+  Schema.Struct({
+    phase: Schema.Literal("prepared"),
+    driver: C.ProviderDriverKind,
+    bindingIdentity: nativeDigest,
+    reviewProfileId: C.ReviewConfigurationId,
+    bridgeVersion: Schema.Literal("t3-review-bridge-v1"),
+    inventoryDigest: nativeDigest,
+  }),
+  Schema.Struct({ phase: Schema.Literal("dispatch-reserved"), reservationSequence: C.PositiveInt }),
+  Schema.Struct({
+    phase: Schema.Literal("initialized"),
+    policy: Schema.Literals(["accepted", "unsupported"]),
+    observedRuntimeVersion: Schema.NullOr(C.T3ProviderRuntimeVersion),
+    actualModel: Schema.Union([C.T3ProviderReviewModel, Schema.Literal("unknown")]),
+    profileId: C.ReviewConfigurationId,
+    inventoryDigest: nativeDigest,
+    qualification: Schema.NullOr(t3Qualification),
+  }),
+  Schema.Struct({
+    phase: Schema.Literal("terminal"),
+    reason: Schema.Literals(["completed", "failed", "cancelled", "unknown"]),
+    inputTokens: Schema.NullOr(C.NonNegativeInt.check(Schema.makeFilter(Number.isSafeInteger))),
+    outputTokens: Schema.NullOr(C.NonNegativeInt.check(Schema.makeFilter(Number.isSafeInteger))),
+  }),
+  Schema.Struct({
+    phase: Schema.Literal("closed"),
+    ownedSession: Schema.Literals(["stopped", "unknown"]),
+    pendingOwnedWork: Schema.Literals(["none", "unknown"]),
+    remoteStop: Schema.Literal("unknown"),
+    descendants: Schema.Literal("unknown"),
+    toolAdmission: Schema.Literals(["closed", "unknown"]),
+    toolsDrained: Schema.Literals(["drained", "unknown"]),
+  }),
+]);
+export type T3ProviderProgress = typeof T3ProviderProgress.Type;
+const t3PhaseRank = {
+  prepared: 0,
+  "dispatch-reserved": 1,
+  initialized: 2,
+  terminal: 3,
+  closed: 4,
+} as const;
+const decodeT3Progress = Schema.decodeUnknownEffect(T3ProviderProgress, {
+  onExcessProperty: "error",
+});
+const decodeT3Facts = Schema.decodeUnknownEffect(C.T3ProviderExecutionFacts);
 const decodeNativeProgress = Schema.decodeUnknownEffect(NativeProgress, {
   onExcessProperty: "error",
 });
@@ -403,6 +460,11 @@ export class ReviewStore extends Context.Service<
       taskId: C.TaskId,
       attemptId: string,
       fact: NativeProgress,
+    ) => Effect.Effect<void, C.ReviewError>;
+    readonly recordT3ProviderProgress: (
+      taskId: C.TaskId,
+      attemptId: string,
+      fact: T3ProviderProgress,
     ) => Effect.Effect<void, C.ReviewError>;
     readonly listAttempts: (
       id: C.ReviewId,
@@ -941,13 +1003,19 @@ const make = Effect.gen(function* () {
     if (
       (attempt.native !== undefined && canonical(attempt.native) !== canonical(existing?.native)) ||
       (attempt.nativePrivate !== undefined &&
-        canonical(attempt.nativePrivate) !== canonical(existing?.nativePrivate))
+        canonical(attempt.nativePrivate) !== canonical(existing?.nativePrivate)) ||
+      (attempt.providerReview !== undefined &&
+        canonical(attempt.providerReview) !== canonical(existing?.providerReview)) ||
+      (existing?.providerReview !== undefined && attempt.remoteStop !== "unknown")
     )
       return yield* error("conflict", "Observed native facts cannot be replaced.");
     const merged: StoredAttempt = {
       ...attempt,
       ...(existing?.native === undefined ? {} : { native: existing.native }),
       ...(existing?.nativePrivate === undefined ? {} : { nativePrivate: existing.nativePrivate }),
+      ...(existing?.providerReview === undefined
+        ? {}
+        : { providerReview: existing.providerReview }),
     };
     if (
       existing &&
@@ -1362,6 +1430,239 @@ const make = Effect.gen(function* () {
       }),
     });
   }, transaction);
+  const recordT3ProviderProgress = Effect.fn("ReviewStore.recordT3ProviderProgress")(function* (
+    taskId: C.TaskId,
+    attemptId: string,
+    input: T3ProviderProgress,
+  ) {
+    const progress = yield* decodeT3Progress(input).pipe(
+      Effect.mapError(() => error("invalid", "Invalid provider review progress.")),
+    );
+    const task = yield* read("review_tasks", taskId, C.RoleTask);
+    const attempt = yield* read("review_attempts", attemptId, StoredAttempt);
+    if (
+      !task ||
+      !attempt ||
+      attempt.taskId !== task.id ||
+      attempt.requestDigest !== Result.digest(Result.canonicalJson(task)) ||
+      attempt.native !== undefined
+    )
+      return yield* error(
+        "ownership",
+        "The provider review attempt is not registered for this task.",
+      );
+    const job = yield* requireJob(task.reviewId);
+    const route = job.profile.routes[task.role];
+    if (
+      task.snapshotId !== job.snapshotId ||
+      task.route.nativeContract !== "native-trusted-host-v1" ||
+      (canonical(task.route) !== canonical(route) &&
+        canonical(task.route) !==
+          canonical(route.fallback ? { ...route.fallback, fallback: null } : null))
+    )
+      return yield* error(
+        "ownership",
+        "The task does not use its original saved provider review route.",
+      );
+    const rows = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_configuration_connections WHERE id = ${task.route.connectionId}`;
+    if (!rows[0])
+      return yield* error("ownership", "The producing provider review connection is unavailable.");
+    const connection = yield* parse(C.T3ProviderConnectionConfiguration, rows[0].body);
+    const history = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'provider-review.progress' AND json_extract(body, '$.payload.attemptId') = ${attempt.id} ORDER BY sequence`;
+    const recorded = yield* Effect.forEach(history, (row) => parse(C.ReviewEvent, row.body));
+    const previous = recorded.find(
+      (event) => event.payload.phase === progress.phase && event.payload.late !== true,
+    );
+    if (previous && canonical(previous.payload.progress) === canonical(progress)) return;
+    const late = progress.phase === "closed" && attempt.state !== "running";
+    if (previous && !late)
+      return yield* nativeConflict(
+        "A different provider review fact is already recorded for this phase.",
+      );
+    if (late) {
+      const acknowledgement = recorded.find(
+        (event) => event.payload.phase === "closed" && event.payload.late === true,
+      );
+      if (acknowledgement) {
+        if (canonical(acknowledgement.payload.progress) === canonical(progress)) return;
+        return yield* nativeConflict("A different late provider review closure is recorded.");
+      }
+    } else {
+      if (attempt.state !== "running")
+        return yield* error("TASK_DENIED", "The provider review attempt is not running.");
+      if (
+        recorded.some(
+          (event) =>
+            event.payload.late !== true &&
+            t3PhaseRank[event.payload.phase as keyof typeof t3PhaseRank] >
+              t3PhaseRank[progress.phase],
+        )
+      )
+        return yield* nativeConflict("Provider review progress cannot move backward.");
+      if (
+        (progress.phase === "prepared" || progress.phase === "dispatch-reserved") &&
+        (!["queued", "running"].includes(job.state) || job.cancellationReason !== null)
+      )
+        return yield* error("TASK_DENIED", "The review no longer admits provider dispatch.");
+    }
+    const current = attempt.providerReview;
+    if (
+      current !== undefined &&
+      (current.taskId !== task.id ||
+        current.attemptId !== attempt.id ||
+        current.connectionId !== connection.id ||
+        current.connectionIdentity !== connection.identity ||
+        current.providerInstanceId !== connection.providerInstanceId ||
+        current.bindingIdentity !== connection.bindingIdentity ||
+        current.reviewProfileId !== connection.reviewProfileId ||
+        current.bridgeVersion !== connection.bridgeVersion)
+    )
+      return yield* nativeConflict(
+        "The provider review facts differ from the original connection.",
+      );
+    if (progress.phase !== "prepared" && current === undefined)
+      return yield* nativeConflict("Provider review progress needs a preparation.");
+    let changes: Partial<C.T3ProviderExecutionFacts> = {};
+    switch (progress.phase) {
+      case "prepared":
+        if (
+          current !== undefined ||
+          progress.bindingIdentity !== connection.bindingIdentity ||
+          progress.reviewProfileId !== connection.reviewProfileId ||
+          progress.bridgeVersion !== connection.bridgeVersion
+        )
+          return yield* nativeConflict(
+            "The prepared provider binding differs from the saved connection.",
+          );
+        changes = { driver: progress.driver };
+        break;
+      case "dispatch-reserved": {
+        if (current!.dispatchCount !== 0)
+          return yield* nativeConflict("The provider review already has a dispatch reservation.");
+        const reservations = yield* sql<{
+          body: string;
+        }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'model.request-reserved' AND json_extract(body, '$.payload.taskId') = ${task.id}`;
+        const events = yield* Effect.forEach(reservations, (row) => parse(C.ReviewEvent, row.body));
+        if (
+          events.length !== 1 ||
+          events[0]!.sequence !== progress.reservationSequence ||
+          events[0]!.payload.kind !== "native-dispatch"
+        )
+          return yield* nativeConflict(
+            "The provider dispatch does not bind this task's one native reservation.",
+          );
+        changes = { dispatchCount: 1, reservationSequence: progress.reservationSequence };
+        break;
+      }
+      case "initialized": {
+        if (current!.dispatchCount !== 1 || current!.initialization !== "not-observed")
+          return yield* nativeConflict("Provider initialization needs one reserved dispatch.");
+        const preparation = recorded.find((event) => event.payload.phase === "prepared");
+        const prepared =
+          preparation === undefined
+            ? undefined
+            : yield* decodeT3Progress(preparation.payload.progress).pipe(
+                Effect.mapError(() => nativeConflict("The provider preparation is unavailable.")),
+              );
+        const qualified = progress.qualification;
+        if (
+          progress.profileId !== connection.reviewProfileId ||
+          prepared?.phase !== "prepared" ||
+          progress.inventoryDigest !== prepared.inventoryDigest ||
+          (progress.policy === "accepted" &&
+            (qualified === null ||
+              qualified.runtimeVersion !== progress.observedRuntimeVersion ||
+              qualified.model !== progress.actualModel ||
+              qualified.model !== task.route.model ||
+              qualified.role !== task.role ||
+              qualified.profileId !== connection.reviewProfileId))
+        )
+          return yield* nativeConflict(
+            "Provider initialization lacks its exact qualified model, role, profile and inventory.",
+          );
+        changes = {
+          initialization: progress.policy,
+          observedRuntimeVersion: progress.observedRuntimeVersion,
+          actualModel: progress.actualModel === task.route.model ? progress.actualModel : "unknown",
+          qualificationEvidenceId: progress.policy === "accepted" ? qualified!.evidenceId : null,
+        };
+        break;
+      }
+      case "terminal":
+        if (
+          current!.terminal !== "not-observed" ||
+          (progress.reason === "completed" && current!.initialization !== "accepted")
+        )
+          return yield* nativeConflict("The provider terminal state is not observable here.");
+        changes = {
+          terminal: progress.reason,
+          inputTokens: progress.inputTokens,
+          outputTokens: progress.outputTokens,
+        };
+        break;
+      case "closed": {
+        const { phase: _phase, ...closure } = progress;
+        changes = closure;
+        break;
+      }
+    }
+    const next = yield* decodeT3Facts({
+      schemaVersion: 1,
+      contract: connection.nativeContract,
+      taskId: task.id,
+      attemptId: attempt.id,
+      connectionId: connection.id,
+      connectionIdentity: connection.identity,
+      providerInstanceId: connection.providerInstanceId,
+      bindingIdentity: connection.bindingIdentity,
+      reviewProfileId: connection.reviewProfileId,
+      bridgeVersion: connection.bridgeVersion,
+      actualModel: "unknown",
+      observedRuntimeVersion: null,
+      qualificationEvidenceId: null,
+      dispatchCount: 0,
+      reservationSequence: null,
+      initialization: "not-observed",
+      terminal: "not-observed",
+      internalRequests: "unknown",
+      cost: "unknown",
+      inputTokens: null,
+      outputTokens: null,
+      ownedSession: "unknown",
+      pendingOwnedWork: "unknown",
+      remoteStop: "unknown",
+      descendants: "unknown",
+      toolAdmission: "unknown",
+      toolsDrained: "unknown",
+      limitations: nativeLimitations,
+      ...current,
+      ...changes,
+    }).pipe(
+      Effect.mapError(() =>
+        nativeConflict("Provider review facts are not a valid closed observation."),
+      ),
+    );
+    if (!late)
+      yield* sql`UPDATE review_attempts SET body = ${canonical({ ...attempt, providerReview: next })} WHERE id = ${attempt.id}`;
+    yield* appendNextRaw(job.id, {
+      type: "provider-review.progress",
+      handler: "information",
+      intentId: `provider-review:${attempt.id}:${progress.phase}${late ? ":late" : ""}`,
+      at: DateTime.formatIso(yield* DateTime.now),
+      payload: yield* decode(C.JsonObject, {
+        taskId: task.id,
+        attemptId: attempt.id,
+        phase: progress.phase,
+        ...(late ? { late: true } : {}),
+        progress,
+        providerReview: next,
+      }),
+    });
+  }, transaction);
   const ordered = Effect.fnUntraced(function* <
     S extends Schema.Top & { readonly DecodingServices: never },
   >(table: string, id: C.ReviewId, schema: S, key = "id") {
@@ -1645,6 +1946,7 @@ const make = Effect.gen(function* () {
     putTask,
     putAttempt,
     recordNativeProgress,
+    recordT3ProviderProgress,
     completeDirectTask,
     completeNativeTask,
     putCandidate,

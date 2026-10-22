@@ -233,20 +233,25 @@ const publicConnection = (
   retired: record.retired,
   availability: record.retired
     ? availability("CONNECTION_RETIRED", "Select an active connection.", "retired")
-    : record.value.kind === "claude-native"
-      ? "nativeContract" in record.value
-        ? availability(
-            "NATIVE_RUNTIME_UNVERIFIED",
-            "Exact runtime compatibility has not been qualified for this native contract.",
-          )
+    : record.value.kind === "t3-provider"
+      ? availability(
+          "T3_PROVIDER_UNAVAILABLE",
+          "The selected provider review binding is unavailable.",
+        )
+      : record.value.kind === "claude-native"
+        ? "nativeContract" in record.value
+          ? availability(
+              "NATIVE_RUNTIME_UNVERIFIED",
+              "Exact runtime compatibility has not been qualified for this native contract.",
+            )
+          : availability(
+              "NATIVE_POLICY_UNVERIFIED",
+              "A verified native startup policy is required; this integration is not yet supported.",
+            )
         : availability(
-            "NATIVE_POLICY_UNVERIFIED",
-            "A verified native startup policy is required; this integration is not yet supported.",
-          )
-      : availability(
-          "CREDENTIAL_NOT_CHECKED",
-          "Save a new credential revision and select it. Availability is checked at dispatch.",
-        ),
+            "CREDENTIAL_NOT_CHECKED",
+            "Save a new credential revision and select it. Availability is checked at dispatch.",
+          ),
   ...(record.value.kind !== "claude-native"
     ? {}
     : {
@@ -507,6 +512,11 @@ const make = Effect.gen(function* () {
   const provision = (connection: Configuration.ConnectionConfiguration, secret?: string) =>
     Effect.uninterruptible(
       Effect.gen(function* () {
+        if (connection.kind === "t3-provider")
+          return yield* error(
+            "T3_PROVIDER_UNAVAILABLE",
+            "The selected provider review binding is unavailable.",
+          );
         if (secret !== undefined) yield* strict(secretSchema, secret);
         if (secret !== undefined && connection.kind === "claude-native")
           return yield* error(

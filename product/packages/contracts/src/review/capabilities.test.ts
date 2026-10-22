@@ -26,6 +26,7 @@ const row = {
   limitations: ["live-support-unverified"],
   evidenceArtifactIds: [],
 };
+const decodeCapabilityKey = Schema.decodeUnknownSync(C.CapabilityKey);
 const decodeQuery = Schema.decodeUnknownSync(C.CapabilityInspectionQuery);
 const decodeInspection = Schema.decodeUnknownSync(C.PublicCapabilityInspection);
 const decode = Schema.decodeUnknownSync(C.CapabilityRecord);
@@ -195,4 +196,28 @@ it("closes attempt bindings and preserves all 512 provenance summaries beyond ev
   };
   expect(new TextEncoder().encode(JSON.stringify(full)).byteLength).toBeGreaterThan(65536);
   expect(decodeBinding(full).inspection.recordIds).toEqual(recordIds);
+});
+
+it("pins the T3 capability branch to the native bridge without accepting partial discriminators", () => {
+  const t3 = {
+    ...key,
+    protocol: "native",
+    dialect: "t3-provider-v1",
+    adapterVersion: "t3-review-bridge-v1",
+    mode: "native-trusted-host-v1",
+    endpointDigest: null,
+    routingDigest: null,
+    runtimePolicyDigest: "c".repeat(64),
+    model: "opencode-go/model-id",
+  };
+  expect(decodeCapabilityKey(t3)).toEqual(t3);
+  for (const change of [
+    { protocol: "responses" },
+    { adapterVersion: "future" },
+    { dialect: "responses-v1" },
+    { endpointDigest: "d".repeat(64) },
+    { runtimePolicyDigest: null },
+    { model: "/private/path" },
+  ])
+    expect(() => decodeCapabilityKey({ ...t3, ...change })).toThrow();
 });

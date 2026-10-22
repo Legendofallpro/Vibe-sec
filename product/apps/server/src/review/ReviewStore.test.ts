@@ -26,6 +26,9 @@ import * as Tools from "./runners/ReviewTools.ts";
 import * as Store from "./ReviewStore.ts";
 import * as Result from "./worker/VitestResult.ts";
 
+const decodeT3Connection = Schema.decodeUnknownEffect(
+  Configuration.T3ProviderConnectionConfiguration,
+);
 const decodeCompatibilityConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
 const decodeMixedSnapshot = Schema.decodeUnknownSync(Contracts.SourceSnapshot);
 const decodeMixedJob = Schema.decodeUnknownSync(Contracts.ReviewJob);
@@ -2445,4 +2448,314 @@ it.live("recovery_never_rescans_replays_or_rebills_and_preserves_prepared_histor
       }).pipe(Effect.provide(domain)),
     );
   }).pipe(Effect.scoped),
+);
+
+const t3ProgressLayer = Store.layer.pipe(
+  Layer.provideMerge(Configuration.layer),
+  Layer.provideMerge(SqlitePersistenceMemory),
+);
+const t3ProgressFixture = Effect.gen(function* () {
+  const store = yield* Store.ReviewStore;
+  const configuration = yield* Configuration.ReviewConfigurationStore;
+  const connection = yield* decodeT3Connection({
+    id: "t3-review",
+    identity: "t3-revision",
+    label: "T3 review",
+    kind: "t3-provider",
+    nativeContract: "native-trusted-host-v1",
+    providerInstanceId: "opencode-work",
+    bindingIdentity: "a".repeat(64),
+    reviewProfileId: "profile-v1",
+    bridgeVersion: "t3-review-bridge-v1",
+  });
+  yield* configuration.putConnection(connection);
+  const snapshot = decodeMixedSnapshot({
+    id: "t3-snapshot",
+    repositoryId: "repo",
+    baseCommit: "base",
+    headCommit: "head",
+    files: [],
+    root: "/fixture/prepared",
+    requirementsDigest: "requirements",
+    configDigest: "config",
+  });
+  yield* store.putSnapshot(snapshot);
+  const route = {
+    connectionId: connection.id,
+    model: "opencode-go/model-id",
+    options: {},
+    nativeContract: "native-trusted-host-v1",
+    fallback: null,
+  };
+  const job = decodeMixedJob({
+    id: "t3-job",
+    state: "queued",
+    snapshotId: snapshot.id,
+    baseSnapshotId: snapshot.id,
+    cancellationReason: null,
+    input: {
+      repositoryId: "repo",
+      mode: "automatic",
+      input: { kind: "committed", baseRef: "base", headRef: "head" },
+      profileId: "profile",
+      profileVersion: 1,
+      requirements: [],
+      exclusions: [],
+      limits: null,
+      targetProfileId: null,
+      nativeContractIntent: "native-trusted-host-v1",
+    },
+    profile: {
+      id: "profile",
+      version: 1,
+      routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+      limits: {
+        jobMs: 900000,
+        taskMs: 300000,
+        checkMs: 60000,
+        preparationMs: 300000,
+        modelRequests: 6,
+        interventionsPerCandidate: 8,
+      },
+    },
+  });
+  yield* store.accept(job, "owner", "t3-progress", "request-digest");
+  const task = decodeMixedTask({
+    id: "t3-task",
+    reviewId: job.id,
+    role: "discovery",
+    snapshotId: snapshot.id,
+    route,
+    remaining: job.profile.limits,
+    contextArtifactIds: [],
+  });
+  yield* store.putTask(task);
+  yield* Tools.bindTaskFocus(store, task, []);
+  const attempt: Store.StoredAttempt = {
+    id: "t3-attempt",
+    taskId: task.id,
+    state: "running",
+    requestDigest: Result.digest(Result.canonicalJson(task)),
+    remoteStop: "unknown",
+  };
+  yield* store.putAttempt(attempt);
+  return { store, job, task, attempt, connection };
+});
+const t3Prepared = {
+  phase: "prepared",
+  driver: C.ProviderDriverKind.make("opencode"),
+  bindingIdentity: "a".repeat(64),
+  reviewProfileId: "profile-v1",
+  bridgeVersion: "t3-review-bridge-v1",
+  inventoryDigest: "b".repeat(64),
+} as const;
+const t3Initialized = {
+  phase: "initialized",
+  policy: "accepted",
+  observedRuntimeVersion: "2.0.1",
+  actualModel: "opencode-go/model-id",
+  profileId: "profile-v1",
+  inventoryDigest: "b".repeat(64),
+  qualification: {
+    runtimeVersion: "2.0.1",
+    model: "opencode-go/model-id",
+    role: "discovery",
+    profileId: "profile-v1",
+    evidenceId: "qualified-v2-model-discovery",
+  },
+} as const;
+const t3Closed = {
+  phase: "closed",
+  ownedSession: "stopped",
+  pendingOwnedWork: "none",
+  remoteStop: "unknown",
+  descendants: "unknown",
+  toolAdmission: "closed",
+  toolsDrained: "drained",
+} as const;
+
+it.effect(
+  "T3 progress persists one original reserved dispatch with exact qualified ready facts and separate closure",
+  () =>
+    Effect.gen(function* () {
+      const { store, job, task, attempt } = yield* t3ProgressFixture;
+      expect(store.recordT3ProviderProgress).toBeTypeOf("function");
+      yield* store.recordT3ProviderProgress(task.id, attempt.id, t3Prepared);
+      yield* store.recordT3ProviderProgress(task.id, attempt.id, t3Prepared);
+      const reservation = yield* store.reserveRequest(task, "native-dispatch");
+      yield* store.recordT3ProviderProgress(task.id, attempt.id, {
+        phase: "dispatch-reserved",
+        reservationSequence: reservation.event.sequence,
+      });
+      yield* store.recordT3ProviderProgress(task.id, attempt.id, t3Initialized);
+      yield* store.recordT3ProviderProgress(task.id, attempt.id, {
+        phase: "terminal",
+        reason: "completed",
+        inputTokens: 19,
+        outputTokens: null,
+      });
+      yield* store.recordT3ProviderProgress(task.id, attempt.id, t3Closed);
+      const saved = (yield* store.listAttempts(job.id))[0]!;
+      expect(saved.native).toBeUndefined();
+      expect(saved.providerReview).toMatchObject({
+        connectionId: "t3-review",
+        connectionIdentity: "t3-revision",
+        providerInstanceId: "opencode-work",
+        driver: "opencode",
+        actualModel: "opencode-go/model-id",
+        observedRuntimeVersion: "2.0.1",
+        qualificationEvidenceId: "qualified-v2-model-discovery",
+        dispatchCount: 1,
+        internalRequests: "unknown",
+        cost: "unknown",
+        inputTokens: 19,
+        outputTokens: null,
+        remoteStop: "unknown",
+        descendants: "unknown",
+        toolAdmission: "closed",
+        toolsDrained: "drained",
+      });
+      const history = (yield* store.events(job.id)).filter(
+        (event) => event.type === "provider-review.progress",
+      );
+      expect(history.map((event) => event.payload.phase)).toEqual([
+        "prepared",
+        "dispatch-reserved",
+        "initialized",
+        "terminal",
+        "closed",
+      ]);
+      expect(Result.canonicalJson(history)).not.toContain("/fixture/prepared");
+      yield* store.putAttempt({ ...attempt, state: "uncertain" });
+      expect((yield* store.listAttempts(job.id))[0]!.providerReview).toEqual(saved.providerReview);
+      expect(
+        (yield* Effect.flip(
+          store.putAttempt({
+            ...attempt,
+            providerReview: { ...saved.providerReview!, actualModel: "other/model" },
+          }),
+        )).code,
+      ).toBe("conflict");
+    }).pipe(Effect.provide(t3ProgressLayer)),
+);
+
+it.effect(
+  "T3 progress rejects forged reservations, skipped phases, foreign attempts and unqualified ready versions",
+  () =>
+    Effect.gen(function* () {
+      const { store, job, task, attempt } = yield* t3ProgressFixture;
+      expect(store.recordT3ProviderProgress).toBeTypeOf("function");
+      const record = (fact: Store.T3ProviderProgress) =>
+        store.recordT3ProviderProgress(task.id, attempt.id, fact);
+      expect((yield* Effect.flip(record(t3Initialized))).code).toBe("conflict");
+      expect(
+        (yield* Effect.flip(
+          store.recordT3ProviderProgress(C.TaskId.make("foreign"), attempt.id, t3Prepared),
+        )).code,
+      ).toBe("ownership");
+      expect(
+        (yield* Effect.flip(record({ ...t3Prepared, bindingIdentity: "c".repeat(64) }))).code,
+      ).toBe("conflict");
+      yield* record(t3Prepared);
+      expect(
+        (yield* Effect.flip(record({ phase: "dispatch-reserved", reservationSequence: 1 }))).code,
+      ).toBe("conflict");
+      const reservation = yield* store.reserveRequest(task, "native-dispatch");
+      yield* record({
+        phase: "dispatch-reserved",
+        reservationSequence: reservation.event.sequence,
+      });
+      for (const changed of [
+        { ...t3Initialized, observedRuntimeVersion: "2.0.2" },
+        { ...t3Initialized, actualModel: "other/model" },
+        { ...t3Initialized, inventoryDigest: "c".repeat(64) },
+        { ...t3Initialized, qualification: null },
+        {
+          ...t3Initialized,
+          qualification: { ...t3Initialized.qualification, role: "reporting" as const },
+        },
+      ])
+        expect((yield* Effect.flip(record(changed))).code).toBe("conflict");
+      yield* record(t3Initialized);
+      expect(
+        (yield* Effect.flip(record({ ...t3Initialized, actualModel: "other/model" }))).code,
+      ).toBe("conflict");
+      yield* store.updateJob(job.id, { state: "cancelling", cancellationReason: "cancelled" });
+      yield* record({
+        phase: "terminal",
+        reason: "cancelled",
+        inputTokens: null,
+        outputTokens: null,
+      });
+      yield* record({
+        ...t3Closed,
+        ownedSession: "unknown",
+        pendingOwnedWork: "unknown",
+        toolsDrained: "unknown",
+      });
+      const saved = (yield* store.listAttempts(job.id))[0]!.providerReview!;
+      expect(saved.ownedSession).toBe("unknown");
+      expect(saved.toolsDrained).toBe("unknown");
+    }).pipe(Effect.provide(t3ProgressLayer)),
+);
+
+it.effect("T3 progress rejects malformed facts and foreign saved route or request authority", () =>
+  Effect.gen(function* () {
+    const { store, job, task, attempt } = yield* t3ProgressFixture;
+    expect(
+      (yield* Effect.flip(
+        store.recordT3ProviderProgress(
+          task.id,
+          attempt.id,
+          Object.assign({ ...t3Prepared }, { location: "/private/canary" }),
+        ),
+      )).code,
+    ).toBe("invalid");
+    const foreignAttempt = { ...attempt, id: "foreign-digest-attempt", requestDigest: "forged" };
+    yield* store.putAttempt(foreignAttempt);
+    expect(
+      (yield* Effect.flip(store.recordT3ProviderProgress(task.id, foreignAttempt.id, t3Prepared)))
+        .code,
+    ).toBe("ownership");
+    const foreignTask = {
+      ...task,
+      id: C.TaskId.make("foreign-route-task"),
+      route: { ...task.route, model: "foreign/model" },
+    };
+    yield* store.putTask(foreignTask);
+    const routedAttempt = {
+      ...attempt,
+      id: "foreign-route-attempt",
+      taskId: foreignTask.id,
+      requestDigest: Result.digest(Result.canonicalJson(foreignTask)),
+    };
+    yield* store.putAttempt(routedAttempt);
+    expect(
+      (yield* Effect.flip(
+        store.recordT3ProviderProgress(foreignTask.id, routedAttempt.id, t3Prepared),
+      )).code,
+    ).toBe("ownership");
+    expect(
+      (yield* store.events(job.id)).filter((event) => event.type === "provider-review.progress"),
+    ).toEqual([]);
+    yield* store.recordT3ProviderProgress(task.id, attempt.id, t3Prepared);
+    const saved = (yield* store.listAttempts(job.id)).find((row) => row.id === attempt.id)!;
+    const providerReview = saved.providerReview;
+    if (providerReview === undefined)
+      return yield* Effect.die("The prepared attempt must retain provider review facts.");
+    expect(
+      (yield* Effect.flip(
+        store.putAttempt({
+          ...attempt,
+          id: "forged-facts-attempt",
+          providerReview,
+        }),
+      )).code,
+    ).toBe("conflict");
+    yield* store.updateJob(job.id, { state: "cancelling", cancellationReason: "cancelled" });
+    const reservation = { phase: "dispatch-reserved", reservationSequence: 1 } as const;
+    expect(
+      (yield* Effect.flip(store.recordT3ProviderProgress(task.id, attempt.id, reservation))).code,
+    ).toBe("TASK_DENIED");
+  }).pipe(Effect.provide(t3ProgressLayer)),
 );

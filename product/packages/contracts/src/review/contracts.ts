@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as SchemaParser from "effect/SchemaParser";
 import { NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "../baseSchemas.ts";
-import { ProviderInstanceId } from "../providerInstance.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "../providerInstance.ts";
 
 export const JsonObject = Schema.JsonObject;
 export type JsonObject = typeof JsonObject.Type;
@@ -90,6 +90,76 @@ export const NativeLimitationCode = Schema.Literals([
   "REMOTE_STOP_UNKNOWN",
 ]);
 export type NativeLimitationCode = typeof NativeLimitationCode.Type;
+/** Exact review model metadata, including qualified provider/model selections. */
+export const T3ProviderReviewModel = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/),
+  Schema.makeFilter((value) => new TextEncoder().encode(value).byteLength <= 512),
+);
+export const T3ProviderRuntimeVersion = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9.+_-]{0,255}$/),
+);
+const providerReviewIdentifier = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$/),
+);
+const providerReviewTokenCount = Schema.NullOr(
+  NonNegativeInt.check(Schema.makeFilter(Number.isSafeInteger)),
+);
+const t3ProviderExecutionFactsShape = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  contract: NativeContract,
+  taskId: TaskId.check(Schema.makeFilter(Schema.is(providerReviewIdentifier))),
+  attemptId: providerReviewIdentifier,
+  connectionId: ConnectionId.check(Schema.makeFilter(Schema.is(providerReviewIdentifier))),
+  connectionIdentity: providerReviewIdentifier,
+  providerInstanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  bindingIdentity: nativeDigest,
+  reviewProfileId: providerReviewIdentifier,
+  bridgeVersion: Schema.Literal("t3-review-bridge-v1"),
+  actualModel: Schema.Union([T3ProviderReviewModel, Schema.Literal("unknown")]),
+  observedRuntimeVersion: Schema.NullOr(T3ProviderRuntimeVersion),
+  qualificationEvidenceId: Schema.NullOr(providerReviewIdentifier),
+  dispatchCount: Schema.Literals([0, 1]),
+  reservationSequence: Schema.NullOr(PositiveInt),
+  initialization: Schema.Literals(["not-observed", "accepted", "unsupported"]),
+  terminal: Schema.Literals(["not-observed", "completed", "failed", "cancelled", "unknown"]),
+  internalRequests: Schema.Literal("unknown"),
+  cost: Schema.Literal("unknown"),
+  inputTokens: providerReviewTokenCount,
+  outputTokens: providerReviewTokenCount,
+  ownedSession: Schema.Literals(["stopped", "unknown"]),
+  pendingOwnedWork: Schema.Literals(["none", "unknown"]),
+  remoteStop: Schema.Literal("unknown"),
+  descendants: Schema.Literal("unknown"),
+  toolAdmission: Schema.Literals(["closed", "unknown"]),
+  toolsDrained: Schema.Literals(["drained", "unknown"]),
+  limitations: Schema.Array(NativeLimitationCode).check(Schema.isMaxLength(6)),
+}).check(
+  Schema.makeFilter(
+    (value) =>
+      (value.dispatchCount === 0
+        ? value.reservationSequence === null
+        : value.reservationSequence !== null) &&
+      (value.initialization !== "accepted" ||
+        (value.dispatchCount === 1 &&
+          value.actualModel !== "unknown" &&
+          value.observedRuntimeVersion !== null &&
+          value.qualificationEvidenceId !== null)),
+  ),
+);
+/** T3 observations never borrow historical Claude executable or process measurements. */
+export const T3ProviderExecutionFacts = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    t3ProviderExecutionFactsShape,
+    SchemaTransformation.transformEffect<typeof t3ProviderExecutionFactsShape.Encoded, unknown>({
+      decode: SchemaParser.decodeUnknownEffect(t3ProviderExecutionFactsShape, {
+        onExcessProperty: "error",
+      }),
+      encode: (value) => Effect.succeed(value),
+    }),
+  ),
+);
+export type T3ProviderExecutionFacts = typeof T3ProviderExecutionFacts.Type;
 const nativeExecutionFactsShape = Schema.Struct({
   schemaVersion: Schema.Literal(1),
   contract: NativeContract,
@@ -380,13 +450,19 @@ const runnerResultShape = Schema.Struct({
   usage: Schema.NullOr(JsonObject),
   remoteStop: Schema.Literals(["confirmed", "unknown"]),
   native: Schema.optionalKey(NativeExecutionFacts),
+  providerReview: Schema.optionalKey(T3ProviderExecutionFacts),
 }).check(
   Schema.makeFilter(
     (value) =>
       (value.native === undefined ||
         (isNativeSafeIdentifier(value.actualModel) &&
           isNativeSafeIdentifier(value.actualConnectionId))) &&
-      (value.native?.spawn !== "attempted" || value.remoteStop === "unknown"),
+      (value.native?.spawn !== "attempted" || value.remoteStop === "unknown") &&
+      (value.providerReview === undefined ||
+        (value.native === undefined &&
+          value.remoteStop === "unknown" &&
+          value.actualConnectionId === value.providerReview.connectionId &&
+          value.actualModel === value.providerReview.actualModel)),
   ),
 );
 export const RunnerResult = Schema.Unknown.pipe(

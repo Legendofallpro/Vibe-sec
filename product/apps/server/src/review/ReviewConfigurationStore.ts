@@ -23,6 +23,8 @@ export const ResponsesConnectionConfiguration = Schema.Struct({
   kind: Schema.Literal("openai-responses"),
   endpoint: Schema.String.check(Schema.isMaxLength(2048)),
 });
+export const T3ProviderConnectionConfiguration = C.T3ProviderConnectionConfiguration;
+export type T3ProviderConnectionConfiguration = C.T3ProviderConnectionConfiguration;
 export const NativeConnectionConfiguration = Schema.Struct({
   ...connectionFields,
   kind: Schema.Literal("claude-native"),
@@ -75,6 +77,7 @@ export const OpenRouterConnectionConfiguration = Schema.Struct({
   routing: C.OpenRouterRouting,
 });
 export const ConnectionConfiguration = Schema.Union([
+  T3ProviderConnectionConfiguration,
   OpenRouterConnectionConfiguration,
   DeepSeekConnectionConfiguration,
   NativeTrustedHostConnectionConfiguration,
@@ -91,7 +94,7 @@ export const routeContractsMatch = (
   fallback: ConnectionConfiguration | null,
 ): boolean => {
   const contract = (value: ConnectionConfiguration) =>
-    value.kind === "claude-native" && "nativeContract" in value ? value.nativeContract : undefined;
+    "nativeContract" in value ? value.nativeContract : undefined;
   return (
     route.nativeContract === contract(connection) &&
     (route.fallback === null ||

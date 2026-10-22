@@ -1,4 +1,5 @@
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import * as NodeUtil from "node:util";
 import {
   ModelSelection,
   OrchestrationV2DomainEvent,
@@ -13,6 +14,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -38,6 +40,7 @@ import { makeKeyedSerialExecutor } from "./KeyedSerialExecutor.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import {
   ProviderAdapterEventStreamError,
+  ProviderAdapterProtocolError,
   ProviderAdapterV2RuntimePolicy,
   type ProviderAdapterV2Error,
   type ProviderAdapterV2Event,
@@ -46,6 +49,7 @@ import {
 } from "./ProviderAdapter.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderReview from "./ProviderReview.ts";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_IDLE_PIN_MS = 4 * 60 * 60 * 1000;
@@ -141,6 +145,9 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
 export interface ProviderSessionManagerV2Shape {
+  readonly openReview: (
+    input: ProviderReview.ProviderReviewOpenInput,
+  ) => Effect.Effect<ProviderReview.ProviderReviewRuntime, ProviderSessionManagerV2Error>;
   readonly shutdown: Effect.Effect<void>;
   readonly open: (input: {
     readonly threadId: ThreadId;
@@ -361,6 +368,17 @@ export const layerWithOptions = (
       );
       const layerScope = yield* Effect.scope;
       const sessions = yield* Ref.make(new Map<string, LiveSessionEntry>());
+      // Review entries retain their owner after closure: a retry cannot quietly create a second dispatch.
+      const reviewSessions = new Map<
+        string,
+        {
+          readonly input: ProviderReview.ProviderReviewOpenInput;
+          readonly close: Effect.Effect<ProviderReview.ProviderReviewClosure>;
+          runtime?: ProviderReview.ProviderReviewRuntime;
+        }
+      >();
+      const reviewOwners = new Map<string, string>();
+      const sessionPurposes = new Map<string, "chat" | "review">();
       const nextSubscriberId = yield* Ref.make(0);
       const sessionOpen = yield* makeKeyedSerialExecutor<ProviderSessionId>();
       // Orders a thread's attach against a detach unloading it on the same session.
@@ -1524,6 +1542,7 @@ export const layerWithOptions = (
       };
 
       const shutdown = Effect.gen(function* () {
+        yield* Effect.forEach(reviewSessions.values(), (entry) => entry.close, { discard: true });
         const activeSessions = [...(yield* Ref.get(sessions)).values()];
         yield* Effect.forEach(
           activeSessions,
@@ -1546,10 +1565,192 @@ export const layerWithOptions = (
 
       return ProviderSessionManagerV2.of({
         shutdown,
+        openReview: (input) =>
+          sessionOpen.withLock(
+            input.providerSessionId,
+            Effect.gen(function* () {
+              const unavailable = () =>
+                new ProviderSessionOpenError({
+                  instanceId: input.modelSelection.instanceId,
+                  providerSessionId: input.providerSessionId,
+                });
+              const key = String(input.providerSessionId);
+              const ownerKey = [
+                input.owner.reviewId,
+                input.owner.taskId,
+                input.owner.attemptId,
+              ].join("\u0000");
+              if (!ProviderReview.validOpenInput(input) || sessionPurposes.get(key) === "chat")
+                return yield* unavailable();
+              const adapter = yield* registry
+                .get(input.modelSelection.instanceId)
+                .pipe(Effect.mapError(unavailable));
+              if (adapter.review === undefined) return yield* unavailable();
+              const metadata =
+                registry.getMetadata === undefined
+                  ? undefined
+                  : yield* registry
+                      .getMetadata(input.modelSelection.instanceId)
+                      .pipe(Effect.mapError(unavailable));
+              if (
+                metadata !== undefined &&
+                (!metadata.enabled ||
+                  input.bindingIdentity !==
+                    ProviderReview.bindingIdentity({
+                      instanceId: input.modelSelection.instanceId,
+                      driver: metadata.driver,
+                      continuationKey: metadata.continuationKey,
+                      profileId: input.profileId,
+                    }))
+              )
+                return yield* unavailable();
+              const existing = reviewSessions.get(key);
+              if (existing !== undefined) {
+                if (
+                  !NodeUtil.isDeepStrictEqual(existing.input, input) ||
+                  existing.runtime === undefined
+                )
+                  return yield* unavailable();
+                yield* existing.runtime.ready.pipe(Effect.mapError(unavailable));
+                return existing.runtime;
+              }
+              if (reviewOwners.has(ownerKey)) return yield* unavailable();
+              // Reserve before the first scope acquisition so concurrent session IDs cannot
+              // admit two runtimes for one review attempt.
+              reviewOwners.set(ownerKey, key);
+              const sessionScope = yield* Scope.make();
+              const operationScope = yield* Scope.make();
+              const stopEvents = yield* Deferred.make<void>();
+              const closePermit = yield* Semaphore.make(1);
+              let runtime: ProviderReview.ProviderReviewRuntime | undefined;
+              let stopped = false;
+              let operationsDrained: boolean | undefined;
+              let stopResult: ProviderReview.ProviderReviewClosure | undefined;
+              let closeResult: ProviderReview.ProviderReviewClosure | undefined;
+              // As with chat scope release, a timed-out finalizer keeps running; its unknown state
+              // must not block the caller or be promoted to confirmed owned closure.
+              const boundedOwned = <A>(
+                operation: Effect.Effect<A, ProviderAdapterV2Error>,
+                unknown: A,
+              ) =>
+                Effect.gen(function* () {
+                  const pending = yield* operation.pipe(
+                    Effect.exit,
+                    Effect.forkDetach({ startImmediately: true }),
+                  );
+                  const observed = yield* Fiber.join(pending).pipe(
+                    Effect.timeoutOption(RELEASE_SCOPE_CLOSE_TIMEOUT_MS),
+                  );
+                  return Option.isSome(observed) && Exit.isSuccess(observed.value)
+                    ? observed.value.value
+                    : unknown;
+                });
+              const seal = Effect.gen(function* () {
+                stopped = true;
+                yield* Deferred.succeed(stopEvents, undefined);
+              });
+              const drain = Effect.gen(function* () {
+                if (operationsDrained !== undefined) return operationsDrained;
+                operationsDrained = yield* boundedOwned(
+                  Scope.close(operationScope, Exit.void).pipe(Effect.as(true)),
+                  false,
+                );
+                return operationsDrained;
+              });
+              const close = closePermit.withPermit(
+                Effect.gen(function* () {
+                  if (closeResult !== undefined) return closeResult;
+                  yield* seal;
+                  const closure =
+                    runtime === undefined
+                      ? ProviderReview.unknownClosure
+                      : yield* boundedOwned(runtime.close, ProviderReview.unknownClosure);
+                  const drained = yield* drain;
+                  const scopeClosed = yield* boundedOwned(
+                    Scope.close(sessionScope, Exit.void).pipe(Effect.as(true)),
+                    false,
+                  );
+                  closeResult = drained && scopeClosed ? closure : ProviderReview.unknownClosure;
+                  return closeResult;
+                }),
+              );
+              const entry: {
+                input: ProviderReview.ProviderReviewOpenInput;
+                close: typeof close;
+                runtime?: ProviderReview.ProviderReviewRuntime;
+              } = { input, close };
+              reviewSessions.set(key, entry);
+              sessionPurposes.set(key, "review");
+              runtime = ProviderReview.validateRuntime(
+                input,
+                yield* adapter.review.open(input).pipe(
+                  Effect.provideService(Scope.Scope, sessionScope),
+                  Effect.forkIn(sessionScope),
+                  Effect.flatMap(Fiber.join),
+                  Effect.onError(() => close),
+                  Effect.mapError(unavailable),
+                ),
+                adapter.driver,
+              );
+              const active = <A>(operation: Effect.Effect<A, ProviderAdapterV2Error>) =>
+                Effect.suspend(() =>
+                  stopped
+                    ? Effect.fail(
+                        new ProviderAdapterProtocolError({
+                          driver: adapter.driver,
+                          detail: "Review session is closed",
+                        }),
+                      )
+                    : operation.pipe(Effect.forkIn(operationScope), Effect.flatMap(Fiber.join)),
+                );
+              const checked = runtime;
+              const exposed: ProviderReview.ProviderReviewRuntime = {
+                ready: active(checked.ready),
+                send: (message) =>
+                  active(
+                    checked.ready.pipe(
+                      Effect.flatMap((ready) =>
+                        ready.policy === "accepted"
+                          ? Effect.suspend(() => checked.send(message))
+                          : Effect.fail(
+                              new ProviderAdapterProtocolError({
+                                driver: adapter.driver,
+                                detail: "Review policy is unavailable",
+                              }),
+                            ),
+                      ),
+                    ),
+                  ),
+                events: checked.events.pipe(Stream.interruptWhen(Deferred.await(stopEvents))),
+                stop: closePermit.withPermit(
+                  Effect.gen(function* () {
+                    if (closeResult !== undefined) return closeResult;
+                    if (stopResult !== undefined) return stopResult;
+                    yield* seal;
+                    const closure = yield* boundedOwned(
+                      checked.stop,
+                      ProviderReview.unknownClosure,
+                    );
+                    const drained = yield* drain;
+                    stopResult = drained ? closure : ProviderReview.unknownClosure;
+                    return stopResult;
+                  }),
+                ),
+                close,
+              };
+              entry.runtime = exposed;
+              return exposed;
+            }),
+          ),
         open: (input) =>
           sessionOpen.withLock(
             input.providerSessionId,
             Effect.gen(function* () {
+              if (sessionPurposes.get(String(input.providerSessionId)) === "review")
+                return yield* new ProviderSessionOpenError({
+                  instanceId: input.modelSelection.instanceId,
+                  providerSessionId: input.providerSessionId,
+                });
               const cwd = input.runtimePolicy.cwd;
               if (cwd !== null) {
                 const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(
@@ -1595,6 +1796,7 @@ export const layerWithOptions = (
                     }),
                 ),
               );
+              sessionPurposes.set(String(input.providerSessionId), "chat");
               const prepared = yield* prepareMcpSession(
                 input.threadId,
                 input.modelSelection.instanceId,
@@ -1742,6 +1944,13 @@ export const layerWithOptions = (
           ),
         closeInstance: (instanceId) =>
           Effect.gen(function* () {
+            yield* Effect.forEach(
+              [...reviewSessions.values()].filter(
+                (entry) => entry.input.modelSelection.instanceId === instanceId,
+              ),
+              (entry) => entry.close,
+              { discard: true },
+            );
             const active = [...(yield* Ref.get(sessions)).values()].filter(
               (entry) => entry.runtime.instanceId === instanceId,
             );

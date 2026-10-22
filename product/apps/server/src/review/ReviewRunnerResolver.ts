@@ -43,6 +43,7 @@ export class ReviewRunnerResolver extends Context.Service<
       id: C.ConnectionId,
     ) => Effect.Effect<
       | Runner.NativeConnection
+      | Runner.T3ProviderConnection
       | Runner.NativeTrustedHostConnection
       | Runner.ResponsesConnection
       | Runner.MessagesConnection
@@ -124,6 +125,7 @@ const make = Effect.gen(function* () {
     id: C.ConnectionId,
   ): Effect.fn.Return<
     | Runner.NativeConnection
+    | Runner.T3ProviderConnection
     | Runner.NativeTrustedHostConnection
     | Runner.ResponsesConnection
     | Runner.MessagesConnection
@@ -137,6 +139,7 @@ const make = Effect.gen(function* () {
         "The original saved connection is unavailable.",
       );
     const value = record.value;
+    if (value.kind === "t3-provider") return value;
     // Historical resolution deliberately ignores retirement; identities and producing values never change.
     if (value.kind === "chat-completions" && value.dialect === "openrouter-strict-v1")
       return {
@@ -236,6 +239,11 @@ const make = Effect.gen(function* () {
         "The original attempt capability selection does not match this implementation.",
       );
     const connection = yield* resolveConnection(task.route.connectionId);
+    if (connection.kind === "t3-provider")
+      return yield* Runner.error(
+        "T3_PROVIDER_UNAVAILABLE",
+        "The selected provider review binding is unavailable.",
+      );
     const budget = yield* Runner.RequestBudget;
     const common = Layer.mergeAll(
       Layer.succeed(Runner.Connections, connections),
