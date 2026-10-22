@@ -14,10 +14,12 @@ const pemBlocks = [
   .map((label) => `-----BEGIN ${label}-----\\r?\\n${pemBody}-----END ${label}-----`)
   .join("|");
 
-/** Original, unregistered syntax candidate; no production coverage qualification or activation. */
+/** Original syntax pack, physically qualified only for the exact PreparationCatalog pair.
+ * Compatibility qualification does not establish comprehensive detection coverage or activation.
+ */
 export const sourceReviewSecretPatterns = Object.freeze({
   id: "source-review-secret-patterns-v1",
-  status: "candidate-unregistered" as const,
+  status: "qualified-exact-catalog-pair" as const,
   descriptors: Object.freeze([
     Object.freeze({
       id: "credential-assignment",
@@ -69,7 +71,7 @@ export const sourceReviewSecretPatterns = Object.freeze({
     "No decoding or unescaping; only literal input matching the declared ASCII grammars is detected",
     "Unicode credential values and ASCII punctuation outside each token alphabet may remain visible",
     "Syntax alone cannot distinguish public examples; matching examples are conservatively masked",
-    "PEM recognition does not establish cryptographic validity; no production coverage qualification",
+    "PEM recognition does not establish cryptographic validity or comprehensive detection coverage",
     "PEM headers, blank or indented body lines, and unsupported type labels may remain visible",
     "A detected short URI password can mask unrelated text because the session masks all exact value occurrences",
   ]),

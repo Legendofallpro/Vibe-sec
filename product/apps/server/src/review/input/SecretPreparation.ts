@@ -11,6 +11,7 @@ import type { SealText, SealedText } from "../diagnostics/SecretMask.ts";
 import { containsKnownSecret, maskKnownText } from "../diagnostics/SecretMask.ts";
 import * as Process from "./ScannerProcess.ts";
 import { validateQualifiedDeclaration } from "./PreparationConfiguration.ts";
+import { isSourceReviewQualifiedDeclaration } from "./PreparationCatalog.ts";
 import type {
   FrozenPreparationConfiguration,
   LegacyPreparationConfiguration,
@@ -613,7 +614,10 @@ const make = Effect.gen(function* () {
       };
     });
     const limitations: C.PreparationLimitation[] = [
-      "physical-qualification-unverified",
+      ...(frozen.availability.state === "qualified-host" &&
+      isSourceReviewQualifiedDeclaration(frozen.availability)
+        ? []
+        : ["physical-qualification-unverified" as const]),
       "detection-may-miss-secrets",
       "stdin-fragment-context",
       "all-exact-match-occurrences",
