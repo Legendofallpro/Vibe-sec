@@ -1,6 +1,7 @@
 import * as NetAddress from "effect/unstable/net/NetAddress";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import {
   EnvironmentId,
   type ModelSelection,
@@ -57,6 +58,23 @@ import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import type * as ProviderReview from "./ProviderReview.ts";
+
+const finalizerRegistrationGate = vi.hoisted(
+  (): { beforeNext: Effect.Effect<void> | undefined } => ({ beforeNext: undefined }),
+);
+// Preserve the installed Effect implementation; this gate controls one registration interleaving.
+vi.mock("effect/Effect", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("effect/Effect")>();
+  const addFinalizer: typeof actual.addFinalizer = (finalizer) =>
+    actual.suspend(() => {
+      const before = finalizerRegistrationGate.beforeNext;
+      finalizerRegistrationGate.beforeNext = undefined;
+      return before === undefined
+        ? actual.addFinalizer(finalizer)
+        : actual.andThen(before, actual.addFinalizer(finalizer));
+    });
+  return { ...actual, addFinalizer };
+});
 
 const TestDatabaseLayer = SqlitePersistenceMemory;
 const TestStoresLayer = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
@@ -3574,4 +3592,68 @@ it.effect.each(["close", "stop"] as const)(
         assert.equal(stops, operation === "stop" ? 1 : 0);
       }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
     }),
+);
+
+it.effect("review event setup racing completed closure finishes without starting source work", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const setupCheckedStop = yield* Deferred.make<void>();
+    const resumeSetup = yield* Deferred.make<void>();
+    yield* Effect.addFinalizer(() => Deferred.succeed(resumeSetup, undefined));
+    let sourceStarts = 0;
+    const adapter: ProviderAdapterV2Shape = {
+      ...makeProviderAdapter(state),
+      review: {
+        open: (input) =>
+          Effect.succeed({
+            ready: Effect.succeed({
+              runtimeVersion: "2.0.1",
+              actualModel: input.modelSelection.model,
+              profileId: input.profileId,
+              inventoryDigest: input.tools.inventoryDigest,
+              policy: "accepted",
+            }),
+            send: () => Effect.void,
+            events: Stream.never.pipe(
+              Stream.onStart(
+                Effect.sync(() => {
+                  sourceStarts++;
+                }),
+              ),
+            ),
+            stop: Effect.succeed(stoppedReview),
+            close: Effect.succeed(stoppedReview),
+          }),
+      },
+    };
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const runtime = yield* manager.openReview(reviewInput());
+      finalizerRegistrationGate.beforeNext = Deferred.succeed(setupCheckedStop, undefined).pipe(
+        Effect.andThen(Deferred.await(resumeSetup)),
+        Effect.asVoid,
+      );
+      yield* Effect.gen(function* () {
+        const subscriber = yield* Stream.runCollect(runtime.events).pipe(Effect.forkScoped);
+        yield* Deferred.await(setupCheckedStop);
+        assert.deepEqual(yield* runtime.close, stoppedReview);
+        yield* Deferred.succeed(resumeSetup, undefined);
+        yield* TestClock.adjust("30 seconds");
+        const collected = subscriber.pollUnsafe();
+        // Only RED cleanup needs interruption; capture the missing completion before releasing it.
+        if (collected === undefined) yield* Fiber.interrupt(subscriber);
+        assert.isDefined(collected);
+        assert.equal(collected?._tag, "Success");
+        if (collected === undefined || collected._tag !== "Success") return;
+        assert.deepEqual(collected.value, []);
+        assert.equal(sourceStarts, 0);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            finalizerRegistrationGate.beforeNext = undefined;
+          }).pipe(Effect.andThen(Deferred.succeed(resumeSetup, undefined))),
+        ),
+      );
+    }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+  }),
 );

@@ -1751,8 +1751,16 @@ export const layerWithOptions = (
                   Effect.gen(function* () {
                     const finalized = yield* Deferred.make<void>();
                     if (stopped) return Stream.empty;
+                    let admitted = false;
                     yield* Effect.addFinalizer(() => Deferred.succeed(finalized, undefined));
-                    yield* Scope.addFinalizer(operationScope, Deferred.await(finalized));
+                    // A closed scope runs a newly added finalizer immediately. Setup has
+                    // no source work to drain until registration and the final stop check finish.
+                    yield* Scope.addFinalizer(
+                      operationScope,
+                      Effect.suspend(() => (admitted ? Deferred.await(finalized) : Effect.void)),
+                    );
+                    if (stopped) return Stream.empty;
+                    admitted = true;
                     return checked.events.pipe(
                       // The source consumer stays owned until its finalizers finish. Merely
                       // signalling stopEvents does not prove that this work has drained.
