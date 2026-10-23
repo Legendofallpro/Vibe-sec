@@ -56,67 +56,855 @@ import * as ServerConfig from "../../config.ts";
 import * as Review from "../ProviderReview.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import * as HttpClient from "effect/unstable/http/HttpClient";
+import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
+import * as OpenCode2Client from "../../provider/opencode2/OpenCode2Client.ts";
+import * as C from "@t3tools/contracts";
 import { makeReplayServerConfig } from "../testkit/ProviderReplayHarness.ts";
 
 const SESSION = "ses_f148ca2deffeJcwCnRQtb0YFNX";
 const WORK = "/work/opencode2";
 const instanceId = ProviderInstanceId.make("opencode");
-it.effect(
-  "review refuses an unobservable effective inventory before borrowing the shared server",
-  () =>
+const encodeReviewJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeReviewBody = Schema.decodeEffect(Schema.fromJsonString(C.JsonObject));
+const reviewInput: Review.ProviderReviewOpenInput = {
+  owner: {
+    kind: "review",
+    reviewId: ReviewId.make("review"),
+    taskId: TaskId.make("task"),
+    attemptId: "attempt",
+  },
+  providerSessionId: ProviderSessionId.make("review-session"),
+  modelSelection: { instanceId, model: "opencode-go/model", options: [] },
+  bindingIdentity: "a".repeat(64),
+  profileId: "opencode-2-review-v1",
+  location: "/fixture/engine-owned",
+  tools: {
+    endpoint: "http://127.0.0.1:49999/mcp",
+    authorizationHeader: "Bearer task-private",
+    inventoryDigest: "b".repeat(64),
+  },
+};
+const reviewFixture = Effect.fnUntraced(function* (
+  options: {
+    mismatch?:
+      | "model"
+      | "variant"
+      | "location"
+      | "id"
+      | "rules"
+      | "missing-rules"
+      | "instructions"
+      | "mcp";
+    failAt?: string;
+    external?: boolean;
+    omitVariant?: boolean;
+    active?: boolean;
+    inbox?: boolean;
+    blockedAt?: string;
+  } = {},
+) {
+  const wire = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+  yield* Effect.addFinalizer(() => Queue.end(wire));
+  const blocked = yield* Deferred.make<void>();
+  const release = yield* Deferred.make<void>();
+  const requests: Array<{ method: string; path: string; query: string; body: C.JsonObject }> = [];
+  let sessionId = "ses_pending";
+  let mcpName = "";
+  let selectedModel: unknown = { providerID: "opencode-go", id: "model", variant: "default" };
+  let permissions: unknown = [];
+  let instructionValue: unknown = "";
+  let borrowers = 0;
+  let seq = 0;
+  let promptId = "msg_pending";
+  const nativeInfo = () => ({
+    id: options.mismatch === "id" ? "ses_foreign" : sessionId,
+    projectID: "global",
+    model:
+      options.mismatch === "model"
+        ? { providerID: "opencode-go", id: "foreign", variant: "default" }
+        : options.mismatch === "variant"
+          ? { providerID: "opencode-go", id: "model", variant: "other" }
+          : options.omitVariant
+            ? { providerID: "opencode-go", id: "model" }
+            : selectedModel,
+    permissions:
+      options.mismatch === "missing-rules"
+        ? undefined
+        : options.mismatch === "rules"
+          ? [{ action: "*", resource: "*", effect: "allow" }]
+          : permissions,
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    outcome: "succeeded",
+    time: { created: 1, updated: 2, idle: 2 },
+    location: { directory: options.mismatch === "location" ? "/foreign" : reviewInput.location },
+  });
+  const emit = (type: string, data: C.JsonObject) =>
+    Queue.offer(
+      wire,
+      Buffer.from(
+        `data: ${encodeReviewJson({ id: `evt_review_${++seq}`, created: 1, type, data, durable: { aggregateID: typeof data.sessionID === "string" ? data.sessionID : sessionId, seq, version: type === "session.tool.success" ? 2 : 1 } })}\n\n`,
+      ),
+    );
+  const http = HttpClient.make((request, url) =>
     Effect.gen(function* () {
-      let borrowed = false;
-      const adapter = yield* OpenCode2Adapter.make(instanceId).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            Layer.effect(
-              ServerConfig.ServerConfig,
-              makeReplayServerConfig("unsupported-review"),
-            ).pipe(
-              Layer.provide(
-                Layer.mergeAll(
-                  Path.layer,
-                  FileSystem.layerNoop({
-                    makeTempDirectory: () => Effect.succeed("/fixture"),
-                    makeDirectory: () => Effect.void,
-                  }),
-                ),
-              ),
-            ),
-            Layer.succeed(OpenCode2Server.OpenCode2Server, {
-              withConnection: () =>
-                Effect.sync(() => {
-                  borrowed = true;
-                }).pipe(Effect.andThen(Effect.die("No server borrow for unsupported review"))),
+      const body =
+        request.body._tag === "Uint8Array"
+          ? yield* decodeReviewBody(new TextDecoder().decode(request.body.body))
+          : {};
+      const path = decodeURIComponent(url.pathname);
+      requests.push({ method: request.method, path, query: url.search, body });
+      if (options.blockedAt !== undefined && path.endsWith(options.blockedAt)) {
+        yield* Deferred.succeed(blocked, undefined);
+        yield* Deferred.await(release);
+      }
+      if (
+        options.failAt !== undefined &&
+        (path === options.failAt ||
+          path.endsWith(options.failAt) ||
+          (options.failAt === "mcp-add" &&
+            path.startsWith("/api/experimental/mcp/") &&
+            request.method === "PUT"))
+      )
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(
+            encodeReviewJson({ _tag: "UnknownError", message: "private runtime detail" }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      if (path === "/api/event")
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(Stream.toReadableStream(Stream.fromQueue(wire)), {
+            headers: { "content-type": "text/event-stream" },
+          }),
+        );
+      let response: unknown = null;
+      if (path === "/api/session" && request.method === "POST") {
+        sessionId = typeof body.id === "string" ? body.id : "ses_review";
+        selectedModel = body.model;
+        permissions = body.permissions;
+        response = { data: nativeInfo() };
+      } else if (path.startsWith("/api/experimental/mcp/") && request.method === "PUT")
+        mcpName = path.split("/").at(-1)!;
+      else if (path === "/api/mcp")
+        response = {
+          location: { directory: reviewInput.location },
+          data: [
+            {
+              name: mcpName,
+              status: { status: options.mismatch === "mcp" ? "disabled" : "connected" },
+            },
+            { name: "sibling", status: { status: "connected" } },
+          ],
+        };
+      else if (path.endsWith("/instructions/entries/t3-review") && request.method === "PUT")
+        instructionValue = body.value;
+      else if (path.endsWith("/instructions/entries"))
+        response = {
+          data: [
+            {
+              key: "t3-review",
+              value:
+                options.mismatch === "instructions" ? "foreign instructions" : instructionValue,
+            },
+          ],
+        };
+      else if (path === "/api/session/active")
+        response = {
+          data: options.active
+            ? { [sessionId]: { type: "running" }, ses_sibling: { type: "running" } }
+            : { ses_sibling: { type: "running" } },
+        };
+      else if (path.endsWith("/inbox"))
+        response = {
+          data: options.inbox
+            ? [
+                {
+                  id: promptId,
+                  sessionID: sessionId,
+                  type: "user",
+                  delivery: "steer",
+                  payload: { text: "pending" },
+                  time: { created: 1 },
+                },
+              ]
+            : [],
+        };
+      else if (path.endsWith("/permission") || path.endsWith("/form")) response = { data: [] };
+      else if (path.endsWith("/interrupt")) response = { interrupted: true };
+      else if (path.endsWith("/prompt")) {
+        promptId = typeof body.id === "string" ? body.id : "msg_review";
+        response = {
+          data: {
+            id: promptId,
+            sessionID: sessionId,
+            time: { created: 1 },
+            type: "user",
+            delivery: "steer",
+            payload: { text: body.text },
+          },
+        };
+      } else if (path === `/api/session/${sessionId}` && request.method === "GET")
+        response = { data: nativeInfo() };
+      else if (
+        !(path.startsWith("/api/experimental/mcp/") && request.method === "DELETE") &&
+        !(path === `/api/session/${sessionId}` && request.method === "DELETE")
+      )
+        return yield* Effect.die(`Unexpected review fixture operation ${request.method} ${path}`);
+      return HttpClientResponse.fromWeb(
+        request,
+        response === null
+          ? new Response(null, { status: 204 })
+          : new Response(encodeReviewJson(response), {
+              headers: { "content-type": "application/json" },
             }),
+      );
+    }).pipe(Effect.orDie),
+  );
+  const api = yield* OpenCode2Client.make.pipe(Effect.provideService(HttpClient.HttpClient, http));
+  const connection = {
+    ...(yield* api.connect({ baseUrl: "http://review.fixture", password: "fixture" })),
+    url: "http://review.fixture",
+    version: "2.0.18",
+    external: options.external ?? false,
+  };
+  const server = OpenCode2Server.OpenCode2Server.of({
+    withConnection: (use) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          borrowers++;
+        }),
+        () => use(connection),
+        () =>
+          Effect.sync(() => {
+            borrowers--;
+          }),
+      ),
+  });
+  const adapter = yield* OpenCode2Adapter.make(instanceId).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        IdAllocator.layer,
+        Layer.succeed(OpenCode2Server.OpenCode2Server, server),
+        Layer.effect(ServerConfig.ServerConfig, makeReplayServerConfig("review-binding")).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Path.layer,
+              FileSystem.layerNoop({
+                makeTempDirectory: () => Effect.succeed("/fixture"),
+                makeDirectory: () => Effect.void,
+              }),
+            ),
           ),
         ),
-      );
-      assert.isDefined(adapter.review);
-      const input: Review.ProviderReviewOpenInput = {
-        owner: {
-          kind: "review",
-          reviewId: ReviewId.make("review"),
-          taskId: TaskId.make("task"),
-          attemptId: "attempt",
-        },
-        providerSessionId: ProviderSessionId.make("review-session"),
-        modelSelection: { instanceId, model: "opencode-go/model" },
-        bindingIdentity: "a".repeat(64),
+      ),
+    ),
+  );
+  const sessionScope = yield* Scope.make();
+  yield* Effect.addFinalizer((exit) => Scope.close(sessionScope, exit));
+  const open = adapter
+    .review!.open(reviewInput)
+    .pipe(Effect.provideService(Scope.Scope, sessionScope));
+  return {
+    open,
+    openWith: (input: Review.ProviderReviewOpenInput) =>
+      adapter.review!.open(input).pipe(Effect.provideService(Scope.Scope, sessionScope)),
+    requests,
+    emit,
+    sessionId: () => sessionId,
+    mcpName: () => mcpName,
+    borrowers: () => borrowers,
+    sessionScope,
+    server,
+    blocked,
+    release,
+    setActive: (active: boolean) => {
+      options.active = active;
+    },
+    setMismatch: (mismatch: NonNullable<typeof options.mismatch>) => {
+      options.mismatch = mismatch;
+    },
+    setBlockedAt: (path: string) => {
+      options.blockedAt = path;
+    },
+  };
+});
+
+it.effect(
+  "review registers exact task tools and verifies policy, model and instructions before input",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* reviewFixture({ omitVariant: true });
+      const runtime = yield* fixture.open;
+      const ready = yield* runtime.ready;
+      assert.deepEqual(ready, {
+        runtimeVersion: "2.0.18",
+        actualModel: "opencode-go/model",
         profileId: "opencode-2-review-v1",
-        location: "/fixture/engine-owned",
-        tools: {
-          endpoint: "http://127.0.0.1:49999/mcp",
-          authorizationHeader: "Bearer private",
-          inventoryDigest: "b".repeat(64),
-        },
-      };
-      const failure = yield* Effect.flip(adapter.review!.open(input));
-      assert(failure._tag === "ProviderAdapterProtocolError");
-      assert.include(failure.detail, "effective tool inventory");
-      assert.isFalse(borrowed);
+        inventoryDigest: "b".repeat(64),
+        policy: "accepted",
+      });
+      const created = fixture.requests.find(
+        (request) => request.path === "/api/session" && request.method === "POST",
+      )!;
+      const name = fixture.mcpName();
+      assert.match(name, /^t3_review_task_[A-Za-z0-9_]+$/);
+      assert.deepEqual(created.body.permissions, [
+        { action: "*", resource: "*", effect: "deny" },
+        { action: `${name}_snapshot_read`, resource: "*", effect: "allow" },
+        { action: `${name}_snapshot_search`, resource: "*", effect: "allow" },
+        { action: `${name}_check_request`, resource: "*", effect: "allow" },
+        { action: `${name}_finding_submit`, resource: "*", effect: "allow" },
+      ]);
+      assert.deepEqual(created.body.model, {
+        providerID: "opencode-go",
+        id: "model",
+      });
+      assert.deepEqual(created.body.location, { directory: "/fixture/engine-owned" });
+      assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+      const registration = fixture.requests.find(
+        (request) => request.path.startsWith("/api/experimental/mcp/") && request.method === "PUT",
+      )!;
+      assert.equal(
+        new URLSearchParams(registration.query).get("location[directory]"),
+        reviewInput.location,
+      );
+      assert.deepEqual(registration.body.config, {
+        type: "remote",
+        url: reviewInput.tools.endpoint,
+        headers: { Authorization: "Bearer task-private" },
+        oauth: false,
+        codemode: false,
+      });
+      const collected = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* runtime.send({ text: "prepared role context", outputSchema: { type: "object" } });
+      const own = fixture.sessionId();
+      yield* fixture.emit("session.execution.started", { sessionID: "ses_sibling" });
+      yield* fixture.emit("session.text.ended", {
+        sessionID: "ses_sibling",
+        assistantMessageID: "msg_foreign",
+        ordinal: 0,
+        text: "FOREIGN",
+      });
+      yield* fixture.emit("session.execution.started", { sessionID: own });
+      yield* fixture.emit("session.step.started", {
+        sessionID: own,
+        assistantMessageID: "msg_answer",
+        agent: "build",
+        model: { providerID: "opencode-go", id: "model", variant: "default" },
+        started: 1,
+      });
+      yield* fixture.emit("session.text.ended", {
+        sessionID: own,
+        assistantMessageID: "msg_answer",
+        ordinal: 0,
+        text: '{"role":"reporting"}',
+      });
+      yield* fixture.emit("session.step.ended", {
+        sessionID: own,
+        assistantMessageID: "msg_answer",
+        finish: "stop",
+        cost: 1,
+        tokens: { input: 3, output: 4, reasoning: 0, cache: { read: 0, write: 0 } },
+      });
+      yield* fixture.emit("session.execution.succeeded", { sessionID: own });
+      yield* fixture.emit("session.text.ended", {
+        sessionID: own,
+        assistantMessageID: "msg_answer",
+        ordinal: 1,
+        text: "LATE",
+      });
+      assert.deepEqual(yield* Fiber.join(collected), [
+        { type: "output", text: '{"role":"reporting"}' },
+        { type: "usage", inputTokens: 3, outputTokens: 4 },
+        { type: "terminal", reason: "completed" },
+      ]);
+      assert.deepEqual(yield* runtime.close, {
+        ownedSession: "stopped",
+        pendingOwnedWork: "none",
+        remoteStop: "unknown",
+        descendants: "unknown",
+      });
+      assert.isTrue(
+        fixture.requests.some(
+          (request) =>
+            request.method === "DELETE" && request.path === `/api/experimental/mcp/${name}`,
+        ),
+      );
+      assert.isFalse(
+        fixture.requests.some(
+          (request) => request.method === "DELETE" && request.path.includes("sibling"),
+        ),
+      );
+      yield* Scope.close(fixture.sessionScope, Exit.void);
+      assert.equal(fixture.borrowers(), 0);
     }).pipe(Effect.scoped),
+);
+
+it.effect.each([
+  "id",
+  "model",
+  "variant",
+  "location",
+  "rules",
+  "missing-rules",
+  "instructions",
+  "mcp",
+] as const)("review refuses mismatched %s control before prompting", (mismatch) =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture({ mismatch });
+    const result = yield* Effect.exit(fixture.open);
+    assert.isTrue(Exit.isFailure(result));
+    assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+    yield* Scope.close(fixture.sessionScope, Exit.void);
+    assert.isFalse(
+      fixture.requests.some(
+        (request) => request.method === "DELETE" && request.path.includes("ses_foreign"),
+      ),
+    );
+    assert.equal(fixture.borrowers(), 0);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("review refuses external connections without creating authority", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture({ external: true });
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(fixture.open)));
+    assert.deepEqual(fixture.requests, []);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("review emits only the final assistant step after tool-use narration", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture();
+    const runtime = yield* fixture.open;
+    const collected = yield* runtime.events.pipe(Stream.runCollect, Effect.forkScoped);
+    yield* runtime.send({ text: "prepared", outputSchema: {} });
+    const sessionID = fixture.sessionId();
+    yield* fixture.emit("session.execution.started", { sessionID });
+    for (const { assistantMessageID, text, finish } of [
+      {
+        assistantMessageID: "msg_tool",
+        text: "I will inspect the snapshot.",
+        finish: "tool-calls",
+      },
+      { assistantMessageID: "msg_final", text: '{"role":"reporting"}', finish: "stop" },
+    ]) {
+      yield* fixture.emit("session.step.started", {
+        sessionID,
+        assistantMessageID,
+        agent: "build",
+        model: { providerID: "opencode-go", id: "model", variant: "default" },
+        started: 1,
+      });
+      yield* fixture.emit("session.text.ended", {
+        sessionID,
+        assistantMessageID,
+        ordinal: 0,
+        text,
+      });
+      if (finish === "tool-calls") {
+        const tool = { sessionID, assistantMessageID, id: "call_snapshot" };
+        yield* fixture.emit("session.tool.input.started", {
+          ...tool,
+          name: `${fixture.mcpName()}_snapshot_read`,
+        });
+        yield* fixture.emit("session.tool.success", {
+          ...tool,
+          content: [{ type: "text", text: "snapshot" }],
+          executed: true,
+        });
+      }
+      yield* fixture.emit("session.step.ended", {
+        sessionID,
+        assistantMessageID,
+        finish,
+        cost: 1,
+        tokens: { input: 3, output: 4, reasoning: 0, cache: { read: 0, write: 0 } },
+      });
+    }
+    yield* fixture.emit("session.execution.succeeded", { sessionID });
+    assert.deepEqual(yield* Fiber.join(collected), [
+      { type: "output", text: '{"role":"reporting"}' },
+      { type: "usage", inputTokens: 6, outputTokens: 8 },
+      { type: "terminal", reason: "completed" },
+    ]);
+    yield* runtime.close;
+  }).pipe(Effect.scoped),
+);
+
+it.effect("review requires MCP setup and removes only the attempted owned registration", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture({ failAt: "/api/mcp" });
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(fixture.open)));
+    yield* Scope.close(fixture.sessionScope, Exit.void);
+    assert.isTrue(
+      fixture.requests.some(
+        (request) =>
+          request.method === "DELETE" &&
+          request.path === `/api/experimental/mcp/${fixture.mcpName()}`,
+      ),
+    );
+    assert.isTrue(
+      fixture.requests.some(
+        (request) =>
+          request.method === "DELETE" && request.path === `/api/session/${fixture.sessionId()}`,
+      ),
+    );
+    assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each(["mcp-add", "/instructions/entries/t3-review"] as const)(
+  "review refuses rejected %s without prompting or ordinary chat fallback",
+  (failAt) =>
+    Effect.gen(function* () {
+      const fixture = yield* reviewFixture({ failAt });
+      const failed = yield* Effect.exit(fixture.open);
+      assert.isTrue(Exit.isFailure(failed));
+      assert.notInclude(encodeReviewJson(failed), "private runtime detail");
+      yield* Scope.close(fixture.sessionScope, Exit.void);
+      assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+      assert.isTrue(
+        fixture.requests.some(
+          (request) =>
+            request.method === "DELETE" && request.path.startsWith("/api/experimental/mcp/"),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect("review rechecks controls before dispatch and never substitutes invalid options", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture();
+    const runtime = yield* fixture.open;
+    fixture.setMismatch("rules");
+    assert.isTrue(
+      Exit.isFailure(yield* Effect.exit(runtime.send({ text: "prepared", outputSchema: {} }))),
+    );
+    assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+    const invalid = yield* reviewFixture();
+    assert.isTrue(
+      Exit.isFailure(
+        yield* Effect.exit(
+          invalid.openWith({
+            ...reviewInput,
+            modelSelection: {
+              ...reviewInput.modelSelection,
+              options: [{ id: "temperature", value: "0.4" }],
+            },
+          }),
+        ),
+      ),
+    );
+    assert.deepEqual(invalid.requests, []);
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each(["/api/mcp", "/instructions/entries"])(
+  "review refuses dispatch when an owned policy violation arrives during %s readback",
+  (readback) =>
+    Effect.gen(function* () {
+      const fixture = yield* reviewFixture();
+      const runtime = yield* fixture.open;
+      fixture.setBlockedAt(readback);
+      const rejectedEvents = yield* runtime.events.pipe(
+        Stream.runCollect,
+        Effect.exit,
+        Effect.forkScoped,
+      );
+      const sending = yield* runtime
+        .send({ text: "prepared private review context", outputSchema: {} })
+        .pipe(Effect.exit, Effect.forkScoped);
+      yield* Deferred.await(fixture.blocked);
+      yield* fixture.emit("session.permissions", {
+        sessionID: fixture.sessionId(),
+        permissions: [{ action: "*", resource: "*", effect: "allow" }],
+      });
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(rejectedEvents)));
+      yield* Deferred.succeed(fixture.release, undefined);
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(sending)));
+      assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+      assert.notInclude(encodeReviewJson(fixture.requests), "prepared private review context");
+      assert.deepEqual(yield* runtime.close, Review.unknownClosure);
+    }).pipe(Effect.scoped),
+);
+
+it.effect("review refuses dispatch when stop seals admission during a control readback", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture();
+    const runtime = yield* fixture.open;
+    fixture.setBlockedAt("/api/mcp");
+    const sending = yield* runtime
+      .send({ text: "prepared private review context", outputSchema: {} })
+      .pipe(Effect.exit, Effect.forkScoped);
+    yield* Deferred.await(fixture.blocked);
+    assert.deepEqual(yield* runtime.stop, {
+      ownedSession: "stopped",
+      pendingOwnedWork: "none",
+      remoteStop: "unknown",
+      descendants: "unknown",
+    });
+    yield* Deferred.succeed(fixture.release, undefined);
+    assert.isTrue(Exit.isFailure(yield* Fiber.join(sending)));
+    assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+    assert.notInclude(encodeReviewJson(fixture.requests), "prepared private review context");
+    yield* runtime.close;
+  }).pipe(Effect.scoped),
+);
+
+it.effect("review preserves an explicitly selected native variant", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture();
+    const runtime = yield* fixture.openWith({
+      ...reviewInput,
+      modelSelection: {
+        ...reviewInput.modelSelection,
+        options: [{ id: "variant", value: "high" }],
+      },
+    });
+    yield* runtime.ready;
+    assert.deepEqual(
+      fixture.requests.find(
+        (request) => request.path === "/api/session" && request.method === "POST",
+      )?.body.model,
+      { providerID: "opencode-go", id: "model", variant: "high" },
+    );
+    yield* runtime.close;
+  }).pipe(Effect.scoped),
+);
+
+it.effect("review refuses an omitted readback for an explicitly selected variant", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture({ omitVariant: true });
+    assert.isTrue(
+      Exit.isFailure(
+        yield* Effect.exit(
+          fixture.openWith({
+            ...reviewInput,
+            modelSelection: {
+              ...reviewInput.modelSelection,
+              options: [{ id: "variant", value: "high" }],
+            },
+          }),
+        ),
+      ),
+    );
+    assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("review cancels partial setup and releases only its session and MCP registration", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture({ blockedAt: "/instructions/entries/t3-review" });
+    const opening = yield* fixture.open.pipe(Effect.forkScoped);
+    yield* Deferred.await(fixture.blocked);
+    yield* Fiber.interrupt(opening);
+    yield* Scope.close(fixture.sessionScope, Exit.void);
+    assert.isTrue(
+      fixture.requests.some(
+        (request) =>
+          request.method === "DELETE" && request.path === `/api/session/${fixture.sessionId()}`,
+      ),
+    );
+    assert.isTrue(
+      fixture.requests.some(
+        (request) =>
+          request.method === "DELETE" &&
+          request.path === `/api/experimental/mcp/${fixture.mcpName()}`,
+      ),
+    );
+    assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+    assert.equal(fixture.borrowers(), 0);
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each(["oversized", "unreadable terminal"] as const)(
+  "review rejects %s owned output without accepting foreign text",
+  (invalid) =>
+    Effect.gen(function* () {
+      const fixture = yield* reviewFixture();
+      const runtime = yield* fixture.open;
+      const collected = yield* runtime.events.pipe(
+        Stream.runCollect,
+        Effect.exit,
+        Effect.forkScoped,
+      );
+      yield* runtime.send({ text: "prepared", outputSchema: {} });
+      const sessionID = fixture.sessionId();
+      yield* fixture.emit("session.execution.started", { sessionID });
+      yield* fixture.emit("session.step.started", {
+        sessionID,
+        assistantMessageID: "msg_answer",
+        agent: "build",
+        model: { providerID: "opencode-go", id: "model", variant: "default" },
+        started: 1,
+      });
+      if (invalid === "oversized")
+        yield* fixture.emit("session.text.ended", {
+          sessionID,
+          assistantMessageID: "msg_answer",
+          ordinal: 0,
+          text: "x".repeat(1024 * 1024 + 1),
+        });
+      else
+        yield* fixture.emit("session.execution.interrupted", {
+          sessionID,
+          reason: "unknown-new-reason",
+        });
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(collected)));
+      assert.deepEqual(yield* runtime.close, Review.unknownClosure);
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "review retains unknown closure when native work remains after interrupt acknowledgment",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* reviewFixture({ active: true });
+      const runtime = yield* fixture.open;
+      yield* runtime.send({ text: "prepared", outputSchema: {} });
+      assert.deepEqual(yield* runtime.close, Review.unknownClosure);
+      assert.isTrue(
+        fixture.requests.some(
+          (request) =>
+            request.method === "DELETE" &&
+            request.path === `/api/experimental/mcp/${fixture.mcpName()}`,
+        ),
+      );
+      assert.isFalse(
+        fixture.requests.some(
+          (request) =>
+            request.method === "DELETE" && request.path === `/api/session/${fixture.sessionId()}`,
+        ),
+      );
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "review observes owned tool drain and terminal during cancellation without emitting late output",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* reviewFixture({ active: true, blockedAt: "/interrupt" });
+      const runtime = yield* fixture.open;
+      yield* runtime.send({ text: "prepared", outputSchema: {} });
+      const sessionID = fixture.sessionId();
+      const tool = { sessionID, assistantMessageID: "msg_answer", id: "call_owned" };
+      yield* fixture.emit("session.execution.started", { sessionID });
+      yield* fixture.emit("session.tool.input.started", {
+        ...tool,
+        name: `${fixture.mcpName()}_snapshot_read`,
+      });
+      const terminal = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      const stopped = yield* runtime.stop.pipe(Effect.forkScoped);
+      yield* Deferred.await(fixture.blocked);
+      yield* fixture.emit("session.tool.success", {
+        ...tool,
+        content: [{ type: "text", text: "owned result" }],
+        executed: true,
+      });
+      yield* fixture.emit("session.execution.interrupted", { sessionID, reason: "user" });
+      assert.deepEqual(yield* Fiber.join(terminal), [{ type: "terminal", reason: "cancelled" }]);
+      fixture.setActive(false);
+      // The control is released after the volatile frames; processing continues during this request.
+      yield* Deferred.succeed(fixture.release, undefined);
+      assert.deepEqual(yield* Fiber.join(stopped), {
+        ownedSession: "stopped",
+        pendingOwnedWork: "none",
+        remoteStop: "unknown",
+        descendants: "unknown",
+      });
+      yield* runtime.close;
+      assert.deepEqual(yield* Stream.runCollect(runtime.events), []);
+    }).pipe(Effect.scoped),
+);
+it.effect("review keeps closure unknown for a native tool observed while stopping", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture({ blockedAt: "/interrupt" });
+    const runtime = yield* fixture.open;
+    yield* runtime.send({ text: "prepared", outputSchema: {} });
+    const observed = yield* runtime.events.pipe(Stream.runCollect, Effect.exit, Effect.forkScoped);
+    const stopped = yield* runtime.stop.pipe(Effect.forkScoped);
+    yield* Deferred.await(fixture.blocked);
+    yield* fixture.emit("session.tool.input.started", {
+      sessionID: fixture.sessionId(),
+      assistantMessageID: "msg_answer",
+      id: "call_native",
+      name: "shell",
+    });
+    assert.isTrue(Exit.isFailure(yield* Fiber.join(observed)));
+    yield* Deferred.succeed(fixture.release, undefined);
+    assert.deepEqual(yield* Fiber.join(stopped), Review.unknownClosure);
+    assert.deepEqual(yield* runtime.close, Review.unknownClosure);
+  }).pipe(Effect.scoped),
+);
+it.effect("review refuses an unsupported profile before borrowing the shared server", () =>
+  Effect.gen(function* () {
+    let borrowed = false;
+    const adapter = yield* OpenCode2Adapter.make(instanceId).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          Layer.effect(
+            ServerConfig.ServerConfig,
+            makeReplayServerConfig("unsupported-review"),
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Path.layer,
+                FileSystem.layerNoop({
+                  makeTempDirectory: () => Effect.succeed("/fixture"),
+                  makeDirectory: () => Effect.void,
+                }),
+              ),
+            ),
+          ),
+          Layer.succeed(OpenCode2Server.OpenCode2Server, {
+            withConnection: () =>
+              Effect.sync(() => {
+                borrowed = true;
+              }).pipe(Effect.andThen(Effect.die("No server borrow for unsupported review"))),
+          }),
+        ),
+      ),
+    );
+    assert.isDefined(adapter.review);
+    const input: Review.ProviderReviewOpenInput = {
+      owner: {
+        kind: "review",
+        reviewId: ReviewId.make("review"),
+        taskId: TaskId.make("task"),
+        attemptId: "attempt",
+      },
+      providerSessionId: ProviderSessionId.make("review-session"),
+      modelSelection: { instanceId, model: "opencode-go/model" },
+      bindingIdentity: "a".repeat(64),
+      profileId: "unsupported-profile",
+      location: "/fixture/engine-owned",
+      tools: {
+        endpoint: "http://127.0.0.1:49999/mcp",
+        authorizationHeader: "Bearer private",
+        inventoryDigest: "b".repeat(64),
+      },
+    };
+    const failure = yield* Effect.flip(adapter.review!.open(input));
+    assert(failure._tag === "ProviderAdapterProtocolError");
+    assert.include(failure.detail, "unavailable");
+    assert.isFalse(borrowed);
+  }).pipe(Effect.scoped),
 );
 const threadId = ThreadId.make("thread:opencode2-adapter");
 

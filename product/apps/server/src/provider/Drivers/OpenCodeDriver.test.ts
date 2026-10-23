@@ -78,7 +78,7 @@ const noHttp = HttpClient.make(() => Effect.die("A local binary must not be prob
 
 it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
   it.effect(
-    "forwards review purpose to the OpenCode 2 refusal without starting either server",
+    "forwards an unsupported review profile to OpenCode 2 without starting either server",
     () =>
       Effect.gen(function* () {
         serverStarts.length = 0;
@@ -95,7 +95,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
             providerSessionId: ProviderSessionId.make("review-session"),
             modelSelection: { instanceId: instance.instanceId, model: "opencode-go/model" },
             bindingIdentity: "a".repeat(64),
-            profileId: "opencode-2-review-v1",
+            profileId: "unsupported-profile",
             location: "/fixture/review",
             tools: {
               endpoint: "http://127.0.0.1:49999/mcp",
@@ -105,7 +105,10 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           }),
         );
         assert(failure._tag === "ProviderAdapterProtocolError");
-        assert.include(failure.detail, "effective tool inventory");
+        assert.equal(
+          failure.detail,
+          "OpenCode 2 review controls are unavailable or did not match the requested profile.",
+        );
         assert.deepStrictEqual(serverStarts, []);
       }).pipe(Effect.scoped),
   );
