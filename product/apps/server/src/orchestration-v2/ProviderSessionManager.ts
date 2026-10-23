@@ -1657,23 +1657,31 @@ export const layerWithOptions = (
                 );
                 return operationsDrained;
               });
-              const close = closePermit.withPermit(
-                Effect.gen(function* () {
-                  if (closeResult !== undefined) return closeResult;
-                  yield* seal;
-                  const closure =
-                    runtime === undefined
-                      ? ProviderReview.unknownClosure
-                      : yield* boundedOwned(runtime.close, ProviderReview.unknownClosure);
-                  const drained = yield* drain;
-                  const scopeClosed = yield* boundedOwned(
-                    Scope.close(sessionScope, Exit.void).pipe(Effect.as(true)),
-                    false,
-                  );
-                  closeResult = drained && scopeClosed ? closure : ProviderReview.unknownClosure;
-                  return closeResult;
-                }),
+              // Retain the one admitted coordinator independently of any awaiting caller.
+              // Its individual stages keep the existing bounded unknown fallback.
+              const beginClose = yield* Effect.cached(
+                closePermit
+                  .withPermit(
+                    Effect.gen(function* () {
+                      if (closeResult !== undefined) return closeResult;
+                      yield* seal;
+                      const closure =
+                        runtime === undefined
+                          ? ProviderReview.unknownClosure
+                          : yield* boundedOwned(runtime.close, ProviderReview.unknownClosure);
+                      const drained = yield* drain;
+                      const scopeClosed = yield* boundedOwned(
+                        Scope.close(sessionScope, Exit.void).pipe(Effect.as(true)),
+                        false,
+                      );
+                      closeResult =
+                        drained && scopeClosed ? closure : ProviderReview.unknownClosure;
+                      return closeResult;
+                    }),
+                  )
+                  .pipe(Effect.forkDetach),
               );
+              const close = beginClose.pipe(Effect.flatMap(Fiber.join));
               const entry: {
                 input: ProviderReview.ProviderReviewOpenInput;
                 close: typeof close;
@@ -1704,6 +1712,24 @@ export const layerWithOptions = (
                     : operation.pipe(Effect.forkIn(operationScope), Effect.flatMap(Fiber.join)),
                 );
               const checked = runtime;
+              const beginStop = yield* Effect.cached(
+                closePermit
+                  .withPermit(
+                    Effect.gen(function* () {
+                      if (closeResult !== undefined) return closeResult;
+                      if (stopResult !== undefined) return stopResult;
+                      yield* seal;
+                      const closure = yield* boundedOwned(
+                        checked.stop,
+                        ProviderReview.unknownClosure,
+                      );
+                      const drained = yield* drain;
+                      stopResult = drained ? closure : ProviderReview.unknownClosure;
+                      return stopResult;
+                    }),
+                  )
+                  .pipe(Effect.forkDetach),
+              );
               const exposed: ProviderReview.ProviderReviewRuntime = {
                 ready: active(checked.ready),
                 send: (message) =>
@@ -1721,20 +1747,24 @@ export const layerWithOptions = (
                       ),
                     ),
                   ),
-                events: checked.events.pipe(Stream.interruptWhen(Deferred.await(stopEvents))),
-                stop: closePermit.withPermit(
+                events: Stream.unwrap(
                   Effect.gen(function* () {
-                    if (closeResult !== undefined) return closeResult;
-                    if (stopResult !== undefined) return stopResult;
-                    yield* seal;
-                    const closure = yield* boundedOwned(
-                      checked.stop,
-                      ProviderReview.unknownClosure,
+                    const finalized = yield* Deferred.make<void>();
+                    if (stopped) return Stream.empty;
+                    yield* Effect.addFinalizer(() => Deferred.succeed(finalized, undefined));
+                    yield* Scope.addFinalizer(operationScope, Deferred.await(finalized));
+                    return checked.events.pipe(
+                      // The source consumer stays owned until its finalizers finish. Merely
+                      // signalling stopEvents does not prove that this work has drained.
+                      Stream.interruptWhen(Deferred.await(stopEvents)),
+                      Stream.ensuring(Deferred.succeed(finalized, undefined)),
                     );
-                    const drained = yield* drain;
-                    stopResult = drained ? closure : ProviderReview.unknownClosure;
-                    return stopResult;
                   }),
+                ),
+                stop: Effect.suspend(() =>
+                  closeResult === undefined
+                    ? beginStop.pipe(Effect.flatMap(Fiber.join))
+                    : Effect.succeed(closeResult),
                 ),
                 close,
               };

@@ -3441,3 +3441,137 @@ it.effect("review closure stays unknown when an owned operation misses its drain
     }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
   }),
 );
+
+it.effect.each(["release", "deadline"] as const)(
+  "review event finalizers participate in the owned closure drain (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const consuming = yield* Deferred.make<void>();
+      const finalizerStarted = yield* Deferred.make<void>();
+      const releaseFinalizer = yield* Deferred.make<void>();
+      const finalizerFinished = yield* Deferred.make<void>();
+      yield* Effect.addFinalizer(() => Deferred.succeed(releaseFinalizer, undefined));
+      const adapter: ProviderAdapterV2Shape = {
+        ...makeProviderAdapter(state),
+        review: {
+          open: (input) =>
+            Effect.succeed({
+              ready: Effect.succeed({
+                runtimeVersion: "2.0.1",
+                actualModel: input.modelSelection.model,
+                profileId: input.profileId,
+                inventoryDigest: input.tools.inventoryDigest,
+                policy: "accepted",
+              }),
+              send: () => Effect.void,
+              events: Stream.never.pipe(
+                Stream.onStart(Deferred.succeed(consuming, undefined)),
+                Stream.ensuring(
+                  Deferred.succeed(finalizerStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseFinalizer)),
+                    Effect.andThen(Deferred.succeed(finalizerFinished, undefined)),
+                  ),
+                ),
+              ),
+              stop: Effect.succeed(stoppedReview),
+              close: Effect.succeed(stoppedReview),
+            }),
+        },
+      };
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const runtime = yield* manager.openReview(reviewInput());
+        const subscriber = yield* Stream.runCollect(runtime.events).pipe(Effect.forkScoped);
+        yield* Deferred.await(consuming);
+        const closing = yield* runtime.close.pipe(Effect.forkScoped);
+        yield* Deferred.await(finalizerStarted);
+        yield* TestClock.adjust(outcome === "release" ? "29 seconds" : "30 seconds");
+        const beforeRelease = closing.pollUnsafe();
+        // Release even on RED so a failed assertion never strands the synthetic subscriber.
+        yield* Deferred.succeed(releaseFinalizer, undefined);
+        yield* Deferred.await(finalizerFinished);
+        const closure = yield* Fiber.join(closing);
+        yield* Fiber.join(subscriber);
+        if (outcome === "release") {
+          assert.isUndefined(beforeRelease);
+          assert.equal(closure.pendingOwnedWork, "none");
+        } else {
+          assert.isDefined(beforeRelease);
+          assert.equal(closure.pendingOwnedWork, "unknown");
+          assert.equal(closure.ownedSession, "unknown");
+        }
+      }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+    }),
+);
+
+it.effect.each(["close", "stop"] as const)(
+  "interrupting a review %s caller does not abandon or duplicate admitted cleanup",
+  (operation) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const sending = yield* Deferred.make<void>();
+      const operationFinalized = yield* Deferred.make<void>();
+      const sessionFinalized = yield* Deferred.make<void>();
+      const providerCleanupEntered = yield* Deferred.make<void>();
+      const releaseProviderCleanup = yield* Deferred.make<void>();
+      yield* Effect.addFinalizer(() => Deferred.succeed(releaseProviderCleanup, undefined));
+      let closes = 0;
+      let stops = 0;
+      const adapter: ProviderAdapterV2Shape = {
+        ...makeProviderAdapter(state),
+        review: {
+          open: (input) =>
+            Effect.gen(function* () {
+              yield* Effect.addFinalizer(() => Deferred.succeed(sessionFinalized, undefined));
+              const providerCleanup = Deferred.succeed(providerCleanupEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseProviderCleanup)),
+                Effect.as(stoppedReview),
+              );
+              return {
+                ready: Effect.succeed({
+                  runtimeVersion: "2.0.1",
+                  actualModel: input.modelSelection.model,
+                  profileId: input.profileId,
+                  inventoryDigest: input.tools.inventoryDigest,
+                  policy: "accepted",
+                }),
+                send: () =>
+                  Deferred.succeed(sending, undefined).pipe(
+                    Effect.andThen(Effect.never),
+                    Effect.ensuring(Deferred.succeed(operationFinalized, undefined)),
+                  ),
+                events: Stream.empty,
+                close: Effect.sync(() => {
+                  closes++;
+                }).pipe(Effect.andThen(providerCleanup)),
+                stop: Effect.sync(() => {
+                  stops++;
+                }).pipe(Effect.andThen(providerCleanup)),
+              };
+            }),
+        },
+      };
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const runtime = yield* manager.openReview(reviewInput());
+        yield* runtime.send({ text: "prepared role", outputSchema: {} }).pipe(Effect.forkScoped);
+        yield* Deferred.await(sending);
+        const caller = yield* runtime[operation].pipe(Effect.forkScoped);
+        yield* Deferred.await(providerCleanupEntered);
+        yield* Fiber.interrupt(caller);
+        yield* Deferred.succeed(releaseProviderCleanup, undefined);
+        yield* TestClock.adjust("30 seconds");
+        const drained = yield* Deferred.isDone(operationFinalized);
+        const sessionClosed = yield* Deferred.isDone(sessionFinalized);
+        assert.isTrue(drained);
+        assert.equal(sessionClosed, operation === "close");
+        assert.deepEqual(yield* runtime[operation], stoppedReview);
+        assert.equal(operation === "close" ? closes : stops, 1);
+        yield* runtime.close;
+        assert.isTrue(yield* Deferred.isDone(sessionFinalized));
+        assert.equal(closes, 1);
+        assert.equal(stops, operation === "stop" ? 1 : 0);
+      }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+    }),
+);
