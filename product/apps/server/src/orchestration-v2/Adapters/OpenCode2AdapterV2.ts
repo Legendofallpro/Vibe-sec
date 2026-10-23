@@ -4244,6 +4244,19 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     driver,
     getCapabilities: () => Effect.succeed(OpenCode2ProviderCapabilities),
     planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
+    review: {
+      // 2.0.18 exposes MCP connection status and session rules, but no effective tool catalog.
+      // A host tools/list reply cannot prove what this runtime ultimately exposes to its model.
+      // Refuse before borrowing the shared server or creating session/MCP authority.
+      open: () =>
+        Effect.fail(
+          new ProviderAdapter.ProviderAdapterProtocolError({
+            driver,
+            detail:
+              "OpenCode 2 review requires an observable effective tool inventory and permission policy.",
+          }),
+        ),
+    },
     // The session borrows the instance's server for as long as it is open, so a
     // spawned server is not idle-stopped under a long tool call.
     openSession: (input) =>

@@ -1,6 +1,6 @@
 import * as C from "@t3tools/contracts";
 import * as NodeCrypto from "node:crypto";
-import { Effect, Schema, Stream } from "effect";
+import { Context, Effect, Schema, Stream } from "effect";
 import type * as Scope from "effect/Scope";
 import { ProviderAdapterProtocolError, type ProviderAdapterV2Error } from "./ProviderAdapter.ts";
 
@@ -69,6 +69,19 @@ export interface ProviderReviewOperations {
     input: ProviderReviewOpenInput,
   ) => Effect.Effect<ProviderReviewRuntime, ProviderAdapterV2Error, Scope.Scope>;
 }
+export interface ReviewQualification {
+  readonly driver: C.ProviderDriverKind;
+  readonly runtimeVersion: string;
+  readonly model: string;
+  readonly role: C.ReviewRole;
+  readonly profileId: typeof C.ReviewConfigurationId.Type;
+  readonly evidenceId: typeof C.ReviewConfigurationId.Type;
+}
+/** Synthetic fixtures may inject evidence; production stays empty until physical qualification. */
+export class ReviewQualifications extends Context.Reference<ReadonlyArray<ReviewQualification>>(
+  "t3/orchestration-v2/ProviderReview/ReviewQualifications",
+  { defaultValue: () => [] },
+) {}
 const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$/));
 const digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const readySchema = Schema.Struct({

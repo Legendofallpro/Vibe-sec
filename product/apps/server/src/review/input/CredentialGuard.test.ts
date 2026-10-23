@@ -14,6 +14,10 @@ const decodeReviewId = Schema.decodeUnknownSync(C.ReviewId);
 const decodeConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
 const decodeProfileId = Schema.decodeUnknownSync(C.ProfileId);
 const decodeSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot);
+const decodeT3Binding = Schema.decodeEffect(Configuration.T3ProviderConnectionConfiguration);
+const decodeT3Profile = Schema.decodeUnknownEffect(C.SavedReviewProfile);
+const decodeT3Job = Schema.decodeEffect(C.ReviewJob);
+const decodeT3Task = Schema.decodeUnknownEffect(C.RoleTask);
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 // Independent fixture encoding: expected JSON bytes are sorted here, never by production helpers.
 const canonical = (value: unknown): string =>
@@ -252,6 +256,147 @@ const materialFor = (text: string): Session.SecretMaterial => ({
   origin: { kind: "requirement", requirementIndex: 0, field: "text" },
   bytes: Buffer.from(text),
 });
+const seedT3 = (mixed = false) =>
+  Effect.gen(function* () {
+    const seeded = yield* seed;
+    const binding = yield* decodeT3Binding({
+      id: "t3-selection",
+      identity: "t3-revision",
+      label: "T3",
+      kind: "t3-provider",
+      nativeContract: "native-trusted-host-v1",
+      providerInstanceId: "instance",
+      bindingIdentity: "a".repeat(64),
+      reviewProfileId: "opencode-2-review-v1",
+      bridgeVersion: "t3-review-bridge-v1",
+    });
+    yield* seeded.configuration.putConnection(binding);
+    const selectedRoute = {
+      connectionId: binding.id,
+      model: "opencode-go/model",
+      options: {},
+      nativeContract: "native-trusted-host-v1",
+      fallback: null,
+    };
+    const selectedProfile = yield* decodeT3Profile({
+      ...profile,
+      id: "t3-profile",
+      routes: {
+        discovery: selectedRoute,
+        investigation: selectedRoute,
+        challenge: mixed ? route : selectedRoute,
+        reporting: selectedRoute,
+      },
+    });
+    yield* seeded.configuration.appendProfile(
+      { profile: selectedProfile, executionId: execution.id },
+      0,
+    );
+    const selectedJob = yield* decodeT3Job({
+      ...job,
+      id: "t3-job",
+      input: {
+        ...job.input,
+        profileId: selectedProfile.id,
+        nativeContractIntent: "native-trusted-host-v1",
+      },
+      profile: selectedProfile,
+    });
+    yield* seeded.reviews.accept(selectedJob, "owner", "t3-key", "digest");
+    const selectedTask = yield* decodeT3Task({
+      ...task,
+      id: "t3-task",
+      reviewId: selectedJob.id,
+      route: selectedRoute,
+    });
+    yield* seeded.reviews.putTask(selectedTask);
+    return { ...seeded, binding, selectedJob, selectedTask };
+  });
+it.effect.each([false, true])(
+  "T3 selection preserves nonsecret binding and masks only real direct credentials (mixed=%s)",
+  (mixed) =>
+    database(
+      Effect.gen(function* () {
+        const { binding, selectedJob, selectedTask } = yield* seedT3(mixed);
+        const reads: string[] = [];
+        let acquired = 0;
+        yield* guardProgram(
+          Effect.gen(function* () {
+            const session = yield* Effect.flatMap(Guard.CredentialGuard, (guard) =>
+              guard.open(selectedJob),
+            );
+            yield* session.registerSelected(selectedTask, binding.id, binding.bindingIdentity);
+            const text = `${binding.bindingIdentity} real-direct-secret`;
+            const masked = yield* session.mask({ ...materialFor(text), reviewId: selectedJob.id });
+            const result = Buffer.from(masked.bytes).toString();
+            expect(result).toContain(binding.bindingIdentity);
+            expect(result.includes("real-direct-secret")).toBe(!mixed);
+            expect(
+              (yield* Effect.flip(
+                session.finalizeProviderBody(selectedTask, binding.id, {}, binding.bindingIdentity),
+              )).code,
+            ).toBe("CREDENTIAL_GUARD_UNAVAILABLE");
+            yield* session.close();
+            expect(
+              (yield* Effect.flip(
+                session.registerSelected(selectedTask, binding.id, binding.bindingIdentity),
+              )).code,
+            ).toBe("CREDENTIAL_GUARD_UNAVAILABLE");
+          }),
+          async (id) => {
+            reads.push(id);
+            return "real-direct-secret";
+          },
+          () => {
+            acquired++;
+          },
+        );
+        expect(reads).not.toContain(binding.id);
+        if (mixed) {
+          expect(reads).toContain(connection.id);
+          expect(acquired).toBeGreaterThan(0);
+        } else {
+          expect(reads).toEqual([]);
+          expect(acquired).toBe(0);
+        }
+      }),
+    ),
+);
+it.effect("T3 selection denies wrong, foreign and changed immutable binding", () =>
+  database(
+    Effect.gen(function* () {
+      const { binding, selectedJob, selectedTask, sql } = yield* seedT3();
+      yield* guardProgram(
+        Effect.gen(function* () {
+          const session = yield* Effect.flatMap(Guard.CredentialGuard, (guard) =>
+            guard.open(selectedJob),
+          );
+          expect(
+            (yield* Effect.flip(session.registerSelected(selectedTask, binding.id, "b".repeat(64))))
+              .code,
+          ).toBe("CREDENTIAL_GUARD_UNAVAILABLE");
+          expect(
+            (yield* Effect.flip(
+              session.registerSelected(
+                { ...selectedTask, id: C.TaskId.make("foreign") },
+                binding.id,
+                binding.bindingIdentity,
+              ),
+            )).code,
+          ).toBe("CREDENTIAL_GUARD_UNAVAILABLE");
+          yield* session.registerSelected(selectedTask, binding.id, binding.bindingIdentity);
+          yield* sql`UPDATE review_configuration_connections SET retired = 1 WHERE id = ${binding.id}`;
+          expect(
+            (yield* Effect.flip(
+              session.registerSelected(selectedTask, binding.id, binding.bindingIdentity),
+            )).code,
+          ).toBe("CREDENTIAL_GUARD_UNAVAILABLE");
+        }),
+        async () => undefined,
+      );
+    }),
+  ),
+);
 it.effect("guard_only_resolves_original_direct_refs", () =>
   database(
     Effect.gen(function* () {

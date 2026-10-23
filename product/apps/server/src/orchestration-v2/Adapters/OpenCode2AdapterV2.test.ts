@@ -13,6 +13,8 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  ReviewId,
+  TaskId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -48,10 +50,74 @@ import * as ProviderContinuationRequests from "../ProviderContinuationRequests.t
 import { OPENCODE_PROVIDER } from "./OpenCodeAdapterV2.ts";
 import { OPENCODE_2_STILL_STOPPING } from "./OpenCode2AdapterV2.ts";
 import { openCode2ReplayRuntime } from "./OpenCode2AdapterV2.testkit.ts";
+import * as OpenCode2Adapter from "./OpenCode2AdapterV2.ts";
+import * as OpenCode2Server from "../../provider/opencode2/OpenCode2Server.ts";
+import * as ServerConfig from "../../config.ts";
+import * as Review from "../ProviderReview.ts";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { makeReplayServerConfig } from "../testkit/ProviderReplayHarness.ts";
 
 const SESSION = "ses_f148ca2deffeJcwCnRQtb0YFNX";
 const WORK = "/work/opencode2";
 const instanceId = ProviderInstanceId.make("opencode");
+it.effect(
+  "review refuses an unobservable effective inventory before borrowing the shared server",
+  () =>
+    Effect.gen(function* () {
+      let borrowed = false;
+      const adapter = yield* OpenCode2Adapter.make(instanceId).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            Layer.effect(
+              ServerConfig.ServerConfig,
+              makeReplayServerConfig("unsupported-review"),
+            ).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Path.layer,
+                  FileSystem.layerNoop({
+                    makeTempDirectory: () => Effect.succeed("/fixture"),
+                    makeDirectory: () => Effect.void,
+                  }),
+                ),
+              ),
+            ),
+            Layer.succeed(OpenCode2Server.OpenCode2Server, {
+              withConnection: () =>
+                Effect.sync(() => {
+                  borrowed = true;
+                }).pipe(Effect.andThen(Effect.die("No server borrow for unsupported review"))),
+            }),
+          ),
+        ),
+      );
+      assert.isDefined(adapter.review);
+      const input: Review.ProviderReviewOpenInput = {
+        owner: {
+          kind: "review",
+          reviewId: ReviewId.make("review"),
+          taskId: TaskId.make("task"),
+          attemptId: "attempt",
+        },
+        providerSessionId: ProviderSessionId.make("review-session"),
+        modelSelection: { instanceId, model: "opencode-go/model" },
+        bindingIdentity: "a".repeat(64),
+        profileId: "opencode-2-review-v1",
+        location: "/fixture/engine-owned",
+        tools: {
+          endpoint: "http://127.0.0.1:49999/mcp",
+          authorizationHeader: "Bearer private",
+          inventoryDigest: "b".repeat(64),
+        },
+      };
+      const failure = yield* Effect.flip(adapter.review!.open(input));
+      assert(failure._tag === "ProviderAdapterProtocolError");
+      assert.include(failure.detail, "effective tool inventory");
+      assert.isFalse(borrowed);
+    }).pipe(Effect.scoped),
+);
 const threadId = ThreadId.make("thread:opencode2-adapter");
 
 const out = (type: string, input?: unknown): ProviderReplayEntry => ({
