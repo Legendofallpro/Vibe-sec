@@ -1,0 +1,8 @@
+{
+  "name": "evaluation-baseline-agent",
+  "private": true,
+  "description": "Pinned Claude Code CLI for the evaluation baseline image only; not a product dependency.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.296"
+  }
+}

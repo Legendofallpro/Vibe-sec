@@ -1,0 +1,106 @@
+import { request } from "node:http";
+import type { AddressInfo } from "node:net";
+import { describe, expect, it } from "@effect/vitest";
+import { agentRunArgs, redact } from "./BaselineDockerLauncher.ts";
+import { isAllowedTarget, startProxy } from "./baseline/proxy.ts";
+
+describe("baseline proxy", () => {
+  it("allows_only_the_model_provider", () => {
+    expect(isAllowedTarget("api.anthropic.com:443")).toBe(true);
+    expect(isAllowedTarget("API.Anthropic.com:443")).toBe(true);
+    for (const target of [
+      "api.anthropic.com:80",
+      "api.anthropic.com",
+      "evil.com:443",
+      "1.2.3.4:443",
+      "[::1]:443",
+      "api.anthropic.com.evil.com:443",
+      "evil.com:443@api.anthropic.com:443",
+      "",
+    ])
+      expect(isAllowedTarget(target), target).toBe(false);
+  });
+
+  it("refuses_a_disallowed_connect", async () => {
+    const server = startProxy(0);
+    await new Promise<void>((resolve) => server.once("listening", () => resolve()));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const status = await new Promise<number>((resolve, reject) => {
+        const connect = request({
+          host: "127.0.0.1",
+          port,
+          method: "CONNECT",
+          path: "example.com:443",
+        });
+        connect.on("connect", (response, socket) => {
+          socket.destroy();
+          resolve(response.statusCode ?? 0);
+        });
+        connect.on("error", reject);
+        connect.end();
+      });
+      expect(status).toBe(403);
+      const plain = await new Promise<number>((resolve, reject) => {
+        const get = request({
+          host: "127.0.0.1",
+          port,
+          method: "GET",
+          path: "http://example.com/",
+        });
+        get.on("response", (response) => {
+          response.resume();
+          resolve(response.statusCode ?? 0);
+        });
+        get.on("error", reject);
+        get.end();
+      });
+      expect(plain).toBe(405);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("baseline container arguments", () => {
+  const args = agentRunArgs({
+    name: "agent-x",
+    network: "net-x",
+    proxyName: "proxy-x",
+    image: "sha256:abc",
+    workspace: "C:\\temp\\work",
+    prompt: "Review the change.",
+    maxTurns: 24,
+  });
+
+  it("isolates_the_agent_container", () => {
+    const joined = args.join(" ");
+    expect(args.slice(0, 2)).toEqual(["run", "--rm"]);
+    expect(args).toEqual(expect.arrayContaining(["--name", "agent-x", "--network", "net-x"]));
+    expect(args).toEqual(expect.arrayContaining(["--read-only", "--cap-drop", "ALL"]));
+    expect(args).toEqual(expect.arrayContaining(["--security-opt", "no-new-privileges"]));
+    expect(args).toEqual(expect.arrayContaining(["--user", "1000:1000"]));
+    expect(args).toEqual(expect.arrayContaining(["--env", "HTTPS_PROXY=http://proxy-x:3128"]));
+    // The key is passed by name; Docker reads its value from the launcher's environment.
+    expect(args).toEqual(expect.arrayContaining(["--env", "ANTHROPIC_API_KEY"]));
+    expect(args.some((arg) => arg.startsWith("ANTHROPIC_API_KEY="))).toBe(false);
+    expect(joined).not.toMatch(/docker\.sock|--privileged|--network host/);
+    expect(args).toEqual(
+      expect.arrayContaining(["--mount", "type=bind,source=C:\\temp\\work,target=/workspace"]),
+    );
+  });
+
+  it("applies_the_turn_budget", () => {
+    const command = args.slice(args.indexOf("sha256:abc") + 1);
+    expect(command.slice(0, 2)).toEqual(["claude", "-p"]);
+    expect(command).toEqual(expect.arrayContaining(["--output-format", "json"]));
+    expect(command).toEqual(expect.arrayContaining(["--max-turns", "24"]));
+  });
+
+  it("redacts_the_credential_from_captured_output", () => {
+    expect(redact("key=sk-ant-secret and again sk-ant-secret", ["sk-ant-secret"])).toBe(
+      "key=[REDACTED] and again [REDACTED]",
+    );
+    expect(redact("nothing here", [undefined, ""])).toBe("nothing here");
+  });
+});
