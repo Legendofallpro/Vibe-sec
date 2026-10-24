@@ -10,7 +10,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,7 +23,6 @@ import {
   ReplayControls,
   ReplayRecord,
   type LoadedCase,
-  type ReplayScenario,
   type ScenarioOutcome,
 } from "../EvaluationRecords.ts";
 
@@ -62,55 +61,6 @@ const prepareImage = (tag: string): { imageId: string } | { unavailable: string 
   if (!inspect.ok) return { unavailable: `Replay image not inspectable: ${inspect.stderr.trim()}` };
   return { imageId: inspect.stdout.trim() };
 };
-
-/** Prepares the tree for one scenario on the host. Only Git and file copies run here. */
-const prepareTree = (
-  loaded: LoadedCase,
-  repository: Materializer.CaseRepository,
-  scenario: ReplayScenario,
-  directory: string,
-) =>
-  Effect.gen(function* () {
-    const materializer = yield* Materializer.CaseMaterializer;
-    const ref = (side: "base" | "head") =>
-      side === "base" ? repository.baseRef : repository.headRef;
-    const tree = join(directory, "tree");
-    yield* materializer.exportTree(repository, ref(scenario.production), tree);
-    if (scenario.productionVariant !== null)
-      yield* materializer.applyPatch(
-        tree,
-        join(loaded.referenceDirectory, scenario.productionVariant),
-      );
-    rmSync(join(tree, "test"), { recursive: true, force: true });
-    mkdirSync(join(tree, "test"), { recursive: true });
-    switch (scenario.tests) {
-      case "base":
-      case "head":
-      case "intervention": {
-        const source = join(directory, "tests");
-        yield* materializer.exportTree(
-          repository,
-          ref(scenario.tests === "base" ? "base" : "head"),
-          source,
-        );
-        cpSync(join(source, "test"), join(tree, "test"), { recursive: true });
-        if (scenario.tests === "intervention")
-          yield* materializer.applyPatch(
-            tree,
-            join(loaded.referenceDirectory, "intervention.patch"),
-          );
-        break;
-      }
-      case "witness":
-      case "control":
-        cpSync(
-          join(loaded.referenceDirectory, `${scenario.tests}.check.js`),
-          join(tree, "test", `${scenario.tests}.check.js`),
-        );
-        break;
-    }
-    return tree;
-  });
 
 interface VitestReport {
   readonly numTotalTests?: number;
@@ -200,7 +150,12 @@ const program = Effect.gen(function* () {
           join(work, "case"),
         );
         for (const scenario of controls.scenarios) {
-          const tree = yield* prepareTree(loaded, repository, scenario, join(work, scenario.id));
+          const tree = yield* materializer.prepareScenario(
+            loaded,
+            repository,
+            scenario,
+            join(work, scenario.id),
+          );
           const files = yield* materializer.listFiles(tree);
           console.log(`${loaded.record.id} ${scenario.id}: ${files.join(" ")}`);
         }
@@ -227,7 +182,12 @@ const program = Effect.gen(function* () {
           join(work, "case"),
         );
         for (const scenario of controls.scenarios) {
-          const tree = yield* prepareTree(loaded, repository, scenario, join(work, scenario.id));
+          const tree = yield* materializer.prepareScenario(
+            loaded,
+            repository,
+            scenario,
+            join(work, scenario.id),
+          );
           const observed = runScenario(image.imageId, tree);
           scenarios.push({ id: scenario.id, ...observed });
           console.log(

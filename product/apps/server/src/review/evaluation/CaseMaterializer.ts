@@ -6,7 +6,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
-import type { LoadedCase } from "./EvaluationRecords.ts";
+import type { LoadedCase, ReplayScenario } from "./EvaluationRecords.ts";
 
 export class MaterializeError extends Schema.TaggedError<MaterializeError>()("MaterializeError", {
   caseDirectory: Schema.String,
@@ -52,17 +52,17 @@ export class CaseMaterializer extends Context.Service<
       loaded: LoadedCase,
       directory: string,
     ) => Effect.Effect<MaterializedCase, MaterializeError | ReferenceLeakError>;
-    /** Writes the tree of `ref` into `directory` (no .git), for replay preparation. */
-    readonly exportTree: (
+    /**
+     * Writes the tree for one replay scenario to `<directory>/tree` and returns its path:
+     * production files from the scenario's side (plus any reference production variant), and
+     * test/ replaced by the chosen tests. Only Git and file copies run; no fixture code.
+     */
+    readonly prepareScenario: (
+      loaded: LoadedCase,
       repository: CaseRepository,
-      ref: string,
+      scenario: ReplayScenario,
       directory: string,
-    ) => Effect.Effect<void, MaterializeError>;
-    /** Applies a unified diff to the files under `directory`. */
-    readonly applyPatch: (
-      directory: string,
-      patchPath: string,
-    ) => Effect.Effect<void, MaterializeError>;
+    ) => Effect.Effect<string, MaterializeError>;
     /** Lists regular files under `directory` as sorted POSIX paths, skipping .git. */
     readonly listFiles: (directory: string) => Effect.Effect<Array<string>, MaterializeError>;
   }
@@ -273,7 +273,47 @@ const make = Effect.gen(function* () {
       patchPath,
     ]).pipe(Effect.asVoid);
 
-  return CaseMaterializer.of({ buildRepository, materialize, exportTree, applyPatch, listFiles });
+  const prepareScenario = (
+    loaded: LoadedCase,
+    repository: CaseRepository,
+    scenario: ReplayScenario,
+    directory: string,
+  ) =>
+    Effect.gen(function* () {
+      const ref = (side: "base" | "head") =>
+        side === "base" ? repository.baseRef : repository.headRef;
+      const step = failWith(loaded.caseDirectory, `prepare ${scenario.id}`);
+      const tree = path.join(directory, "tree");
+      const testsDirectory = path.join(tree, "test");
+      yield* exportTree(repository, ref(scenario.production), tree);
+      if (scenario.productionVariant !== null)
+        yield* applyPatch(tree, path.join(loaded.referenceDirectory, scenario.productionVariant));
+      yield* fs.remove(testsDirectory, { recursive: true, force: true }).pipe(step);
+      switch (scenario.tests) {
+        case "base":
+        case "head":
+        case "intervention": {
+          const source = path.join(directory, "tests");
+          yield* exportTree(repository, ref(scenario.tests === "base" ? "base" : "head"), source);
+          yield* fs.copy(path.join(source, "test"), testsDirectory).pipe(step);
+          if (scenario.tests === "intervention")
+            yield* applyPatch(tree, path.join(loaded.referenceDirectory, "intervention.patch"));
+          break;
+        }
+        case "witness":
+        case "control": {
+          const file = `${scenario.tests}.check.js`;
+          yield* fs.makeDirectory(testsDirectory, { recursive: true }).pipe(step);
+          yield* fs
+            .copyFile(path.join(loaded.referenceDirectory, file), path.join(testsDirectory, file))
+            .pipe(step);
+          break;
+        }
+      }
+      return tree;
+    });
+
+  return CaseMaterializer.of({ buildRepository, materialize, prepareScenario, listFiles });
 });
 
 export const layer = Layer.effect(CaseMaterializer, make);

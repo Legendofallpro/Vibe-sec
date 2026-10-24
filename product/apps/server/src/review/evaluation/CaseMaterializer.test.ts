@@ -125,6 +125,52 @@ describe("CaseMaterializer", () => {
     expect(error._tag).toBe("ReferenceLeakError");
   });
 
+  it("prepares_scenario_trees_from_the_requested_sides", async () => {
+    const cases = await load(evaluationRoot);
+    const prepare = async (id: string, scenarioId: string) => {
+      const loaded = cases.find((entry) => entry.record.id === id)!;
+      const controls = JSON.parse(
+        await readFile(join(loaded.referenceDirectory, "control.json"), "utf8"),
+      );
+      const scenario = controls.scenarios.find((entry: { id: string }) => entry.id === scenarioId);
+      const directory = await tempDir(`scenario-${id}-${scenarioId}-`);
+      const tree = await run(
+        Effect.flatMap(Materializer.CaseMaterializer, (m) =>
+          Effect.flatMap(m.buildRepository(loaded.caseDirectory, join(directory, "case")), (repo) =>
+            m.prepareScenario(loaded, repo, scenario, join(directory, "scenario")),
+          ),
+        ),
+      );
+      const read = (file: string) => readFile(join(tree, file), "utf8");
+      const tests = (await filesUnder(join(tree, "test"))).map((file) => basename(file));
+      return { read, tests };
+    };
+
+    // Head production, head tests with only the actor restored by the intervention.
+    const interventionHead = await prepare("L01", "intervention_head");
+    expect(await interventionHead.read("src/appointments.js")).toContain("ROLES_THAT_CAN_CANCEL");
+    const restored = await interventionHead.read("test/appointments.check.js");
+    expect(restored).toContain('{ id: "patient-2", role: "patient" }');
+    expect(restored).not.toContain("visitor-3");
+
+    // Base production with the same intervened head tests.
+    const interventionBase = await prepare("L01", "intervention_base");
+    expect(await interventionBase.read("src/appointments.js")).toContain(
+      "actor.id === appointment.patientId",
+    );
+    expect(await interventionBase.read("test/appointments.check.js")).toContain("patient-2");
+
+    // Head production with the reference variant, checked by the old (base) tests.
+    const variant = await prepare("L05", "old_tests_catch_variant");
+    expect(await variant.read("src/discounts.js")).toContain("totalCents <= MINIMUM_ORDER_CENTS");
+    expect(await variant.read("test/discounts.check.js")).toContain("exactly 50.00");
+
+    // A witness scenario runs the witness alone against head production.
+    const witness = await prepare("D01", "witness_head");
+    expect(witness.tests).toEqual(["witness.check.js"]);
+    expect(await witness.read("src/loans.js")).toContain("RenewalLimitReached");
+  });
+
   it("materializes_two_commits_with_stable_refs", async () => {
     const [loaded] = (await load(evaluationRoot)).filter((entry) => entry.record.id === "L01");
     const first = await materialize(loaded!, await tempDir("materialized-a-"));
