@@ -1,0 +1,214 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { spawn } from "node:child_process";
+import { readFile, readdir } from "node:fs/promises";
+import { join, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Baseline from "./BaselineAgentRunner.ts";
+import * as Manifest from "./CaseManifest.ts";
+import * as Materializer from "./CaseMaterializer.ts";
+import type { LoadedCase } from "./EvaluationRecords.ts";
+
+const evaluationRoot = fileURLToPath(new URL(".", import.meta.url));
+const fakeAgent = fileURLToPath(new URL("./testkit/fake-agent.mjs", import.meta.url));
+
+interface Launch {
+  readonly files: ReadonlyArray<string>;
+  readonly texts: ReadonlyArray<string>;
+  readonly prompt: string;
+}
+
+/** Runs the fake agent on the host (it is test code, not fixture code) and records what it saw. */
+const fakeLauncher = (mode: string, seen: Array<Launch>) =>
+  Layer.succeed(Baseline.AgentLauncher, {
+    launch: (input) =>
+      Effect.promise(async () => {
+        const files = (await readdir(input.workspace, { recursive: true, withFileTypes: true }))
+          .filter((entry) => entry.isFile())
+          .map((entry) => join(entry.parentPath, entry.name))
+          .filter((file) => !relative(input.workspace, file).split(sep).includes(".git"));
+        seen.push({
+          files: files.map((file) => relative(input.workspace, file).split(sep).join("/")),
+          texts: await Promise.all(files.map((file) => readFile(file, "utf8"))),
+          prompt: input.prompt,
+        });
+        const started = Date.now();
+        return await new Promise<Baseline.LaunchResult>((resolve) => {
+          const child = spawn(process.execPath, [fakeAgent], {
+            cwd: input.workspace,
+            env: { ...process.env, FAKE_AGENT_MODE: mode },
+          });
+          let stdout = "";
+          let stderr = "";
+          let timedOut = false;
+          child.stdout.on("data", (chunk) => (stdout += chunk));
+          child.stderr.on("data", (chunk) => (stderr += chunk));
+          // Stop only the process this launcher started, by its own handle.
+          const timer = setTimeout(() => {
+            timedOut = true;
+            child.kill();
+          }, input.timeoutMs);
+          child.on("close", (code) => {
+            clearTimeout(timer);
+            resolve({ exitCode: code, stdout, stderr, timedOut, durationMs: Date.now() - started });
+          });
+        });
+      }),
+  });
+
+const services = Manifest.layer.pipe(
+  Layer.provideMerge(Materializer.layer),
+  Layer.provideMerge(NodeServices.layer),
+);
+const loadCases = () =>
+  Effect.runPromise(
+    Effect.flatMap(Manifest.CaseManifest, (manifest) => manifest.load(evaluationRoot)).pipe(
+      Effect.provide(services),
+    ),
+  );
+const runCase = (loaded: LoadedCase, mode: string, seen: Array<Launch> = [], timeoutMs?: number) =>
+  Effect.runPromise(
+    Effect.flatMap(Baseline.BaselineAgentRunner, (runner) =>
+      runner.runCase(loaded, { runId: "test", ...(timeoutMs === undefined ? {} : { timeoutMs }) }),
+    ).pipe(
+      Effect.provide(Baseline.layer.pipe(Layer.provide(fakeLauncher(mode, seen)))),
+      Effect.provide(services),
+    ),
+  );
+const caseById = async (id: string) => (await loadCases()).find((c) => c.record.id === id)!;
+
+// Paths and enum-valued fields (finding types, evidence states, scenario settings) are shared
+// vocabulary the prompt legitimately uses; only free text counts as reference text.
+const VOCABULARY_KEYS = new Set([
+  "path",
+  "type",
+  "evidenceState",
+  "evidenceStates",
+  "kind",
+  "production",
+  "productionVariant",
+  "tests",
+  "expect",
+]);
+
+/** Evaluator-only text: long free-text JSON string leaves and check titles. */
+const referenceMarkers = async (directory: string) => {
+  const markers = new Set<string>();
+  for (const name of await readdir(directory)) {
+    const text = await readFile(join(directory, name), "utf8");
+    if (name.endsWith(".json")) {
+      const visit = (value: unknown): void => {
+        if (typeof value === "string" && value.length >= 20) markers.add(value);
+        else if (Array.isArray(value)) value.forEach(visit);
+        else if (value && typeof value === "object")
+          for (const [key, field] of Object.entries(value))
+            if (!VOCABULARY_KEYS.has(key)) visit(field);
+      };
+      visit(JSON.parse(text));
+    }
+    if (name.endsWith(".check.js"))
+      for (const match of text.matchAll(/\b(?:describe|it)\("([^"]+)"/g)) markers.add(match[1]!);
+  }
+  return [...markers];
+};
+
+describe("BaselineAgentRunner", () => {
+  it("baseline_receives_no_reference_files", async () => {
+    for (const loaded of await loadCases()) {
+      const seen: Array<Launch> = [];
+      await runCase(loaded, "ok", seen);
+      const [launch] = seen;
+      expect(launch!.files).toContain("requirements.md");
+      expect(launch!.files).toContain("prompt.md");
+      expect(launch!.files.some((file) => file.startsWith("repo/"))).toBe(true);
+      const referenceNames = await readdir(loaded.referenceDirectory);
+      for (const file of launch!.files)
+        expect(referenceNames.includes(file.split("/").at(-1)!), file).toBe(false);
+      const visible = [...launch!.texts, launch!.prompt];
+      for (const marker of await referenceMarkers(loaded.referenceDirectory))
+        for (const text of visible) expect(text.includes(marker), marker).toBe(false);
+    }
+  });
+
+  it("baseline_timeout_is_recorded_not_dropped", async () => {
+    const attempt = await runCase(await caseById("D01"), "sleep", [], 500);
+    expect(attempt.outcome).toBe("timeout");
+    expect(attempt.recordedRun).toMatchObject({ caseId: "D01", outcome: "timeout", findings: [] });
+    expect(attempt.recordedRun.expectedReferenceIds).toEqual(["D01-F1"]);
+  });
+
+  it("unparsable_output_is_setup_failure", async () => {
+    const loaded = await caseById("D01");
+    for (const mode of ["invalid", "invalid-result", "reversed", "huge"]) {
+      const attempt = await runCase(loaded, mode);
+      expect(attempt.outcome, mode).toBe("setup_failed");
+      expect(attempt.findings, mode).toEqual([]);
+      expect(attempt.recordedRun.outcome, mode).toBe("setup_failed");
+      expect(attempt.recordedRun.expectedReferenceIds, mode).toEqual(["D01-F1"]);
+    }
+    expect((await runCase(loaded, "huge")).reason).toMatch(/output limit/);
+  });
+
+  it("unknown_request_count_stays_unknown", async () => {
+    const attempt = await runCase(await caseById("D01"), "ok");
+    expect(attempt.outcome).toBe("completed");
+    expect(attempt.turns).toBe(7);
+    expect(attempt.reportedCostUsd).toBe(0.42);
+    expect(attempt.recordedRun.resources.modelRequests).toBeNull();
+    expect(attempt.recordedRun.resources.costUsd).toBeNull();
+    expect(attempt.recordedRun.resources.wallMs).toBe(attempt.durationMs);
+    expect(attempt.recordedRun.findings).toMatchObject([
+      { findingId: "agent-1", adjudication: "confirmed", referenceId: "D01-F1" },
+    ]);
+  });
+
+  it("refusal_and_crash_are_failed", async () => {
+    const loaded = await caseById("D01");
+    const refusal = await runCase(loaded, "refusal");
+    expect([refusal.outcome, refusal.reason]).toEqual([
+      "failed",
+      "refusal: I will not review this.",
+    ]);
+    expect((await runCase(loaded, "crash")).outcome).toBe("failed");
+    const error = await runCase(loaded, "error");
+    expect([error.outcome, error.reason]).toEqual(["failed", "agent error: error_max_turns"]);
+  });
+
+  it("prompt_does_not_name_case_group", async () => {
+    const template = await readFile(join(evaluationRoot, "baseline/prompt.md"), "utf8");
+    for (const loaded of await loadCases()) {
+      const prompt = Baseline.renderPrompt(template, {
+        baseRef: "a".repeat(40),
+        headRef: "b".repeat(40),
+      });
+      expect(prompt).toContain("a".repeat(40));
+      for (const word of [
+        loaded.record.id,
+        "ordinary",
+        "lost_protection",
+        "lost protection",
+        "control",
+        "evidence_limit",
+        "planted",
+        "synthetic",
+        ...(await referenceMarkers(loaded.referenceDirectory)),
+      ])
+        expect(prompt.toLowerCase().includes(word.toLowerCase()), word).toBe(false);
+    }
+  });
+
+  it("parse_takes_last_json_fence", () => {
+    const envelope = (result: string) =>
+      JSON.stringify({ type: "result", is_error: false, result, num_turns: 1 });
+    const two = envelope(
+      'Draft:\n```json\n{"findings": [{"bad": true}]}\n```\nFinal:\n```json\n{"findings": []}\n```',
+    );
+    expect(Baseline.parseAgentOutput(two)).toMatchObject({ kind: "findings", findings: [] });
+    expect(Baseline.parseAgentOutput(envelope('{"findings": []}'))).toMatchObject({
+      kind: "findings",
+    });
+    expect(Baseline.parseAgentOutput(envelope("no json here")).kind).toBe("unparsable");
+  });
+});

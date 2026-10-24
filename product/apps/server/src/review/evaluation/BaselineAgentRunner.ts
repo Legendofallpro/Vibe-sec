@@ -1,0 +1,267 @@
+import { fileURLToPath } from "node:url";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Adjudicator from "./Adjudicator.ts";
+import * as Materializer from "./CaseMaterializer.ts";
+import {
+  EmittedFinding,
+  type EmittedFinding as Emitted,
+  type LoadedCase,
+  type RecordedRun,
+} from "./EvaluationRecords.ts";
+
+// The baseline gets the same budget as the reviewer's detailed mode: 15 minutes per case and at
+// most 24 agent turns. The CLI reports turns, not model requests, so requests stay unknown.
+export const TIMEOUT_MS = 900_000;
+export const MAX_TURNS = 24;
+export const OUTPUT_LIMIT = 4 * 1024 * 1024;
+
+const promptTemplatePath = fileURLToPath(new URL("./baseline/prompt.md", import.meta.url));
+
+export interface LaunchResult {
+  readonly exitCode: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+}
+
+export class LaunchError extends Schema.TaggedError<LaunchError>()("LaunchError", {
+  detail: Schema.String,
+  cause: Schema.Defect(),
+}) {
+  override get message(): string {
+    return `The baseline agent could not be launched: ${this.detail}`;
+  }
+}
+
+/**
+ * Starts the agent CLI against a prepared workspace (repo/, requirements.md, prompt.md). The
+ * production launcher runs it in an isolated container; tests substitute a fake agent.
+ */
+export class AgentLauncher extends Context.Service<
+  AgentLauncher,
+  {
+    readonly launch: (input: {
+      readonly workspace: string;
+      readonly prompt: string;
+      readonly timeoutMs: number;
+      readonly maxTurns: number;
+    }) => Effect.Effect<LaunchResult, LaunchError>;
+  }
+>()("t3/review/evaluation/AgentLauncher") {}
+
+export interface BaselineAttempt {
+  readonly caseId: string;
+  readonly outcome: RecordedRun["outcome"];
+  readonly reason: string | null;
+  readonly findings: ReadonlyArray<Emitted>;
+  /** Agent turns as the CLI reported them; not a model request count. */
+  readonly turns: number | null;
+  /** The CLI's own cost estimate. Kept here only; the recorded run's cost stays unknown. */
+  readonly reportedCostUsd: number | null;
+  readonly durationMs: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly recordedRun: RecordedRun;
+}
+
+export class BaselineAgentRunner extends Context.Service<
+  BaselineAgentRunner,
+  {
+    /** Runs the baseline on one case. Every attempt yields a record, including failures. */
+    readonly runCase: (
+      loaded: LoadedCase,
+      options: { readonly runId: string; readonly timeoutMs?: number },
+    ) => Effect.Effect<BaselineAttempt>;
+  }
+>()("t3/review/evaluation/BaselineAgentRunner") {}
+
+export const renderPrompt = (
+  template: string,
+  refs: { readonly baseRef: string; readonly headRef: string },
+) => template.replaceAll("{{BASE_REF}}", refs.baseRef).replaceAll("{{HEAD_REF}}", refs.headRef);
+
+type Parsed =
+  | { readonly kind: "findings"; readonly findings: ReadonlyArray<Emitted> }
+  | { readonly kind: "refusal"; readonly reason: string }
+  | { readonly kind: "error"; readonly reason: string }
+  | { readonly kind: "unparsable"; readonly reason: string };
+
+const Envelope = Schema.Struct({
+  is_error: Schema.optionalKey(Schema.Boolean),
+  subtype: Schema.optionalKey(Schema.String),
+  result: Schema.optionalKey(Schema.String),
+  num_turns: Schema.optionalKey(Schema.Number),
+  total_cost_usd: Schema.optionalKey(Schema.Number),
+});
+const AgentFindings = Schema.Struct({
+  findings: Schema.Array(Schema.Unknown),
+  refusal: Schema.optionalKey(Schema.String),
+});
+
+const decodeJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
+
+const envelopeOf = (stdout: string) => {
+  const decoded = Schema.decodeUnknownOption(Envelope)(decodeJson(stdout.trim()));
+  return decoded._tag === "Some" ? decoded.value : null;
+};
+
+/**
+ * Reads the CLI's JSON envelope and the findings block in its result text. The last ```json fence
+ * wins; without a fence, the whole result must be the JSON object. Anything else is unparsable.
+ */
+export const parseAgentOutput = (stdout: string): Parsed => {
+  if (stdout.length > OUTPUT_LIMIT) return { kind: "unparsable", reason: "output limit exceeded" };
+  const envelope = envelopeOf(stdout);
+  if (envelope === null)
+    return { kind: "unparsable", reason: "stdout is not a CLI result envelope" };
+  if (envelope.is_error === true)
+    return { kind: "error", reason: `agent error: ${envelope.subtype ?? "unknown"}` };
+  const text = envelope.result ?? "";
+  const fences = [...text.matchAll(/```json\s*\n([\s\S]*?)```/g)];
+  const body = fences.length > 0 ? fences.at(-1)![1]! : text;
+  const payload = Schema.decodeUnknownOption(AgentFindings)(decodeJson(body.trim()));
+  if (payload._tag === "None")
+    return { kind: "unparsable", reason: "no findings JSON in the result" };
+  if (payload.value.refusal !== undefined)
+    return { kind: "refusal", reason: `refusal: ${payload.value.refusal}` };
+  const findings: Array<Emitted> = [];
+  for (const [index, raw] of payload.value.findings.entries()) {
+    const withId =
+      raw !== null && typeof raw === "object" && !("findingId" in raw)
+        ? { ...raw, findingId: `finding-${index + 1}` }
+        : raw;
+    const decoded = Schema.decodeUnknownOption(EmittedFinding)(withId, {
+      onExcessProperty: "error",
+    });
+    if (decoded._tag === "None")
+      return { kind: "unparsable", reason: `finding ${index + 1} does not match the schema` };
+    findings.push(decoded.value);
+  }
+  return { kind: "findings", findings };
+};
+
+const make = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const materializer = yield* Materializer.CaseMaterializer;
+  const launcher = yield* AgentLauncher;
+
+  const runCase = (
+    loaded: LoadedCase,
+    options: { readonly runId: string; readonly timeoutMs?: number },
+  ) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
+        const work = yield* fs.makeTempDirectoryScoped({
+          prefix: `evaluation-baseline-${options.runId}-${loaded.record.id}-`,
+        });
+        // The workspace holds exactly what our reviewer receives; materialize refuses any input
+        // that contains reference text.
+        const prepared = yield* materializer.materialize(loaded, work).pipe(
+          Effect.flatMap((materialized) =>
+            Effect.gen(function* () {
+              const template = yield* fs.readFileString(promptTemplatePath);
+              const prompt = renderPrompt(template, materialized);
+              yield* fs.writeFileString(path.join(work, "prompt.md"), prompt);
+              return prompt;
+            }),
+          ),
+          Effect.map((prompt) => ({ ok: true as const, prompt })),
+          Effect.catch((cause) => Effect.succeed({ ok: false as const, reason: String(cause) })),
+        );
+        const launched = prepared.ok
+          ? yield* launcher
+              .launch({ workspace: work, prompt: prepared.prompt, timeoutMs, maxTurns: MAX_TURNS })
+              .pipe(
+                Effect.map((result) => ({ ok: true as const, result })),
+                Effect.catch((error) =>
+                  Effect.succeed({ ok: false as const, reason: error.message }),
+                ),
+              )
+          : null;
+
+        // Reference files are read only after the agent has finished.
+        const outcome = yield* Adjudicator.readReferenceOutcome(loaded).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.orDie,
+        );
+        const expectedReferenceIds = outcome.expectedFindings.map((entry) => entry.referenceId);
+        const result = launched?.ok === true ? launched.result : null;
+        const envelope = result === null ? null : envelopeOf(result.stdout);
+        const parsed = result === null ? null : parseAgentOutput(result.stdout);
+        const [attemptOutcome, reason]: [RecordedRun["outcome"], string | null] = !prepared.ok
+          ? ["setup_failed", `workspace preparation failed: ${prepared.reason}`]
+          : launched === null || !launched.ok
+            ? ["failed", launched?.ok === false ? launched.reason : "not launched"]
+            : result!.timedOut
+              ? ["timeout", `no result within ${timeoutMs} ms`]
+              : result!.exitCode !== 0 && envelope === null
+                ? ["failed", `agent exited with ${result!.exitCode} without a result`]
+                : parsed!.kind === "unparsable"
+                  ? ["setup_failed", parsed!.reason]
+                  : parsed!.kind === "refusal" || parsed!.kind === "error"
+                    ? ["failed", parsed!.reason]
+                    : result!.exitCode !== 0
+                      ? ["failed", `agent exited with ${result!.exitCode}`]
+                      : ["completed", null];
+        const findings =
+          attemptOutcome === "completed" && parsed?.kind === "findings" ? parsed.findings : [];
+        const adjudication =
+          attemptOutcome === "completed"
+            ? Adjudicator.adjudicate({
+                caseId: loaded.record.id,
+                group: loaded.record.group,
+                outcome,
+                findings,
+              })
+            : null;
+        const durationMs = result?.durationMs ?? 0;
+        return {
+          caseId: loaded.record.id,
+          outcome: attemptOutcome,
+          reason,
+          findings,
+          turns: envelope?.num_turns ?? null,
+          reportedCostUsd: envelope?.total_cost_usd ?? null,
+          durationMs,
+          stdout: result?.stdout.slice(0, OUTPUT_LIMIT) ?? "",
+          stderr: result?.stderr.slice(0, 64 * 1024) ?? "",
+          recordedRun: Adjudicator.toRecordedRun({
+            caseId: loaded.record.id,
+            system: "agent",
+            outcome: attemptOutcome,
+            adjudication,
+            findings,
+            expectedReferenceIds,
+            resources: {
+              costUsd: null,
+              modelRequests: null,
+              wallMs: result === null ? null : durationMs,
+            },
+          }),
+        };
+      }),
+    ).pipe(
+      // A temporary-directory failure is an evaluator environment problem, not an agent result.
+      Effect.orDie,
+    );
+
+  return BaselineAgentRunner.of({ runCase });
+});
+
+/** Requires an AgentLauncher, plus CaseMaterializer and platform services. */
+export const layer = Layer.effect(BaselineAgentRunner, make);
