@@ -34,6 +34,9 @@ node apps/server/src/review/evaluation/scripts/cases.ts status        # qualific
 node apps/server/src/review/evaluation/scripts/cases.ts promote <id>  # ready only if nothing else blocks it
 ```
 
+The development cases are self-confirmed: the contributor who designed each case confirmed its
+requirement and outcome. The owner has not yet re-confirmed them.
+
 A case runs only when `CaseQualification.validate` returns `ready`. That requires all of these:
 
 - the recorded digests match the files;
