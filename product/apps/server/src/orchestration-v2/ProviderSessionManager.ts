@@ -218,6 +218,16 @@ interface LiveSessionEntry {
   readonly pinnedSinceMs: number | null;
 }
 
+interface LiveReviewSessionEntry {
+  readonly state: "live";
+  readonly input: ProviderReview.ProviderReviewOpenInput;
+  readonly close: Effect.Effect<ProviderReview.ProviderReviewClosure>;
+  runtime?: ProviderReview.ProviderReviewRuntime;
+}
+
+// The map key and reviewOwners retain duplicate protection; closed entries need no authority.
+type ReviewSessionEntry = LiveReviewSessionEntry | { readonly state: "closed" };
+
 type ProviderSessionEventSignal =
   | { readonly type: "event"; readonly event: ProviderAdapterV2Event }
   | {
@@ -368,15 +378,7 @@ export const layerWithOptions = (
       );
       const layerScope = yield* Effect.scope;
       const sessions = yield* Ref.make(new Map<string, LiveSessionEntry>());
-      // Review entries retain their owner after closure: a retry cannot quietly create a second dispatch.
-      const reviewSessions = new Map<
-        string,
-        {
-          readonly input: ProviderReview.ProviderReviewOpenInput;
-          readonly close: Effect.Effect<ProviderReview.ProviderReviewClosure>;
-          runtime?: ProviderReview.ProviderReviewRuntime;
-        }
-      >();
+      const reviewSessions = new Map<string, ReviewSessionEntry>();
       const reviewOwners = new Map<string, string>();
       const sessionPurposes = new Map<string, "chat" | "review">();
       const nextSubscriberId = yield* Ref.make(0);
@@ -1541,8 +1543,19 @@ export const layerWithOptions = (
         );
       };
 
+      const closeLiveReviews = (instanceId?: ProviderInstanceId) =>
+        Effect.forEach(
+          [...reviewSessions.values()].filter(
+            (entry): entry is LiveReviewSessionEntry =>
+              entry.state === "live" &&
+              (instanceId === undefined || entry.input.modelSelection.instanceId === instanceId),
+          ),
+          (entry) => entry.close,
+          { discard: true },
+        );
+
       const shutdown = Effect.gen(function* () {
-        yield* Effect.forEach(reviewSessions.values(), (entry) => entry.close, { discard: true });
+        yield* closeLiveReviews();
         const activeSessions = [...(yield* Ref.get(sessions)).values()];
         yield* Effect.forEach(
           activeSessions,
@@ -1607,6 +1620,7 @@ export const layerWithOptions = (
               const existing = reviewSessions.get(key);
               if (existing !== undefined) {
                 if (
+                  existing.state === "closed" ||
                   !NodeUtil.isDeepStrictEqual(existing.input, input) ||
                   existing.runtime === undefined
                 )
@@ -1676,17 +1690,21 @@ export const layerWithOptions = (
                       );
                       closeResult =
                         drained && scopeClosed ? closure : ProviderReview.unknownClosure;
+                      if (
+                        closeResult.ownedSession === "stopped" &&
+                        closeResult.pendingOwnedWork === "none"
+                      ) {
+                        // Only observed closure releases the private graph. Unknown cleanup keeps
+                        // its one coordinator; callers holding the runtime keep its cached result.
+                        reviewSessions.set(key, { state: "closed" });
+                      }
                       return closeResult;
                     }),
                   )
                   .pipe(Effect.forkDetach),
               );
               const close = beginClose.pipe(Effect.flatMap(Fiber.join));
-              const entry: {
-                input: ProviderReview.ProviderReviewOpenInput;
-                close: typeof close;
-                runtime?: ProviderReview.ProviderReviewRuntime;
-              } = { input, close };
+              const entry: LiveReviewSessionEntry = { state: "live", input, close };
               reviewSessions.set(key, entry);
               sessionPurposes.set(key, "review");
               runtime = ProviderReview.validateRuntime(
@@ -1982,13 +2000,7 @@ export const layerWithOptions = (
           ),
         closeInstance: (instanceId) =>
           Effect.gen(function* () {
-            yield* Effect.forEach(
-              [...reviewSessions.values()].filter(
-                (entry) => entry.input.modelSelection.instanceId === instanceId,
-              ),
-              (entry) => entry.close,
-              { discard: true },
-            );
+            yield* closeLiveReviews(instanceId);
             const active = [...(yield* Ref.get(sessions)).values()].filter(
               (entry) => entry.runtime.instanceId === instanceId,
             );
