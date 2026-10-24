@@ -393,6 +393,7 @@ export const openCode2ReviewFixture = Effect.fnUntraced(function* (
       | "mcp";
     failAt?: string;
     external?: boolean;
+    version?: string;
     omitVariant?: boolean;
     active?: boolean;
     inbox?: boolean;
@@ -402,6 +403,7 @@ export const openCode2ReviewFixture = Effect.fnUntraced(function* (
     onPrompt?: (prompt: { sessionId: string; text: string }) => Effect.Effect<void>;
   } = {},
 ) {
+  const version = options.version ?? "2.0.18";
   const wire = yield* Queue.unbounded<Uint8Array | Deferred.Deferred<void>, Cause.Done>();
   const wires = new Set([wire]);
   let firstStream = true;
@@ -474,7 +476,7 @@ export const openCode2ReviewFixture = Effect.fnUntraced(function* (
         Queue.offer(
           queue,
           Buffer.from(
-            `data: ${encodeReviewJson({ id: `evt_review_${++seq}`, created: 1, type, data, durable: { aggregateID: typeof data.sessionID === "string" ? data.sessionID : sessionId, seq, version: type === "session.tool.success" ? 2 : 1 } })}\n\n`,
+            `data: ${encodeReviewJson({ id: `evt_review_${++seq}`, created: 1, type, data, durable: { aggregateID: typeof data.sessionID === "string" ? data.sessionID : sessionId, seq, version: type === "session.tool.success" || type === "session.tool.failed" ? 2 : 1 } })}\n\n`,
           ),
         ),
       { discard: true },
@@ -522,7 +524,7 @@ export const openCode2ReviewFixture = Effect.fnUntraced(function* (
       }
       let response: unknown = null;
       if (path === "/api/info")
-        response = { version: "2.0.18", pid: 1, urls: [], paths: { tmp: "/fixture" } };
+        response = { version, pid: 1, urls: [], paths: { tmp: "/fixture" } };
       else if (path === "/api/model") response = { data: [] };
       else if (
         path === "/api/session" &&
@@ -632,7 +634,7 @@ export const openCode2ReviewFixture = Effect.fnUntraced(function* (
   const connection = {
     ...(yield* api.connect({ baseUrl: "http://review.fixture", password: "fixture" })),
     url: "http://review.fixture",
-    version: "2.0.18",
+    version,
     external: options.external ?? false,
   };
   const server = OpenCode2Server.OpenCode2Server.of({

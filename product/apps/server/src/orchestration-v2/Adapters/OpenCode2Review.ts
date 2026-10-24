@@ -58,7 +58,12 @@ export const open = Effect.fn("OpenCode2Review.open")(function* (
   connection: OpenCode2Connection,
   input: Review.ProviderReviewOpenInput,
 ) {
-  if (connection.external || !/^2\.0\.[0-9]+$/.test(connection.version))
+  // The audited 2.1.4 wire shapes work with the pinned client; other 2.1 releases stay closed.
+  // The runner still requires exact runtime/model/role qualification before executing reviews.
+  if (
+    connection.external ||
+    (!/^2\.0\.[0-9]+$/.test(connection.version) && connection.version !== "2.1.4")
+  )
     return yield* unavailable();
   const parsed = parseOpenCodeModelSlug(input.modelSelection.model);
   const variant = variantOf(input.modelSelection);

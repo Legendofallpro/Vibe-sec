@@ -1,7 +1,7 @@
 /**
  * Failures and settings a live OpenCode 2 server cannot produce on demand,
  * driven through the real adapter and `@opencode/client` against a replayed
- * HTTP server. Frames reuse the shapes recorded against 2.0.18.
+ * HTTP server. Frames use recorded 2.0.18 shapes and source-audited 2.1.4 review metadata.
  */
 import { assert, it } from "@effect/vitest";
 import {
@@ -68,15 +68,15 @@ const WORK = "/work/opencode2";
 const instanceId = ProviderInstanceId.make("opencode");
 const encodeReviewJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
-it.effect(
-  "review registers exact task tools and verifies policy, model and instructions before input",
-  () =>
+it.effect.each(["2.0.18", "2.1.4"])(
+  "%s review registers exact task tools and verifies policy, model and instructions before input",
+  (version) =>
     Effect.gen(function* () {
-      const fixture = yield* reviewFixture({ omitVariant: true });
+      const fixture = yield* reviewFixture({ omitVariant: true, version });
       const runtime = yield* fixture.open;
       const ready = yield* runtime.ready;
       assert.deepEqual(ready, {
-        runtimeVersion: "2.0.18",
+        runtimeVersion: version,
         actualModel: "opencode-go/model",
         profileId: "opencode-2-review-v1",
         inventoryDigest: "b".repeat(64),
@@ -183,96 +183,147 @@ it.effect(
     }).pipe(Effect.scoped),
 );
 
+it.effect.each(
+  ["2.0.18", "2.1.4"].flatMap((version) =>
+    (
+      [
+        "id",
+        "model",
+        "variant",
+        "location",
+        "rules",
+        "missing-rules",
+        "instructions",
+        "mcp",
+      ] as const
+    ).map((mismatch) => ({ version, mismatch })),
+  ),
+)(
+  "$version review refuses mismatched $mismatch control before prompting",
+  ({ version, mismatch }) =>
+    Effect.gen(function* () {
+      const fixture = yield* reviewFixture({ mismatch, version });
+      const result = yield* Effect.exit(fixture.open);
+      assert.isTrue(Exit.isFailure(result));
+      assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+      yield* Scope.close(fixture.sessionScope, Exit.void);
+      assert.isFalse(
+        fixture.requests.some(
+          (request) => request.method === "DELETE" && request.path.includes("ses_foreign"),
+        ),
+      );
+      assert.equal(fixture.borrowers(), 0);
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each(["2.0.18", "2.1.4"])(
+  "%s review refuses external connections without creating authority",
+  (version) =>
+    Effect.gen(function* () {
+      const fixture = yield* reviewFixture({ external: true, version });
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(fixture.open)));
+      assert.deepEqual(fixture.requests, []);
+    }).pipe(Effect.scoped),
+);
+
 it.effect.each([
-  "id",
-  "model",
-  "variant",
-  "location",
-  "rules",
-  "missing-rules",
-  "instructions",
-  "mcp",
-] as const)("review refuses mismatched %s control before prompting", (mismatch) =>
+  "2.1.3",
+  "2.1.5",
+  "2.2.0",
+  "3.0.0",
+  "2.1.4-rc.1",
+  "2.1.4+build",
+  "v2.1.4",
+  "2.1.4\n",
+  "",
+])("review refuses unaudited or invalid version %j before creating authority", (version) =>
   Effect.gen(function* () {
-    const fixture = yield* reviewFixture({ mismatch });
-    const result = yield* Effect.exit(fixture.open);
-    assert.isTrue(Exit.isFailure(result));
-    assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+    const fixture = yield* reviewFixture({ version });
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(fixture.open)));
+    assert.deepEqual(fixture.requests, []);
     yield* Scope.close(fixture.sessionScope, Exit.void);
-    assert.isFalse(
-      fixture.requests.some(
-        (request) => request.method === "DELETE" && request.path.includes("ses_foreign"),
-      ),
-    );
     assert.equal(fixture.borrowers(), 0);
   }).pipe(Effect.scoped),
 );
 
-it.effect("review refuses external connections without creating authority", () =>
-  Effect.gen(function* () {
-    const fixture = yield* reviewFixture({ external: true });
-    assert.isTrue(Exit.isFailure(yield* Effect.exit(fixture.open)));
-    assert.deepEqual(fixture.requests, []);
-  }).pipe(Effect.scoped),
-);
-
-it.effect("review emits only the final assistant step after tool-use narration", () =>
-  Effect.gen(function* () {
-    const fixture = yield* reviewFixture();
-    const runtime = yield* fixture.open;
-    const collected = yield* runtime.events.pipe(Stream.runCollect, Effect.forkScoped);
-    yield* runtime.send({ text: "prepared", outputSchema: {} });
-    const sessionID = fixture.sessionId();
-    yield* fixture.emit("session.execution.started", { sessionID });
-    for (const { assistantMessageID, text, finish } of [
-      {
-        assistantMessageID: "msg_tool",
-        text: "I will inspect the snapshot.",
-        finish: "tool-calls",
-      },
-      { assistantMessageID: "msg_final", text: '{"role":"reporting"}', finish: "stop" },
-    ]) {
-      yield* fixture.emit("session.step.started", {
-        sessionID,
-        assistantMessageID,
-        agent: "build",
-        model: { providerID: "opencode-go", id: "model", variant: "default" },
-        started: 1,
-      });
-      yield* fixture.emit("session.text.ended", {
-        sessionID,
-        assistantMessageID,
-        ordinal: 0,
-        text,
-      });
-      if (finish === "tool-calls") {
-        const tool = { sessionID, assistantMessageID, id: "call_snapshot" };
-        yield* fixture.emit("session.tool.input.started", {
-          ...tool,
-          name: `${fixture.mcpName()}_snapshot_read`,
+it.effect.each([
+  { version: "2.0.18", toolOutcome: "success" },
+  { version: "2.0.18", toolOutcome: "failed" },
+  { version: "2.1.4", toolOutcome: "success" },
+  { version: "2.1.4", toolOutcome: "failed" },
+] as const)(
+  "$version review emits only the final assistant step after $toolOutcome tool-use narration",
+  ({ version, toolOutcome }) =>
+    Effect.gen(function* () {
+      const fixture = yield* reviewFixture({ version });
+      const runtime = yield* fixture.open;
+      // 2.1 replaces optional state/providerState/resultState with native replay metadata.
+      // Send released wire shapes through the pinned decoder, without those legacy keys.
+      const native =
+        version === "2.1.4" ? { native: { provider: { trace: "ignored replay data" } } } : {};
+      const collected = yield* runtime.events.pipe(Stream.runCollect, Effect.forkScoped);
+      yield* runtime.send({ text: "prepared", outputSchema: {} });
+      const sessionID = fixture.sessionId();
+      yield* fixture.emit("session.execution.started", { sessionID });
+      for (const { assistantMessageID, text, finish } of [
+        {
+          assistantMessageID: "msg_tool",
+          text: "I will inspect the snapshot.",
+          finish: "tool-calls",
+        },
+        { assistantMessageID: "msg_final", text: '{"role":"reporting"}', finish: "stop" },
+      ]) {
+        yield* fixture.emit("session.step.started", {
+          sessionID,
+          assistantMessageID,
+          agent: "build",
+          model: { providerID: "opencode-go", id: "model", variant: "default" },
+          started: 1,
         });
-        yield* fixture.emit("session.tool.success", {
-          ...tool,
-          content: [{ type: "text", text: "snapshot" }],
-          executed: true,
+        yield* fixture.emit("session.text.ended", {
+          sessionID,
+          assistantMessageID,
+          ordinal: 0,
+          text,
+          ...native,
+        });
+        if (finish === "tool-calls") {
+          const tool = { sessionID, assistantMessageID, id: "call_snapshot" };
+          yield* fixture.emit("session.tool.input.started", {
+            ...tool,
+            name: `${fixture.mcpName()}_snapshot_read`,
+          });
+          yield* fixture.emit(`session.tool.${toolOutcome}`, {
+            ...tool,
+            ...(toolOutcome === "success"
+              ? { content: [{ type: "text", text: "snapshot" }] }
+              : { error: { type: "fixture", message: "Synthetic tool failure" } }),
+            executed: true,
+            ...native,
+          });
+        }
+        yield* fixture.emit("session.step.ended", {
+          sessionID,
+          assistantMessageID,
+          finish,
+          cost: 1,
+          tokens: { input: 3, output: 4, reasoning: 0, cache: { read: 0, write: 0 } },
+          ...native,
         });
       }
-      yield* fixture.emit("session.step.ended", {
-        sessionID,
-        assistantMessageID,
-        finish,
-        cost: 1,
-        tokens: { input: 3, output: 4, reasoning: 0, cache: { read: 0, write: 0 } },
+      yield* fixture.emit("session.execution.succeeded", { sessionID });
+      assert.deepEqual(yield* Fiber.join(collected), [
+        { type: "output", text: '{"role":"reporting"}' },
+        { type: "usage", inputTokens: 6, outputTokens: 8 },
+        { type: "terminal", reason: "completed" },
+      ]);
+      assert.deepEqual(yield* runtime.close, {
+        ownedSession: "stopped",
+        pendingOwnedWork: "none",
+        remoteStop: "unknown",
+        descendants: "unknown",
       });
-    }
-    yield* fixture.emit("session.execution.succeeded", { sessionID });
-    assert.deepEqual(yield* Fiber.join(collected), [
-      { type: "output", text: '{"role":"reporting"}' },
-      { type: "usage", inputTokens: 6, outputTokens: 8 },
-      { type: "terminal", reason: "completed" },
-    ]);
-    yield* runtime.close;
-  }).pipe(Effect.scoped),
+    }).pipe(Effect.scoped),
 );
 
 it.effect("review requires MCP setup and removes only the attempted owned registration", () =>
@@ -499,11 +550,11 @@ it.effect.each(["oversized", "unreadable terminal"] as const)(
     }).pipe(Effect.scoped),
 );
 
-it.effect(
-  "review retains unknown closure when native work remains after interrupt acknowledgment",
-  () =>
+it.effect.each(["2.0.18", "2.1.4"])(
+  "%s review retains unknown closure when native work remains after interrupt acknowledgment",
+  (version) =>
     Effect.gen(function* () {
-      const fixture = yield* reviewFixture({ active: true });
+      const fixture = yield* reviewFixture({ active: true, version });
       const runtime = yield* fixture.open;
       yield* runtime.send({ text: "prepared", outputSchema: {} });
       assert.deepEqual(yield* runtime.close, Review.unknownClosure);
@@ -564,25 +615,31 @@ it.effect(
       assert.deepEqual(yield* Stream.runCollect(runtime.events), []);
     }).pipe(Effect.scoped),
 );
-it.effect("review keeps closure unknown for a native tool observed while stopping", () =>
-  Effect.gen(function* () {
-    const fixture = yield* reviewFixture({ blockedAt: "/interrupt" });
-    const runtime = yield* fixture.open;
-    yield* runtime.send({ text: "prepared", outputSchema: {} });
-    const observed = yield* runtime.events.pipe(Stream.runCollect, Effect.exit, Effect.forkScoped);
-    const stopped = yield* runtime.stop.pipe(Effect.forkScoped);
-    yield* Deferred.await(fixture.blocked);
-    yield* fixture.emit("session.tool.input.started", {
-      sessionID: fixture.sessionId(),
-      assistantMessageID: "msg_answer",
-      id: "call_native",
-      name: "shell",
-    });
-    assert.isTrue(Exit.isFailure(yield* Fiber.join(observed)));
-    yield* Deferred.succeed(fixture.release, undefined);
-    assert.deepEqual(yield* Fiber.join(stopped), Review.unknownClosure);
-    assert.deepEqual(yield* runtime.close, Review.unknownClosure);
-  }).pipe(Effect.scoped),
+it.effect.each(["2.0.18", "2.1.4"])(
+  "%s review keeps closure unknown for a native tool observed while stopping",
+  (version) =>
+    Effect.gen(function* () {
+      const fixture = yield* reviewFixture({ blockedAt: "/interrupt", version });
+      const runtime = yield* fixture.open;
+      yield* runtime.send({ text: "prepared", outputSchema: {} });
+      const observed = yield* runtime.events.pipe(
+        Stream.runCollect,
+        Effect.exit,
+        Effect.forkScoped,
+      );
+      const stopped = yield* runtime.stop.pipe(Effect.forkScoped);
+      yield* Deferred.await(fixture.blocked);
+      yield* fixture.emit("session.tool.input.started", {
+        sessionID: fixture.sessionId(),
+        assistantMessageID: "msg_answer",
+        id: "call_native",
+        name: "shell",
+      });
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(observed)));
+      yield* Deferred.succeed(fixture.release, undefined);
+      assert.deepEqual(yield* Fiber.join(stopped), Review.unknownClosure);
+      assert.deepEqual(yield* runtime.close, Review.unknownClosure);
+    }).pipe(Effect.scoped),
 );
 it.effect("review refuses an unsupported profile before borrowing the shared server", () =>
   Effect.gen(function* () {

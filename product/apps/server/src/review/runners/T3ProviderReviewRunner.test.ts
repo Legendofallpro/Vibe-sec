@@ -503,7 +503,29 @@ const setup = Effect.fnUntraced(function* (
               expect(text).toContain("Return safe source");
               expect(text).not.toContain(open.tools.authorizationHeader);
               expect(text).not.toContain(open.location);
-              expect(outputSchema.anyOf).toHaveLength(4);
+              expect(outputSchema.anyOf).toHaveLength(5);
+              expect(outputSchema.anyOf).toEqual(
+                expect.arrayContaining([
+                  ...["discovery", "investigation", "challenge", "reporting"].map((role) =>
+                    expect.objectContaining({
+                      properties: expect.objectContaining({
+                        role: { type: "string", enum: [role] },
+                      }),
+                      required: expect.arrayContaining(
+                        role === "investigation" ? ["role", "findingId"] : ["role"],
+                      ),
+                    }),
+                  ),
+                  expect.objectContaining({
+                    properties: expect.objectContaining({
+                      role: { type: "string", enum: ["investigation"] },
+                      mode: { type: "string", enum: ["scanner-triage"] },
+                      candidateIds: expect.objectContaining({ type: "array" }),
+                    }),
+                    required: expect.arrayContaining(["role", "mode", "candidateIds"]),
+                  }),
+                ]),
+              );
               expect(encodeJson(outputSchema)).toContain("reviewedPaths");
               expect(
                 (yield* rig.store.listAttempts(rig.task.reviewId))[0]?.providerReview
