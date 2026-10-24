@@ -96,6 +96,29 @@ const bindInvestigation = async (
 };
 
 describe("review engine boundary", () => {
+  it("scanner triage cannot bypass missing lead authority or an immutable candidate focus", async () => {
+    const { rig, task: discovery } = await setup();
+    try {
+      const triage = { role: "investigation", mode: "scanner-triage", candidateIds: [] };
+      const empty = decodeRoleTask({ ...discovery, id: "unbacked-triage", role: "investigation" });
+      await rig.run(rig.store.putTask(empty));
+      await rig.run(Tools.bindTaskFocus(rig.store, empty, []));
+      const focused = await bindInvestigation(rig, discovery);
+      for (const task of [empty, focused, discovery]) {
+        const result = await rig.run(
+          Tools.validateFocusedArtifact(rig.store, task, triage).pipe(Effect.result),
+        );
+        expect(result).toMatchObject({ _tag: "Failure", failure: { code: "INVALID_OUTPUT" } });
+      }
+      const legacy = decodeRoleTask({ ...empty, id: "legacy-triage" });
+      await rig.run(rig.store.putTask(legacy));
+      expect(
+        await rig.run(Runner.validateArtifact(rig.store, legacy, triage).pipe(Effect.result)),
+      ).toMatchObject({ _tag: "Failure", failure: { code: "INVALID_OUTPUT" } });
+    } finally {
+      await rig.dispose();
+    }
+  });
   it("recorded_challenge_focus_can_request_a_bounded_countercheck", async () => {
     const { rig, task: previous, source } = await setup();
     let dispatches = 0;

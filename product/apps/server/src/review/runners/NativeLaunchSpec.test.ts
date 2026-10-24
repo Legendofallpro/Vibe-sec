@@ -207,6 +207,16 @@ describe("the fixed launch builder", () => {
       for (const value of ["task-1", "review-1", "snapshot-1", "/owned", resources.token])
         expect(text).not.toContain(value);
   });
+  it("selects a bounded triage object without changing ordinary investigation instructions", () => {
+    const ordinary = Spec.buildLaunch(binding, task("investigation"), descriptor, resources);
+    const triage = Spec.buildLaunch(binding, task("investigation"), descriptor, resources, true);
+    const prompt = (plan: Spec.NativeLaunchPlan) =>
+      plan.argv[plan.argv.indexOf("--system-prompt") + 1]!;
+    expect(prompt(ordinary)).toContain('"findingId"');
+    expect(prompt(ordinary)).not.toContain('"candidateIds"');
+    expect(prompt(triage)).toContain('"candidateIds"');
+    expect(prompt(triage)).not.toContain('"findingId"');
+  });
   it("writes the private MCP file with the bearer only in the document", () => {
     const plan = Spec.buildLaunch(binding, task(), descriptor, resources);
     expect(Spec.mcpDocument(plan)).toEqual({

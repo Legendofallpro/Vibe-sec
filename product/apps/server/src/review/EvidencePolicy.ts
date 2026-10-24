@@ -550,7 +550,7 @@ const make = Effect.gen(function* () {
       yield* Evidence.verifySourceArtifact(store, job, id);
     const roles = yield* completedRoles(store, job, candidate);
     const investigations = roles.flatMap(({ artifact }) =>
-      artifact.role === "investigation" ? [artifact] : [],
+      artifact.role === "investigation" && !("candidateIds" in artifact) ? [artifact] : [],
     );
     const challenges = roles.flatMap(({ artifact }) =>
       artifact.role === "challenge" ? [artifact] : [],

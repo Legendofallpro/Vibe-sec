@@ -57,6 +57,8 @@ export const unverifiedPolicyLayer = Layer.succeed(NativePolicy, {
 });
 /** Backend-only handles for one trusted native session; none is a result field or a model tool. */
 export interface NativeSessionControl {
+  /** Backend-selected schema hint; output still crosses the independent focus validator. */
+  readonly scannerTriage?: boolean;
   readonly attemptId: string;
   readonly preflight: () => Effect.Effect<void, C.ReviewError>;
   /** Persists one monotonic observed fact; a failure seals the session. */
@@ -786,7 +788,14 @@ export const makeTrustedRun =
           const started = yield* Effect.result(
             Effect.gen(function* () {
               const plan = yield* Effect.try({
-                try: () => Spec.buildLaunch(binding, task, descriptor, current.resources),
+                try: () =>
+                  Spec.buildLaunch(
+                    binding,
+                    task,
+                    descriptor,
+                    current.resources,
+                    control.scannerTriage,
+                  ),
                 catch: asReviewError,
               });
               yield* current.start(
@@ -1443,6 +1452,7 @@ const makeTrusted = Effect.gen(function* () {
       return yield* Runner.error("TASK_DENIED", "The task has no running registered attempt.");
     let reserved = false;
     const control: NativeSessionControl = {
+      scannerTriage: yield* Tools.scannerTriage(store, task),
       attemptId: attempt.id,
       preflight: () => input.preflight(task),
       record: (fact) => store.recordNativeProgress(task.id, attempt.id, fact),

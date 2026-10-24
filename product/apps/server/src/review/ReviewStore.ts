@@ -28,6 +28,16 @@ export const StoredArtifact = Schema.Struct({
   digest: Schema.String,
 });
 export type StoredArtifact = typeof StoredArtifact.Type;
+const decodeDiagnosticLeads = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    observationId: C.ObservationId,
+    leads: Schema.Array(C.DiagnosticLead).check(Schema.isMinLength(1)),
+  }),
+  { onExcessProperty: "error" },
+);
+const decodeDiagnosticObservation = Schema.decodeUnknownEffect(C.DiagnosticObservation, {
+  onExcessProperty: "error",
+});
 const nativePrivatePath = Schema.String.check(
   Schema.makeFilter(
     (value) => value.startsWith("/") && !/[\r\n\0]/.test(value) && Buffer.byteLength(value) <= 4096,
@@ -426,6 +436,11 @@ export class ReviewStore extends Context.Service<
         | "chat-completions-request"
         | "native-dispatch",
     ) => Effect.Effect<RequestReservation, C.ReviewError>;
+    /** Empty-focus scanner completion cannot confer candidate or evidence authority. */
+    readonly validateScannerTriage: (
+      task: C.RoleTask,
+      candidateIds: ReadonlyArray<C.FindingId>,
+    ) => Effect.Effect<void, C.ReviewError>;
     readonly registerCheckIntent: (
       task: C.RoleTask,
       request: C.CheckRequest,
@@ -722,6 +737,86 @@ const make = Effect.gen(function* () {
     }
     return limits;
   });
+  // Scanner leads can justify investigation dispatch, never a finding or a candidate assessment.
+  const requireScannerLead = Effect.fnUntraced(function* (task: C.RoleTask) {
+    const denied = () =>
+      error("TASK_DENIED", "The scanner investigation has no retained lead authority.");
+    const registered = yield* read("review_tasks", task.id, C.RoleTask);
+    if (!registered || canonical(registered) !== canonical(task)) return yield* denied();
+    const rows = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${task.reviewId} AND json_extract(body, '$.type') IN ('diagnostic.leads', 'diagnostic.retained')`;
+    const events = yield* Effect.forEach(rows, (row) => parse(C.ReviewEvent, row.body));
+    for (const id of task.contextArtifactIds) {
+      const artifact = yield* read("review_artifacts", id, StoredArtifact);
+      if (artifact?.kind !== "diagnostic-leads") continue;
+      if (
+        artifact.reviewId !== task.reviewId ||
+        artifact.snapshotId !== task.snapshotId ||
+        artifact.digest !== Result.digest(Result.canonicalJson(artifact.content))
+      )
+        return yield* denied();
+      const leads = yield* decodeDiagnosticLeads(artifact.content).pipe(Effect.mapError(denied));
+      const retainedId = `diagnostic-observation-${leads.observationId}`;
+      const retained = yield* read("review_artifacts", retainedId, StoredArtifact);
+      if (
+        !retained ||
+        retained.kind !== "diagnostic-observation" ||
+        retained.reviewId !== task.reviewId ||
+        retained.snapshotId !== task.snapshotId ||
+        retained.digest !== Result.digest(Result.canonicalJson(retained.content)) ||
+        id !== `diagnostic-leads-${leads.observationId}`
+      )
+        return yield* denied();
+      const observation = yield* decodeDiagnosticObservation(retained.content).pipe(
+        Effect.mapError(denied),
+      );
+      if (
+        observation.id !== leads.observationId ||
+        observation.request.snapshotId !== task.snapshotId ||
+        !["completed", "partial"].includes(observation.outcome) ||
+        canonical(leads.leads) !==
+          canonical(observation.alerts.map((alert) => ({ kind: "scanner-lead", alert })))
+      )
+        return yield* denied();
+      const leadEvent = events.find(
+        (event) =>
+          event.reviewId === task.reviewId &&
+          event.type === "diagnostic.leads" &&
+          event.payload.artifactId === id &&
+          event.payload.observationId === observation.id &&
+          event.payload.outcome === observation.outcome &&
+          event.payload.handler === "information",
+      );
+      const retainedEvent = events.find(
+        (event) =>
+          event.reviewId === task.reviewId &&
+          event.type === "diagnostic.retained" &&
+          event.payload.artifactId === retainedId &&
+          event.payload.tool === observation.request.tool &&
+          event.payload.snapshotId === observation.request.snapshotId &&
+          event.payload.configurationDigest === observation.request.configurationDigest &&
+          event.payload.advisoryDigest === observation.request.advisoryDigest &&
+          event.payload.handler === "information",
+      );
+      if (!leadEvent || !retainedEvent || leadEvent.sequence >= retainedEvent.sequence)
+        return yield* denied();
+      for (const alert of observation.alerts) {
+        const raw = yield* read("review_artifacts", alert.rawArtifactId, StoredArtifact);
+        if (
+          !observation.artifactIds.includes(alert.rawArtifactId) ||
+          !raw ||
+          raw.kind !== "diagnostic-raw" ||
+          raw.reviewId !== task.reviewId ||
+          raw.snapshotId !== task.snapshotId ||
+          raw.digest !== Result.digest(Result.canonicalJson(raw.content))
+        )
+          return yield* denied();
+      }
+      return;
+    }
+    return yield* denied();
+  });
   const requireRegisteredFocus = Effect.fnUntraced(function* (task: C.RoleTask) {
     const saved = yield* read("review_artifacts", `task-focus-${task.id}`, StoredArtifact);
     if (
@@ -738,9 +833,12 @@ const make = Effect.gen(function* () {
       new Set(focus.findingIds).size !== focus.findingIds.length ||
       saved.digest !== Result.digest(Result.canonicalJson(focus)) ||
       (task.role === "discovery" && focus.findingIds.length !== 0) ||
-      (["investigation", "challenge"].includes(task.role) && focus.findingIds.length !== 1)
+      (task.role === "challenge" && focus.findingIds.length !== 1) ||
+      (task.role === "investigation" && focus.findingIds.length > 1)
     )
       return yield* error("TASK_DENIED", "The role focus is not an exact registered binding.");
+    if (task.role === "investigation" && focus.findingIds.length === 0)
+      yield* requireScannerLead(task);
     for (const id of focus.findingIds) {
       const owners = yield* sql<{
         review_id: string;
@@ -749,6 +847,43 @@ const make = Effect.gen(function* () {
         return yield* error("ownership", "The focused candidate belongs to another review.");
     }
     return focus;
+  });
+  const validateScannerTriage = Effect.fnUntraced(function* (
+    task: C.RoleTask,
+    candidateIds: ReadonlyArray<C.FindingId>,
+  ) {
+    const denied = () => error("TASK_DENIED", "The scanner completion is not bound to this task.");
+    if (task.role !== "investigation") return yield* denied();
+    const focus = yield* requireRegisteredFocus(task);
+    if (
+      focus.findingIds.length !== 0 ||
+      candidateIds.length > 64 ||
+      new Set(candidateIds).size !== candidateIds.length
+    )
+      return yield* denied();
+    const rows = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${task.reviewId} AND json_extract(body, '$.type') = 'candidate.submitted'`;
+    const events = yield* Effect.forEach(rows, (row) => parse(C.ReviewEvent, row.body));
+    for (const id of candidateIds) {
+      const owners = yield* sql<{
+        review_id: string;
+        body: string;
+      }>`SELECT review_id, body FROM review_candidates WHERE id = ${id}`;
+      if (owners[0]?.review_id !== task.reviewId) return yield* denied();
+      const candidate = yield* parse(C.Candidate, owners[0].body);
+      if (
+        !events.some(
+          (event) =>
+            event.payload.handler === "information" &&
+            event.payload.taskId === task.id &&
+            event.payload.snapshotId === task.snapshotId &&
+            event.payload.findingId === id &&
+            event.payload.candidateDigest === Result.digest(Result.canonicalJson(candidate)),
+        )
+      )
+        return yield* denied();
+    }
   });
   const requireAssessmentFocus = Effect.fnUntraced(function* (task: C.RoleTask) {
     const focus = yield* requireRegisteredFocus(task);
@@ -776,12 +911,12 @@ const make = Effect.gen(function* () {
       ].includes(kind)
     )
       return yield* error("TASK_DENIED", "The request is not an active registered task.");
-    yield* requireRegisteredFocus(task);
+    const focus = yield* requireRegisteredFocus(task);
     const limits = yield* requireTaskDeadline(job, task);
     const limit = limits.modelRequests;
     if (task.remaining.modelRequests > limit)
       return yield* error("TASK_DENIED", "The task exceeds the accepted request limit.");
-    if (["investigation", "challenge"].includes(task.role)) {
+    if (["investigation", "challenge"].includes(task.role) && focus.findingIds.length === 1) {
       const findingId = yield* requireAssessmentFocus(task);
       const prior = yield* sql<{
         body: string;
@@ -793,13 +928,12 @@ const make = Effect.gen(function* () {
           typeof event.payload.taskId === "string"
             ? yield* read("review_tasks", event.payload.taskId, C.RoleTask)
             : null;
-        if (
-          producer &&
-          ["investigation", "challenge"].includes(producer.role) &&
-          producer.reviewId === job.id &&
-          (yield* requireAssessmentFocus(producer)) === findingId
-        )
-          candidateRequests++;
+        if (!producer || producer.reviewId !== job.id)
+          return yield* error("TASK_DENIED", "A prior request has no registered review producer.");
+        if (["investigation", "challenge"].includes(producer.role)) {
+          const priorFocus = yield* requireRegisteredFocus(producer);
+          if (priorFocus.findingIds[0] === findingId) candidateRequests++;
+        }
       }
       const interventions = Math.min(
         limits.interventionsPerCandidate,
@@ -2162,6 +2296,8 @@ const make = Effect.gen(function* () {
     append: (event) => transaction(appendRaw(event)),
     appendNext,
     reserveRequest,
+    validateScannerTriage: (task, ids) =>
+      validateScannerTriage(task, ids).pipe(Effect.mapError(mapError)),
     registerCheckIntent,
     getSnapshot: (id) =>
       read("review_snapshots", id, C.SourceSnapshot).pipe(Effect.mapError(mapError)),

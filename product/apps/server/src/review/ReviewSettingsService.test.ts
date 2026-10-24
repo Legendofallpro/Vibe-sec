@@ -1,5 +1,6 @@
 import * as Result from "./worker/VitestResult.ts";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeCrypto from "node:crypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
@@ -12,11 +13,13 @@ import {
   Effect,
   FileSystem,
   Layer,
+  Option,
+  PubSub,
   Schema,
   Stream,
 } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
-import { HttpServer } from "effect/unstable/http";
+import { HttpClient, HttpServer } from "effect/unstable/http";
 import * as NetAddress from "effect/unstable/net/NetAddress";
 import * as Auth from "../auth/EnvironmentAuth.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
@@ -25,6 +28,14 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import type { ProviderInstance } from "../provider/ProviderDriver.ts";
 import * as Instances from "../provider/Services/ProviderInstanceRegistry.ts";
+import { ProviderInstanceRegistryMutableLayer } from "../provider/Layers/ProviderInstanceRegistryLive.ts";
+import * as InstanceMutator from "../provider/Services/ProviderInstanceRegistryMutator.ts";
+import { OpenCodeDriver } from "../provider/Drivers/OpenCodeDriver.ts";
+import * as OpenCodeRuntime from "../provider/opencodeRuntime.ts";
+import * as ProviderEventLoggers from "../provider/Layers/ProviderEventLoggers.ts";
+import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as HostPower from "../background/HostPowerMonitor.ts";
+import * as McpProviderSession from "../mcp/McpProviderSession.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Reviews from "./ReviewStore.ts";
@@ -62,7 +73,27 @@ import * as Input from "./input/ModelInput.ts";
 import * as Scanner from "./input/ScannerProcess.ts";
 import * as Source from "./SourceAccess.ts";
 import * as Tools from "./runners/ReviewTools.ts";
+import * as Containers from "./worker/ContainerController.ts";
+import * as Guard from "./input/CredentialGuard.ts";
+import { openCode2ReviewFixture } from "../orchestration-v2/Adapters/OpenCode2AdapterV2.testkit.ts";
 
+const decodeCompositionRole = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Struct({ role: C.ReviewRole })),
+);
+const decodeMcpRegistration = Schema.decodeUnknownSync(
+  Schema.Struct({
+    config: Schema.Struct({ headers: Schema.Struct({ Authorization: Schema.String }) }),
+  }),
+);
+const decodeCompositionArtifactId = Schema.decodeUnknownEffect(C.ArtifactId);
+const decodeCompositionReport = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      state: C.ReviewState,
+      findings: Schema.Array(C.JsonObject),
+    }),
+  ),
+);
 const decodeCompositionJob = Schema.decodeUnknownEffect(C.ReviewJob);
 const decodeCompositionTask = Schema.decodeUnknownEffect(C.RoleTask);
 const decodeCompositionSnapshot = Schema.decodeUnknownEffect(C.SourceSnapshot);
@@ -93,7 +124,10 @@ const runtime = {
   dockerPath: "/fixture/private/docker",
   dockerHost: "unix:///fixture/private/docker.sock",
 };
-const makeFixture = Effect.fnUntraced(function* (platform: NodeJS.Platform = "darwin") {
+const makeFixture = Effect.fnUntraced(function* (
+  platform: NodeJS.Platform = "darwin",
+  canonical = false,
+) {
   const directory = yield* Effect.acquireRelease(
     Effect.promise(() => NodeFSP.mkdtemp("/private/tmp/task6a-settings-")),
     (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
@@ -161,34 +195,29 @@ const makeFixture = Effect.fnUntraced(function* (platform: NodeJS.Platform = "da
   const dependencies = Layer.mergeAll(Configuration.layer, Reviews.layer).pipe(
     Layer.provideMerge(authLayer),
   );
-  const layer = Settings.layer.pipe(
+  const serverSettingsLayer = ServerSettings.layerTest({
+    providerInstances: {
+      [instanceId]: {
+        driver: canonical ? "opencode" : "claudeAgent",
+        enabled: true,
+        config: canonical
+          ? { binaryPath: executable }
+          : {
+              binaryPath: executable,
+              homePath: nativeConfigDir,
+              launchArgs: "--chrome private-ordinary-arg",
+            },
+      },
+    },
+  });
+  const baseLayer = Settings.layer.pipe(
     Layer.provideMerge(PreparationConfiguration.layer),
     Layer.provideMerge(Capabilities.layer),
     Layer.provideMerge(CapabilityStore.layer),
     Layer.provideMerge(Authority.layer),
     Layer.provideMerge(dependencies),
     Layer.provideMerge(access),
-    Layer.provideMerge(
-      ServerSettings.layerTest({
-        providerInstances: {
-          [instanceId]: {
-            driver: "claudeAgent",
-            enabled: true,
-            config: {
-              binaryPath: executable,
-              homePath: nativeConfigDir,
-              launchArgs: "--chrome private-ordinary-arg",
-            },
-          },
-        },
-      }),
-    ),
-    Layer.provideMerge(
-      Layer.mock(Instances.ProviderInstanceRegistry)({
-        getInstance: (id) => Effect.sync(() => instances.get(id)),
-        listInstances: Effect.sync(() => [...instances.values()]),
-      }),
-    ),
+    Layer.provideMerge(serverSettingsLayer),
     Layer.provideMerge(
       Layer.succeed(HostProcessEnvironment, {
         HOME: osHome,
@@ -203,11 +232,22 @@ const makeFixture = Effect.fnUntraced(function* (platform: NodeJS.Platform = "da
       }),
     ),
   );
+  const layer = baseLayer.pipe(
+    Layer.provideMerge(
+      Layer.mock(Instances.ProviderInstanceRegistry)({
+        getInstance: (id) => Effect.sync(() => instances.get(id)),
+        listInstances: Effect.sync(() => [...instances.values()]),
+      }),
+    ),
+  );
   return {
     directory,
     projects,
     entries,
     layer,
+    baseLayer,
+    serverSettingsLayer,
+    configLayer,
     instanceId,
     nativeInstance,
     instances,
@@ -228,6 +268,21 @@ it.live.each([
   { qualified: true, changing: false, binding: "unchanged", fallback: false, engine: "mismatch" },
   { qualified: true, changing: false, binding: "unchanged", fallback: false, engine: "malformed" },
   { qualified: true, changing: false, binding: "unchanged", fallback: false, engine: "uncertain" },
+  {
+    qualified: true,
+    changing: false,
+    binding: "unchanged",
+    fallback: false,
+    engine: "diagnostics",
+  },
+  {
+    qualified: true,
+    changing: false,
+    binding: "unchanged",
+    fallback: false,
+    engine: "cancellation",
+  },
+  { qualified: true, changing: false, binding: "unchanged", fallback: false, engine: "triage" },
   { qualified: true, changing: true, binding: "unchanged", fallback: false, engine: false },
   { qualified: false, changing: false, binding: "unchanged", fallback: false, engine: false },
   { qualified: true, changing: false, binding: "changed", fallback: false, engine: false },
@@ -238,11 +293,55 @@ it.live.each([
   "saved T3 routes share the real manager: qualified=$qualified sign-in-changing=$changing binding=$binding fallback=$fallback engine=$engine",
   ({ qualified, changing, binding, fallback, engine }) =>
     Effect.gen(function* () {
-      const rig = yield* fixture;
+      const nativeComposition =
+        engine === "diagnostics" || engine === "triage" || engine === "cancellation";
+      const rig = yield* makeFixture("darwin", nativeComposition);
       let handler: Host.ReviewMcpRequestHandler | undefined;
       let sharedManager: Manager.ProviderSessionManagerV2["Service"] | undefined;
       let opens = 0;
       let builds = 0;
+      const diagnosticComposition = engine === "diagnostics" || engine === "triage";
+      const cancellationComposition = engine === "cancellation";
+      const reviewStarted = yield* Deferred.make<void>();
+      let cancellingSession = "";
+      let cancelledToolAuthorization = "";
+      const diagnosticKey = "synthetic-task6-sealed-canary";
+      const seenPrompts: { role: C.ReviewRole; text: string }[] = [];
+      const toolReplies: { kind: string; reply: Host.ReviewMcpReply }[] = [];
+      let toolAuthorization = "";
+      let produceOutput: (prompt: {
+        sessionId: string;
+        text: string;
+      }) => Effect.Effect<void> = () =>
+        Effect.die("The synthetic native prompt handler is not ready");
+      const native = nativeComposition
+        ? yield* openCode2ReviewFixture({
+            instanceId: rig.instanceId,
+            onMcpRegistration: (body) =>
+              Effect.gen(function* () {
+                toolAuthorization = decodeMcpRegistration(body).config.headers.Authorization;
+                const initialized = yield* handler!({
+                  method: "POST",
+                  path: "/mcp",
+                  origin: undefined,
+                  authorization: toolAuthorization,
+                  body: Stream.make(
+                    Buffer.from(
+                      Result.canonicalJson({
+                        jsonrpc: "2.0",
+                        id: "init",
+                        method: "initialize",
+                        params: { protocolVersion: "2025-06-18" },
+                      }),
+                    ),
+                  ),
+                }).pipe(Effect.orDie);
+                expect(initialized.status).toBe(200);
+              }),
+            onPrompt: (prompt) => produceOutput(prompt),
+          })
+        : undefined;
+      if (native) yield* Effect.addFinalizer(() => Deferred.succeed(native.release, undefined));
       const selections: C.ModelSelection[] = [];
       let bridgeStore: Reviews.ReviewStore["Service"];
       const closure: ProviderReview.ProviderReviewClosure = {
@@ -251,7 +350,7 @@ it.live.each([
         remoteStop: "unknown",
         descendants: "unknown",
       };
-      const adapter: ProviderAdapterV2Shape = {
+      const syntheticAdapter: ProviderAdapterV2Shape = {
         instanceId: rig.instanceId,
         driver: C.ProviderDriverKind.make("opencode"),
         getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
@@ -346,6 +445,171 @@ it.live.each([
             }),
         },
       };
+      const adapter = native?.adapter ?? syntheticAdapter;
+      const countOpens = () =>
+        native
+          ? native.requests.filter(
+              (request) => request.path === "/api/session" && request.method === "POST",
+            ).length
+          : opens;
+      if (native)
+        produceOutput = (prompt) =>
+          Effect.gen(function* () {
+            const role = decodeCompositionRole(
+              prompt.text
+                .split("Prepared task context follows:\n")[1]!
+                .split("\n\nReturn JSON matching this schema:\n")[0]!,
+            ).role;
+            seenPrompts.push({ role, text: prompt.text });
+            const output: C.JsonObject =
+              role === "reporting"
+                ? {
+                    role,
+                    narrative: "Scanner leads did not establish a finding.",
+                    findingIds: [],
+                    observationIds: [],
+                  }
+                : role === "discovery"
+                  ? {
+                      role,
+                      candidates: [],
+                      reviewedPaths: diagnosticComposition
+                        ? ["app.ts", "binary.dat", "package.json"]
+                        : [],
+                      unreviewedPaths: [],
+                    }
+                  : engine === "triage"
+                    ? { role: "investigation", mode: "scanner-triage", candidateIds: [] }
+                    : {
+                        role,
+                        findingId: "invented-finding",
+                        requirementIds: [],
+                        sourceArtifactIds: ["invented-source"],
+                        checkRequests: [],
+                        assumptions: [],
+                        conflicts: [],
+                      };
+            if (cancellationComposition && seenPrompts.length === 2) {
+              cancellingSession = prompt.sessionId;
+              cancelledToolAuthorization = toolAuthorization;
+              native.setActive(true);
+              native.setBlockedAt("/interrupt");
+              yield* native.emit("session.execution.started", { sessionID: prompt.sessionId });
+              yield* native.emit("session.tool.input.started", {
+                sessionID: prompt.sessionId,
+                assistantMessageID: "msg_answer",
+                id: "call_owned",
+                name: `${native.mcpName()}_snapshot_read`,
+              });
+              yield* Deferred.succeed(reviewStarted, undefined);
+              return;
+            }
+            if (diagnosticComposition && role === "discovery" && seenPrompts.length > 1) {
+              const binary = yield* handler!({
+                method: "POST",
+                path: "/mcp",
+                origin: undefined,
+                authorization: toolAuthorization,
+                body: Stream.make(
+                  Buffer.from(
+                    Result.canonicalJson({
+                      jsonrpc: "2.0",
+                      id: "binary",
+                      method: "tools/call",
+                      params: {
+                        name: "snapshot_read",
+                        arguments: { snapshot: "task", path: "binary.dat" },
+                      },
+                    }),
+                  ),
+                ),
+              }).pipe(Effect.orDie);
+              toolReplies.push({ kind: "binary", reply: binary });
+            }
+            if (role === "investigation") {
+              const rejected = yield* handler!({
+                method: "POST",
+                path: "/mcp",
+                origin: undefined,
+                authorization: toolAuthorization,
+                body: Stream.make(
+                  Buffer.from(
+                    Result.canonicalJson({
+                      jsonrpc: "2.0",
+                      id: "fabricated",
+                      method: "tools/call",
+                      params: {
+                        name: "finding_submit",
+                        arguments: {
+                          type: "production_defect",
+                          claim: "Fabricated scanner finding",
+                          conditions: "Unproven",
+                          expected: "Unproven",
+                          path: "app.ts",
+                          line: 1,
+                          requirementIds: [],
+                          sourceArtifactIds: ["invented-source"],
+                          evidence: "verified",
+                        },
+                      },
+                    }),
+                  ),
+                ),
+              }).pipe(Effect.orDie);
+              toolReplies.push({ kind: "evidence-state", reply: rejected });
+              const fabricated = yield* handler!({
+                method: "POST",
+                path: "/mcp",
+                origin: undefined,
+                authorization: toolAuthorization,
+                body: Stream.make(
+                  Buffer.from(
+                    Result.canonicalJson({
+                      jsonrpc: "2.0",
+                      id: "fabricated-source",
+                      method: "tools/call",
+                      params: {
+                        name: "finding_submit",
+                        arguments: {
+                          type: "production_defect",
+                          claim: "Fabricated scanner finding",
+                          conditions: "Unproven",
+                          expected: "Unproven",
+                          path: "app.ts",
+                          line: 1,
+                          requirementIds: [],
+                          sourceArtifactIds: ["invented-source"],
+                        },
+                      },
+                    }),
+                  ),
+                ),
+              }).pipe(Effect.orDie);
+              toolReplies.push({ kind: "fabricated-source", reply: fabricated });
+            }
+            yield* native.emit("session.execution.started", { sessionID: prompt.sessionId });
+            yield* native.emit("session.step.started", {
+              sessionID: prompt.sessionId,
+              assistantMessageID: "msg_answer",
+              agent: "build",
+              model: { providerID: "opencode-go", id: "exact-model", variant: "default" },
+              started: 1,
+            });
+            yield* native.emit("session.text.ended", {
+              sessionID: prompt.sessionId,
+              assistantMessageID: "msg_answer",
+              ordinal: 0,
+              text: Result.canonicalJson(output),
+            });
+            yield* native.emit("session.step.ended", {
+              sessionID: prompt.sessionId,
+              assistantMessageID: "msg_answer",
+              finish: "stop",
+              cost: 1,
+              tokens: { input: 3, output: 4, reasoning: 0, cache: { read: 0, write: 0 } },
+            });
+            yield* native.emit("session.execution.succeeded", { sessionID: prompt.sessionId });
+          });
       const instance: ProviderInstance = {
         instanceId: rig.instanceId,
         displayName: "Shared fixture",
@@ -374,6 +638,25 @@ it.live.each([
       const ingestor = Ingestor.layer.pipe(
         Layer.provide(Layer.mergeAll(sink, stores, IdAllocator.layer, Executor.layer)),
       );
+      const mcpLayer = Layer.effect(
+        McpSessions.McpSessionRegistry,
+        McpSessions.__testing.make(),
+      ).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(HttpServer.HttpServer, {
+              address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 43123),
+              serve: () => Effect.void,
+            }),
+            Layer.succeed(ServerEnvironment.ServerEnvironment, {
+              getEnvironmentId: Effect.succeed(
+                C.EnvironmentId.make("synthetic-review-environment"),
+              ),
+              getDescriptor: Effect.die("Review does not inspect environment metadata"),
+            }),
+          ),
+        ),
+      );
       const manager = Layer.effect(
         Manager.ProviderSessionManagerV2,
         Effect.gen(function* () {
@@ -384,29 +667,7 @@ it.live.each([
         Layer.provide(
           Manager.layer.pipe(
             Layer.provide(
-              Layer.mergeAll(
-                registry,
-                stores,
-                sink,
-                ingestor,
-                IdAllocator.layer,
-                Layer.effect(McpSessions.McpSessionRegistry, McpSessions.__testing.make()).pipe(
-                  Layer.provide(
-                    Layer.mergeAll(
-                      Layer.succeed(HttpServer.HttpServer, {
-                        address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 43123),
-                        serve: () => Effect.void,
-                      }),
-                      Layer.succeed(ServerEnvironment.ServerEnvironment, {
-                        getEnvironmentId: Effect.succeed(
-                          C.EnvironmentId.make("synthetic-review-environment"),
-                        ),
-                        getDescriptor: Effect.die("Review does not inspect environment metadata"),
-                      }),
-                    ),
-                  ),
-                ),
-              ),
+              Layer.mergeAll(registry, stores, sink, ingestor, IdAllocator.layer, mcpLayer),
             ),
           ),
         ),
@@ -432,19 +693,84 @@ it.live.each([
       });
       const scannerIO: Scanner.ScannerProcessIO["Service"] = {
         acquire: () =>
-          Effect.succeed({
-            writeInput: () => Effect.void,
-            closeInput: () => Effect.void,
-            stdout: Stream.make(Buffer.from("[]")),
-            stderr: Stream.empty,
-            terminate: () => Effect.void,
-            kill: () => Effect.void,
-            closed: Effect.succeed({ exitCode: 0 }),
+          Effect.sync(() => {
+            let scanned = "";
+            return {
+              writeInput: (bytes) =>
+                Effect.sync(() => {
+                  scanned += Buffer.from(bytes).toString("utf8");
+                }),
+              closeInput: () => Effect.void,
+              stdout: Stream.unwrap(
+                Effect.sync(() =>
+                  Stream.make(
+                    Buffer.from(
+                      diagnosticComposition && scanned.includes(diagnosticKey)
+                        ? Result.canonicalJson([
+                            { RuleID: "fixture-rule", Match: diagnosticKey, Secret: diagnosticKey },
+                          ])
+                        : "[]",
+                    ),
+                  ),
+                ),
+              ),
+              stderr: Stream.empty,
+              terminate: () => Effect.void,
+              kill: () => Effect.void,
+              closed: Effect.succeed({ exitCode: 0 }),
+            };
+          }),
+      };
+      const diagnosticCommands: Containers.DockerCommands["Service"] = {
+        run: (args) =>
+          Effect.sync(() => {
+            const stdout =
+              args[0] === "run"
+                ? Result.canonicalJson({
+                    version: "1.181.0",
+                    results: [
+                      {
+                        check_id: "vibe-sec.node-eval",
+                        path: "/snapshot/app.ts",
+                        start: { line: 1, col: 1 },
+                        end: { line: 1, col: 12 },
+                        extra: {
+                          message: `Scanner lead ${diagnosticKey}`,
+                          severity: "ERROR",
+                          lines: "eval(input)",
+                        },
+                      },
+                    ],
+                    errors: [],
+                    paths: {
+                      scanned: ["/snapshot/app.ts"],
+                      skipped: [{ path: "/snapshot/binary.dat", reason: "binary" }],
+                    },
+                  })
+                : "";
+            return {
+              exitCode: 0,
+              termination: "exited" as const,
+              stdout: {
+                data: Buffer.from(stdout),
+                bytes: Buffer.byteLength(stdout),
+                truncated: false,
+              },
+              stderr: { data: new Uint8Array(), bytes: 0, truncated: false },
+            };
           }),
       };
       const ports = Layer.mergeAll(
         registry,
         manager,
+        stores,
+        sink,
+        IdAllocator.layer,
+        ingestor,
+        mcpLayer,
+        ...(diagnosticComposition
+          ? [Layer.succeed(Containers.DockerCommands, diagnosticCommands)]
+          : []),
         Layer.succeed(Scanner.ScannerProcessIO, scannerIO),
         Layer.succeed(PreparationConfiguration.PreparationConfiguration, {
           resolve: (execution) => Effect.succeed(PreparationRig.qualified(execution)),
@@ -460,13 +786,92 @@ it.live.each([
           run: () => Effect.die("No historical runtime dispatch"),
         }),
       );
+      let serverStarts = 0;
+      let serverStops = 0;
+      const canonical = native
+        ? ProviderInstanceRegistryMutableLayer({
+            drivers: [OpenCodeDriver],
+            configMap: {
+              [rig.instanceId]: {
+                driver: C.ProviderDriverKind.make("opencode"),
+                enabled: true,
+                config: { binaryPath: rig.executable },
+              },
+            },
+          }).pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                rig.serverSettingsLayer,
+                rig.configLayer,
+                IdAllocator.layer,
+                Layer.succeed(
+                  ProviderEventLoggers.ProviderEventLoggers,
+                  ProviderEventLoggers.NoOpProviderEventLoggers,
+                ),
+                Layer.succeed(HttpClient.HttpClient, native.http),
+                Layer.succeed(HostProcessEnvironment, { HOME: rig.osHome, PATH: rig.directory }),
+                BackgroundPolicy.layer.pipe(
+                  Layer.provide(
+                    Layer.mergeAll(
+                      rig.serverSettingsLayer,
+                      Layer.effect(HostPower.HostPowerMonitor, HostPower.make()),
+                    ),
+                  ),
+                ),
+                Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, {
+                  runOpenCodeCommand: () =>
+                    Effect.succeed({ stdout: "opencode v2.0.18", stderr: "", code: 0 }),
+                  startOpenCodeServerProcess: (start) =>
+                    Effect.gen(function* () {
+                      serverStarts++;
+                      yield* Effect.addFinalizer(() =>
+                        Effect.sync(() => {
+                          serverStops++;
+                        }),
+                      );
+                      const version = start.verify
+                        ? yield* start.verify("http://review.fixture")
+                        : "2.0.18";
+                      return {
+                        url: "http://review.fixture",
+                        version,
+                        isRunning: Effect.succeed(true),
+                        exitCode: Effect.never,
+                      };
+                    }),
+                  connectToOpenCodeServer: () => Effect.die("No 1.x or external server connection"),
+                  createOpenCodeSdkClient: () => {
+                    throw new Error("No 1.x SDK client");
+                  },
+                  loadOpenCodeInventory: () => Effect.die("No 1.x inventory"),
+                  loadOpenCodeSkills: () => Effect.die("No 1.x skills"),
+                  loadInventoryFromCli: () => Effect.die("No CLI inventory"),
+                  loadSkillsFromCli: () => Effect.die("No CLI skills"),
+                }),
+              ),
+            ),
+          )
+        : undefined;
+      const foundation = canonical ? rig.baseLayer.pipe(Layer.provideMerge(canonical)) : rig.layer;
       const graph = Layer.mergeAll(Application.layer, chatOwner).pipe(
         Layer.provideMerge(ports),
-        Layer.provideMerge(rig.layer),
+        Layer.provideMerge(foundation),
       );
       yield* Effect.gen(function* () {
         sharedManager = yield* ChatOwner;
         expect(yield* Manager.ProviderSessionManagerV2).toBe(sharedManager);
+        if (nativeComposition) {
+          const canonical = yield* Instances.ProviderInstanceRegistry;
+          expect(yield* canonical.listUnavailable).toEqual([]);
+          expect(canonical.streamChanges).toBeDefined();
+          const instance = yield* canonical.getInstance(rig.instanceId);
+          expect(instance?.driverKind).toBe("opencode");
+          const registered = yield* (yield* AdapterRegistry.ProviderAdapterRegistryV2).get(
+            rig.instanceId,
+          );
+          // The registry wraps open admission; the underlying driver operations remain shared.
+          expect(registered.getCapabilities).toBe(instance?.orchestrationAdapter.getCapabilities);
+        }
         const settings = yield* Settings.ReviewSettingsService;
         const configuration = yield* Configuration.ReviewConfigurationStore;
         const store = yield* Reviews.ReviewStore;
@@ -475,7 +880,55 @@ it.live.each([
         yield* serverSettings.updateProviderInstance({
           operation: "upsert",
           instanceId: rig.instanceId,
-          instance: { driver: adapter.driver, enabled: true, config: {} },
+          instance: {
+            driver: adapter.driver,
+            enabled: true,
+            config: nativeComposition ? { binaryPath: rig.executable } : {},
+          },
+        });
+        const canonicalMutator = Option.getOrUndefined(
+          yield* Effect.serviceOption(InstanceMutator.ProviderInstanceRegistryMutator),
+        );
+        if (nativeComposition) {
+          if (!canonicalMutator)
+            return yield* Effect.die("Canonical registry mutator is missing from the composition.");
+          yield* canonicalMutator.reconcile((yield* serverSettings.getSettings).providerInstances);
+        }
+        const assertCanonicalRemoval = Effect.gen(function* () {
+          if (!nativeComposition) return;
+          const canonical = yield* Instances.ProviderInstanceRegistry;
+          const mutator = canonicalMutator;
+          if (!mutator)
+            return yield* Effect.die("Canonical registry mutator is missing from the composition.");
+          const changed = yield* canonical.subscribeChanges;
+          const before = countOpens();
+          yield* serverSettings.updateProviderInstance({
+            operation: "remove",
+            instanceId: rig.instanceId,
+          });
+          yield* mutator.reconcile((yield* serverSettings.getSettings).providerInstances);
+          yield* PubSub.take(changed);
+          expect(yield* canonical.getInstance(rig.instanceId)).toBeUndefined();
+          expect(
+            (yield* (yield* AdapterRegistry.ProviderAdapterRegistryV2)
+              .get(rig.instanceId)
+              .pipe(Effect.result))._tag,
+          ).toBe("Failure");
+          expect(serverStops).toBe(serverStarts);
+          yield* serverSettings.updateProviderInstance({
+            operation: "upsert",
+            instanceId: rig.instanceId,
+            instance: {
+              driver: C.ProviderDriverKind.make("unavailable-fixture-driver"),
+              enabled: true,
+              config: {},
+            },
+          });
+          yield* mutator.reconcile((yield* serverSettings.getSettings).providerInstances);
+          yield* PubSub.take(changed);
+          expect(yield* canonical.listUnavailable).toHaveLength(1);
+          expect(yield* canonical.listInstances).toEqual([]);
+          expect(countOpens()).toBe(before);
         });
         const saved = yield* settings.saveConnection({
           kind: "t3-provider",
@@ -484,13 +937,17 @@ it.live.each([
           nativeContract: "native-trusted-host-v1",
           label: "Shared instance",
         });
-        const fallbackConnection = yield* settings.saveConnection({
-          kind: "t3-provider",
-          providerInstanceId: rig.instanceId,
-          reviewProfileId: "opencode-2-review-v1",
-          nativeContract: "native-trusted-host-v1",
-          label: "Explicit fallback",
-        });
+        let fallbackConnection = diagnosticComposition
+          ? yield* settings.saveConnection(direct)
+          : yield* settings.saveConnection({
+              kind: "t3-provider",
+              providerInstanceId: rig.instanceId,
+              reviewProfileId: "opencode-2-review-v1",
+              nativeContract: "native-trusted-host-v1",
+              label: "Explicit fallback",
+            });
+        if (diagnosticComposition)
+          fallbackConnection = yield* settings.putCredential(fallbackConnection.id, diagnosticKey);
         const route = {
           connectionId: saved.id,
           model: "opencode-go/exact-model",
@@ -500,11 +957,14 @@ it.live.each([
             connectionId: fallbackConnection.id,
             model: "opencode-go/exact-fallback",
             options: {},
-            nativeContract: "native-trusted-host-v1" as const,
+            ...(diagnosticComposition ? {} : { nativeContract: "native-trusted-host-v1" as const }),
           },
         };
         const selectedRoute = fallback ? { ...route.fallback, fallback: null } : route;
-        yield* configuration.putExecution(PreparationRig.execution);
+        const execution = diagnosticComposition
+          ? { ...PreparationRig.execution, runtime }
+          : PreparationRig.execution;
+        yield* configuration.putExecution(execution);
         const profile = yield* settings.saveProfile({
           id: C.ProfileId.make("shared-manager-profile"),
           expectedVersion: 0,
@@ -547,14 +1007,34 @@ it.live.each([
             nativeContractIntent: "native-trusted-host-v1",
           },
         });
+        const sourceRoot = `${rig.directory}/composition-source`;
+        const files = diagnosticComposition
+          ? [
+              { path: "app.ts", bytes: Buffer.from("eval(input)\n") },
+              { path: "binary.dat", bytes: Buffer.from([0, 255, 1]) },
+              { path: "package.json", bytes: Buffer.from("{}") },
+            ]
+          : [];
+        if (diagnosticComposition) {
+          yield* Effect.promise(() => NodeFSP.mkdir(sourceRoot));
+          for (const file of files)
+            yield* Effect.promise(() =>
+              NodeFSP.writeFile(`${sourceRoot}/${file.path}`, file.bytes),
+            );
+        }
         yield* store.putSnapshot(
           yield* decodeCompositionSnapshot({
             id: job.snapshotId,
             repositoryId: "shared-repo",
-            root: "/synthetic/source",
+            root: diagnosticComposition ? sourceRoot : "/synthetic/source",
             baseCommit: "base",
             headCommit: null,
-            files: [],
+            files: files.map((file) => ({
+              path: file.path,
+              digest: NodeCrypto.createHash("sha256").update(file.bytes).digest("hex"),
+              mode: 420,
+              kind: "file",
+            })),
             requirementsDigest: "requirements",
             configDigest: "configuration",
           }),
@@ -607,9 +1087,7 @@ it.live.each([
           remoteStop: "unknown",
         });
         const session = yield* Preparation.SecretPreparationFactory.pipe(
-          Effect.flatMap((factory) =>
-            factory.open(job, PreparationRig.qualified(PreparationRig.execution)),
-          ),
+          Effect.flatMap((factory) => factory.open(job, PreparationRig.qualified(execution))),
           Effect.provide(PreparationRig.sessionLayer(new Map(), scannerIO)),
         );
         const signal = yield* Effect.abortSignal;
@@ -664,7 +1142,7 @@ it.live.each([
         );
         expect(builds).toBe(1);
         if (!qualified || changing || binding !== "unchanged") {
-          expect(opens).toBe(0);
+          expect(countOpens()).toBe(0);
           if (!qualified || binding !== "unchanged") expect(handler).toBeUndefined();
           expect(rig.credentialAcquisitions()).toBe(0);
           return;
@@ -679,12 +1157,106 @@ it.live.each([
           internalRequests: "unknown",
           cost: "unknown",
         });
-        expect(selections).toEqual([
-          { instanceId: rig.instanceId, model: selectedRoute.model, options: [] },
-        ]);
-        expect(opens).toBe(1);
+        if (native)
+          expect(
+            native.requests.find((request) => request.path === "/api/session")?.body.model,
+          ).toEqual({ providerID: "opencode-go", id: "exact-model" });
+        else
+          expect(selections).toEqual([
+            { instanceId: rig.instanceId, model: selectedRoute.model, options: [] },
+          ]);
+        expect(countOpens()).toBe(1);
         expect(builds).toBe(1);
-        expect(rig.credentialAcquisitions()).toBe(0);
+        if (diagnosticComposition) expect(rig.credentialAcquisitions()).toBeGreaterThan(0);
+        else expect(rig.credentialAcquisitions()).toBe(0);
+        const chatThreadId = C.ThreadId.make("task6-sibling-chat");
+        const chatSessionId = C.ProviderSessionId.make("task6-sibling-provider");
+        const chatModel = C.ModelSelection.make({
+          instanceId: rig.instanceId,
+          model: "opencode-go/model",
+        });
+        const chatPolicy = {
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          cwd: rig.directory,
+        };
+        let chat:
+          | import("../orchestration-v2/ProviderAdapter.ts").ProviderAdapterV2SessionRuntime
+          | undefined;
+        let chatThread: C.OrchestrationV2ProviderThread | undefined;
+        let chatNativeId = "";
+        let chatCredential = "";
+        const chatEvent = yield* Deferred.make<void>();
+        const chatClosed = yield* Deferred.make<void>();
+        if (cancellationComposition) {
+          const allocator = yield* IdAllocator.IdAllocatorV2;
+          const now = yield* DateTime.now;
+          yield* (yield* EventSink.EventSinkV2).write({
+            events: [
+              {
+                id: yield* allocator.allocate.event({ threadId: chatThreadId }),
+                type: "thread.created",
+                threadId: chatThreadId,
+                occurredAt: now,
+                payload: {
+                  createdBy: "user",
+                  creationSource: "web",
+                  id: chatThreadId,
+                  projectId,
+                  title: "Synthetic sibling chat",
+                  providerInstanceId: rig.instanceId,
+                  modelSelection: chatModel,
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  branch: null,
+                  worktreePath: null,
+                  activeProviderThreadId: null,
+                  lineage: {
+                    parentThreadId: null,
+                    relationshipToParent: null,
+                    rootThreadId: chatThreadId,
+                  },
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                  archivedAt: null,
+                  settledOverride: null,
+                  settledAt: null,
+                  lastVisitedAt: null,
+                  deletedAt: null,
+                },
+              },
+            ],
+          });
+          chat = yield* sharedManager!.open({
+            threadId: chatThreadId,
+            providerSessionId: chatSessionId,
+            modelSelection: chatModel,
+            runtimePolicy: chatPolicy,
+          });
+          chatThread = yield* chat.ensureThread({
+            threadId: chatThreadId,
+            modelSelection: chatModel,
+            runtimePolicy: chatPolicy,
+          });
+          const nativeId = chatThread.nativeThreadRef?.nativeId;
+          if (nativeId == null)
+            return yield* Effect.die("The synthetic chat has no native thread identifier.");
+          chatNativeId = nativeId;
+          const subscription = yield* chat.subscribeEvents!;
+          yield* Stream.runForEach(subscription.events, (event) =>
+            event.type === "provider_thread.updated" &&
+            event.providerThread.nativeMetadata?.modelSelection?.model === "opencode-go/chat-after"
+              ? Deferred.succeed(chatEvent, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ).pipe(Effect.ensuring(Deferred.succeed(chatClosed, undefined)), Effect.forkScoped);
+          chatCredential = McpProviderSession.readMcpProviderSession(
+            chatThreadId,
+          )!.authorizationHeader.replace(/^Bearer\s+/, "");
+          expect(
+            yield* (yield* McpSessions.McpSessionRegistry).resolve(chatCredential),
+          ).toMatchObject({ threadId: chatThreadId });
+        }
         if (engine) {
           yield* store.updateJob(job.id, { state: "completed" });
           const engineJob = { ...job, id: C.ReviewId.make("shared-engine-review") };
@@ -708,8 +1280,261 @@ it.live.each([
           });
           const service = yield* Engine.AutomatedReviewService;
           yield* service.dispatchPending();
+          if (cancellationComposition) {
+            yield* Deferred.await(reviewStarted);
+            const reviewOwner: C.ReviewPrincipal = {
+              id: "owner",
+              repositories: ["shared-repo"],
+              scopes: ["read", "cancel", "evidence"],
+            };
+            yield* service.cancel(engineJob.id, reviewOwner, "Owner cancelled synthetic review.");
+            yield* Deferred.await(native!.blocked);
+            expect(Option.getOrUndefined(yield* sharedManager!.get(chatSessionId))).toBe(chat);
+            expect(
+              yield* (yield* McpSessions.McpSessionRegistry).resolve(chatCredential),
+            ).toMatchObject({ threadId: chatThreadId });
+            expect(yield* Deferred.isDone(chatClosed)).toBe(false);
+            const queuedJob = { ...engineJob, id: C.ReviewId.make("shared-queued-review") };
+            yield* store.accept(
+              queuedJob,
+              "owner",
+              "shared-queued-receipt",
+              "shared-queued-digest",
+            );
+            yield* store.appendNext(queuedJob.id, {
+              type: "review.start",
+              handler: "dispatch",
+              intentId: "review-pipeline",
+              at: DateTime.formatIso(yield* DateTime.now),
+              payload: {
+                operation: "review.pipeline",
+                executionIdentity: PreparationRig.execution.id,
+              },
+            });
+            yield* service.dispatchPending();
+            expect(yield* store.listTasks(queuedJob.id)).toEqual([]);
+            expect((yield* store.get(engineJob.id))?.state).toBe("cancelling");
+            const lateTool = yield* handler!({
+              method: "POST",
+              path: "/mcp",
+              origin: undefined,
+              authorization: cancelledToolAuthorization,
+              body: Stream.make(
+                Buffer.from(
+                  Result.canonicalJson({
+                    jsonrpc: "2.0",
+                    id: "late",
+                    method: "tools/call",
+                    params: {
+                      name: "snapshot_read",
+                      arguments: { snapshot: "task", path: "app.ts" },
+                    },
+                  }),
+                ),
+              ),
+            });
+            expect(lateTool.status).toBe(403);
+            yield* native!.emit("session.text.ended", {
+              sessionID: cancellingSession,
+              assistantMessageID: "msg_answer",
+              ordinal: 0,
+              text: Result.canonicalJson({
+                role: "discovery",
+                candidates: [],
+                reviewedPaths: [],
+                unreviewedPaths: [],
+              }),
+            });
+            yield* native!.emit("session.tool.success", {
+              sessionID: cancellingSession,
+              assistantMessageID: "msg_answer",
+              id: "call_owned",
+              content: [{ type: "text", text: "owned result" }],
+              executed: true,
+            });
+            yield* native!.emit("session.execution.interrupted", {
+              sessionID: cancellingSession,
+              reason: "user",
+            });
+            yield* native!.drainEvents;
+            native!.setActive(false);
+            expect(yield* store.listTasks(queuedJob.id)).toEqual([]);
+            yield* Deferred.succeed(native!.release, undefined);
+            yield* service.drain();
+            expect((yield* store.get(engineJob.id))?.state).toBe("cancelled");
+            expect((yield* store.get(queuedJob.id))?.state).toBe("completed");
+            const cancelledTasks = yield* store.listTasks(engineJob.id);
+            expect(cancelledTasks).toHaveLength(1);
+            expect(
+              yield* store.getArtifact(C.ArtifactId.make(`role-output-${cancelledTasks[0]!.id}`)),
+            ).toBeNull();
+            expect(
+              (yield* store.events(engineJob.id)).some((event) => event.type === "task.completed"),
+            ).toBe(false);
+            expect((yield* store.listAttempts(engineJob.id))[0]).toMatchObject({
+              state: "cancelled",
+              remoteStop: "unknown",
+              providerReview: {
+                ownedSession: "stopped",
+                pendingOwnedWork: "none",
+                toolsDrained: "drained",
+                remoteStop: "unknown",
+                descendants: "unknown",
+                internalRequests: "unknown",
+                cost: "unknown",
+              },
+            });
+            expect(Option.getOrUndefined(yield* sharedManager!.get(chatSessionId))).toBe(chat);
+            expect(
+              yield* (yield* McpSessions.McpSessionRegistry).resolve(chatCredential),
+            ).toMatchObject({ threadId: chatThreadId });
+            expect(yield* Deferred.isDone(chatClosed)).toBe(false);
+            expect(serverStarts).toBe(1);
+            expect(serverStops).toBe(0);
+            expect(yield* Deferred.isDone(chatEvent)).toBe(false);
+            yield* native!.emit("session.model.selected", {
+              sessionID: chatNativeId,
+              model: { providerID: "opencode-go", id: "chat-after", variant: "default" },
+            });
+            yield* native!.drainEvents;
+            yield* Deferred.await(chatEvent);
+            yield* chat!.ensureThread({
+              threadId: chatThreadId,
+              existingProviderThread: chatThread!,
+              modelSelection: chatModel,
+              runtimePolicy: chatPolicy,
+            });
+            expect(
+              native!.requests.some(
+                (request) =>
+                  request.method === "GET" && request.path === `/api/session/${chatNativeId}`,
+              ),
+            ).toBe(true);
+            expect(
+              native!.requests.filter(
+                (request) =>
+                  request.path.includes(chatNativeId) &&
+                  (request.method === "DELETE" || request.path.endsWith("/interrupt")),
+              ),
+            ).toEqual([]);
+            yield* sharedManager!.close(chatSessionId);
+            yield* Deferred.await(chatClosed);
+            expect(Option.isNone(yield* sharedManager!.get(chatSessionId))).toBe(true);
+            expect(
+              yield* (yield* McpSessions.McpSessionRegistry).resolve(chatCredential),
+            ).toBeUndefined();
+            const ownedSessions = native!.requests
+              .filter((request) => request.method === "POST" && request.path === "/api/session")
+              .map((request) => request.body.id);
+            const ownedMcp = new Set(
+              native!.requests
+                .filter(
+                  (request) =>
+                    request.method === "PUT" && request.path.startsWith("/api/experimental/mcp/"),
+                )
+                .map((request) => request.path),
+            );
+            const cleanup = native!.requests.filter(
+              (request) => request.method === "DELETE" || request.path.endsWith("/interrupt"),
+            );
+            expect(
+              cleanup.some(
+                (request) => request.path === `/api/session/${cancellingSession}/interrupt`,
+              ),
+            ).toBe(true);
+            expect(
+              cleanup.some(
+                (request) =>
+                  request.path === `/api/session/${cancellingSession}` &&
+                  request.method === "DELETE",
+              ),
+            ).toBe(true);
+            expect(
+              cleanup.every(
+                (request) =>
+                  ownedMcp.has(request.path) ||
+                  ownedSessions.some(
+                    (id) =>
+                      request.path === `/api/session/${id}` ||
+                      request.path === `/api/session/${id}/interrupt`,
+                  ),
+              ),
+            ).toBe(true);
+            expect(
+              native!.requests.some(
+                (request) =>
+                  request.path.includes("ses_sibling") || request.path.endsWith("/mcp/sibling"),
+              ),
+            ).toBe(false);
+            yield* assertCanonicalRemoval;
+            return;
+          }
           yield* service.drain();
           const attempts = yield* store.listAttempts(engineJob.id);
+          if (diagnosticComposition) {
+            expect(
+              native!.requests.filter((request) => request.path.endsWith("/prompt")),
+            ).toHaveLength(engine === "triage" ? 4 : 5);
+            const prompts = seenPrompts.slice(1);
+            expect(prompts.map((prompt) => prompt.role)).toEqual(
+              engine === "triage"
+                ? ["discovery", "investigation", "reporting"]
+                : ["discovery", "investigation", "investigation", "reporting"],
+            );
+            expect(prompts[0]?.text).not.toContain("scanner-lead");
+            expect(prompts.find((prompt) => prompt.role === "investigation")?.text).toContain(
+              "scanner-lead",
+            );
+            expect(prompts.find((prompt) => prompt.role === "investigation")?.text).toContain(
+              "vibe-sec.node-eval",
+            );
+            const binary = toolReplies.find((entry) => entry.kind === "binary")!.reply;
+            expect(binary.status).toBe(200);
+            expect(Result.canonicalJson(binary.body)).toContain("unsupported-content");
+            expect(Result.canonicalJson(binary.body)).not.toContain("AP8B");
+            for (const entry of toolReplies.filter((entry) => entry.kind !== "binary")) {
+              expect(entry.reply.status).toBe(400);
+              expect(entry.reply.body).toMatchObject({ error: expect.anything() });
+            }
+            for (const spelling of Guard.credentialSpellings(diagnosticKey))
+              for (const prompt of prompts) expect(prompt.text).not.toContain(spelling);
+            expect(yield* store.listCandidates(engineJob.id)).toEqual([]);
+            const events = yield* store.events(engineJob.id);
+            expect(events.some((event) => event.type === "diagnostic.leads")).toBe(true);
+            expect(
+              events
+                .filter((event) => event.type === "review.limited")
+                .map((event) => event.payload.code),
+            ).toEqual(expect.arrayContaining(["DIAGNOSTIC_PARTIAL", "PREPARATION_SCOPE_WITHHELD"]));
+            expect((yield* store.get(engineJob.id))?.state).toBe("partial");
+            expect(attempts).toHaveLength(engine === "triage" ? 3 : 4);
+            if (engine === "triage")
+              expect(attempts.every((attempt) => attempt.state === "completed")).toBe(true);
+            expect(
+              attempts.every(
+                (attempt) =>
+                  attempt.providerReview?.internalRequests === "unknown" &&
+                  attempt.providerReview.cost === "unknown",
+              ),
+            ).toBe(true);
+            const retained = [];
+            for (const event of events.filter((event) => event.type === "diagnostic.retained")) {
+              const id = yield* decodeCompositionArtifactId(event.payload.artifactId);
+              retained.push(yield* store.getArtifact(id));
+            }
+            expect(Result.canonicalJson(retained)).toContain("No lockfile");
+            expect(Result.canonicalJson(retained)).not.toContain(diagnosticKey);
+            const report = yield* store.getArtifact(
+              C.ArtifactId.make(`review-report-${engineJob.id}`),
+            );
+            expect(report?.kind).toBe("review-report");
+            expect(decodeCompositionReport(report?.content.content)).toEqual({
+              state: "partial",
+              findings: [],
+            });
+            yield* assertCanonicalRemoval;
+            return;
+          }
           if (engine !== true) {
             expect(attempts).toHaveLength(1);
             expect(attempts[0]?.state).toBe("uncertain");
@@ -741,7 +1566,7 @@ it.live.each([
             expect(Result.canonicalJson(refusal?.payload)).not.toMatch(
               /foreign\/claimed-model|bindingIdentity|connectionIdentity/,
             );
-            expect(opens).toBe(2);
+            expect(countOpens()).toBe(2);
             return;
           }
           expect(attempts[0]?.providerReview).toMatchObject({
@@ -768,9 +1593,10 @@ it.live.each([
           expect(
             yield* store.getArtifact(C.ArtifactId.make(`review-report-${engineJob.id}`)),
           ).toMatchObject({ kind: "review-report" });
-          expect(opens).toBe(3);
+          expect(countOpens()).toBe(3);
         }
       }).pipe(
+        Effect.ensuring(native ? Deferred.succeed(native.release, undefined) : Effect.void),
         Effect.provide(graph),
         Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
         Effect.provideService(
@@ -779,17 +1605,29 @@ it.live.each([
             ? [
                 {
                   driver: adapter.driver,
-                  runtimeVersion: "fixture-2",
+                  runtimeVersion: native ? "2.0.18" : "fixture-2",
                   model: fallback ? "opencode-go/exact-fallback" : "opencode-go/exact-model",
                   role: "discovery",
                   profileId: "opencode-2-review-v1",
                   evidenceId: "synthetic-only",
                 },
+                ...(diagnosticComposition
+                  ? [
+                      {
+                        driver: adapter.driver,
+                        runtimeVersion: "2.0.18",
+                        model: "opencode-go/exact-model",
+                        role: "investigation" as const,
+                        profileId: "opencode-2-review-v1",
+                        evidenceId: "synthetic-only-investigation",
+                      },
+                    ]
+                  : []),
                 ...(engine
                   ? [
                       {
                         driver: adapter.driver,
-                        runtimeVersion: "fixture-2",
+                        runtimeVersion: native ? "2.0.18" : "fixture-2",
                         model: "opencode-go/exact-model",
                         role: "reporting" as const,
                         profileId: "opencode-2-review-v1",

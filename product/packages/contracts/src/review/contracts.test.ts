@@ -95,6 +95,8 @@ const nativeFacts = {
   ],
 };
 
+const decodeTriageArtifact = Schema.decodeUnknownSync(Contracts.RoleArtifact);
+
 describe("review wire boundaries", () => {
   it("native contract facts are closed safe projections and cannot claim remote stop after spawn", () => {
     const decode = Schema.decodeUnknownSync(Contracts.NativeExecutionFacts);
@@ -244,6 +246,21 @@ describe("review wire boundaries", () => {
         }),
       ).toThrow();
     }
+  });
+  it("scanner_triage_has_a_bounded_distinct_honest_completion", () => {
+    const triage = { role: "investigation", mode: "scanner-triage", candidateIds: [] };
+    expect(decodeTriageArtifact(triage)).toEqual(triage);
+    expect(decodeTriageArtifact({ ...triage, candidateIds: ["candidate"] })).toEqual({
+      ...triage,
+      candidateIds: ["candidate"],
+    });
+    for (const invalid of [
+      { ...triage, findingId: "candidate" },
+      { ...triage, evidenceState: "Supported by source evidence" },
+      { ...triage, candidateIds: Array.from({ length: 65 }, (_, i) => `candidate-${i}`) },
+      { ...triage, mode: "unknown" },
+    ])
+      expect(() => decodeTriageArtifact(invalid)).toThrow();
   });
   it("optional_impact_judgment_preserves_legacy_output_and_rejects_evidence_labels", () => {
     const investigation = {

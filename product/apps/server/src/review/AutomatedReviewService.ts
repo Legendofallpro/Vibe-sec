@@ -1136,9 +1136,8 @@ const make = Effect.gen(function* () {
       }
       yield* attemptRole("discovery", []);
       yield* foldPreparation;
-      const groups = candidateGroups(yield* store.listCandidates(job.id));
       if (
-        groups.length === 0 &&
+        (yield* store.listCandidates(job.id)).length === 0 &&
         (yield* store.events(job.id)).some((event) => event.type === "diagnostic.leads")
       ) {
         // The lead is investigation input. It still has to be submitted as a candidate
@@ -1146,6 +1145,8 @@ const make = Effect.gen(function* () {
         yield* attemptRole("investigation", []);
         yield* foldPreparation;
       }
+      // Snapshot once after triage; new candidates then use ordinary immutable single-candidate tasks.
+      const groups = candidateGroups(yield* store.listCandidates(job.id));
       const primaryIds: C.FindingId[] = [];
       for (const group of groups) {
         const candidate = group[0]!;

@@ -415,6 +415,11 @@ const roleArtifactShape = Schema.Union([
     ),
   }),
   Schema.Struct({
+    role: Schema.Literal("investigation"),
+    mode: Schema.Literal("scanner-triage"),
+    candidateIds: Schema.Array(FindingId).check(Schema.isMaxLength(64)),
+  }),
+  Schema.Struct({
     role: Schema.Literal("challenge"),
     findingId: FindingId,
     semanticAssessment: Schema.optionalKey(Schema.NullOr(SemanticAssessment)),

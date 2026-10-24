@@ -11,7 +11,7 @@ const object = (value: unknown): C.JsonObject => {
 };
 
 /** Project exactly one branch of the original union, including its generated definitions. */
-export const roleSchema = (role: C.ReviewRole): C.JsonObject => {
+export const roleSchema = (role: C.ReviewRole, scannerTriage = false): C.JsonObject => {
   const document = Tools.inputSchema(C.RoleArtifact);
   if (!Array.isArray(document.anyOf)) throw unsupported();
   const selected = document.anyOf.find((entry) => {
@@ -21,7 +21,8 @@ export const roleSchema = (role: C.ReviewRole): C.JsonObject => {
     return (
       Array.isArray(discriminant.enum) &&
       discriminant.enum.length === 1 &&
-      discriminant.enum[0] === role
+      discriminant.enum[0] === role &&
+      (role !== "investigation" || "candidateIds" in properties === scannerTriage)
     );
   });
   if (!selected) throw unsupported();

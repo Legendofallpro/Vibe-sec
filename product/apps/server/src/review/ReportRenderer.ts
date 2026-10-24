@@ -387,7 +387,9 @@ const make = Effect.gen(function* () {
       const decision = decisions.find((decision) => decision.findingId === candidate.id);
       const investigation = completed.find(
         (item) =>
-          item.artifact.role === "investigation" && item.artifact.findingId === candidate.id,
+          item.artifact.role === "investigation" &&
+          !("candidateIds" in item.artifact) &&
+          item.artifact.findingId === candidate.id,
       )?.artifact;
       const challenge = completed.find(
         (item) => item.artifact.role === "challenge" && item.artifact.findingId === candidate.id,
@@ -403,7 +405,9 @@ const make = Effect.gen(function* () {
       )
         missingWork.push(`reporting for ${candidate.id} is missing`);
       const impact =
-        investigation?.role === "investigation" ? (investigation.impactAssessment ?? null) : null;
+        investigation?.role === "investigation" && !("candidateIds" in investigation)
+          ? (investigation.impactAssessment ?? null)
+          : null;
       const group = events.findLast(
         (event) => event.type === "candidate.grouped" && event.payload.findingId === candidate.id,
       );

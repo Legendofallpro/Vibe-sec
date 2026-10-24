@@ -1140,3 +1140,18 @@ it.effect("task3_fix1_native_tool_read_refuses_later_detection_without_app_key_v
     }),
   ),
 );
+
+it.effect("ordinary prepared discovery does not receive scanner triage instructions", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture();
+      yield* Focus.bindTaskFocus(test.reviews, test.task, []);
+      const context = yield* test.input.context(test.task);
+      expect(context.outputInstructions).not.toContain("scanner-triage");
+      expect(context.outputInstructions).toContain(
+        "Investigation and challenge may request bounded focused checks",
+      );
+      yield* test.session.close();
+    }),
+  ),
+);

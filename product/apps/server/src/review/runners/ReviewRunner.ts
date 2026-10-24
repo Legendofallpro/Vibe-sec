@@ -258,6 +258,16 @@ export const validateArtifact = Effect.fnUntraced(function* (
       break;
     }
     case "investigation":
+      if ("candidateIds" in artifact) {
+        yield* store
+          .validateScannerTriage(task, artifact.candidateIds)
+          .pipe(
+            Effect.mapError(() =>
+              error("INVALID_OUTPUT", "The scanner completion is not authorized."),
+            ),
+          );
+        break;
+      }
       if (
         !requireFinding(artifact.findingId) ||
         artifact.requirementIds.some((id) => !job.input.requirements.some((item) => item.id === id))

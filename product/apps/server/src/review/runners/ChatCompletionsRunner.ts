@@ -243,6 +243,7 @@ const make = Effect.gen(function* () {
           );
         const deepSeek = connection.dialect === "deepseek-nonthinking-json-v1";
         const endpoint = yield* endpointUrl(connection.endpoint, deepSeek, openRouter);
+        const triage = yield* Tools.scannerTriage(store, task);
         const projections = yield* Effect.try({
           try: () =>
             deepSeek
@@ -253,7 +254,7 @@ const make = Effect.gen(function* () {
                 )
               : ChatSchema.project([
                   ...Tools.toolDefinitions.map((tool) => Tools.inputSchema(tool.schema)),
-                  ChatSchema.roleSchema(task.role),
+                  ChatSchema.roleSchema(task.role, triage),
                 ]).map((entry) => entry.schema),
           catch: () =>
             Runner.error(
@@ -265,7 +266,7 @@ const make = Effect.gen(function* () {
           try: () =>
             deepSeek
               ? {
-                  schema: RoleArtifactSchema.roleSchema(task.role),
+                  schema: RoleArtifactSchema.roleSchema(task.role, triage),
                   example:
                     task.role === "discovery"
                       ? {
@@ -274,24 +275,26 @@ const make = Effect.gen(function* () {
                           reviewedPaths: [],
                           unreviewedPaths: [],
                         }
-                      : task.role === "investigation"
-                        ? {
-                            role: "investigation",
-                            findingId: "focused-finding",
-                            requirementIds: [],
-                            sourceArtifactIds: [],
-                            checkRequests: [],
-                            assumptions: [],
-                            conflicts: [],
-                          }
-                        : task.role === "challenge"
-                          ? { role: "challenge", findingId: "focused-finding", objections: [] }
-                          : {
-                              role: "reporting",
-                              narrative: "Review evidence is incomplete.",
-                              findingIds: [],
-                              observationIds: [],
-                            },
+                      : triage
+                        ? { role: "investigation", mode: "scanner-triage", candidateIds: [] }
+                        : task.role === "investigation"
+                          ? {
+                              role: "investigation",
+                              findingId: "focused-finding",
+                              requirementIds: [],
+                              sourceArtifactIds: [],
+                              checkRequests: [],
+                              assumptions: [],
+                              conflicts: [],
+                            }
+                          : task.role === "challenge"
+                            ? { role: "challenge", findingId: "focused-finding", objections: [] }
+                            : {
+                                role: "reporting",
+                                narrative: "Review evidence is incomplete.",
+                                findingIds: [],
+                                observationIds: [],
+                              },
                 }
               : undefined,
           catch: () =>

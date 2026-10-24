@@ -69,6 +69,7 @@ it.effect(
   },
 );
 
+const decodeWireContext = Schema.decodeUnknownEffect(Schema.fromJsonString(C.JsonObject));
 const privateValues = ["synthetic-chat-key", connection.endpoint];
 const searchRound = (query: string, escaped = false): unknown[] => {
   const args = JSON.stringify({ snapshot: "task", query });
@@ -705,12 +706,31 @@ it.effect("Chat emits only the engine-owned strict request and replaces usage sn
         ),
       ).toBe(true);
       expect((body.messages as C.JsonObject[])[0]!.role).toBe("system");
-      expect(JSON.parse(String((body.messages as C.JsonObject[])[1]!.content))).toEqual({
+      const wireContext = String((body.messages as C.JsonObject[])[1]!.content);
+      const context = yield* decodeWireContext(wireContext);
+      expect(Object.keys(context).sort()).toEqual([
+        "artifacts",
+        "baseSnapshot",
+        "candidates",
+        "focus",
+        "observations",
+        "outputInstructions",
+        "requirements",
+        "role",
+        "snapshot",
+      ]);
+      expect(context).toMatchObject({
         role: "discovery",
-        paths: ["app.ts"],
+        focus: [],
         requirements: [],
-        contextArtifactIds: [],
+        candidates: [],
+        observations: [],
+        artifacts: [],
+        snapshot: { repositoryId: "repo", files: [{ path: "app.ts" }] },
+        baseSnapshot: { repositoryId: "repo", files: [{ path: "app.ts" }] },
       });
+      expect(context.outputInstructions).not.toContain("scanner-triage");
+      expect(wireContext).not.toContain("/fixture/snapshot");
       expect(result.usage).toMatchObject({
         providerMessages: [
           {
