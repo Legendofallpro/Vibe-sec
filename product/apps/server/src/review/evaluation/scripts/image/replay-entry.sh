@@ -7,8 +7,11 @@ if ! cp -R /case/. /work/run; then
   exit 0
 fi
 cd /work/run || exit 0
+# The native config loader imports the config directly; the default loader writes a bundled
+# copy under /opt/eval/node_modules, which is read-only here.
 node /opt/eval/node_modules/vitest/vitest.mjs run \
-  --config /opt/eval/replay-vitest.config.mjs --root /work/run > /work/vitest.log 2>&1
+  --config /opt/eval/replay-vitest.config.mjs --configLoader native --root /work/run \
+  > /work/vitest.log 2>&1
 code=$?
 tail -c 4000 /work/vitest.log >&2
 printf '{"exitCode":%s,"report":' "$code"

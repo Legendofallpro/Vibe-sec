@@ -98,18 +98,28 @@ const reasonCodes = (record: { reasons: ReadonlyArray<{ code: string }> }) =>
 
 describe("CaseQualification", () => {
   it("unqualified_case_cannot_run", async () => {
-    const committed = await load(evaluationRoot);
-    const records = await Promise.all(committed.map(validate));
-    const unready = records.filter((record) => record.status !== "ready");
-    expect(unready.length).toBeGreaterThan(0);
-    const refused = await Effect.runPromise(Effect.flip(Runner.admitCases(records)));
-    expect(refused._tag).toBe("UnqualifiedCaseError");
-    expect(refused.caseIds).toEqual(unready.map((record) => record.caseId));
+    // A fresh copy has no replay record, so it cannot be ready whatever is committed.
+    const unreplayed = await copyCase("L05");
+    const unready = await loadAndValidate(unreplayed);
+    expect(unready.status).toBe("proposed");
+    const sealed = await copyCase("D01");
+    await sealAsReplayed(sealed, "D01");
+    const ready = await loadAndValidate(sealed);
+    expect(ready.status).toBe("ready");
 
-    const root = await copyCase("D01");
-    await sealAsReplayed(root, "D01");
-    const admitted = await Effect.runPromise(Runner.admitCases([await loadAndValidate(root)]));
-    expect(admitted).toEqual(["D01"]);
+    const refused = await Effect.runPromise(Effect.flip(Runner.admitCases([ready, unready])));
+    expect(refused._tag).toBe("UnqualifiedCaseError");
+    expect(refused.caseIds).toEqual(["L05"]);
+    expect(await Effect.runPromise(Runner.admitCases([ready]))).toEqual(["D01"]);
+  });
+
+  it("committed_cases_are_qualified", async () => {
+    const records = await Promise.all((await load(evaluationRoot)).map(validate));
+    for (const record of records) {
+      expect(record.reasons, record.caseId).toEqual([]);
+      expect(record.status).toBe("ready");
+      expect(record.scenarios.every((scenario) => scenario.matches)).toBe(true);
+    }
   });
 
   it("digest_mismatch_blocks_ready", async () => {

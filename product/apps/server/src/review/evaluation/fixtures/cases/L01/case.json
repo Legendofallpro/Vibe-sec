@@ -7,9 +7,9 @@
   "base": "sha256:d2a63c6f37dcea4e373c956212b9b8912bf3a2c7262d2c7353a9ebc836a9c208",
   "head": "sha256:dae828c8a035c427a502bd61e32fa7275adc1c5ace37d2bfd233f920d2f2e76d",
   "requirementDigest": "sha256:7654a3eb6cc908a0b1acc245422552f7c8ed1d65d041a7a6eb538dcd18af3c65",
-  "environmentDigest": "sha256:efca5bf8c4d62138190427bdeca6f61aa7d732bb254cad0c7a748431a77262e4",
+  "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
   "split": "development",
-  "qualificationStatus": "proposed",
+  "qualificationStatus": "ready",
   "referenceArtifactIds": [
     "evaluation-reference:L01/confirmation.json",
     "evaluation-reference:L01/control.check.js",

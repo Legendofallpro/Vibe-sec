@@ -19,12 +19,8 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Manifest from "../CaseManifest.ts";
 import * as Materializer from "../CaseMaterializer.ts";
-import {
-  ReplayControls,
-  ReplayRecord,
-  type LoadedCase,
-  type ScenarioOutcome,
-} from "../EvaluationRecords.ts";
+import { classifyVitestRun } from "../ReplayOutcome.ts";
+import { ReplayControls, ReplayRecord, type LoadedCase } from "../EvaluationRecords.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const imageDirectory = join(root, "scripts", "image");
@@ -62,13 +58,6 @@ const prepareImage = (tag: string): { imageId: string } | { unavailable: string 
   return { imageId: inspect.stdout.trim() };
 };
 
-interface VitestReport {
-  readonly numTotalTests?: number;
-  readonly numFailedTests?: number;
-  readonly numFailedTestSuites?: number;
-  readonly success?: boolean;
-}
-
 const runScenario = (image: string, tree: string) => {
   const name = `evaluation-replay-${randomBytes(6).toString("hex")}`;
   const result = docker(
@@ -104,28 +93,16 @@ const runScenario = (image: string, tree: string) => {
     return { outcome: "timeout" as const, totalTests: 0, failedTests: 0, exitCode: null };
   }
   const line = result.stdout.trim().split("\n").at(-1) ?? "";
-  let parsed: { exitCode: number | null; report: VitestReport | null } | null = null;
+  let parsed: { exitCode?: unknown; report?: unknown } | null = null;
   try {
     parsed = JSON.parse(line);
   } catch {
     parsed = null;
   }
-  const report = parsed?.report ?? null;
-  const totalTests = report?.numTotalTests ?? 0;
-  const failedTests = report?.numFailedTests ?? 0;
-  const exitCode = parsed?.exitCode ?? null;
-  // A missing report, no collected tests, or a suite that failed to load is a setup failure,
-  // never a test result.
-  const outcome: ScenarioOutcome =
-    report === null || totalTests === 0 || (report.numFailedTestSuites ?? 0) > failedTests
-      ? "setup_failed"
-      : failedTests > 0
-        ? "failed"
-        : report.success === true && exitCode === 0
-          ? "passed"
-          : "setup_failed";
-  if (outcome === "setup_failed") process.stderr.write(result.stderr.slice(-4000));
-  return { outcome, totalTests, failedTests, exitCode };
+  const exitCode = typeof parsed?.exitCode === "number" ? parsed.exitCode : null;
+  const classified = classifyVitestRun(exitCode, parsed?.report ?? null);
+  if (classified.outcome === "setup_failed") process.stderr.write(result.stderr.slice(-4000));
+  return { ...classified, exitCode };
 };
 
 const program = Effect.gen(function* () {
