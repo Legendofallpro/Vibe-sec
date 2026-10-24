@@ -1,4 +1,45 @@
-import type { CaseGroup, EmittedFinding, ReferenceOutcome } from "./EvaluationRecords.ts";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import {
+  ReferenceOutcome,
+  decodeStrict,
+  type CaseGroup,
+  type ComparisonSystem,
+  type EmittedFinding,
+  type LoadedCase,
+  type RecordedRun,
+} from "./EvaluationRecords.ts";
+
+export class HumanLabelError extends Schema.TaggedError<HumanLabelError>()("HumanLabelError", {
+  findingId: Schema.String,
+  detail: Schema.String,
+}) {
+  override get message(): string {
+    return `Cannot apply the human label for ${this.findingId}: ${this.detail}`;
+  }
+}
+
+export class ReferenceOutcomeError extends Schema.TaggedError<ReferenceOutcomeError>()(
+  "ReferenceOutcomeError",
+  { caseId: Schema.String, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return `Cannot read the reference outcome of ${this.caseId}.`;
+  }
+}
+
+/** Reads a case's evaluator-only outcome.json. Only adjudication and qualification read it. */
+export const readReferenceOutcome = (loaded: LoadedCase) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const text = yield* fs.readFileString(path.join(loaded.referenceDirectory, "outcome.json"));
+    return yield* decodeStrict(ReferenceOutcome)(JSON.parse(text));
+  }).pipe(
+    Effect.mapError((cause) => new ReferenceOutcomeError({ caseId: loaded.record.id, cause })),
+  );
 
 /** Lines of slack on each side of an emitted range when matching it to a reference location. */
 export const LINE_TOLERANCE = 3;
@@ -155,5 +196,89 @@ export const adjudicate = (input: {
       );
       return [{ referenceId: expected.referenceId, named }];
     }),
+  };
+};
+
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
+
+/**
+ * Applies human labels to unresolved findings. A label records who made it and when; the drafting
+ * model cannot label, and labels never touch findings the rules already decided. A human-confirmed
+ * finding is a real issue the reference does not list, so it matches no reference id.
+ */
+export const applyHumanLabels = (
+  adjudication: Adjudication,
+  labels: ReadonlyArray<{
+    readonly findingId: string;
+    readonly label: "confirmed" | "contradicted";
+    readonly labelledBy: string;
+    readonly labelledAt: string;
+  }>,
+  draftedBy: string,
+): Adjudication => {
+  const byId = new Map(labels.map((label) => [label.findingId, label]));
+  for (const label of labels) {
+    const target = adjudication.findings.find((finding) => finding.findingId === label.findingId);
+    const fail = (detail: string) => {
+      throw new HumanLabelError({ findingId: label.findingId, detail });
+    };
+    if (target === undefined) fail("no such finding");
+    else if (target.adjudication !== "unresolved") fail(`already ${target.adjudication}`);
+    if (label.labelledBy.trim().length === 0) fail("the label needs an author");
+    if (label.labelledBy === draftedBy) fail("the drafting model cannot label findings");
+    if (!ISO_TIME.test(label.labelledAt) || Number.isNaN(Date.parse(label.labelledAt)))
+      fail("labelledAt must be an ISO time");
+  }
+  return {
+    ...adjudication,
+    findings: adjudication.findings.map((finding) => {
+      const label = byId.get(finding.findingId);
+      return label === undefined
+        ? finding
+        : {
+            ...finding,
+            adjudication: label.label,
+            reason: `human label by ${label.labelledBy}`,
+            labelledBy: label.labelledBy,
+            labelledAt: label.labelledAt,
+          };
+    }),
+  };
+};
+
+/**
+ * Builds the RecordedRun for one attempt. A null adjudication (the attempt produced no usable
+ * output) records no findings but keeps the expected findings, so the attempt still counts.
+ */
+export const toRecordedRun = (input: {
+  readonly caseId: string;
+  readonly system: ComparisonSystem;
+  readonly outcome: RecordedRun["outcome"];
+  readonly adjudication: Adjudication | null;
+  readonly findings: ReadonlyArray<EmittedFinding>;
+  readonly expectedReferenceIds: ReadonlyArray<string>;
+  readonly resources: RecordedRun["resources"];
+}): RecordedRun => {
+  const emitted = new Map(input.findings.map((finding) => [finding.findingId, finding]));
+  return {
+    caseId: input.caseId,
+    system: input.system,
+    outcome: input.outcome,
+    findings: (input.adjudication?.findings ?? []).map((adjudicated) => {
+      const finding = emitted.get(adjudicated.findingId);
+      if (finding === undefined)
+        throw new Error(`Adjudicated finding ${adjudicated.findingId} was not emitted.`);
+      return {
+        findingId: finding.findingId,
+        type: finding.type,
+        // A system that does not label evidence claims source-level support at most.
+        evidenceState: finding.evidenceState ?? "Supported by source evidence",
+        reproductionBacked: finding.executedObservationIds.length > 0,
+        adjudication: adjudicated.adjudication,
+        referenceId: adjudicated.labelledBy === null ? adjudicated.matchedReferenceId : null,
+      };
+    }),
+    expectedReferenceIds: [...input.expectedReferenceIds],
+    resources: input.resources,
   };
 };

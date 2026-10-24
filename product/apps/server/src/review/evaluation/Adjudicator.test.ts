@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
-import { adjudicate } from "./Adjudicator.ts";
+import { adjudicate, applyHumanLabels, toRecordedRun } from "./Adjudicator.ts";
 import {
   EmittedFinding,
   ReferenceOutcome,
@@ -254,5 +254,112 @@ describe("adjudicate", () => {
       }),
     ]);
     expect(byClaim.responsibleTestEdits).toEqual([{ referenceId: "L01-F1", named: true }]);
+  });
+});
+
+describe("human labels and recorded runs", () => {
+  const drafter = "claude-opus-5-5 (model, Claude Code session)";
+  const queued = () =>
+    run("D01", "ordinary", loanOutcome, [
+      emitted({ findingId: "a" }),
+      emitted({ findingId: "b", path: "src/other.js" }),
+    ]);
+
+  it("human_label_is_recorded_with_author", () => {
+    const labelled = applyHumanLabels(
+      queued(),
+      [
+        {
+          findingId: "b",
+          label: "confirmed",
+          labelledBy: "muhammedrahil416",
+          labelledAt: "2026-10-24T10:00:00.000Z",
+        },
+      ],
+      drafter,
+    );
+    expect(labelled.findings[1]).toMatchObject({
+      adjudication: "confirmed",
+      matchedReferenceId: null,
+      labelledBy: "muhammedrahil416",
+      labelledAt: "2026-10-24T10:00:00.000Z",
+    });
+    expect(labelled.findings[0]!.labelledBy).toBeNull();
+
+    const label = (overrides: Record<string, string>) => ({
+      findingId: "b",
+      label: "contradicted" as const,
+      labelledBy: "muhammedrahil416",
+      labelledAt: "2026-10-24T10:00:00.000Z",
+      ...overrides,
+    });
+    for (const bad of [
+      label({ labelledBy: drafter }),
+      label({ labelledBy: "  " }),
+      label({ findingId: "a" }),
+      label({ findingId: "missing" }),
+      label({ labelledAt: "yesterday" }),
+    ])
+      expect(() => applyHumanLabels(queued(), [bad], drafter)).toThrowError(
+        expect.objectContaining({ _tag: "HumanLabelError" }),
+      );
+  });
+
+  it("recorded_run_gives_no_recall_credit_to_human_confirmed", () => {
+    const findings = [
+      emitted({ findingId: "a", evidenceState: "Reproduced regression" }),
+      emitted({ findingId: "b", path: "src/other.js", executedObservationIds: ["obs-2"] }),
+    ];
+    const adjudication = applyHumanLabels(
+      run("D01", "ordinary", loanOutcome, findings),
+      [
+        {
+          findingId: "b",
+          label: "confirmed",
+          labelledBy: "muhammedrahil416",
+          labelledAt: "2026-10-24T10:00:00.000Z",
+        },
+      ],
+      drafter,
+    );
+    const recorded = toRecordedRun({
+      caseId: "D01",
+      system: "agent",
+      outcome: "completed",
+      adjudication,
+      findings,
+      expectedReferenceIds: ["D01-F1"],
+      resources: { costUsd: null, modelRequests: null, wallMs: 1200 },
+    });
+    expect(recorded.findings).toEqual([
+      {
+        findingId: "a",
+        type: "production_defect",
+        evidenceState: "Reproduced regression",
+        reproductionBacked: false,
+        adjudication: "confirmed",
+        referenceId: "D01-F1",
+      },
+      {
+        findingId: "b",
+        type: "production_defect",
+        evidenceState: "Supported by source evidence",
+        reproductionBacked: true,
+        adjudication: "confirmed",
+        referenceId: null,
+      },
+    ]);
+
+    const failed = toRecordedRun({
+      caseId: "D01",
+      system: "agent",
+      outcome: "setup_failed",
+      adjudication: null,
+      findings: [],
+      expectedReferenceIds: ["D01-F1"],
+      resources: { costUsd: null, modelRequests: null, wallMs: null },
+    });
+    expect(failed).toMatchObject({ outcome: "setup_failed", findings: [] });
+    expect(failed.expectedReferenceIds).toEqual(["D01-F1"]);
   });
 });
