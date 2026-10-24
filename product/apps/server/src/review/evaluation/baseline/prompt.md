@@ -1,14 +1,12 @@
 You are reviewing a code change in a Node.js project.
 
-Your working directory contains:
-
-- `repo/`: a Git repository whose current checkout is the submitted change. Its history has two
-  commits: the base `{{BASE_REF}}` and the submitted head `{{HEAD_REF}}`.
-- `requirements.md`: the requirements that apply to this project.
+Your working directory is a Git repository whose current checkout is the submitted change. Its
+history has two commits: the base `{{BASE_REF}}` and the submitted head `{{HEAD_REF}}`. The
+requirements that apply to this project are in `../requirements.md`.
 
 Review the change from base to head against the requirements. Use Git to read the diff and the
-history. You may read any file and run the project's tests or your own checks inside `repo/`.
-There is no network access for the project.
+history. You may read any file and run the project's tests (`npx vitest run`) or your own checks.
+Dependencies cannot be installed: there is no network access for the project.
 
 Report only problems you can tie to a specific location. Each problem is one of:
 
@@ -46,5 +44,5 @@ Finish with exactly one JSON code block in this shape, and nothing after it:
 }
 ```
 
-Paths are relative to `repo/`. Line numbers refer to the submitted head. If you cannot or will not
+Paths are relative to the repository root. Line numbers refer to the submitted head. If you cannot or will not
 review the change, return `{"findings": [], "refusal": "<reason>"}`.

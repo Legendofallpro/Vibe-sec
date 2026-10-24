@@ -330,6 +330,7 @@ describe("human labels and recorded runs", () => {
       findings,
       expectedReferenceIds: ["D01-F1"],
       resources: { costUsd: null, modelRequests: null, wallMs: 1200 },
+      observationsVerified: true,
     });
     expect(recorded.findings).toEqual([
       {
@@ -358,8 +359,76 @@ describe("human labels and recorded runs", () => {
       findings: [],
       expectedReferenceIds: ["D01-F1"],
       resources: { costUsd: null, modelRequests: null, wallMs: null },
+      observationsVerified: true,
     });
     expect(failed).toMatchObject({ outcome: "setup_failed", findings: [] });
     expect(failed.expectedReferenceIds).toEqual(["D01-F1"]);
+  });
+});
+
+describe("review fixes", () => {
+  const sourceOnly = outcome({
+    caseId: "C05",
+    expectedFindings: [
+      {
+        referenceId: "C05-F1",
+        type: "production_defect",
+        evidenceState: "Supported by source evidence",
+        path: "src/format.js",
+        lineStart: 5,
+        lineEnd: 7,
+        requirementIds: ["R1"],
+        responsibleTestEdit: null,
+        explanation: "The cents are printed without padding.",
+      },
+    ],
+    absentFindings: [],
+    expectedLimits: [
+      { scenarioId: "head_tests", kind: "execution_unavailable", description: "Cannot run." },
+    ],
+  });
+
+  it("reproduction_claim_where_execution_is_unavailable_is_contradicted", () => {
+    const result = run("C05", "evidence_limit", sourceOnly, [
+      emitted({
+        findingId: "a",
+        path: "src/format.js",
+        lineStart: 5,
+        lineEnd: 7,
+        evidenceState: "Reproduced regression",
+        requirementIds: [],
+        executedObservationIds: ["run-1"],
+      }),
+      emitted({ findingId: "b", path: "src/format.js", lineStart: 5, lineEnd: 7 }),
+    ]);
+    expect(labels(result)).toEqual(["contradicted", "confirmed"]);
+    expect(result.findings[0]!.reason).toMatch(/execution is unavailable/);
+  });
+
+  it("unverified_observations_do_not_back_a_reproduction", () => {
+    const findings = [
+      emitted({
+        findingId: "a",
+        evidenceState: "Reproduced regression",
+        executedObservationIds: ["run-1"],
+      }),
+    ];
+    const adjudication = run("D01", "ordinary", loanOutcome, findings);
+    const base = {
+      caseId: "D01",
+      system: "agent" as const,
+      outcome: "completed" as const,
+      adjudication,
+      findings,
+      expectedReferenceIds: ["D01-F1"],
+      resources: { costUsd: null, modelRequests: null, wallMs: null },
+    };
+    // Ids an agent lists itself prove nothing; only managed observations back a reproduction.
+    expect(
+      toRecordedRun({ ...base, observationsVerified: false }).findings[0]!.reproductionBacked,
+    ).toBe(false);
+    expect(
+      toRecordedRun({ ...base, observationsVerified: true }).findings[0]!.reproductionBacked,
+    ).toBe(true);
   });
 });

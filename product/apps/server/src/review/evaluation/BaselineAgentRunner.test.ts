@@ -212,3 +212,40 @@ describe("BaselineAgentRunner", () => {
     expect(Baseline.parseAgentOutput(envelope("no json here")).kind).toBe("unparsable");
   });
 });
+
+describe("parseAgentOutput review fixes", () => {
+  const envelope = (result: string) =>
+    JSON.stringify({ type: "result", subtype: "success", is_error: false, result, num_turns: 2 });
+  const finding = (path: string) => ({
+    findingId: "f1",
+    type: "production_defect",
+    claim: "The guard is gone; see `if (x)` in ```js fences``` in the claim.",
+    path,
+    lineStart: 3,
+    lineEnd: 4,
+    evidenceState: null,
+    requirementIds: [],
+    executedObservationIds: [],
+  });
+  const paths = (parsed: ReturnType<typeof Baseline.parseAgentOutput>) =>
+    parsed.kind === "findings" ? parsed.findings.map((entry) => entry.path) : parsed;
+
+  it("strips_the_workspace_prefix_from_agent_paths", () => {
+    for (const path of ["repo/src/a.js", "/workspace/repo/src/a.js", "./repo/src/a.js", "src/a.js"])
+      expect(
+        paths(Baseline.parseAgentOutput(envelope(JSON.stringify({ findings: [finding(path)] })))),
+      ).toEqual(["src/a.js"]);
+  });
+
+  it("parses_bare_json_in_prose_and_unlabelled_fences", () => {
+    const body = JSON.stringify({ findings: [finding("src/a.js")] });
+    for (const result of [
+      `Here are my findings: ${body} That is all.`,
+      `Done.\n\`\`\`\n${body}\n\`\`\``,
+      `Done.\n\`\`\`JSON\n${body}\n\`\`\``,
+    ])
+      expect(paths(Baseline.parseAgentOutput(envelope(result))), result.slice(0, 20)).toEqual([
+        "src/a.js",
+      ]);
+  });
+});

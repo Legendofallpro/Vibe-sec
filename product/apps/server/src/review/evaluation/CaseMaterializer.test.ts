@@ -184,3 +184,15 @@ describe("CaseMaterializer", () => {
     expect(parent).toBe(first.baseRef);
   });
 });
+
+describe("case data", () => {
+  it("c05_head_tests_do_not_codify_the_defect", async () => {
+    // On an evidence-limit case any test-protection finding is contradicted, so the head tests
+    // must not themselves assert the defective output (a correct remark would be penalised).
+    const [loaded] = (await load(evaluationRoot)).filter((entry) => entry.record.id === "C05");
+    const materialized = await materialize(loaded!, await tempDir("materialized-c05-"));
+    const tests = await readFile(join(materialized.repoPath, "test/format.check.js"), "utf8");
+    for (const match of tests.matchAll(/toBe\("€(\d+)\.(\d*)"\)/g))
+      expect(match[2], match[0]).toHaveLength(2);
+  });
+});

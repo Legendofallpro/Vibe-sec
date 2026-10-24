@@ -3,6 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Adjudicator from "./Adjudicator.ts";
@@ -117,9 +118,43 @@ const envelopeOf = (stdout: string) => {
   return decoded._tag === "Some" ? decoded.value : null;
 };
 
+/** Top-level `{…}` spans of `text`, skipping braces inside JSON strings. */
+const topLevelObjects = (text: string) => {
+  const spans: Array<string> = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+    } else if (char === '"' && depth > 0) inString = true;
+    else if (char === "{") {
+      if (depth === 0) start = index;
+      depth += 1;
+    } else if (char === "}" && depth > 0) {
+      depth -= 1;
+      if (depth === 0) spans.push(text.slice(start, index + 1));
+    }
+  }
+  return spans;
+};
+
+/** Agent paths are relative to repo/, but agents sometimes include the workspace prefix. */
+const repositoryPath = (path: string) =>
+  path
+    .replaceAll("\\", "/")
+    .replace(/^\/?workspace\//, "")
+    .replace(/^(\.\/)+/, "")
+    .replace(/^repo\//, "");
+
 /**
- * Reads the CLI's JSON envelope and the findings block in its result text. The last ```json fence
- * wins; without a fence, the whole result must be the JSON object. Anything else is unparsable.
+ * Reads the CLI's JSON envelope and the findings JSON in its result text. Fenced blocks (any or no
+ * language label; the closing fence starts a line) are tried last first, then top-level objects in
+ * the prose, last first; the first that decodes as findings wins. Anything else is unparsable.
  */
 export const parseAgentOutput = (stdout: string): Parsed => {
   if (stdout.length > OUTPUT_LIMIT) return { kind: "unparsable", reason: "output limit exceeded" };
@@ -129,9 +164,14 @@ export const parseAgentOutput = (stdout: string): Parsed => {
   if (envelope.is_error === true)
     return { kind: "error", reason: `agent error: ${envelope.subtype ?? "unknown"}` };
   const text = envelope.result ?? "";
-  const fences = [...text.matchAll(/```json\s*\n([\s\S]*?)```/g)];
-  const body = fences.length > 0 ? fences.at(-1)![1]! : text;
-  const payload = Schema.decodeUnknownOption(AgentFindings)(decodeJson(body.trim()));
+  const fences = [...text.matchAll(/```[A-Za-z]*[ \t]*\n([\s\S]*?)\n```[ \t]*(?=\n|$)/g)].map(
+    (match) => match[1]!,
+  );
+  const candidates = [...fences.reverse(), ...topLevelObjects(text).reverse()];
+  const payload =
+    candidates
+      .map((candidate) => Schema.decodeUnknownOption(AgentFindings)(decodeJson(candidate.trim())))
+      .find((decoded) => decoded._tag === "Some") ?? Option.none();
   if (payload._tag === "None")
     return { kind: "unparsable", reason: "no findings JSON in the result" };
   if (payload.value.refusal !== undefined)
@@ -139,8 +179,14 @@ export const parseAgentOutput = (stdout: string): Parsed => {
   const findings: Array<Emitted> = [];
   for (const [index, raw] of payload.value.findings.entries()) {
     const withId =
-      raw !== null && typeof raw === "object" && !("findingId" in raw)
-        ? { ...raw, findingId: `finding-${index + 1}` }
+      raw !== null && typeof raw === "object"
+        ? {
+            ...("findingId" in raw ? {} : { findingId: `finding-${index + 1}` }),
+            ...raw,
+            ...("path" in raw && typeof raw.path === "string"
+              ? { path: repositoryPath(raw.path) }
+              : {}),
+          }
         : raw;
     const decoded = Schema.decodeUnknownOption(EmittedFinding)(withId, {
       onExcessProperty: "error",
@@ -247,6 +293,8 @@ const make = Effect.gen(function* () {
             adjudication,
             findings,
             expectedReferenceIds,
+            // The agent reports its own observation ids; nothing managed recorded them.
+            observationsVerified: false,
             resources: {
               costUsd: null,
               modelRequests: null,

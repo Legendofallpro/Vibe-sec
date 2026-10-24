@@ -118,6 +118,8 @@ describe("adjudication pipeline", () => {
               findings,
               expectedReferenceIds: outcome.expectedFindings.map((entry) => entry.referenceId),
               resources: { costUsd: null, modelRequests: null, wallMs: 1000 },
+              // These hand-written runs stand in for the reviewer, whose observations are managed.
+              observationsVerified: true,
             });
           }),
         );

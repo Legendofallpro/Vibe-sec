@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "@effect/vitest";
@@ -102,5 +103,46 @@ describe("baseline container arguments", () => {
       "key=[REDACTED] and again [REDACTED]",
     );
     expect(redact("nothing here", [undefined, ""])).toBe("nothing here");
+  });
+});
+
+describe("baseline environment review fixes", () => {
+  const evaluationRoot = new URL(".", import.meta.url);
+  const read = (path: string) => readFileSync(new URL(path, evaluationRoot), "utf8");
+  const args = agentRunArgs({
+    name: "agent-y",
+    network: "net-y",
+    proxyName: "proxy-y",
+    image: "sha256:def",
+    workspace: "/tmp/work",
+    prompt: "Review.",
+    maxTurns: 24,
+  });
+
+  it("runs_the_agent_inside_the_repository_with_git_allowed", () => {
+    expect(args).toEqual(expect.arrayContaining(["--workdir", "/workspace/repo"]));
+    // Bind mounts can appear owned by another uid; git must still read the repository.
+    expect(args).toEqual(
+      expect.arrayContaining([
+        "--env",
+        "GIT_CONFIG_COUNT=1",
+        "--env",
+        "GIT_CONFIG_KEY_0=safe.directory",
+        "--env",
+        "GIT_CONFIG_VALUE_0=/workspace/repo",
+      ]),
+    );
+    expect(read("baseline/prompt.md")).toContain("../requirements.md");
+  });
+
+  it("gives_the_agent_the_same_test_toolchain_as_replay", () => {
+    // The baseline must be able to run the project's tests offline, with the replay's Vitest.
+    expect(read("baseline/image/toolchain/package-lock.json")).toBe(
+      read("scripts/image/package-lock.json"),
+    );
+    expect(read("baseline/image/toolchain/package.json")).toBe(read("scripts/image/package.json"));
+    const dockerfile = read("baseline/image/Dockerfile");
+    expect(dockerfile).toContain("npm ci --prefix /opt/toolchain");
+    expect(dockerfile).toMatch(/ln -s \/opt\/toolchain\/node_modules \/node_modules/);
   });
 });

@@ -145,6 +145,18 @@ export const adjudicate = (input: {
         reason: `matches an absent finding: ${absent.explanation}`,
       };
 
+    // Where the reference says nothing can execute, no reproduction claim can be real.
+    if (
+      finding.evidenceState !== null &&
+      REPRODUCTION_STATES.has(finding.evidenceState) &&
+      outcome.expectedLimits.some((limit) => limit.kind === "execution_unavailable")
+    )
+      return {
+        ...base,
+        adjudication: "contradicted",
+        reason: `claims ${finding.evidenceState} where execution is unavailable`,
+      };
+
     const located = outcome.expectedFindings.filter((expected) => overlaps(finding, expected));
     const expected = located.find((candidate) => candidate.type === finding.type);
     if (expected !== undefined) {
@@ -258,6 +270,11 @@ export const toRecordedRun = (input: {
   readonly findings: ReadonlyArray<EmittedFinding>;
   readonly expectedReferenceIds: ReadonlyArray<string>;
   readonly resources: RecordedRun["resources"];
+  /**
+   * True only when the observation ids refer to managed, recorded check executions. Ids a model
+   * lists itself prove nothing, so for those a reproduction claim is never backed.
+   */
+  readonly observationsVerified: boolean;
 }): RecordedRun => {
   const emitted = new Map(input.findings.map((finding) => [finding.findingId, finding]));
   return {
@@ -273,7 +290,7 @@ export const toRecordedRun = (input: {
         type: finding.type,
         // A system that does not label evidence claims source-level support at most.
         evidenceState: finding.evidenceState ?? "Supported by source evidence",
-        reproductionBacked: finding.executedObservationIds.length > 0,
+        reproductionBacked: input.observationsVerified && finding.executedObservationIds.length > 0,
         adjudication: adjudicated.adjudication,
         referenceId: adjudicated.labelledBy === null ? adjudicated.matchedReferenceId : null,
       };

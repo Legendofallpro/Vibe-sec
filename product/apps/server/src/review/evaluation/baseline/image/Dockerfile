@@ -11,6 +11,12 @@ COPY image/package.json image/package-lock.json /opt/baseline/
 RUN npm ci --prefix /opt/baseline --ignore-scripts --no-audit --no-fund
 COPY proxy.ts /opt/baseline/proxy.ts
 
-ENV PATH=/opt/baseline/node_modules/.bin:$PATH
+# The same pinned Vitest toolchain as the replay image (a byte-identical copy of its lockfile,
+# checked by a test), linked at /node_modules so project tests resolve "vitest" offline.
+COPY image/toolchain/package.json image/toolchain/package-lock.json /opt/toolchain/
+RUN npm ci --prefix /opt/toolchain --ignore-scripts --no-audit --no-fund \
+    && ln -s /opt/toolchain/node_modules /node_modules
+
+ENV PATH=/opt/baseline/node_modules/.bin:/opt/toolchain/node_modules/.bin:$PATH
 USER 1000:1000
-WORKDIR /workspace
+WORKDIR /workspace/repo
