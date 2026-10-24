@@ -54,6 +54,39 @@ const sanitize = (value: unknown, roots: ReadonlyArray<string>): unknown => {
     );
   return value;
 };
+type PublicProviderReviewFacts = Omit<
+  C.T3ProviderExecutionFacts,
+  "bindingIdentity" | "connectionIdentity" | "reservationSequence"
+>;
+/** Copy the closed public fact list; private binding and runtime authority stay in backend records. */
+const publicProviderReview = (facts: C.T3ProviderExecutionFacts): PublicProviderReviewFacts => ({
+  schemaVersion: facts.schemaVersion,
+  contract: facts.contract,
+  taskId: facts.taskId,
+  attemptId: facts.attemptId,
+  connectionId: facts.connectionId,
+  providerInstanceId: facts.providerInstanceId,
+  driver: facts.driver,
+  reviewProfileId: facts.reviewProfileId,
+  bridgeVersion: facts.bridgeVersion,
+  actualModel: facts.actualModel,
+  observedRuntimeVersion: facts.observedRuntimeVersion,
+  qualificationEvidenceId: facts.qualificationEvidenceId,
+  dispatchCount: facts.dispatchCount,
+  initialization: facts.initialization,
+  terminal: facts.terminal,
+  internalRequests: facts.internalRequests,
+  cost: facts.cost,
+  inputTokens: facts.inputTokens,
+  outputTokens: facts.outputTokens,
+  ownedSession: facts.ownedSession,
+  pendingOwnedWork: facts.pendingOwnedWork,
+  remoteStop: facts.remoteStop,
+  descendants: facts.descendants,
+  toolAdmission: facts.toolAdmission,
+  toolsDrained: facts.toolsDrained,
+  limitations: facts.limitations,
+});
 /** Closed native facts are copied explicitly; private attempt fields never enter the export tree. */
 const publicNative = (facts: C.NativeExecutionFacts) => ({
   schemaVersion: facts.schemaVersion,
@@ -260,6 +293,11 @@ const make = Effect.gen(function* () {
     const events = yield* store.events(job.id);
     const tasks = yield* store.listTasks(job.id);
     const attempts = yield* store.listAttempts(job.id);
+    const providerConnections = new Set<C.ConnectionId>();
+    for (const connectionId of new Set(tasks.map((task) => task.route.connectionId))) {
+      const saved = yield* configuration.getConnection(connectionId);
+      if (saved?.value.kind === "t3-provider") providerConnections.add(connectionId);
+    }
     const capabilityAttempts = yield* Effect.forEach(attempts, (attempt) =>
       Effect.gen(function* () {
         const task = tasks.find((task) => task.id === attempt.taskId);
@@ -552,29 +590,71 @@ const make = Effect.gen(function* () {
           const attempt = attempts.findLast((attempt) => attempt.taskId === task.id);
           const native =
             task.route.nativeContract === "native-trusted-host-v1" ? attempt?.native : undefined;
+          const provider = attempt?.providerReview;
           return {
             taskId: task.id,
             role: task.role,
             requestedConnectionId: task.route.connectionId,
             requestedModel: task.route.model,
-            actualConnectionId: native
-              ? task.route.connectionId
-              : (event?.payload.actualConnectionId ?? null),
-            actualModel: native
-              ? (native.actualModel ?? "unknown")
-              : (event?.payload.actualModel ?? "unknown"),
-            usage: native
-              ? nativeUsage(native, event?.payload.usage)
-              : (event?.payload.usage ?? null),
+            actualConnectionId: provider
+              ? provider.connectionId
+              : native
+                ? task.route.connectionId
+                : (event?.payload.actualConnectionId ?? null),
+            actualModel: provider
+              ? provider.actualModel
+              : native
+                ? (native.actualModel ?? "unknown")
+                : (event?.payload.actualModel ?? "unknown"),
+            usage: provider
+              ? {
+                  controllableDispatches: provider.dispatchCount,
+                  nativeInternalRequests: provider.internalRequests,
+                  nativeCost: provider.cost,
+                  inputTokens: provider.inputTokens,
+                  outputTokens: provider.outputTokens,
+                }
+              : native
+                ? nativeUsage(native, event?.payload.usage)
+                : (event?.payload.usage ?? null),
             remoteStop: event?.payload.remoteStop ?? attempt?.remoteStop ?? "unknown",
             native: native ? publicNative(native) : null,
-            nativeFacts: native ? "recorded" : "original contract / native facts not recorded",
+            nativeFacts: provider
+              ? "provider review facts recorded"
+              : native
+                ? "recorded"
+                : "original contract / native facts not recorded",
+            ...(providerConnections.has(task.route.connectionId)
+              ? { providerReview: provider ? publicProviderReview(provider) : null }
+              : {}),
           };
         }),
         capabilityAttempts,
+        providerAttempts: attempts.flatMap((attempt) => {
+          const task = tasks.find((task) => task.id === attempt.taskId);
+          if (!task || !providerConnections.has(task.route.connectionId)) return [];
+          return [
+            {
+              taskId: task.id,
+              attemptId: attempt.id,
+              state: attempt.state,
+              connectionId: task.route.connectionId,
+              requestedModel: task.route.model,
+              providerReview: attempt.providerReview
+                ? publicProviderReview(attempt.providerReview)
+                : null,
+              facts: attempt.providerReview ? "recorded" : "facts not recorded",
+            },
+          ];
+        }),
         nativeAttempts: attempts.flatMap((attempt) => {
           const task = tasks.find((task) => task.id === attempt.taskId);
-          if (!task || task.route.nativeContract !== "native-trusted-host-v1") return [];
+          if (
+            !task ||
+            task.route.nativeContract !== "native-trusted-host-v1" ||
+            providerConnections.has(task.route.connectionId)
+          )
+            return [];
           return [
             {
               taskId: task.id,

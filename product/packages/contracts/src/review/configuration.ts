@@ -1,7 +1,7 @@
 import { Effect, Schema, SchemaParser, SchemaTransformation } from "effect";
 import * as Review from "./contracts.ts";
 import { AuthSessionId, NonNegativeInt, PositiveInt, ProjectId } from "../baseSchemas.ts";
-import { ProviderInstanceId } from "../providerInstance.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "../providerInstance.ts";
 
 /** Opaque local identities never select a pathname or a wildcard grant. */
 export const ReviewConfigurationId = Schema.String.check(
@@ -22,7 +22,15 @@ const t3ProviderConnectionShape = Schema.Struct({
   reviewProfileId: ReviewConfigurationId,
   bridgeVersion: Schema.Literal("t3-review-bridge-v1"),
 });
-/** Backend saved selection only. No public owner input enables this route. */
+/** Owner intent selects an existing instance; the server resolves its private binding. */
+export const T3ProviderReviewConnectionCommand = Schema.Struct({
+  kind: t3ProviderConnectionShape.fields.kind,
+  nativeContract: t3ProviderConnectionShape.fields.nativeContract,
+  providerInstanceId: t3ProviderConnectionShape.fields.providerInstanceId,
+  reviewProfileId: t3ProviderConnectionShape.fields.reviewProfileId,
+  label: t3ProviderConnectionShape.fields.label,
+});
+/** Backend immutable selection. Saving it does not qualify a runtime. */
 export const T3ProviderConnectionConfiguration = Schema.Unknown.pipe(
   Schema.decodeTo(
     t3ProviderConnectionShape,
@@ -159,6 +167,7 @@ const publicNativeConnection = Schema.Union([
   Schema.Struct({
     contract: Review.NativeContract,
     providerInstanceId: ProviderInstanceId,
+    reviewProfileId: Schema.optionalKey(ReviewConfigurationId),
     configuration: ReviewAvailability,
     credential: Schema.Struct({
       mechanism: Schema.Literal("native"),
@@ -234,7 +243,7 @@ export const PublicReviewSettings = Schema.Struct({
     Schema.Array(
       Schema.Struct({
         providerInstanceId: ProviderInstanceId,
-        driver: Schema.Literal("claudeAgent"),
+        driver: ProviderDriverKind,
         availability: ReviewAvailability,
       }),
     ),

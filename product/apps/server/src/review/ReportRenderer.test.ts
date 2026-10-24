@@ -24,9 +24,159 @@ const reportLayer = Reports.layer.pipe(
   Layer.provide(CapabilityStore.layer.pipe(Layer.provide(Configuration.layer))),
   Layer.provide(Configuration.layer),
 );
+const decodeT3ReportConnection = Schema.decodeSync(C.T3ProviderConnectionConfiguration);
 const decodeNativeReportJob = Schema.decodeUnknownSync(C.ReviewJob);
 const decodeNativeReportTask = Schema.decodeUnknownSync(C.RoleTask);
 const decodeReportNativeProgress = Schema.decodeUnknownSync(Store.NativeProgress);
+it.each([false, true])(
+  "T3 reports classify missing-facts=%s without losing exact slash model identity",
+  async (missingFacts) => {
+    const rig = await makeReviewRig();
+    try {
+      await rig.run(rig.store.putSnapshot(rig.snapshot()));
+      const connection = decodeT3ReportConnection({
+        id: "provider-report",
+        identity: "private-revision-canary",
+        label: "T3",
+        kind: "t3-provider",
+        nativeContract: "native-trusted-host-v1",
+        providerInstanceId: "opencode-work",
+        bindingIdentity: "a".repeat(64),
+        reviewProfileId: "opencode-2-review-v1",
+        bridgeVersion: "t3-review-bridge-v1",
+      });
+      await rig.run(
+        Effect.flatMap(Configuration.ReviewConfigurationStore, (store) =>
+          store.putConnection(connection),
+        ).pipe(Effect.provide(Configuration.layer)),
+      );
+      const route = {
+        connectionId: connection.id,
+        model: "opencode-go/model-id",
+        options: {},
+        nativeContract: "native-trusted-host-v1",
+        fallback: null,
+      };
+      const base = rig.job();
+      const job = decodeNativeReportJob({
+        ...base,
+        input: { ...base.input, nativeContractIntent: "native-trusted-host-v1" },
+        profile: {
+          ...base.profile,
+          routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+        },
+      });
+      await rig.accept(job, "owner", "provider-report", "digest");
+      const task = decodeNativeReportTask({
+        id: "provider-report-task",
+        reviewId: job.id,
+        snapshotId: job.snapshotId,
+        role: "discovery",
+        route,
+        remaining: job.profile.limits,
+        contextArtifactIds: [],
+      });
+      await rig.run(rig.store.putTask(task));
+      await rig.run(Tools.bindTaskFocus(rig.store, task, []));
+      const attempt = {
+        id: "provider-report-attempt",
+        taskId: task.id,
+        state: "running" as const,
+        remoteStop: "unknown" as const,
+        requestDigest: Result.digest(Result.canonicalJson(task)),
+      };
+      await rig.run(rig.store.putAttempt(attempt));
+      const record = (progress: Store.T3ProviderProgress) =>
+        rig.run(rig.store.recordT3ProviderProgress(task.id, attempt.id, progress));
+      if (!missingFacts) {
+        await record({
+          phase: "prepared",
+          driver: C.ProviderDriverKind.make("opencode"),
+          bindingIdentity: connection.bindingIdentity,
+          reviewProfileId: connection.reviewProfileId,
+          bridgeVersion: connection.bridgeVersion,
+          inventoryDigest: "b".repeat(64),
+        });
+        const reserved = await rig.run(rig.store.reserveRequest(task, "native-dispatch"));
+        await record({ phase: "dispatch-reserved", reservationSequence: reserved.event.sequence });
+        await record({
+          phase: "initialized",
+          policy: "accepted",
+          observedRuntimeVersion: "2.0.1",
+          actualModel: route.model,
+          profileId: connection.reviewProfileId,
+          inventoryDigest: "b".repeat(64),
+          qualification: {
+            runtimeVersion: "2.0.1",
+            model: route.model,
+            role: task.role,
+            profileId: connection.reviewProfileId,
+            evidenceId: "synthetic-qualified-report",
+          },
+        });
+        await record({ phase: "terminal", reason: "unknown", inputTokens: 7, outputTokens: null });
+        await record({
+          phase: "closed",
+          ownedSession: "stopped",
+          pendingOwnedWork: "unknown",
+          remoteStop: "unknown",
+          descendants: "unknown",
+          toolAdmission: "closed",
+          toolsDrained: "drained",
+        });
+      }
+      const exported = await rig.run(
+        Effect.flatMap(Reports.ReportRenderer, (renderer) => renderer.render(job, "json")).pipe(
+          Effect.provide(reportLayer),
+        ),
+      );
+      const json = JSON.parse(exported.content);
+      if (missingFacts) {
+        expect(json.nativeAttempts).toEqual([]);
+        expect(json.providerAttempts).toMatchObject([
+          {
+            taskId: task.id,
+            attemptId: attempt.id,
+            requestedModel: route.model,
+            providerReview: null,
+            facts: "facts not recorded",
+          },
+        ]);
+        expect(json.actualRoutes[0]).toMatchObject({
+          requestedModel: route.model,
+          actualModel: "unknown",
+          providerReview: null,
+        });
+        return;
+      }
+      expect(json.actualRoutes[0]).toMatchObject({
+        actualModel: route.model,
+        providerReview: {
+          terminal: "unknown",
+          dispatchCount: 1,
+          internalRequests: "unknown",
+          cost: "unknown",
+          ownedSession: "stopped",
+          pendingOwnedWork: "unknown",
+        },
+      });
+      expect(json.nativeAttempts).toEqual([]);
+      expect(json.actualRoutes[0].nativeFacts).toBe("provider review facts recorded");
+      expect(json.providerAttempts).toHaveLength(1);
+      expect(json.providerAttempts[0]).toMatchObject({
+        taskId: task.id,
+        attemptId: attempt.id,
+        providerReview: { actualModel: route.model, inputTokens: 7, outputTokens: null },
+      });
+      expect(exported.content).not.toMatch(
+        /bindingIdentity|connectionIdentity|reservationSequence|private-revision-canary/,
+      );
+      expect(exported.content).not.toContain(connection.bindingIdentity);
+    } finally {
+      await rig.dispose();
+    }
+  },
+);
 describe("recorded review reports", () => {
   it("reports_uncertain_model_identity_and_preserves_manual_expectation_text", async () => {
     const rig = await makeReviewRig();
@@ -375,8 +525,11 @@ it("native reports whitelist original attempt facts and distinguish late owned s
     const connection = {
       id: "native-report",
       identity: "native-report",
+      label: "Historical native report",
       kind: "claude-native",
       nativeContract: "native-trusted-host-v1",
+      inventoryContract: "review-four-operational-v1",
+      launchBuilderVersion: "review-native-trusted-host-launch-v1",
       providerInstanceId: "claude-work",
       providerBindingIdentity: "binding-report",
       expectedRuntimeVersion: "2.1.295",

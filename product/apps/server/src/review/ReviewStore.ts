@@ -8,6 +8,8 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as C from "@t3tools/contracts";
 import * as Result from "./worker/VitestResult.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as CapabilityKey from "./ReviewCapabilityKey.ts";
 
 export const ReviewReceipt = Schema.Struct({
   principalId: Schema.String,
@@ -451,6 +453,12 @@ export class ReviewStore extends Context.Service<
     ) => Effect.Effect<"completed" | "cancelled" | "expired", C.ReviewError>;
     /** Atomically accept an owned trusted result against current admission and original deadlines. */
     readonly completeNativeTask: (
+      task: C.RoleTask,
+      attemptId: string,
+      output: C.RunnerResult,
+    ) => Effect.Effect<"completed" | "cancelled" | "expired", C.ReviewError>;
+    /** Accept T3 completion only from the original monotonic provider facts and retained authority. */
+    readonly completeT3ProviderTask: (
       task: C.RoleTask,
       attemptId: string,
       output: C.RunnerResult,
@@ -1140,6 +1148,106 @@ const make = Effect.gen(function* () {
     });
     return admission;
   }, transaction);
+  const settlementEvents = (task: C.RoleTask) =>
+    sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${task.reviewId} AND (sequence = 1 OR json_extract(body, '$.payload.taskId') = ${task.id}) ORDER BY sequence`.pipe(
+      Effect.flatMap((rows) => Effect.forEach(rows, (row) => parse(C.ReviewEvent, row.body))),
+    );
+  // Claude and T3 keep separate fact validation, then share one serialized admission and commit.
+  const settleTrustedTask = Effect.fnUntraced(function* (
+    task: C.RoleTask,
+    saved: C.RoleTask,
+    attempt: StoredAttempt,
+    job: C.ReviewJob,
+    output: C.RunnerResult,
+    facts: { readonly native?: C.NativeExecutionFacts },
+    events: ReadonlyArray<C.ReviewEvent>,
+  ) {
+    const dispatches = events.filter((event) => event.type === "task.dispatch");
+    const dispatch = dispatches.length === 1 ? dispatches[0] : undefined;
+    const accepted = events.find((event) => event.sequence === 1);
+    if (
+      !dispatch ||
+      dispatch.payload.attemptId !== attempt.id ||
+      dispatch.payload.handler !== "dispatch" ||
+      !Number.isFinite(Date.parse(dispatch.at)) ||
+      !accepted ||
+      accepted.type !== "review.accepted" ||
+      !Number.isFinite(Date.parse(accepted.at))
+    )
+      return yield* error(
+        "ownership",
+        "The native completion has no original accepted dispatch deadline.",
+      );
+    // This transaction serializes against updateJob: admission and all accepted output share a commit.
+    let admission: "completed" | "cancelled" | "expired" = "completed";
+    if (job.cancellationReason !== null || job.state === "cancelling" || job.state === "cancelled")
+      admission = "cancelled";
+    else {
+      if (job.state !== "running")
+        return yield* error("TASK_DENIED", "The review no longer admits native completion.");
+      const deadline = yield* requireTaskDeadline(job, saved).pipe(
+        Effect.mapError(mapError),
+        Effect.result,
+      );
+      if (deadline._tag === "Failure") {
+        if (deadline.failure.code !== "TIME_LIMIT") return yield* deadline.failure;
+        admission = "expired";
+      }
+    }
+    if (admission !== "completed") {
+      yield* sql`UPDATE review_attempts SET state = 'cancelled', remote_stop = 'unknown', body = ${canonical({ ...attempt, state: "cancelled", remoteStop: "unknown" })} WHERE id = ${attempt.id}`;
+      yield* appendNextRaw(job.id, {
+        type: "task.limited",
+        handler: "information",
+        at: new Date().toISOString(),
+        payload: {
+          taskId: task.id,
+          role: task.role,
+          code: admission === "cancelled" ? "CANCELLED" : "TIME_LIMIT",
+          ...facts,
+          remoteStop: "unknown",
+        },
+      });
+      return admission;
+    }
+    const artifact = yield* decode(StoredArtifact, {
+      id: `role-output-${task.id}`,
+      reviewId: job.id,
+      snapshotId: task.snapshotId,
+      kind: "role-artifact",
+      content: output.artifact,
+      digest: Result.digest(Result.canonicalJson(output.artifact)),
+    });
+    yield* allowedSnapshot(job, artifact.snapshotId);
+    yield* immutable(
+      "review_artifacts",
+      "id",
+      artifact.id,
+      canonical(artifact),
+      sql`INSERT INTO review_artifacts (id, review_id, snapshot_id, body) VALUES (${artifact.id}, ${artifact.reviewId}, ${artifact.snapshotId}, ${canonical(artifact)})`,
+    );
+    yield* sql`UPDATE review_attempts SET state = 'completed', remote_stop = 'unknown', body = ${canonical({ ...attempt, state: "completed", remoteStop: "unknown" })} WHERE id = ${attempt.id}`;
+    yield* appendNextRaw(job.id, {
+      type: "task.completed",
+      handler: "information",
+      at: new Date().toISOString(),
+      payload: {
+        taskId: task.id,
+        role: task.role,
+        artifactId: artifact.id,
+        ...facts,
+        requestedConnectionId: task.route.connectionId,
+        requestedModel: task.route.model,
+        actualConnectionId: output.actualConnectionId,
+        actualModel: output.actualModel,
+        usage: output.usage,
+        remoteStop: "unknown",
+      },
+    });
+    return admission;
+  }, Effect.mapError(mapError));
   const completeNativeTask = Effect.fn("ReviewStore.completeNativeTask")(function* (
     input: C.RoleTask,
     attemptId: string,
@@ -1215,95 +1323,187 @@ const make = Effect.gen(function* () {
         "ownership",
         "The native completion does not match the owned producing facts.",
       );
-    const dispatches = yield* sql<{
-      body: string;
-    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'task.dispatch' AND json_extract(body, '$.payload.taskId') = ${task.id}`;
-    const dispatch =
-      dispatches.length === 1 ? yield* parse(C.ReviewEvent, dispatches[0]!.body) : null;
-    const acceptedRows = yield* sql<{
-      body: string;
-    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND sequence = 1`;
-    const accepted = acceptedRows[0] ? yield* parse(C.ReviewEvent, acceptedRows[0].body) : null;
+    return yield* settleTrustedTask(
+      task,
+      saved,
+      attempt,
+      job,
+      output,
+      { native },
+      yield* settlementEvents(task),
+    );
+  }, transaction);
+  const completeT3ProviderTask = Effect.fn("ReviewStore.completeT3ProviderTask")(function* (
+    input: C.RoleTask,
+    attemptId: string,
+    result: C.RunnerResult,
+  ) {
+    const task = yield* decode(C.RoleTask, input);
+    const output = yield* decode(C.RunnerResult, result);
+    const saved = yield* read("review_tasks", task.id, C.RoleTask);
+    const attempt = yield* read("review_attempts", attemptId, StoredAttempt);
+    const job = yield* requireJob(task.reviewId);
+    const route = job.profile.routes[task.role];
     if (
-      !dispatch ||
-      dispatch.payload.attemptId !== attempt.id ||
-      dispatch.payload.handler !== "dispatch" ||
-      !Number.isFinite(Date.parse(dispatch.at)) ||
-      !accepted ||
-      accepted.type !== "review.accepted" ||
-      !Number.isFinite(Date.parse(accepted.at))
+      !saved ||
+      canonical(saved) !== canonical(task) ||
+      task.snapshotId !== job.snapshotId ||
+      !attempt ||
+      attempt.state !== "running" ||
+      attempt.taskId !== task.id ||
+      attempt.requestDigest !== Result.digest(Result.canonicalJson(saved)) ||
+      task.route.nativeContract !== "native-trusted-host-v1" ||
+      (canonical(task.route) !== canonical(route) &&
+        canonical(task.route) !==
+          canonical(route.fallback ? { ...route.fallback, fallback: null } : null))
+    )
+      return yield* error("ownership", "The provider completion is not the original running task.");
+    const rows = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_configuration_connections WHERE id = ${task.route.connectionId}`;
+    if (!rows[0])
+      return yield* error("ownership", "The producing provider connection is unavailable.");
+    const connection = yield* parse(C.T3ProviderConnectionConfiguration, rows[0].body);
+    const profiles = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_configuration_profile_versions WHERE id = ${job.input.profileId} AND version = ${job.input.profileVersion}`;
+    const profile = profiles[0]
+      ? yield* parse(Configuration.ProfileConfiguration, profiles[0].body)
+      : null;
+    const key = yield* CapabilityKey.deriveKey(connection, task.route.model, task.role);
+    const bindings = yield* sql<{
+      body: string;
+      key_digest: string;
+      task_id: string;
+      review_id: string;
+    }>`SELECT body, key_digest, task_id, review_id FROM review_attempt_capabilities WHERE attempt_id = ${attempt.id}`;
+    const binding = bindings[0] ? yield* parse(C.AttemptCapabilityBinding, bindings[0].body) : null;
+    if (
+      !profile ||
+      canonical(profile.profile) !== canonical(job.profile) ||
+      !binding ||
+      bindings[0]!.task_id !== task.id ||
+      bindings[0]!.review_id !== job.id ||
+      bindings[0]!.key_digest !== CapabilityKey.keyDigest(key) ||
+      binding.attemptId !== attempt.id ||
+      binding.taskId !== task.id ||
+      binding.reviewId !== job.id ||
+      binding.requestDigest !== attempt.requestDigest ||
+      binding.keyDigest !== CapabilityKey.keyDigest(key) ||
+      canonical(binding.key) !== canonical(key)
     )
       return yield* error(
         "ownership",
-        "The native completion has no original accepted dispatch deadline.",
+        "The provider completion lost its saved profile or capability authority.",
       );
-    // This transaction serializes against updateJob: admission and all accepted output share a commit.
-    let admission: "completed" | "cancelled" | "expired" = "completed";
-    if (job.cancellationReason !== null || job.state === "cancelling" || job.state === "cancelled")
-      admission = "cancelled";
-    else {
-      if (job.state !== "running")
-        return yield* error("TASK_DENIED", "The review no longer admits native completion.");
-      const deadline = yield* requireTaskDeadline(job, saved).pipe(
-        Effect.mapError(mapError),
-        Effect.result,
+    const facts = attempt.providerReview;
+    const usage = facts
+      ? {
+          controllableDispatches: facts.dispatchCount,
+          nativeInternalRequests: facts.internalRequests,
+          nativeCost: facts.cost,
+          inputTokens: facts.inputTokens,
+          outputTokens: facts.outputTokens,
+        }
+      : null;
+    if (
+      !facts ||
+      attempt.native !== undefined ||
+      attempt.nativePrivate !== undefined ||
+      facts.contract !== task.route.nativeContract ||
+      facts.taskId !== task.id ||
+      facts.attemptId !== attempt.id ||
+      facts.connectionId !== connection.id ||
+      facts.connectionIdentity !== connection.identity ||
+      facts.providerInstanceId !== connection.providerInstanceId ||
+      facts.bindingIdentity !== connection.bindingIdentity ||
+      facts.reviewProfileId !== connection.reviewProfileId ||
+      facts.bridgeVersion !== connection.bridgeVersion ||
+      facts.dispatchCount !== 1 ||
+      facts.reservationSequence === null ||
+      facts.initialization !== "accepted" ||
+      facts.observedRuntimeVersion === null ||
+      facts.qualificationEvidenceId === null ||
+      facts.actualModel !== task.route.model ||
+      facts.actualModel === "unknown" ||
+      facts.terminal !== "completed" ||
+      facts.ownedSession !== "stopped" ||
+      facts.pendingOwnedWork !== "none" ||
+      facts.toolAdmission !== "closed" ||
+      facts.toolsDrained !== "drained" ||
+      output.status !== "completed" ||
+      output.artifact === null ||
+      output.artifact.role !== task.role ||
+      output.native !== undefined ||
+      output.actualConnectionId !== connection.id ||
+      output.actualModel !== facts.actualModel ||
+      output.remoteStop !== "unknown" ||
+      canonical(output.providerReview) !== canonical(facts) ||
+      canonical(output.usage) !== canonical(usage)
+    )
+      return yield* error(
+        "ownership",
+        "The provider completion does not match its owned producing facts.",
       );
-      if (deadline._tag === "Failure") {
-        if (deadline.failure.code !== "TIME_LIMIT") return yield* deadline.failure;
-        admission = "expired";
-      }
-    }
-    if (admission !== "completed") {
-      yield* sql`UPDATE review_attempts SET state = 'cancelled', remote_stop = 'unknown', body = ${canonical({ ...attempt, state: "cancelled", remoteStop: "unknown" })} WHERE id = ${attempt.id}`;
-      yield* appendNextRaw(job.id, {
-        type: "task.limited",
-        handler: "information",
-        at: new Date().toISOString(),
-        payload: {
-          taskId: task.id,
-          role: task.role,
-          code: admission === "cancelled" ? "CANCELLED" : "TIME_LIMIT",
-          native,
-          remoteStop: "unknown",
-        },
-      });
-      return admission;
-    }
-    const artifact = yield* decode(StoredArtifact, {
-      id: `role-output-${task.id}`,
-      reviewId: job.id,
-      snapshotId: task.snapshotId,
-      kind: "role-artifact",
-      content: output.artifact,
-      digest: Result.digest(Result.canonicalJson(output.artifact)),
-    });
-    yield* allowedSnapshot(job, artifact.snapshotId);
-    yield* immutable(
-      "review_artifacts",
-      "id",
-      artifact.id,
-      canonical(artifact),
-      sql`INSERT INTO review_artifacts (id, review_id, snapshot_id, body) VALUES (${artifact.id}, ${artifact.reviewId}, ${artifact.snapshotId}, ${canonical(artifact)})`,
-    );
-    yield* sql`UPDATE review_attempts SET state = 'completed', remote_stop = 'unknown', body = ${canonical({ ...attempt, state: "completed", remoteStop: "unknown" })} WHERE id = ${attempt.id}`;
-    yield* appendNextRaw(job.id, {
-      type: "task.completed",
-      handler: "information",
-      at: new Date().toISOString(),
-      payload: {
-        taskId: task.id,
-        role: task.role,
-        artifactId: artifact.id,
-        native,
-        requestedConnectionId: task.route.connectionId,
-        requestedModel: task.route.model,
-        actualConnectionId: output.actualConnectionId,
-        actualModel: output.actualModel,
-        usage: output.usage,
-        remoteStop: "unknown",
-      },
-    });
-    return admission;
+    const events = yield* settlementEvents(task);
+    const reservations = events.filter((event) => event.type === "model.request-reserved");
+    const progress = events.filter((event) => event.type === "provider-review.progress");
+    if (
+      reservations.length !== 1 ||
+      reservations[0]!.sequence !== facts.reservationSequence ||
+      reservations[0]!.payload.kind !== "native-dispatch" ||
+      progress.length !== 5 ||
+      progress.some(
+        (event) => event.payload.attemptId !== attempt.id || event.payload.late === true,
+      ) ||
+      canonical(progress.map((event) => event.payload.phase)) !==
+        canonical(["prepared", "dispatch-reserved", "initialized", "terminal", "closed"]) ||
+      canonical(progress[4]!.payload.providerReview) !== canonical(facts)
+    )
+      return yield* error(
+        "ownership",
+        "The provider completion lacks its original monotonic progress.",
+      );
+    const prepared = yield* decodeT3Progress(progress[0]!.payload.progress);
+    const reserved = yield* decodeT3Progress(progress[1]!.payload.progress);
+    const initialized = yield* decodeT3Progress(progress[2]!.payload.progress);
+    const terminal = yield* decodeT3Progress(progress[3]!.payload.progress);
+    const closed = yield* decodeT3Progress(progress[4]!.payload.progress);
+    if (
+      prepared.phase !== "prepared" ||
+      prepared.driver !== facts.driver ||
+      prepared.bindingIdentity !== connection.bindingIdentity ||
+      prepared.reviewProfileId !== connection.reviewProfileId ||
+      prepared.bridgeVersion !== connection.bridgeVersion ||
+      reserved.phase !== "dispatch-reserved" ||
+      reserved.reservationSequence !== facts.reservationSequence ||
+      initialized.phase !== "initialized" ||
+      initialized.policy !== "accepted" ||
+      initialized.profileId !== connection.reviewProfileId ||
+      initialized.actualModel !== task.route.model ||
+      initialized.observedRuntimeVersion !== facts.observedRuntimeVersion ||
+      initialized.inventoryDigest !== prepared.inventoryDigest ||
+      initialized.qualification === null ||
+      initialized.qualification.runtimeVersion !== facts.observedRuntimeVersion ||
+      initialized.qualification.model !== task.route.model ||
+      initialized.qualification.role !== task.role ||
+      initialized.qualification.profileId !== connection.reviewProfileId ||
+      initialized.qualification.evidenceId !== facts.qualificationEvidenceId ||
+      terminal.phase !== "terminal" ||
+      terminal.reason !== "completed" ||
+      terminal.inputTokens !== facts.inputTokens ||
+      terminal.outputTokens !== facts.outputTokens ||
+      closed.phase !== "closed" ||
+      closed.ownedSession !== "stopped" ||
+      closed.pendingOwnedWork !== "none" ||
+      closed.toolAdmission !== "closed" ||
+      closed.toolsDrained !== "drained"
+    )
+      return yield* error(
+        "ownership",
+        "The provider completion lacks exact qualification or owned closure.",
+      );
+    return yield* settleTrustedTask(task, saved, attempt, job, output, {}, events);
   }, transaction);
   const recordNativeProgress = Effect.fn("ReviewStore.recordNativeProgress")(function* (
     taskId: C.TaskId,
@@ -1949,6 +2149,7 @@ const make = Effect.gen(function* () {
     recordT3ProviderProgress,
     completeDirectTask,
     completeNativeTask,
+    completeT3ProviderTask,
     putCandidate,
     putObservation,
     putDecision,

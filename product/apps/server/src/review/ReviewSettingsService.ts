@@ -15,6 +15,7 @@ import * as Capabilities from "./ReviewCapabilityService.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Instances from "../provider/Services/ProviderInstanceRegistry.ts";
+import * as ProviderReview from "../orchestration-v2/ProviderReview.ts";
 import { resolveClaudeHomePath } from "../provider/Drivers/ClaudeHome.ts";
 import { expandHomePath } from "../pathExpansion.ts";
 
@@ -39,6 +40,7 @@ const native = Configuration.NativeConnectionConfiguration;
 const trustedNative = Configuration.NativeTrustedHostConnectionConfiguration;
 const messages = Configuration.MessagesConnectionConfiguration;
 export const TrustedReviewConnection = Schema.Union([
+  C.T3ProviderReviewConnectionCommand,
   Schema.Struct({
     kind: Configuration.OpenRouterConnectionConfiguration.fields.kind,
     dialect: Configuration.OpenRouterConnectionConfiguration.fields.dialect,
@@ -196,6 +198,9 @@ export class ReviewSettingsService extends Context.Service<
     readonly resolveNativeBinding: (
       connectionId: C.ConnectionId,
     ) => Effect.Effect<Configuration.NativeTrustedHostConnectionConfiguration, C.ReviewError>;
+    readonly resolveT3Binding: (
+      connectionId: C.ConnectionId,
+    ) => Effect.Effect<Configuration.T3ProviderConnectionConfiguration, C.ReviewError>;
   }
 >()("t3/review/ReviewSettingsService") {}
 const error = (code: string, message: string) =>
@@ -252,26 +257,43 @@ const publicConnection = (
             "CREDENTIAL_NOT_CHECKED",
             "Save a new credential revision and select it. Availability is checked at dispatch.",
           ),
-  ...(record.value.kind !== "claude-native"
-    ? {}
-    : {
-        native:
-          "nativeContract" in record.value
-            ? {
-                contract: record.value.nativeContract,
-                providerInstanceId: record.value.providerInstanceId,
-                configuration: record.retired
-                  ? availability("CONNECTION_RETIRED", "Select an active connection.", "retired")
-                  : availability(
-                      "NATIVE_BINDING_SAVED",
-                      "An immutable selected-host binding is saved; it is checked before launch.",
-                      "configured",
-                    ),
-                credential: { mechanism: "native", status: "unknown" },
-                compatibility: [],
-              }
-            : { contract: "fixed-policy-v1" },
-      }),
+  ...(record.value.kind === "t3-provider"
+    ? {
+        native: {
+          contract: record.value.nativeContract,
+          providerInstanceId: record.value.providerInstanceId,
+          reviewProfileId: record.value.reviewProfileId,
+          configuration: record.retired
+            ? availability("CONNECTION_RETIRED", "Select an active connection.", "retired")
+            : availability(
+                "T3_BINDING_SAVED",
+                "An immutable T3 instance binding is saved; dispatch checks the exact selection.",
+                "configured",
+              ),
+          credential: { mechanism: "native" as const, status: "unknown" as const },
+          compatibility: [],
+        },
+      }
+    : record.value.kind !== "claude-native"
+      ? {}
+      : {
+          native:
+            "nativeContract" in record.value
+              ? {
+                  contract: record.value.nativeContract,
+                  providerInstanceId: record.value.providerInstanceId,
+                  configuration: record.retired
+                    ? availability("CONNECTION_RETIRED", "Select an active connection.", "retired")
+                    : availability(
+                        "NATIVE_BINDING_SAVED",
+                        "An immutable selected-host binding is saved; it is checked before launch.",
+                        "configured",
+                      ),
+                  credential: { mechanism: "native", status: "unknown" },
+                  compatibility: [],
+                }
+              : { contract: "fixed-policy-v1" },
+        }),
 });
 const directEndpointSuffixes = {
   "openai-responses": "/responses",
@@ -316,6 +338,69 @@ const make = Effect.gen(function* () {
   const instances = yield* Instances.ProviderInstanceRegistry;
   const hostEnvironment = yield* HostProcessEnvironment;
   const platform = yield* HostProcessPlatform;
+  const t3BindingUnavailable = () =>
+    error(
+      "T3_BINDING_UNAVAILABLE",
+      "The selected T3 instance or its saved binding is unavailable. Save a new connection revision.",
+    );
+  // Read declared identity only. Snapshot/model refresh and authentication belong to T3's explicit flows.
+  const t3DeclaredProjection = Effect.fnUntraced(function* (
+    declared: C.ProviderInstanceConfig | undefined,
+    providerInstanceId: C.ProviderInstanceId,
+    reviewProfileId: string,
+  ) {
+    const instance = yield* instances.getInstance(providerInstanceId);
+    if (
+      !declared ||
+      declared.enabled === false ||
+      !instance?.enabled ||
+      instance.instanceId !== providerInstanceId ||
+      declared.driver !== instance.driverKind ||
+      instance.continuationIdentity.driverKind !== instance.driverKind
+    )
+      return yield* t3BindingUnavailable();
+    return {
+      bindingIdentity: ProviderReview.bindingIdentity({
+        instanceId: providerInstanceId,
+        driver: instance.driverKind,
+        continuationKey: instance.continuationIdentity.continuationKey,
+        profileId: reviewProfileId,
+      }),
+      driver: instance.driverKind,
+      external:
+        instance.driverKind === "opencode" &&
+        (yield* strict(C.OpenCodeSettings, declared.config ?? {})).serverUrl !== "",
+    };
+  });
+  const t3Projection = (providerInstanceId: C.ProviderInstanceId, reviewProfileId: string) =>
+    serverSettings
+      .withSettingsSnapshot((settings) =>
+        t3DeclaredProjection(
+          settings.providerInstances[providerInstanceId],
+          providerInstanceId,
+          reviewProfileId,
+        ),
+      )
+      .pipe(Effect.mapError(t3BindingUnavailable));
+  const resolveT3Binding = Effect.fn("ReviewSettingsService.resolveT3Binding")(function* (
+    connectionId: C.ConnectionId,
+  ) {
+    const saved = yield* store.getConnection(connectionId);
+    if (!saved || saved.retired || saved.value.kind !== "t3-provider")
+      return yield* t3BindingUnavailable();
+    const current = yield* t3Projection(
+      saved.value.providerInstanceId,
+      saved.value.reviewProfileId,
+    );
+    if (current.bindingIdentity !== saved.value.bindingIdentity)
+      return yield* t3BindingUnavailable();
+    if (current.external)
+      return yield* error(
+        "T3_EXTERNAL_UNSUPPORTED",
+        "External provider servers are unavailable for review.",
+      );
+    return saved.value;
+  });
   const nativeBindingUnavailable = () =>
     error(
       "NATIVE_BINDING_UNAVAILABLE",
@@ -512,13 +597,11 @@ const make = Effect.gen(function* () {
   const provision = (connection: Configuration.ConnectionConfiguration, secret?: string) =>
     Effect.uninterruptible(
       Effect.gen(function* () {
-        if (connection.kind === "t3-provider")
-          return yield* error(
-            "T3_PROVIDER_UNAVAILABLE",
-            "The selected provider review binding is unavailable.",
-          );
         if (secret !== undefined) yield* strict(secretSchema, secret);
-        if (secret !== undefined && connection.kind === "claude-native")
+        if (
+          secret !== undefined &&
+          (connection.kind === "claude-native" || connection.kind === "t3-provider")
+        )
           return yield* error(
             "CREDENTIAL_UNAVAILABLE",
             "Native connections use their integration's account mechanism.",
@@ -557,14 +640,25 @@ const make = Effect.gen(function* () {
   ) {
     yield* authority.owner();
     const value = yield* strict(TrustedReviewConnection, input);
-    if (value.kind === "claude-native" && secret !== undefined)
+    if ((value.kind === "claude-native" || value.kind === "t3-provider") && secret !== undefined)
       return yield* error(
         "CREDENTIAL_UNAVAILABLE",
         "Native connections use their integration's account mechanism.",
       );
-    if (value.kind !== "claude-native")
+    if (value.kind !== "claude-native" && value.kind !== "t3-provider")
       yield* validateUrl(value.endpoint, directEndpointSuffixes[value.kind]);
     const id = newConnectionId();
+    if (value.kind === "t3-provider") {
+      const projected = yield* t3Projection(value.providerInstanceId, value.reviewProfileId);
+      const connection = yield* strict(Configuration.T3ProviderConnectionConfiguration, {
+        ...value,
+        id,
+        identity: id,
+        bindingIdentity: projected.bindingIdentity,
+        bridgeVersion: "t3-review-bridge-v1",
+      });
+      return yield* provision(connection);
+    }
     if (value.kind === "claude-native" && "nativeContract" in value) {
       const projected = yield* nativeProjection(value.providerInstanceId);
       const connection = yield* strict(Configuration.NativeTrustedHostConnectionConfiguration, {
@@ -586,7 +680,7 @@ const make = Effect.gen(function* () {
   });
   const credentialConnection = Effect.fnUntraced(function* (id: C.ConnectionId) {
     const record = yield* store.getConnection(id);
-    if (!record || record.value.kind === "claude-native")
+    if (!record || record.value.kind === "claude-native" || record.value.kind === "t3-provider")
       return yield* error("CREDENTIAL_UNAVAILABLE", "Select an existing direct connection.");
     return record;
   });
@@ -774,6 +868,58 @@ const make = Effect.gen(function* () {
         Effect.forEach(connections, (record) =>
           Effect.gen(function* () {
             const visible = publicConnection(record);
+            if (record.retired) return visible;
+            if (record.value.kind === "t3-provider") {
+              const current = yield* Effect.result(
+                t3DeclaredProjection(
+                  settings.providerInstances[record.value.providerInstanceId],
+                  record.value.providerInstanceId,
+                  record.value.reviewProfileId,
+                ),
+              );
+              const state =
+                current._tag === "Failure" ||
+                current.success.bindingIdentity !== record.value.bindingIdentity
+                  ? availability(
+                      "T3_BINDING_UNAVAILABLE",
+                      "The selected T3 instance or its saved binding is unavailable. Save a new connection revision.",
+                    )
+                  : current.success.external
+                    ? availability(
+                        "T3_EXTERNAL_UNSUPPORTED",
+                        "External provider servers are unavailable for review.",
+                      )
+                    : current.success.driver !== "opencode"
+                      ? availability(
+                          "T3_REVIEW_DRIVER_UNSUPPORTED",
+                          "This T3 driver has no qualified review binding.",
+                        )
+                      : record.value.reviewProfileId !== "opencode-2-review-v1"
+                        ? availability(
+                            "T3_REVIEW_PROFILE_UNSUPPORTED",
+                            "The selected review profile is unsupported.",
+                          )
+                        : availability(
+                            "T3_REVIEW_UNQUALIFIED",
+                            "Exact runtime generation, version, model and role support have not been qualified.",
+                          );
+              return {
+                ...visible,
+                availability: state,
+                ...(visible.native?.contract === "native-trusted-host-v1"
+                  ? {
+                      native: {
+                        ...visible.native,
+                        configuration:
+                          current._tag === "Success" &&
+                          current.success.bindingIdentity === record.value.bindingIdentity
+                            ? visible.native.configuration
+                            : state,
+                      },
+                    }
+                  : {}),
+              };
+            }
             if (
               record.value.kind !== "claude-native" ||
               !("nativeContract" in record.value) ||
@@ -866,22 +1012,45 @@ const make = Effect.gen(function* () {
                 "Container availability is checked at execution. Preparation uses bridge networking with source validation.",
               ),
       })),
-      nativeInstances: declaredInstances
-        .filter((instance) => instance.driverKind === "claudeAgent")
-        .map((instance) => ({
-          providerInstanceId: instance.instanceId,
-          driver: "claudeAgent",
-          availability: instance.enabled
-            ? availability(
-                "NATIVE_INSTANCE_DECLARED",
-                "The selected environment declares this Claude instance. Runtime compatibility is unverified.",
-                "configured",
-              )
-            : availability(
-                "NATIVE_INSTANCE_DISABLED",
-                "Enable the instance before saving a native review connection.",
-              ),
-        })),
+      nativeInstances: yield* Effect.forEach(declaredInstances, (instance) =>
+        Effect.gen(function* () {
+          const selected = yield* Effect.result(
+            t3Projection(instance.instanceId, "opencode-2-review-v1"),
+          );
+          return {
+            providerInstanceId: instance.instanceId,
+            driver: instance.driverKind,
+            availability:
+              instance.driverKind !== "claudeAgent"
+                ? selected._tag === "Failure"
+                  ? availability(
+                      "T3_BINDING_UNAVAILABLE",
+                      "The selected T3 instance declaration is unavailable.",
+                    )
+                  : selected.success.external
+                    ? availability(
+                        "T3_EXTERNAL_UNSUPPORTED",
+                        "External provider servers are unavailable for review.",
+                      )
+                    : availability(
+                        instance.driverKind === "opencode"
+                          ? "T3_REVIEW_UNQUALIFIED"
+                          : "T3_REVIEW_DRIVER_UNSUPPORTED",
+                        "Exact runtime generation, version, model and role support have not been qualified.",
+                      )
+                : instance.enabled
+                  ? availability(
+                      "NATIVE_INSTANCE_DECLARED",
+                      "The selected environment declares this Claude instance. Runtime compatibility is unverified.",
+                      "configured",
+                    )
+                  : availability(
+                      "NATIVE_INSTANCE_DISABLED",
+                      "Enable the instance before saving a native review connection.",
+                    ),
+          };
+        }),
+      ),
     });
     if (projection === "legacy") return legacy;
     const descriptor = PreparationConfiguration.trustedHostPreparationDescriptor;
@@ -970,6 +1139,7 @@ const make = Effect.gen(function* () {
     sources,
     resolveRequirementSource,
     resolveNativeBinding,
+    resolveT3Binding,
   });
 });
 export const layer = Layer.effect(ReviewSettingsService, make);

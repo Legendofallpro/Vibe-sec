@@ -30,7 +30,7 @@ const decodeConnection = Schema.decodeUnknownSync(Configuration.PublicReviewConn
   onExcessProperty: "error",
 });
 
-it("retains a closed T3 provider selection without enabling public owner creation", () => {
+it("retains a closed T3 provider selection separately from owner intent", () => {
   const value = {
     id: "t3-review",
     identity: "revision-1",
@@ -188,6 +188,27 @@ describe("saved review configuration", () => {
     ])
       expect(() =>
         decode({ ...profile, routes: { ...profile.routes, investigation: invalid } }),
+      ).toThrow();
+    for (const options of [
+      { variant: "strict" },
+      { providerOptions: [{ id: "variant", value: "strict" }] },
+    ])
+      expect(() =>
+        decode({
+          ...profile,
+          routes: {
+            ...profile.routes,
+            discovery: {
+              ...route,
+              fallback: {
+                connectionId: route.connectionId,
+                model: "opencode-go/exact-model",
+                options,
+                nativeContract: "native-trusted-host-v1",
+              },
+            },
+          },
+        }),
       ).toThrow();
     expect(() => decode({ ...profile, id: " main-profile " })).toThrow();
   });

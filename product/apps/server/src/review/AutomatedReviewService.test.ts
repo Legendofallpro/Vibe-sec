@@ -302,13 +302,20 @@ const setup = Effect.fnUntraced(function* (
       ])) {
         if (!(yield* configuration.getConnection(route.connectionId)))
           yield* configuration.putConnection(
-            decodeResponsesConnection({
-              id: route.connectionId,
-              identity: route.connectionId,
-              label: "Original fixture route",
-              kind: "openai-responses",
-              endpoint: "https://fixture.invalid/responses",
-            }),
+            route.nativeContract === "native-trusted-host-v1"
+              ? {
+                  ...NativeRig.binding,
+                  id: route.connectionId,
+                  identity: decodeNativeIdentifier(route.connectionId),
+                  label: "Original trusted fixture route",
+                }
+              : decodeResponsesConnection({
+                  id: route.connectionId,
+                  identity: route.connectionId,
+                  label: "Original fixture route",
+                  kind: "openai-responses",
+                  endpoint: "https://fixture.invalid/responses",
+                }),
           );
       }
       yield* configuration.putExecution({
@@ -317,10 +324,14 @@ const setup = Effect.fnUntraced(function* (
         preparation: { registry: "https://registry.npmjs.org/", commands: [] },
         scripts: false,
       });
-      yield* configuration.appendProfile(
-        { profile: decodeSavedPreparationProfile(profile), executionId: "legacy-engine-fixture" },
-        0,
-      );
+      const savedProfile = {
+        profile: decodeSavedPreparationProfile(profile),
+        executionId: decodeConfigurationId("legacy-engine-fixture"),
+      };
+      // Reopening a persistent fixture reuses its immutable original version.
+      const existing = yield* configuration.getProfile(profile.id, profile.version);
+      if (existing) expect(existing.value).toEqual(savedProfile);
+      else yield* configuration.appendProfile(savedProfile, 0);
     }).pipe(Effect.provide(preparationContext));
   let captures = 0;
   let calls = 0;
@@ -2368,7 +2379,7 @@ describe("automated review engine", () => {
           profile: (base) => {
             const route = base.routes.discovery;
             const trusted = {
-              connectionId: route.connectionId,
+              connectionId: decodeConnectionId("native-intent"),
               model: route.model,
               options: {},
               nativeContract: "native-trusted-host-v1" as const,
@@ -2446,7 +2457,11 @@ describe("automated review engine", () => {
             ...base,
             routes: {
               ...base.routes,
-              discovery: { ...base.routes.discovery, nativeContract: "native-trusted-host-v1" },
+              discovery: {
+                ...base.routes.discovery,
+                connectionId: decodeConnectionId("native-intent"),
+                nativeContract: "native-trusted-host-v1",
+              },
             },
           }),
         });

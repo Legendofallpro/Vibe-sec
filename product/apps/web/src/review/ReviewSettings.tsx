@@ -93,7 +93,9 @@ export function ReviewSettings({
   const [showFirstUse, setShowFirstUse] = useState(false);
   const generation = useRef(0);
   const [kind, setKind] = useState<
-    C.ReviewConnectionCommand["kind"] | "deepseek-nonthinking-json-v1" | "openrouter-strict-v1"
+    | Exclude<C.ReviewConnectionCommand["kind"], "t3-provider">
+    | "deepseek-nonthinking-json-v1"
+    | "openrouter-strict-v1"
   >("openai-responses");
   const [routing, setRouting] = useState<"router-selected" | "only">("router-selected");
   const [editing, setEditing] = useState<C.PublicReviewSettings["profiles"][number] | null>(null);

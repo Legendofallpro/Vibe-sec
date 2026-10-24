@@ -4,8 +4,20 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import { Effect, FileSystem, Layer, Schema } from "effect";
+import {
+  Clock,
+  DateTime,
+  Context,
+  Deferred,
+  Effect,
+  FileSystem,
+  Layer,
+  Schema,
+  Stream,
+} from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { HttpServer } from "effect/unstable/http";
+import * as NetAddress from "effect/unstable/net/NetAddress";
 import * as Auth from "../auth/EnvironmentAuth.ts";
 import * as Secrets from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -23,7 +35,40 @@ import * as Settings from "./ReviewSettingsService.ts";
 import * as Capabilities from "./ReviewCapabilityService.ts";
 import * as CapabilityStore from "./ReviewCapabilityStore.ts";
 import * as CapabilityKey from "./ReviewCapabilityKey.ts";
-const decodeOwnerConnection = Schema.decodeUnknownEffect(Settings.TrustedReviewConnection);
+import * as ProviderReview from "../orchestration-v2/ProviderReview.ts";
+import * as Manager from "../orchestration-v2/ProviderSessionManager.ts";
+import * as AdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import type { ProviderAdapterV2Shape } from "../orchestration-v2/ProviderAdapter.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as IdAllocator from "../orchestration-v2/IdAllocator.ts";
+import * as Ingestor from "../orchestration-v2/ProviderEventIngestor.ts";
+import * as Executor from "../orchestration-v2/ThreadCommandExecutor.ts";
+import * as McpSessions from "../mcp/McpSessionRegistry.ts";
+import * as Application from "./ReviewApplication.ts";
+import * as Engine from "./AutomatedReviewService.ts";
+import * as Resolver from "./ReviewRunnerResolver.ts";
+import * as Runner from "./runners/ReviewRunner.ts";
+import * as Host from "./runners/ReviewMcpHost.ts";
+import * as Responses from "./runners/OpenAIResponsesRunner.ts";
+import * as Messages from "./runners/AnthropicMessagesRunner.ts";
+import * as Chat from "./runners/ChatCompletionsRunner.ts";
+import * as Native from "./runners/ClaudeReviewRunner.ts";
+import * as PreparationRig from "./testkit/PreparationRig.ts";
+import * as Preparation from "./input/SecretPreparation.ts";
+import * as Input from "./input/ModelInput.ts";
+import * as Scanner from "./input/ScannerProcess.ts";
+import * as Source from "./SourceAccess.ts";
+import * as Tools from "./runners/ReviewTools.ts";
+
+const decodeCompositionJob = Schema.decodeUnknownEffect(C.ReviewJob);
+const decodeCompositionTask = Schema.decodeUnknownEffect(C.RoleTask);
+const decodeCompositionSnapshot = Schema.decodeUnknownEffect(C.SourceSnapshot);
+const decodeOwnerConnection = Schema.decodeUnknownEffect(Settings.TrustedReviewConnection, {
+  onExcessProperty: "error",
+});
 const decodeT3Connection = Schema.decodeUnknownEffect(
   Configuration.T3ProviderConnectionConfiguration,
 );
@@ -177,7 +222,842 @@ const makeFixture = Effect.fnUntraced(function* (platform: NodeJS.Platform = "da
 });
 const fixture = makeFixture();
 
+it.live.each([
+  { qualified: true, changing: false, binding: "unchanged", fallback: false, engine: false },
+  { qualified: true, changing: false, binding: "unchanged", fallback: false, engine: true },
+  { qualified: true, changing: false, binding: "unchanged", fallback: false, engine: "mismatch" },
+  { qualified: true, changing: false, binding: "unchanged", fallback: false, engine: "malformed" },
+  { qualified: true, changing: false, binding: "unchanged", fallback: false, engine: "uncertain" },
+  { qualified: true, changing: true, binding: "unchanged", fallback: false, engine: false },
+  { qualified: false, changing: false, binding: "unchanged", fallback: false, engine: false },
+  { qualified: true, changing: false, binding: "changed", fallback: false, engine: false },
+  { qualified: true, changing: false, binding: "removed", fallback: false, engine: false },
+  { qualified: true, changing: false, binding: "retired", fallback: false, engine: false },
+  { qualified: true, changing: false, binding: "unchanged", fallback: true, engine: false },
+])(
+  "saved T3 routes share the real manager: qualified=$qualified sign-in-changing=$changing binding=$binding fallback=$fallback engine=$engine",
+  ({ qualified, changing, binding, fallback, engine }) =>
+    Effect.gen(function* () {
+      const rig = yield* fixture;
+      let handler: Host.ReviewMcpRequestHandler | undefined;
+      let sharedManager: Manager.ProviderSessionManagerV2["Service"] | undefined;
+      let opens = 0;
+      let builds = 0;
+      const selections: C.ModelSelection[] = [];
+      let bridgeStore: Reviews.ReviewStore["Service"];
+      const closure: ProviderReview.ProviderReviewClosure = {
+        ownedSession: "stopped",
+        pendingOwnedWork: "none",
+        remoteStop: "unknown",
+        descendants: "unknown",
+      };
+      const adapter: ProviderAdapterV2Shape = {
+        instanceId: rig.instanceId,
+        driver: C.ProviderDriverKind.make("opencode"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+        openSession: () => Effect.die("Review must not create chat records or sessions"),
+        review: {
+          open: (open) =>
+            Effect.gen(function* () {
+              opens++;
+              selections.push(open.modelSelection);
+              const sent = yield* Deferred.make<void>();
+              const engineSession = open.owner.reviewId === "shared-engine-review";
+              const role = (yield* bridgeStore
+                .listTasks(open.owner.reviewId)
+                .pipe(Effect.orDie)).find((task) => task.id === open.owner.taskId)!.role;
+              const initialized = yield* handler!({
+                method: "POST",
+                path: "/mcp",
+                origin: undefined,
+                authorization: open.tools.authorizationHeader,
+                body: Stream.make(
+                  Buffer.from(
+                    Result.canonicalJson({
+                      jsonrpc: "2.0",
+                      id: 1,
+                      method: "initialize",
+                      params: { protocolVersion: "2025-06-18" },
+                    }),
+                  ),
+                ),
+              }).pipe(Effect.orDie);
+              expect(initialized.status).toBe(200);
+              return {
+                ready: Effect.succeed({
+                  runtimeVersion: "fixture-2",
+                  actualModel:
+                    engineSession && engine === "mismatch"
+                      ? "foreign/claimed-model"
+                      : open.modelSelection.model,
+                  profileId: open.profileId,
+                  inventoryDigest: open.tools.inventoryDigest,
+                  policy: "accepted" as const,
+                }),
+                send: () =>
+                  Effect.gen(function* () {
+                    // The chat consumer's real manager sees this review owner and refuses a second session.
+                    const duplicate = yield* Effect.result(
+                      sharedManager!.openReview({
+                        ...open,
+                        providerSessionId: C.ProviderSessionId.make("duplicate-review-session"),
+                      }),
+                    );
+                    expect(duplicate._tag).toBe("Failure");
+                    yield* Deferred.succeed(sent, undefined);
+                  }).pipe(Effect.orDie),
+                events: Stream.unwrap(
+                  Deferred.await(sent).pipe(
+                    Effect.as(
+                      Stream.fromIterable<ProviderReview.ProviderReviewEvent>([
+                        ...(engineSession && engine === "malformed"
+                          ? [{ type: "usage" as const, inputTokens: -1, outputTokens: 5 }]
+                          : []),
+                        {
+                          type: "output",
+                          text: Result.canonicalJson(
+                            role === "reporting"
+                              ? {
+                                  role,
+                                  narrative: "No registered candidates.",
+                                  findingIds: [],
+                                  observationIds: [],
+                                }
+                              : {
+                                  role: "discovery",
+                                  candidates: [],
+                                  reviewedPaths: [],
+                                  unreviewedPaths: [],
+                                },
+                          ),
+                        },
+                        {
+                          type: "terminal",
+                          reason: engineSession && engine === "uncertain" ? "unknown" : "completed",
+                        },
+                      ]),
+                    ),
+                  ),
+                ),
+                stop: Effect.succeed(closure),
+                close: Effect.succeed(closure),
+              };
+            }),
+        },
+      };
+      const instance: ProviderInstance = {
+        instanceId: rig.instanceId,
+        displayName: "Shared fixture",
+        enabled: true,
+        driverKind: adapter.driver,
+        continuationIdentity: {
+          driverKind: adapter.driver,
+          continuationKey: "shared-private-account-revision",
+        },
+        orchestrationAdapter: adapter,
+        get snapshot(): never {
+          throw new Error("Review must not probe an account or model catalog");
+        },
+        get textGeneration(): never {
+          throw new Error("Review must not use text generation");
+        },
+      };
+      if (changing)
+        Object.defineProperty(instance, "auth", {
+          value: { isChangingCredentials: Effect.succeed(true) },
+        });
+      rig.instances.set(rig.instanceId, instance);
+      const registry = AdapterRegistry.layerFromProviderInstanceRegistry;
+      const stores = Layer.mergeAll(EventStore.layer, ProjectionStore.layer);
+      const sink = EventSink.layer.pipe(Layer.provide(stores));
+      const ingestor = Ingestor.layer.pipe(
+        Layer.provide(Layer.mergeAll(sink, stores, IdAllocator.layer, Executor.layer)),
+      );
+      const manager = Layer.effect(
+        Manager.ProviderSessionManagerV2,
+        Effect.gen(function* () {
+          builds++;
+          return yield* Manager.ProviderSessionManagerV2;
+        }),
+      ).pipe(
+        Layer.provide(
+          Manager.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                registry,
+                stores,
+                sink,
+                ingestor,
+                IdAllocator.layer,
+                Layer.effect(McpSessions.McpSessionRegistry, McpSessions.__testing.make()).pipe(
+                  Layer.provide(
+                    Layer.mergeAll(
+                      Layer.succeed(HttpServer.HttpServer, {
+                        address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 43123),
+                        serve: () => Effect.void,
+                      }),
+                      Layer.succeed(ServerEnvironment.ServerEnvironment, {
+                        getEnvironmentId: Effect.succeed(
+                          C.EnvironmentId.make("synthetic-review-environment"),
+                        ),
+                        getDescriptor: Effect.die("Review does not inspect environment metadata"),
+                      }),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      class ChatOwner extends Context.Service<
+        ChatOwner,
+        Manager.ProviderSessionManagerV2["Service"]
+      >()("t3/review/ReviewSettingsService.test/ChatOwner") {}
+      const chatOwner = Layer.effect(ChatOwner, Manager.ProviderSessionManagerV2);
+      const transport = Layer.succeed(Host.ReviewMcpTransport, {
+        listen: (callback) =>
+          Effect.sync(() => {
+            handler = callback;
+            return {
+              endpoint: "http://127.0.0.1:49101/mcp",
+              token: "synthetic-task-token",
+              privateValues: [],
+              allocatedValues: [],
+              close: Effect.void,
+              failure: Effect.never,
+            };
+          }),
+      });
+      const scannerIO: Scanner.ScannerProcessIO["Service"] = {
+        acquire: () =>
+          Effect.succeed({
+            writeInput: () => Effect.void,
+            closeInput: () => Effect.void,
+            stdout: Stream.make(Buffer.from("[]")),
+            stderr: Stream.empty,
+            terminate: () => Effect.void,
+            kill: () => Effect.void,
+            closed: Effect.succeed({ exitCode: 0 }),
+          }),
+      };
+      const ports = Layer.mergeAll(
+        registry,
+        manager,
+        Layer.succeed(Scanner.ScannerProcessIO, scannerIO),
+        Layer.succeed(PreparationConfiguration.PreparationConfiguration, {
+          resolve: (execution) => Effect.succeed(PreparationRig.qualified(execution)),
+          declarations: () => Effect.succeed([]),
+        }),
+        Application.sourceReaderLayer,
+        transport,
+        Layer.succeed(Responses.ResponsesHttp, { post: () => Effect.die("No direct dispatch") }),
+        Layer.succeed(Messages.MessagesHttp, { post: () => Effect.die("No direct dispatch") }),
+        Layer.succeed(Chat.ChatHttp, { post: () => Effect.die("No direct dispatch") }),
+        Native.unverifiedPolicyLayer,
+        Layer.succeed(Native.NativeProcess, {
+          run: () => Effect.die("No historical runtime dispatch"),
+        }),
+      );
+      const graph = Layer.mergeAll(Application.layer, chatOwner).pipe(
+        Layer.provideMerge(ports),
+        Layer.provideMerge(rig.layer),
+      );
+      yield* Effect.gen(function* () {
+        sharedManager = yield* ChatOwner;
+        expect(yield* Manager.ProviderSessionManagerV2).toBe(sharedManager);
+        const settings = yield* Settings.ReviewSettingsService;
+        const configuration = yield* Configuration.ReviewConfigurationStore;
+        const store = yield* Reviews.ReviewStore;
+        bridgeStore = store;
+        const serverSettings = yield* ServerSettings.ServerSettingsService;
+        yield* serverSettings.updateProviderInstance({
+          operation: "upsert",
+          instanceId: rig.instanceId,
+          instance: { driver: adapter.driver, enabled: true, config: {} },
+        });
+        const saved = yield* settings.saveConnection({
+          kind: "t3-provider",
+          providerInstanceId: rig.instanceId,
+          reviewProfileId: "opencode-2-review-v1",
+          nativeContract: "native-trusted-host-v1",
+          label: "Shared instance",
+        });
+        const fallbackConnection = yield* settings.saveConnection({
+          kind: "t3-provider",
+          providerInstanceId: rig.instanceId,
+          reviewProfileId: "opencode-2-review-v1",
+          nativeContract: "native-trusted-host-v1",
+          label: "Explicit fallback",
+        });
+        const route = {
+          connectionId: saved.id,
+          model: "opencode-go/exact-model",
+          options: {},
+          nativeContract: "native-trusted-host-v1" as const,
+          fallback: {
+            connectionId: fallbackConnection.id,
+            model: "opencode-go/exact-fallback",
+            options: {},
+            nativeContract: "native-trusted-host-v1" as const,
+          },
+        };
+        const selectedRoute = fallback ? { ...route.fallback, fallback: null } : route;
+        yield* configuration.putExecution(PreparationRig.execution);
+        const profile = yield* settings.saveProfile({
+          id: C.ProfileId.make("shared-manager-profile"),
+          expectedVersion: 0,
+          executionId: PreparationRig.execution.id,
+          routes: { discovery: route, investigation: route, challenge: route, reporting: route },
+          limits: {
+            jobMs: 90000,
+            taskMs: 60000,
+            checkMs: 60000,
+            preparationMs: 60000,
+            modelRequests: 6,
+            interventionsPerCandidate: 8,
+          },
+        });
+        const job = yield* decodeCompositionJob({
+          id: "shared-review",
+          state: "queued",
+          snapshotId: "shared-snapshot",
+          baseSnapshotId: "shared-snapshot",
+          profile,
+          cancellationReason: null,
+          input: {
+            repositoryId: "shared-repo",
+            mode: "automatic",
+            input: { kind: "saved", baseRef: "base" },
+            profileId: profile.id,
+            profileVersion: profile.version,
+            requirements: [
+              {
+                id: "shared-requirement",
+                source: "owner",
+                revision: "1",
+                text: "Review the prepared fixture",
+                digest: Result.digest("Review the prepared fixture"),
+              },
+            ],
+            exclusions: [],
+            limits: null,
+            targetProfileId: null,
+            nativeContractIntent: "native-trusted-host-v1",
+          },
+        });
+        yield* store.putSnapshot(
+          yield* decodeCompositionSnapshot({
+            id: job.snapshotId,
+            repositoryId: "shared-repo",
+            root: "/synthetic/source",
+            baseCommit: "base",
+            headCommit: null,
+            files: [],
+            requirementsDigest: "requirements",
+            configDigest: "configuration",
+          }),
+        );
+        yield* store.accept(job, "owner", "shared-receipt", "shared-digest");
+        yield* store.updateJob(job.id, { state: "running" });
+        yield* store.appendNext(job.id, {
+          type: "execution.selected",
+          handler: "information",
+          intentId: "execution-selection",
+          at: DateTime.formatIso(DateTime.makeUnsafe(0)),
+          payload: { identity: PreparationRig.execution.id },
+        });
+        yield* store.appendNext(job.id, {
+          type: "review.start",
+          handler: "dispatch",
+          intentId: "review-pipeline",
+          at: DateTime.formatIso(DateTime.makeUnsafe(0)),
+          payload: { operation: "review.pipeline", executionIdentity: PreparationRig.execution.id },
+        });
+        const task = yield* decodeCompositionTask({
+          id: "shared-task",
+          reviewId: job.id,
+          snapshotId: job.snapshotId,
+          role: "discovery",
+          route: selectedRoute,
+          remaining: profile.limits,
+          contextArtifactIds: [],
+        });
+        yield* store.putTask(task);
+        yield* Tools.bindTaskFocus(store, task, []);
+        const now = yield* Clock.currentTimeMillis;
+        yield* store.appendNext(job.id, {
+          type: "task.dispatch",
+          handler: "dispatch",
+          intentId: `task:${task.id}`,
+          at: DateTime.formatIso(DateTime.makeUnsafe(now)),
+          payload: {
+            taskId: task.id,
+            role: task.role,
+            attemptId: "shared-attempt",
+            deadline: now + 60000,
+          },
+        });
+        yield* store.putAttempt({
+          id: "shared-attempt",
+          taskId: task.id,
+          state: "running",
+          requestDigest: Result.digest(Result.canonicalJson(task)),
+          remoteStop: "unknown",
+        });
+        const session = yield* Preparation.SecretPreparationFactory.pipe(
+          Effect.flatMap((factory) =>
+            factory.open(job, PreparationRig.qualified(PreparationRig.execution)),
+          ),
+          Effect.provide(PreparationRig.sessionLayer(new Map(), scannerIO)),
+        );
+        const signal = yield* Effect.abortSignal;
+        const modelInput = yield* Input.ModelInput.pipe(
+          Effect.provide(
+            Input.layer(task, {
+              taskId: task.id,
+              window: {
+                taskId: task.id,
+                taskDeadline: now + 60000,
+                jobDeadline: now + 60000,
+                preparationDeadline: now + 60000,
+              },
+              signal,
+              inputOwned: { retainUntil: () => Effect.void },
+            }),
+          ),
+          Effect.provideService(Preparation.SecretPreparation, session),
+          Effect.provideService(Source.SourceAccess, {
+            read: () => Effect.die("No source read"),
+            search: () => Effect.die("No source search"),
+          }),
+        );
+        if (binding === "changed") {
+          const changed = Object.create(instance) as ProviderInstance;
+          Object.defineProperty(changed, "continuationIdentity", {
+            value: { driverKind: adapter.driver, continuationKey: "new-account-binding" },
+          });
+          rig.instances.set(rig.instanceId, changed);
+        } else if (binding === "removed") rig.instances.delete(rig.instanceId);
+        else if (binding === "retired") yield* settings.retireConnection(saved.id);
+        const resolver = yield* Resolver.ReviewRunnerResolver;
+        const result = yield* Effect.result(
+          resolver
+            .run(task, { invoke: () => Effect.die("No tool call") }, signal, modelInput, {
+              retainUntil: () => Effect.void,
+            })
+            .pipe(
+              Effect.provideService(Runner.RequestBudget, {
+                reserve: (current, kind) => store.reserveRequest(current, kind).pipe(Effect.asVoid),
+              }),
+            ),
+        );
+        expect(result._tag === "Failure" ? result.failure.code : result.success.status).toBe(
+          binding !== "unchanged"
+            ? "T3_BINDING_UNAVAILABLE"
+            : !qualified
+              ? "CONNECTION_UNAVAILABLE"
+              : changing
+                ? "uncertain"
+                : "completed",
+        );
+        expect(builds).toBe(1);
+        if (!qualified || changing || binding !== "unchanged") {
+          expect(opens).toBe(0);
+          if (!qualified || binding !== "unchanged") expect(handler).toBeUndefined();
+          expect(rig.credentialAcquisitions()).toBe(0);
+          return;
+        }
+        if (result._tag !== "Success") return;
+        expect(result.success.providerReview).toMatchObject({
+          actualModel: selectedRoute.model,
+          connectionId: selectedRoute.connectionId,
+          initialization: "accepted",
+          dispatchCount: 1,
+          ownedSession: "stopped",
+          internalRequests: "unknown",
+          cost: "unknown",
+        });
+        expect(selections).toEqual([
+          { instanceId: rig.instanceId, model: selectedRoute.model, options: [] },
+        ]);
+        expect(opens).toBe(1);
+        expect(builds).toBe(1);
+        expect(rig.credentialAcquisitions()).toBe(0);
+        if (engine) {
+          yield* store.updateJob(job.id, { state: "completed" });
+          const engineJob = { ...job, id: C.ReviewId.make("shared-engine-review") };
+          yield* store.accept(engineJob, "owner", "shared-engine-receipt", "shared-engine-digest");
+          yield* store.appendNext(engineJob.id, {
+            type: "execution.selected",
+            handler: "information",
+            intentId: "execution-selection",
+            at: DateTime.formatIso(yield* DateTime.now),
+            payload: { identity: PreparationRig.execution.id },
+          });
+          yield* store.appendNext(engineJob.id, {
+            type: "review.start",
+            handler: "dispatch",
+            intentId: "review-pipeline",
+            at: DateTime.formatIso(yield* DateTime.now),
+            payload: {
+              operation: "review.pipeline",
+              executionIdentity: PreparationRig.execution.id,
+            },
+          });
+          const service = yield* Engine.AutomatedReviewService;
+          yield* service.dispatchPending();
+          yield* service.drain();
+          const attempts = yield* store.listAttempts(engineJob.id);
+          if (engine !== true) {
+            expect(attempts).toHaveLength(1);
+            expect(attempts[0]?.state).toBe("uncertain");
+            expect(attempts[0]?.providerReview).toMatchObject({
+              ownedSession: "stopped",
+              pendingOwnedWork: "none",
+              toolsDrained: "drained",
+              internalRequests: "unknown",
+              cost: "unknown",
+            });
+            const tasks = yield* store.listTasks(engineJob.id);
+            expect(tasks).toHaveLength(1);
+            expect(
+              yield* store.getArtifact(C.ArtifactId.make(`role-output-${tasks[0]!.id}`)),
+            ).toBeNull();
+            const events = yield* store.events(engineJob.id);
+            expect(events.some((event) => event.type === "task.completed")).toBe(false);
+            const refusal = events.find((event) => event.type === "task.limited");
+            expect(refusal?.payload).toMatchObject({
+              remoteStop: "unknown",
+              usage: {
+                controllableDispatches: 1,
+                nativeInternalRequests: "unknown",
+                nativeCost: "unknown",
+                inputTokens: null,
+                outputTokens: null,
+              },
+            });
+            expect(Result.canonicalJson(refusal?.payload)).not.toMatch(
+              /foreign\/claimed-model|bindingIdentity|connectionIdentity/,
+            );
+            expect(opens).toBe(2);
+            return;
+          }
+          expect(attempts[0]?.providerReview).toMatchObject({
+            initialization: "accepted",
+            terminal: "completed",
+            ownedSession: "stopped",
+            pendingOwnedWork: "none",
+            toolsDrained: "drained",
+          });
+          expect(
+            (yield* store.get(engineJob.id))?.state,
+            Result.canonicalJson(
+              (yield* store.events(engineJob.id))
+                .filter((event) => event.type === "task.limited")
+                .map((event) => event.payload.code),
+            ),
+          ).toBe("completed");
+          expect(attempts).toHaveLength(2);
+          expect(attempts.every((attempt) => attempt.state === "completed")).toBe(true);
+          for (const task of yield* store.listTasks(engineJob.id))
+            expect(
+              yield* store.getArtifact(C.ArtifactId.make(`role-output-${task.id}`)),
+            ).toMatchObject({ kind: "role-artifact", content: { role: task.role } });
+          expect(
+            yield* store.getArtifact(C.ArtifactId.make(`review-report-${engineJob.id}`)),
+          ).toMatchObject({ kind: "review-report" });
+          expect(opens).toBe(3);
+        }
+      }).pipe(
+        Effect.provide(graph),
+        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        Effect.provideService(
+          ProviderReview.ReviewQualifications,
+          qualified
+            ? [
+                {
+                  driver: adapter.driver,
+                  runtimeVersion: "fixture-2",
+                  model: fallback ? "opencode-go/exact-fallback" : "opencode-go/exact-model",
+                  role: "discovery",
+                  profileId: "opencode-2-review-v1",
+                  evidenceId: "synthetic-only",
+                },
+                ...(engine
+                  ? [
+                      {
+                        driver: adapter.driver,
+                        runtimeVersion: "fixture-2",
+                        model: "opencode-go/exact-model",
+                        role: "reporting" as const,
+                        profileId: "opencode-2-review-v1",
+                        evidenceId: "synthetic-only-reporting",
+                      },
+                    ]
+                  : []),
+              ]
+            : [],
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
 it.layer(NodeServices.layer)("review owner settings", (it) => {
+  it.effect(
+    "T3 retained binding refuses account identity drift, removal, disablement and retirement",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const configuration = yield* Configuration.ReviewConfigurationStore;
+          const serverSettings = yield* ServerSettings.ServerSettingsService;
+          const command = {
+            kind: "t3-provider",
+            providerInstanceId: rig.instanceId,
+            reviewProfileId: "opencode-2-review-v1",
+            nativeContract: "native-trusted-host-v1",
+            label: "Exact binding",
+          } as const;
+          const saved = yield* settings.saveConnection(command);
+          const original = yield* settings.resolveT3Binding(saved.id);
+          const changed = Object.create(rig.nativeInstance) as ProviderInstance;
+          Object.defineProperty(changed, "continuationIdentity", {
+            value: {
+              driverKind: rig.nativeInstance.driverKind,
+              continuationKey: "changed-account-canary",
+            },
+          });
+          rig.instances.set(rig.instanceId, changed);
+          expect((yield* Effect.flip(settings.resolveT3Binding(saved.id))).code).toBe(
+            "T3_BINDING_UNAVAILABLE",
+          );
+          expect(
+            (yield* settings.status()).connections.find((entry) => entry.id === saved.id)?.native,
+          ).toMatchObject({ configuration: { code: "T3_BINDING_UNAVAILABLE", status: "limited" } });
+          const replacement = yield* settings.saveConnection(command);
+          expect(replacement.id).not.toBe(saved.id);
+          expect((yield* settings.resolveT3Binding(replacement.id)).bindingIdentity).not.toBe(
+            original.bindingIdentity,
+          );
+          rig.instances.delete(rig.instanceId);
+          expect((yield* Effect.flip(settings.resolveT3Binding(saved.id))).code).toBe(
+            "T3_BINDING_UNAVAILABLE",
+          );
+          rig.instances.set(rig.instanceId, rig.nativeInstance);
+          yield* serverSettings.updateProviderInstance({
+            operation: "upsert",
+            instanceId: rig.instanceId,
+            instance: { driver: rig.nativeInstance.driverKind, enabled: false, config: {} },
+          });
+          expect((yield* Effect.flip(settings.resolveT3Binding(saved.id))).code).toBe(
+            "T3_BINDING_UNAVAILABLE",
+          );
+          yield* serverSettings.updateProviderInstance({
+            operation: "upsert",
+            instanceId: rig.instanceId,
+            instance: { driver: rig.nativeInstance.driverKind, enabled: true, config: {} },
+          });
+          expect(yield* settings.resolveT3Binding(saved.id)).toEqual(original);
+          yield* settings.retireConnection(saved.id);
+          expect((yield* Effect.flip(settings.resolveT3Binding(saved.id))).code).toBe(
+            "T3_BINDING_UNAVAILABLE",
+          );
+          expect(
+            (yield* settings.status()).connections.some((entry) => entry.id === saved.id),
+          ).toBe(false);
+          expect(yield* configuration.getConnection(saved.id)).toEqual({
+            value: original,
+            retired: true,
+          });
+          expect(rig.credentialAcquisitions()).toBe(0);
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect(
+    "T3 status distinguishes unqualified local profiles from external and unsupported selections without probing",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        const instance = Object.create(rig.nativeInstance) as ProviderInstance;
+        const driver = C.ProviderDriverKind.make("opencode");
+        Object.defineProperties(instance, {
+          driverKind: { value: driver },
+          continuationIdentity: {
+            value: { driverKind: driver, continuationKey: "local-native-canary" },
+          },
+        });
+        rig.instances.set(rig.instanceId, instance);
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const serverSettings = yield* ServerSettings.ServerSettingsService;
+          const update = (serverUrl: string) =>
+            serverSettings.updateProviderInstance({
+              operation: "upsert",
+              instanceId: rig.instanceId,
+              instance: { driver, enabled: true, config: { serverUrl } },
+            });
+          yield* update("");
+          const command = {
+            kind: "t3-provider",
+            providerInstanceId: rig.instanceId,
+            reviewProfileId: "opencode-2-review-v1",
+            nativeContract: "native-trusted-host-v1",
+            label: "Local T3",
+          } as const;
+          const saved = yield* settings.saveConnection(command);
+          const unsupported = yield* settings.saveConnection({
+            ...command,
+            reviewProfileId: "future-profile",
+          });
+          let status = yield* settings.status();
+          expect(status.connections.find((entry) => entry.id === saved.id)?.availability.code).toBe(
+            "T3_REVIEW_UNQUALIFIED",
+          );
+          expect(
+            status.connections.find((entry) => entry.id === unsupported.id)?.availability.code,
+          ).toBe("T3_REVIEW_PROFILE_UNSUPPORTED");
+          expect(status.nativeInstances).toContainEqual({
+            providerInstanceId: rig.instanceId,
+            driver,
+            availability: expect.objectContaining({
+              code: "T3_REVIEW_UNQUALIFIED",
+              status: "limited",
+            }),
+          });
+          yield* update("http://external-private-canary:4096");
+          expect((yield* Effect.flip(settings.resolveT3Binding(saved.id))).code).toBe(
+            "T3_EXTERNAL_UNSUPPORTED",
+          );
+          status = yield* settings.status();
+          expect(status.connections.find((entry) => entry.id === saved.id)?.availability.code).toBe(
+            "T3_EXTERNAL_UNSUPPORTED",
+          );
+          expect(Result.canonicalJson(status)).not.toMatch(
+            /external-private-canary|local-native-canary|bindingIdentity/,
+          );
+          expect(yield* ProviderReview.ReviewQualifications).toEqual([]);
+          expect(rig.credentialAcquisitions()).toBe(0);
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect(
+    "T3 saves a private immutable instance binding without qualifying or accessing its account",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const command = {
+            kind: "t3-provider",
+            providerInstanceId: rig.instanceId,
+            reviewProfileId: "opencode-2-review-v1",
+            nativeContract: "native-trusted-host-v1",
+            label: "Shared T3",
+          } as const;
+          const result = yield* Effect.result(settings.saveConnection(command));
+          expect(result._tag).toBe("Success");
+          if (result._tag !== "Success") return;
+          const saved = result.success;
+          const original = (yield* store.getConnection(saved.id))!.value;
+          expect(original).toMatchObject({
+            ...command,
+            bindingIdentity: ProviderReview.bindingIdentity({
+              instanceId: rig.instanceId,
+              driver: rig.nativeInstance.driverKind,
+              continuationKey: rig.nativeInstance.continuationIdentity.continuationKey,
+              profileId: command.reviewProfileId,
+            }),
+            bridgeVersion: "t3-review-bridge-v1",
+          });
+          expect(saved.availability.status).toBe("limited");
+          expect(saved.native).toMatchObject({
+            reviewProfileId: command.reviewProfileId,
+            credential: { mechanism: "native", status: "unknown" },
+          });
+          const next = yield* settings.saveConnection(command);
+          expect(next.id).not.toBe(saved.id);
+          expect((yield* store.getConnection(saved.id))!.value).toEqual(original);
+          expect((yield* Effect.flip(settings.putCredential(saved.id, "private-key"))).code).toBe(
+            "CREDENTIAL_UNAVAILABLE",
+          );
+          expect((yield* Effect.flip(settings.removeCredential(saved.id))).code).toBe(
+            "CREDENTIAL_UNAVAILABLE",
+          );
+          const status = yield* settings.status();
+          expect(
+            status.connections.find((entry) => entry.id === saved.id)?.availability.status,
+          ).toBe("limited");
+          expect(yield* ProviderReview.ReviewQualifications).toEqual([]);
+          expect(Result.canonicalJson([saved, status])).not.toMatch(
+            /bindingIdentity|private-continuation-canary|private-config-canary|os-home-canary/,
+          );
+          expect(rig.credentialAcquisitions()).toBe(0);
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect(
+    "T3 owner input refuses private fields, secrets and unavailable instances before saving",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const store = yield* Configuration.ReviewConfigurationStore;
+          const command = {
+            kind: "t3-provider",
+            providerInstanceId: rig.instanceId,
+            reviewProfileId: "opencode-2-review-v1",
+            nativeContract: "native-trusted-host-v1",
+            label: "Shared T3",
+          } as const;
+          for (const extra of [
+            { bindingIdentity: "a".repeat(64) },
+            { endpoint: "https://private.invalid" },
+            { continuationKey: "private" },
+            { executable: "/private/bin" },
+          ])
+            expect(
+              (yield* Effect.flip(settings.saveConnection({ ...command, ...extra }))).code,
+            ).toBe("CONFIGURATION_INVALID");
+          expect(
+            (yield* Effect.flip(settings.saveConnection(command, "private-secret"))).code,
+          ).toBe("CREDENTIAL_UNAVAILABLE");
+          const limited = {
+            ...principal,
+            scopes: new Set<C.AuthEnvironmentScope>(["review:write"]),
+          };
+          expect(
+            (yield* Effect.flip(
+              settings
+                .saveConnection(command)
+                .pipe(Effect.provideService(C.EnvironmentAuthenticatedPrincipal, limited)),
+            )).code,
+          ).toBe("FORBIDDEN");
+          rig.instances.delete(rig.instanceId);
+          expect((yield* Effect.flip(settings.saveConnection(command))).code).toBe(
+            "T3_BINDING_UNAVAILABLE",
+          );
+          expect(yield* store.listConnections()).toEqual([]);
+          expect(rig.credentialAcquisitions()).toBe(0);
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
   it.effect(
     "native contract saves an immutable unverified selected-host revision without credentials",
     () =>
@@ -1442,37 +2322,39 @@ it.layer(NodeServices.layer)("capability inspection saved revisions", (it) => {
   );
 });
 
-it.effect("retained T3 settings project unavailable without enabling an owner save input", () =>
-  Effect.gen(function* () {
-    const rig = yield* fixture;
-    yield* Effect.gen(function* () {
-      const store = yield* Configuration.ReviewConfigurationStore;
-      const settings = yield* Settings.ReviewSettingsService;
-      const saved = yield* decodeT3Connection({
-        id: "t3-review",
-        identity: "t3-revision",
-        label: "T3 provider",
-        kind: "t3-provider",
-        nativeContract: "native-trusted-host-v1",
-        providerInstanceId: "opencode-work",
-        bindingIdentity: "a".repeat(64),
-        reviewProfileId: "profile-v1",
-        bridgeVersion: "t3-review-bridge-v1",
-      });
-      yield* store.putConnection(saved);
-      const publicSettings = yield* settings.status();
-      expect(
-        publicSettings.connections.find((connection) => connection.id === saved.id),
-      ).toMatchObject({
-        kind: "t3-provider",
-        availability: { code: "T3_PROVIDER_UNAVAILABLE", status: "limited" },
-      });
-      expect(Result.canonicalJson(publicSettings)).not.toContain(saved.bindingIdentity);
-      expect((yield* decodeOwnerConnection(saved).pipe(Effect.exit))._tag).toBe("Failure");
-      expect(rig.credentialAcquisitions()).toBe(0);
-    }).pipe(
-      Effect.provide(rig.layer),
-      Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
-    );
-  }).pipe(Effect.provide(NodeServices.layer)),
+it.effect(
+  "retained T3 settings report a missing exact instance without exposing private saved authority",
+  () =>
+    Effect.gen(function* () {
+      const rig = yield* fixture;
+      yield* Effect.gen(function* () {
+        const store = yield* Configuration.ReviewConfigurationStore;
+        const settings = yield* Settings.ReviewSettingsService;
+        const saved = yield* decodeT3Connection({
+          id: "t3-review",
+          identity: "t3-revision",
+          label: "T3 provider",
+          kind: "t3-provider",
+          nativeContract: "native-trusted-host-v1",
+          providerInstanceId: "opencode-work",
+          bindingIdentity: "a".repeat(64),
+          reviewProfileId: "profile-v1",
+          bridgeVersion: "t3-review-bridge-v1",
+        });
+        yield* store.putConnection(saved);
+        const publicSettings = yield* settings.status();
+        expect(
+          publicSettings.connections.find((connection) => connection.id === saved.id),
+        ).toMatchObject({
+          kind: "t3-provider",
+          availability: { code: "T3_BINDING_UNAVAILABLE", status: "limited" },
+        });
+        expect(Result.canonicalJson(publicSettings)).not.toContain(saved.bindingIdentity);
+        expect((yield* decodeOwnerConnection(saved).pipe(Effect.exit))._tag).toBe("Failure");
+        expect(rig.credentialAcquisitions()).toBe(0);
+      }).pipe(
+        Effect.provide(rig.layer),
+        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

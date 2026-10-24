@@ -698,6 +698,55 @@ it.effect("retains immutable T3 selections with the explicit trusted contract", 
       expect(
         yield* Effect.flip(store.putConnection({ ...t3, bindingIdentity: "b".repeat(64) })),
       ).toMatchObject({ code: "CONFIGURATION_CONFLICT" });
+      yield* store.putExecution(execution);
+      yield* store.putConnection(direct);
+      const fallback = {
+        connectionId: t3.id,
+        model: "opencode-go/exact-fallback",
+        options: {},
+        nativeContract: "native-trusted-host-v1" as const,
+      };
+      const savedRoute = { ...route, fallback };
+      const mixed = {
+        ...profile,
+        profile: {
+          ...profile.profile,
+          routes: { ...profile.profile.routes, discovery: savedRoute },
+        },
+      };
+      yield* store.appendProfile(mixed, 0);
+      expect(
+        (yield* store.getProfile(mixed.profile.id, 1))?.value.profile.routes.discovery,
+      ).toEqual(savedRoute);
+      const next = (discovery: C.SavedReviewProfile["routes"]["discovery"]) => ({
+        ...mixed,
+        profile: { ...mixed.profile, version: 2, routes: { ...mixed.profile.routes, discovery } },
+      });
+      expect(
+        (yield* Effect.flip(
+          store.appendProfile(
+            next({
+              ...savedRoute,
+              fallback: { connectionId: t3.id, model: fallback.model, options: {} },
+            }),
+            1,
+          ),
+        )).code,
+      ).toBe("NATIVE_CONTRACT_MISMATCH");
+      for (const discovery of [
+        { ...savedRoute, options: { variant: "strict" } },
+        { ...savedRoute, fallback: { ...fallback, options: { variant: "strict" } } },
+      ])
+        expect((yield* Effect.flip(store.appendProfile(next(discovery), 1))).code).toBe(
+          "CONFIGURATION_INVALID",
+        );
+      yield* store.retireConnection(t3.id);
+      expect((yield* Effect.flip(store.appendProfile(next(savedRoute), 1))).code).toBe(
+        "CONFIGURATION_UNAVAILABLE",
+      );
+      expect(
+        (yield* store.getProfile(mixed.profile.id, 1))?.value.profile.routes.discovery,
+      ).toEqual(savedRoute);
     }),
   ),
 );
