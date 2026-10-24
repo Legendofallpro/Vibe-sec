@@ -965,6 +965,30 @@ const make = Effect.gen(function* () {
           json.nativeAttempts,
         );
       }
+      if ((json.providerAttempts as C.JsonObject[]).length) {
+        lines.push(
+          "## T3 provider attempts",
+          "The provider reports token counts. Internal request counts and cost are unknown. The app records closure of its owned session and tools. Remote work and detached processes may continue.",
+          "Scanner leads require investigation and validated evidence before they can support a finding.",
+        );
+        for (const attempt of json.providerAttempts as C.JsonObject[]) {
+          const facts = attempt.providerReview as C.JsonObject | null;
+          lines.push(
+            `Task ${prose(attempt.taskId)}, attempt ${prose(attempt.attemptId)}: ${prose(attempt.state)}; connection ${prose(attempt.connectionId)}; requested model ${prose(attempt.requestedModel)}.`,
+          );
+          if (facts)
+            lines.push(
+              `Instance ${prose(facts.providerInstanceId)}, driver ${prose(facts.driver)}, observed model ${prose(facts.actualModel)}, runtime ${prose(facts.observedRuntimeVersion ?? "unknown")}.`,
+              `Review configuration ${prose(facts.reviewProfileId)}; bridge ${prose(facts.bridgeVersion)}.`,
+              `Native dispatches: ${prose(facts.dispatchCount)}. Reported input tokens: ${prose(facts.inputTokens ?? "unknown")}; reported output tokens: ${prose(facts.outputTokens ?? "unknown")}. Internal requests: ${prose(facts.internalRequests)}; cost: ${prose(facts.cost)}.`,
+              `Owned session: ${prose(facts.ownedSession)}; pending owned work: ${prose(facts.pendingOwnedWork)}; tool admission: ${prose(facts.toolAdmission)}; tools: ${prose(facts.toolsDrained)}. Remote stop: ${prose(facts.remoteStop)}; detached descendants: ${prose(facts.descendants)}.`,
+            );
+          else
+            lines.push(
+              "T3 provider facts were not recorded. Dispatches, reported tokens, internal requests, cost and closure remain unknown.",
+            );
+        }
+      }
       lines.push(
         "## Routes and configuration",
         ...(json.routes as C.JsonObject[]).map(

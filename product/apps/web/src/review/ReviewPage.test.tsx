@@ -116,6 +116,7 @@ const fixture = Effect.fn(function* (
     holdAction?: "evidence" | "export" | "cancel" | "create" | "profile";
     selectedEnvironmentId?: C.EnvironmentId;
     initialJob?: boolean;
+    providerAttempts?: ReadonlyArray<C.JsonObject>;
     savedProfile?: C.SavedReviewProfile;
     preparation?: C.SecretPreparationSummaryV1;
   } = {},
@@ -287,6 +288,9 @@ const fixture = Effect.fn(function* (
                     ? "REPLACEMENT_RECORDED_REPORT"
                     : "ORIGINAL_RECORDED_REPORT",
                   actualRoutes: [{ actualModel: "actual-recorded-model" }],
+                  ...(options.providerAttempts
+                    ? { providerAttempts: options.providerAttempts }
+                    : {}),
                   missingWork: ["Checks unavailable"],
                   zeroFindingsNotice: "No findings do not certify safety",
                 })
@@ -1584,4 +1588,81 @@ it.live("preparation_history_distinguishes_no_record_from_withheld_scope", () =>
       }
     });
   }).pipe(Effect.scoped),
+);
+
+it.live.each([false, true])(
+  "recorded T3 attempts keep unknown accounting and closure visible (missing facts %s)",
+  (missingFacts) =>
+    Effect.gen(function* () {
+      const transport = yield* fixture({
+        initialJob: true,
+        providerAttempts: [
+          {
+            taskId: "native-task",
+            attemptId: "native-attempt",
+            state: "uncertain",
+            connectionId: "saved-t3-connection",
+            requestedModel: "opencode-go/exact-model",
+            providerReview: missingFacts
+              ? null
+              : {
+                  providerInstanceId: "opencode-work",
+                  driver: "opencode",
+                  actualModel: "opencode-go/exact-model",
+                  observedRuntimeVersion: "2.0.1",
+                  reviewProfileId: "opencode-2-review-v1",
+                  bridgeVersion: "t3-review-bridge-v1",
+                  dispatchCount: 1,
+                  inputTokens: 7,
+                  outputTokens: null,
+                  internalRequests: "unknown",
+                  cost: "unknown",
+                  ownedSession: "stopped",
+                  pendingOwnedWork: "unknown",
+                  toolAdmission: "closed",
+                  toolsDrained: "drained",
+                  remoteStop: "unknown",
+                  descendants: "unknown",
+                },
+          },
+        ],
+      });
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewPage client={transport.client} reviewId={sampleJob.id} />),
+          );
+          await waitForText(container, "Recorded T3 provider attempts");
+          const summary = container.querySelector('[aria-label="Recorded T3 provider attempts"]')!;
+          expect(summary.textContent).toContain("opencode-go/exact-model");
+          expect(summary.textContent).toContain(
+            "Scanner leads require investigation and validated evidence",
+          );
+          if (missingFacts)
+            expect(summary.textContent).toContain("cost and closure remain unknown");
+          else {
+            expect(summary.textContent).toContain("Native dispatches: 1");
+            expect(summary.textContent).toContain(
+              "Reported input tokens: 7; reported output tokens: unknown",
+            );
+            expect(summary.textContent).toContain("Internal requests: unknown; cost: unknown");
+            expect(summary.textContent).toContain(
+              "Owned session: stopped; pending owned work: unknown",
+            );
+            expect(summary.textContent).toContain(
+              "Remote stop: unknown; detached descendants: unknown",
+            );
+          }
+          expect(
+            container.querySelector('[aria-label="Recorded findings"]')?.textContent ?? "",
+          ).not.toContain("native-task");
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
 );

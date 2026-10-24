@@ -131,7 +131,22 @@ it.each([false, true])(
         ),
       );
       const json = JSON.parse(exported.content);
+      const markdown = await rig.run(
+        Effect.flatMap(Reports.ReportRenderer, (renderer) => renderer.render(job, "markdown")).pipe(
+          Effect.provide(reportLayer),
+        ),
+      );
+      expect(markdown.content).toContain("## T3 provider attempts");
+      expect(markdown.content).toContain(
+        "Scanner leads require investigation and validated evidence",
+      );
+      expect(markdown.content).toContain("Remote work and detached processes may continue");
+      expect(markdown.content).not.toMatch(
+        /bindingIdentity|connectionIdentity|reservationSequence|private-revision-canary/,
+      );
       if (missingFacts) {
+        expect(markdown.content).toContain("T3 provider facts were not recorded");
+        expect(markdown.content).toContain("cost and closure remain unknown");
         expect(json.nativeAttempts).toEqual([]);
         expect(json.providerAttempts).toMatchObject([
           {
@@ -160,6 +175,15 @@ it.each([false, true])(
           pendingOwnedWork: "unknown",
         },
       });
+      expect(json.providerAttempts[0].providerReview.internalRequests).toBe("unknown");
+      expect(json.providerAttempts[0].providerReview.cost).toBe("unknown");
+      expect(markdown.content).toContain("Native dispatches: 1");
+      expect(markdown.content).toContain(
+        "Reported input tokens: 7; reported output tokens: unknown",
+      );
+      expect(markdown.content).toContain("Internal requests: unknown; cost: unknown");
+      expect(markdown.content).toContain("Owned session: stopped; pending owned work: unknown");
+      expect(markdown.content).toContain(route.model);
       expect(json.nativeAttempts).toEqual([]);
       expect(json.actualRoutes[0].nativeFacts).toBe("provider review facts recorded");
       expect(json.providerAttempts).toHaveLength(1);
