@@ -239,6 +239,17 @@ describe("CaseQualification", () => {
     expect(reasonCodes(record).toSorted()).toEqual(["SCENARIO_MISMATCH", "SCENARIO_SETUP_FAILED"]);
   });
 
+  it("scenario_without_its_reference_file_is_not_ready", async () => {
+    const root = await copyCase("L01");
+    await sealAsReplayed(root, "L01");
+    await rm(join(root, "reference/L01/intervention.patch"));
+    const record = await loadAndValidate(root);
+    expect(record.status).toBe("proposed");
+    expect(record.reasons.filter((reason) => reason.code === "CONTROLS_INCOMPLETE")).toEqual([
+      { code: "CONTROLS_INCOMPLETE", detail: "intervention.patch is missing" },
+    ]);
+  });
+
   it("heldout_cases_are_rejected_in_this_manifest", async () => {
     const root = await copyCase("C02");
     const casePath = join(root, "fixtures/cases/C02/case.json");

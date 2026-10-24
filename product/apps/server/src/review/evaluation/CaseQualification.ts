@@ -122,6 +122,20 @@ const make = Effect.gen(function* () {
         const kinds = new Set(scenarios.map((scenario) => scenario.kind));
         const missing = REQUIRED_KINDS[record.group].filter((kind) => !kinds.has(kind));
         if (missing.length > 0) reason("CONTROLS_INCOMPLETE", missing.join(", "));
+        const needed = new Set<string>();
+        for (const scenario of scenarios) {
+          if (scenario.productionVariant !== null) needed.add(scenario.productionVariant);
+          if (scenario.tests === "witness" || scenario.tests === "control")
+            needed.add(`${scenario.tests}.check.js`);
+          if (scenario.tests === "intervention") needed.add("intervention.patch");
+        }
+        for (const file of [...needed].sort())
+          if (
+            !(yield* fs
+              .exists(path.join(referenceDirectory, file))
+              .pipe(Effect.orElseSucceed(() => false)))
+          )
+            reason("CONTROLS_INCOMPLETE", `${file} is missing`);
       }
 
       const replay = yield* readReference(referenceDirectory, "replay.json", ReplayRecord);
