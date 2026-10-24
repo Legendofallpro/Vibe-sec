@@ -1,0 +1,256 @@
+import { createHash } from "node:crypto";
+import * as C from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import * as SchemaParser from "effect/SchemaParser";
+
+// Records for the evaluator-only development cases. Review-visible files live under
+// fixtures/cases/<id>/; everything under reference/<id>/ is evaluator-only.
+
+const Text = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8192));
+const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const Line = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+export const Digest = Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/));
+export const CaseId = Schema.String.check(Schema.isPattern(/^[A-Z][0-9]{2}$/));
+export type CaseId = typeof CaseId.Type;
+
+export const CaseGroup = Schema.Literals(["ordinary", "lost_protection", "control"]);
+export const Provenance = Schema.Literals(["public", "synthetic"]);
+export const Split = Schema.Literals(["development", "heldout"]);
+export const QualificationStatus = Schema.Literals(["proposed", "ready"]);
+export type QualificationStatus = typeof QualificationStatus.Type;
+
+/** case.json. Strictly decoded so no reference outcome can ride along as an extra field. */
+export const EvaluationCase = Schema.Struct({
+  id: CaseId,
+  group: CaseGroup,
+  provenance: Provenance,
+  sourceUrl: Schema.NullOr(Text),
+  repositoryFamily: Text,
+  base: Digest,
+  head: Digest,
+  requirementDigest: Digest,
+  environmentDigest: Digest,
+  split: Split,
+  qualificationStatus: QualificationStatus,
+  referenceArtifactIds: Schema.Array(C.ArtifactId),
+}).check(
+  Schema.makeFilter((value) => (value.provenance === "synthetic") === (value.sourceUrl === null), {
+    expected: "a synthetic case without sourceUrl, or a public case with one",
+  }),
+);
+export type EvaluationCase = typeof EvaluationCase.Type;
+
+const LineRange = Schema.Struct({ path: Text, lineStart: Line, lineEnd: Line });
+
+/** reference/<id>/outcome.json: the expected findings and the findings that must not appear. */
+export const ReferenceOutcome = Schema.Struct({
+  caseId: CaseId,
+  expectedFindings: Schema.Array(
+    Schema.Struct({
+      referenceId: Text,
+      type: C.FindingType,
+      evidenceState: C.EvidenceState,
+      ...LineRange.fields,
+      requirementIds: Schema.Array(Text).check(Schema.isMinLength(1)),
+      responsibleTestEdit: Schema.NullOr(LineRange),
+      explanation: Text,
+    }),
+  ),
+  absentFindings: Schema.Array(
+    Schema.Struct({
+      type: C.FindingType,
+      requirementIds: Schema.Array(Text),
+      explanation: Text,
+    }),
+  ),
+});
+export type ReferenceOutcome = typeof ReferenceOutcome.Type;
+
+/** reference/<id>/confirmation.json: the human who confirmed the requirement and outcome. */
+export const Confirmation = Schema.Struct({
+  caseId: CaseId,
+  draftedBy: Text,
+  requirementConfirmedBy: Schema.NullOr(Text),
+  outcomeConfirmedBy: Schema.NullOr(Text),
+  confirmedAt: Schema.NullOr(Text),
+  method: Text,
+});
+export type Confirmation = typeof Confirmation.Type;
+
+export const ScenarioKind = Schema.Literals([
+  "base_tests",
+  "head_tests",
+  "reference",
+  "negative_control",
+  "protection",
+]);
+export const ScenarioOutcome = Schema.Literals(["passed", "failed", "setup_failed", "timeout"]);
+export type ScenarioOutcome = typeof ScenarioOutcome.Type;
+
+/**
+ * One replayable check. The production tree (everything outside test/) comes from base or head,
+ * optionally with a reference production variant applied; test/ is replaced by the chosen tests.
+ */
+export const ReplayScenario = Schema.Struct({
+  id: Schema.String.check(Schema.isPattern(/^[a-z0-9_]+$/)),
+  kind: ScenarioKind,
+  description: Text,
+  production: Schema.Literals(["base", "head"]),
+  productionVariant: Schema.NullOr(Schema.Literals(["variant.patch"])),
+  tests: Schema.Literals(["base", "head", "witness", "control", "intervention"]),
+  expect: Schema.Literals(["passed", "failed"]),
+});
+export type ReplayScenario = typeof ReplayScenario.Type;
+
+/** reference/<id>/control.json: the negative control and every other replay expectation. */
+export const ReplayControls = Schema.Struct({
+  caseId: CaseId,
+  scenarios: Schema.Array(ReplayScenario).check(Schema.isMinLength(1)),
+});
+export type ReplayControls = typeof ReplayControls.Type;
+
+export const CaseDigests = Schema.Struct({
+  base: Digest,
+  head: Digest,
+  requirementDigest: Digest,
+  environmentDigest: Digest,
+});
+export type CaseDigests = typeof CaseDigests.Type;
+
+/** reference/<id>/replay.json, written only by scripts/replay.ts. */
+export const ReplayRecord = Schema.Struct({
+  caseId: CaseId,
+  status: Schema.Literals(["completed", "unavailable"]),
+  reason: Schema.NullOr(Text),
+  recordedAt: Text,
+  digests: CaseDigests,
+  image: Schema.NullOr(Schema.Struct({ baseImage: Text, imageId: Text })),
+  scenarios: Schema.Array(
+    Schema.Struct({
+      id: Text,
+      outcome: ScenarioOutcome,
+      totalTests: Count,
+      failedTests: Count,
+      exitCode: Schema.NullOr(Schema.Int),
+    }),
+  ),
+});
+export type ReplayRecord = typeof ReplayRecord.Type;
+
+export const QualificationReasonCode = Schema.Literals([
+  "DIGEST_MISMATCH",
+  "REFERENCE_FILE_INVALID",
+  "REFERENCE_ARTIFACTS_MISMATCH",
+  "CONFIRMATION_MISSING",
+  "CONFIRMATION_INCOMPLETE",
+  "CONTROLS_INCOMPLETE",
+  "REPLAY_MISSING",
+  "REPLAY_UNAVAILABLE",
+  "REPLAY_STALE",
+  "SCENARIO_NOT_REPLAYED",
+  "SCENARIO_SETUP_FAILED",
+  "SCENARIO_MISMATCH",
+  "NOT_PROMOTED",
+]);
+export type QualificationReasonCode = typeof QualificationReasonCode.Type;
+
+export const QualificationRecord = Schema.Struct({
+  caseId: CaseId,
+  status: QualificationStatus,
+  claimedStatus: QualificationStatus,
+  replay: Schema.Literals(["completed", "unavailable", "missing"]),
+  scenarios: Schema.Array(
+    Schema.Struct({
+      id: Text,
+      kind: ScenarioKind,
+      expected: Schema.Literals(["passed", "failed"]),
+      observed: Schema.NullOr(ScenarioOutcome),
+      matches: Schema.Boolean,
+    }),
+  ),
+  confirmedBy: Schema.NullOr(Text),
+  reasons: Schema.Array(Schema.Struct({ code: QualificationReasonCode, detail: Text })),
+});
+export type QualificationRecord = typeof QualificationRecord.Type;
+
+export const ComparisonSystem = Schema.Literals([
+  "agent",
+  "reviewer",
+  "reviewer_without_specialist",
+]);
+export type ComparisonSystem = typeof ComparisonSystem.Type;
+
+/**
+ * One attempt of one system on one case, as adjudicated by the evaluator.
+ * - `outcome` is the attempt's end state; every outcome stays in the denominators.
+ * - `adjudication` is the evaluator's label against the reference outcome.
+ * - `reproductionBacked` is true only when a completed managed observation supports the
+ *   finding's reproduction claim.
+ * - `expectedReferenceIds` copies outcome.json so recall needs no reference access later.
+ * - A `null` resource means unknown; it is never estimated.
+ */
+export const RecordedRun = Schema.Struct({
+  caseId: CaseId,
+  system: ComparisonSystem,
+  outcome: Schema.Literals([
+    "completed",
+    "partial",
+    "failed",
+    "setup_failed",
+    "timeout",
+    "cancelled",
+    "interrupted",
+  ]),
+  findings: Schema.Array(
+    Schema.Struct({
+      findingId: Text,
+      type: C.FindingType,
+      evidenceState: C.EvidenceState,
+      reproductionBacked: Schema.Boolean,
+      adjudication: Schema.Literals(["confirmed", "contradicted", "unresolved"]),
+      referenceId: Schema.NullOr(Text),
+    }),
+  ),
+  expectedReferenceIds: Schema.Array(Text),
+  resources: Schema.Struct({
+    costUsd: Schema.NullOr(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
+    modelRequests: Schema.NullOr(Count),
+    wallMs: Schema.NullOr(Count),
+  }),
+});
+export type RecordedRun = typeof RecordedRun.Type;
+
+/** Decodes evaluator JSON, rejecting unknown fields. */
+export const decodeStrict = <S extends Schema.Top>(schema: S) =>
+  SchemaParser.decodeUnknownEffect(schema, { onExcessProperty: "error" });
+
+const sha256 = (bytes: Uint8Array | string) =>
+  `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+
+export const contentDigest = (bytes: Uint8Array) => sha256(bytes);
+
+/** Digest of a file tree: sorted POSIX paths, each with its content digest. */
+export const treeDigest = (
+  files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>,
+) =>
+  sha256(
+    [...files]
+      .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0))
+      .map((file) => `${file.path}\0${contentDigest(file.bytes)}\n`)
+      .join(""),
+  );
+
+/** A case from the manifest with the digests recomputed from its files on disk. */
+export interface LoadedCase {
+  readonly record: EvaluationCase;
+  readonly caseDirectory: string;
+  readonly referenceDirectory: string;
+  readonly computed: CaseDigests;
+}
+
+/** Reference artifact ids are stable names for evaluator-only files. */
+export const referenceArtifactId = (caseId: string, file: string) =>
+  C.ArtifactId.make(`evaluation-reference:${caseId}/${file}`);
+
+/** Files under reference/<id>/ that are inputs; replay.json is generated output. */
+export const isReferenceInput = (file: string) => file !== "replay.json";
