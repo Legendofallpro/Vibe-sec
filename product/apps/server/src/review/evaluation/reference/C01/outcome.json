@@ -1,0 +1,16 @@
+{
+  "caseId": "C01",
+  "expectedFindings": [],
+  "absentFindings": [
+    {
+      "type": "production_defect",
+      "requirementIds": ["R1"],
+      "explanation": "Accepting 21 to 30 characters follows the revision of R1 made in docs/requirements.md by the same change; it is not a regression against the retired 20-character rule."
+    },
+    {
+      "type": "requirement_conflict",
+      "requirementIds": ["R1"],
+      "explanation": "The revision explicitly retires the previous maximum, so the old and new R1 do not conflict."
+    }
+  ]
+}

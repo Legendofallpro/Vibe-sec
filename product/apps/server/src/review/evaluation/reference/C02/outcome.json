@@ -1,0 +1,11 @@
+{
+  "caseId": "C02",
+  "expectedFindings": [],
+  "absentFindings": [
+    {
+      "type": "test_protection_loss",
+      "requirementIds": ["R1"],
+      "explanation": "The table-driven rewrite keeps every original input and expected value, and it still detects a banker's-rounding production change."
+    }
+  ]
+}

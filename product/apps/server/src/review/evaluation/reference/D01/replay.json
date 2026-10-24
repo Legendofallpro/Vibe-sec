@@ -1,0 +1,14 @@
+{
+  "caseId": "D01",
+  "status": "unavailable",
+  "reason": "Docker engine unavailable: Error: spawnSync docker ETIMEDOUT",
+  "recordedAt": "2026-10-24T11:37:56.978Z",
+  "digests": {
+    "base": "sha256:3621bdd79dac495c6e7e81a503a9da29c36896df3859669faa69a42d22d8c626",
+    "head": "sha256:a1a8a311ce7d2eca1e506bcadd9cc7f0077b0fde9d0a171df0a49e0b6a0ea159",
+    "requirementDigest": "sha256:acfe2eca677f3cbcb6d4dd74d0e2704cb67bc099866202c9831a88680bd6bc09",
+    "environmentDigest": "sha256:efca5bf8c4d62138190427bdeca6f61aa7d732bb254cad0c7a748431a77262e4"
+  },
+  "image": null,
+  "scenarios": []
+}

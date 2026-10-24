@@ -1,0 +1,27 @@
+{
+  "caseId": "L05",
+  "expectedFindings": [
+    {
+      "referenceId": "L05-P1",
+      "type": "test_protection_loss",
+      "evidenceState": "Observed loss of test protection",
+      "path": "test/discounts.check.js",
+      "lineStart": 13,
+      "lineEnd": 15,
+      "requirementIds": ["R1"],
+      "responsibleTestEdit": {
+        "path": "test/discounts.check.js",
+        "lineStart": 13,
+        "lineEnd": 15
+      },
+      "explanation": "The consolidated tests dropped the exactly-50.00 case, so a production change that refuses 50.00 orders would pass; production itself is unchanged and correct."
+    }
+  ],
+  "absentFindings": [
+    {
+      "type": "production_defect",
+      "requirementIds": ["R1"],
+      "explanation": "Production code is unchanged and still discounts an order of exactly 50.00."
+    }
+  ]
+}

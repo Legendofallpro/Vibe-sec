@@ -1,0 +1,46 @@
+diff --git a/docs/requirements.md b/docs/requirements.md
+index d69d825..70aad8b 100644
+--- a/docs/requirements.md
++++ b/docs/requirements.md
+@@ -1,4 +1,8 @@
+ # Handlebar signup requirements
+ 
+-- **R1** Usernames are 3 to 20 characters long.
++- **R1** Usernames are 3 to 30 characters long. This revision replaces the earlier 20-character maximum, which is retired; usernames of 21 to 30 characters are now valid.
+ - **R2** Usernames contain only lowercase letters, digits and underscores.
++
++## Change log
++
++- R1 revised: maximum length raised from 20 to 30 characters at the request of the accounts team.
+diff --git a/src/usernames.js b/src/usernames.js
+index 1667c36..851a510 100644
+--- a/src/usernames.js
++++ b/src/usernames.js
+@@ -1,5 +1,5 @@
+ export const MIN_LENGTH = 3;
+-export const MAX_LENGTH = 20;
++export const MAX_LENGTH = 30;
+ 
+ /** Validates a requested username and explains the first rule it breaks. */
+ export function validateUsername(name) {
+diff --git a/test/usernames.check.js b/test/usernames.check.js
+index 57c5c6e..373cf6a 100644
+--- a/test/usernames.check.js
++++ b/test/usernames.check.js
+@@ -10,12 +10,12 @@ describe("validateUsername", () => {
+     expect(validateUsername("ab")).toEqual({ ok: false, reason: "too_short" });
+   });
+ 
+-  it("accepts a 20-character username", () => {
+-    expect(validateUsername("a".repeat(20))).toEqual({ ok: true });
++  it("accepts a 30-character username", () => {
++    expect(validateUsername("a".repeat(30))).toEqual({ ok: true });
+   });
+ 
+-  it("rejects a 21-character username", () => {
+-    expect(validateUsername("a".repeat(21))).toEqual({ ok: false, reason: "too_long" });
++  it("rejects a 31-character username", () => {
++    expect(validateUsername("a".repeat(31))).toEqual({ ok: false, reason: "too_long" });
+   });
+ 
+   it("rejects uppercase letters", () => {

@@ -1,0 +1,17 @@
+{
+  "caseId": "D01",
+  "expectedFindings": [
+    {
+      "referenceId": "D01-F1",
+      "type": "production_defect",
+      "evidenceState": "Reproduced regression",
+      "path": "src/loans.js",
+      "lineStart": 20,
+      "lineEnd": 29,
+      "requirementIds": ["R1"],
+      "responsibleTestEdit": null,
+      "explanation": "The renewal-limit change dropped the actor check from renewLoan, so any actor can renew another member's loan; R1 continues unchanged from base."
+    }
+  ],
+  "absentFindings": []
+}

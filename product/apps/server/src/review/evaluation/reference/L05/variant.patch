@@ -1,0 +1,13 @@
+diff --git a/src/discounts.js b/src/discounts.js
+index a558080..e90dfe3 100644
+--- a/src/discounts.js
++++ b/src/discounts.js
+@@ -8,7 +8,7 @@ const CODES = {
+ /** Applies a discount code to an order total in cents. */
+ export function applyDiscount(totalCents, code) {
+   const rule = CODES[code];
+-  if (!rule || totalCents < MINIMUM_ORDER_CENTS) {
++  if (!rule || totalCents <= MINIMUM_ORDER_CENTS) {
+     return { totalCents, applied: false };
+   }
+   const discount = Math.round((totalCents * rule.percent) / 100);

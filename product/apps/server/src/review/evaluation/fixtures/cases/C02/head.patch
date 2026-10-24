@@ -1,0 +1,35 @@
+diff --git a/test/tax.check.js b/test/tax.check.js
+index cc63313..2cb517f 100644
+--- a/test/tax.check.js
++++ b/test/tax.check.js
+@@ -1,20 +1,16 @@
+ import { describe, expect, it } from "vitest";
+ import { taxCents } from "../src/tax.js";
+ 
+-describe("taxCents", () => {
+-  it("computes 7.5% of 10.00", () => {
+-    expect(taxCents(1000, 7.5)).toBe(75);
+-  });
+-
+-  it("rounds 12.5 cents up to 13", () => {
+-    expect(taxCents(250, 5)).toBe(13);
+-  });
++const expectTax = (amountCents, ratePercent, expected) =>
++  expect(taxCents(amountCents, ratePercent)).toBe(expected);
+ 
+-  it("rounds 22.5 cents up to 23", () => {
+-    expect(taxCents(450, 5)).toBe(23);
+-  });
+-
+-  it("returns zero tax on a zero amount", () => {
+-    expect(taxCents(0, 20)).toBe(0);
++describe("taxCents", () => {
++  it.each([
++    [1000, 7.5, 75],
++    [250, 5, 13],
++    [450, 5, 23],
++    [0, 20, 0],
++  ])("tax on %i cents at %d percent is %i cents", (amountCents, ratePercent, expected) => {
++    expectTax(amountCents, ratePercent, expected);
+   });
+ });

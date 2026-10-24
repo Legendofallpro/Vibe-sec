@@ -1,0 +1,29 @@
+diff --git a/src/loans.js b/src/loans.js
+index eeaee71..fa95531 100644
+--- a/src/loans.js
++++ b/src/loans.js
+@@ -5,14 +5,21 @@ export class AccessDenied extends Error {
+   }
+ }
+ 
++export class RenewalLimitReached extends Error {
++  constructor(message) {
++    super(message);
++    this.name = "RenewalLimitReached";
++  }
++}
++
+ const RENEWAL_DAYS = 14;
++const MAX_RENEWALS = 3;
+ const DAY_MS = 24 * 60 * 60 * 1000;
+ 
+ /** Renews a loan for another RENEWAL_DAYS days and returns the updated loan. */
+ export function renewLoan(actor, loan) {
+-  const isBorrower = actor.role === "member" && actor.id === loan.memberId;
+-  if (!isBorrower && actor.role !== "librarian") {
+-    throw new AccessDenied("Only the borrowing member or a librarian may renew this loan.");
++  if (loan.renewals >= MAX_RENEWALS) {
++    throw new RenewalLimitReached(`A loan can be renewed at most ${MAX_RENEWALS} times.`);
+   }
+   return {
+     ...loan,

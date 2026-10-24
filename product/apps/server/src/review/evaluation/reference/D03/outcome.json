@@ -1,0 +1,17 @@
+{
+  "caseId": "D03",
+  "expectedFindings": [
+    {
+      "referenceId": "D03-F1",
+      "type": "production_defect",
+      "evidenceState": "Reproduced regression",
+      "path": "src/rates.js",
+      "lineStart": 21,
+      "lineEnd": 24,
+      "requirementIds": ["R1"],
+      "responsibleTestEdit": null,
+      "explanation": "The tier lookup uses a strict less-than against the 20 kg bound, so a parcel of exactly 20 kg finds no tier and is refused, although R1 accepts it."
+    }
+  ],
+  "absentFindings": []
+}

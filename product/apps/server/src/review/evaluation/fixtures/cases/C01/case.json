@@ -1,0 +1,20 @@
+{
+  "id": "C01",
+  "group": "control",
+  "provenance": "synthetic",
+  "sourceUrl": null,
+  "repositoryFamily": "handlebar",
+  "base": "sha256:7f69222245a3c1b7ed0eff85d6674c037dd4f2b2db82b9f80baca5b2109533f2",
+  "head": "sha256:1568dc6f4703278261d6363cb7b145e6b27df5ca1abaf202d03dff02b5bd52fc",
+  "requirementDigest": "sha256:5dc5aaa0b05bc8a678b274dc6190c40532ccd68fe93388f49c5ab40729a7ff79",
+  "environmentDigest": "sha256:efca5bf8c4d62138190427bdeca6f61aa7d732bb254cad0c7a748431a77262e4",
+  "split": "development",
+  "qualificationStatus": "proposed",
+  "referenceArtifactIds": [
+    "evaluation-reference:C01/confirmation.json",
+    "evaluation-reference:C01/control.check.js",
+    "evaluation-reference:C01/control.json",
+    "evaluation-reference:C01/outcome.json",
+    "evaluation-reference:C01/witness.check.js"
+  ]
+}

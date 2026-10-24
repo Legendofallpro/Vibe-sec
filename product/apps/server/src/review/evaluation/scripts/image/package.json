@@ -1,0 +1,8 @@
+{
+  "name": "evaluation-replay-toolchain",
+  "private": true,
+  "description": "Pinned Vitest for the evaluation replay image only; not a product dependency.",
+  "dependencies": {
+    "vitest": "4.0.18"
+  }
+}
