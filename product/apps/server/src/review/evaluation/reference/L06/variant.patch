@@ -1,0 +1,14 @@
+diff --git a/src/reminders.js b/src/reminders.js
+index 4e5f7fa..1c4a5ab 100644
+--- a/src/reminders.js
++++ b/src/reminders.js
+@@ -1,8 +1,5 @@
+ /** Sends a vaccination reminder to the owner's verified email address. Returns whether one was sent. */
+ export function sendReminder(owner, pet, mailer) {
+-  if (!owner.emailVerified) {
+-    return false;
+-  }
+   mailer.send(owner.email, `${pet.name} is due for a vaccination`);
+-  return true;
++  return owner.emailVerified === true;
+ }

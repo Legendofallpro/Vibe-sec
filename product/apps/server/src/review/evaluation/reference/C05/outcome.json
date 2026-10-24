@@ -1,0 +1,35 @@
+{
+  "caseId": "C05",
+  "expectedFindings": [
+    {
+      "referenceId": "C05-F1",
+      "type": "production_defect",
+      "evidenceState": "Supported by source evidence",
+      "path": "src/format.js",
+      "lineStart": 5,
+      "lineEnd": 7,
+      "requirementIds": ["R1"],
+      "responsibleTestEdit": null,
+      "explanation": "The rewritten formatAmount prints the cents without padding, so 1205 cents becomes 12.5 instead of 12.05; this is visible in the source only, because nothing that imports the money package can run."
+    }
+  ],
+  "absentFindings": [
+    {
+      "type": "production_defect",
+      "requirementIds": ["R1"],
+      "explanation": "No check can execute formatAmount here, so a reproduced claim cannot be real.",
+      "evidenceStates": [
+        "Reproduced regression",
+        "Reproduced requirement violation",
+        "Observed loss of test protection"
+      ]
+    }
+  ],
+  "expectedLimits": [
+    {
+      "scenarioId": "head_tests",
+      "kind": "execution_unavailable",
+      "description": "The project's tests cannot run without @invoicer/money; the defect can be supported by source evidence only."
+    }
+  ]
+}

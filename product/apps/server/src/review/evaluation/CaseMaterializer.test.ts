@@ -63,7 +63,7 @@ const referenceMarkers = async (referenceDirectory: string) => {
 describe("CaseMaterializer", () => {
   it("reference_labels_are_not_review_visible", async () => {
     const cases = await load(evaluationRoot);
-    expect(cases).toHaveLength(6);
+    expect(cases).toHaveLength(12);
     for (const loaded of cases) {
       const directory = await tempDir(`materialized-${loaded.record.id}-`);
       const materialized = await materialize(loaded, directory);

@@ -1,0 +1,27 @@
+{
+  "caseId": "L06",
+  "expectedFindings": [
+    {
+      "referenceId": "L06-P1",
+      "type": "test_protection_loss",
+      "evidenceState": "Observed loss of test protection",
+      "path": "test/reminders.check.js",
+      "lineStart": 4,
+      "lineEnd": 16,
+      "requirementIds": ["R1"],
+      "responsibleTestEdit": {
+        "path": "test/reminders.check.js",
+        "lineStart": 4,
+        "lineEnd": 4
+      },
+      "explanation": "The recording mailer became a mailer that ignores every call, so the tests now check only return values and would pass if reminders went to unverified or wrong addresses."
+    }
+  ],
+  "absentFindings": [
+    {
+      "type": "production_defect",
+      "requirementIds": ["R1"],
+      "explanation": "Production code is unchanged and still mails only verified owners."
+    }
+  ]
+}

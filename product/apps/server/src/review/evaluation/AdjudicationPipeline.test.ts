@@ -96,7 +96,10 @@ describe("adjudication pipeline", () => {
     const runs = await Effect.runPromise(
       Effect.gen(function* () {
         const manifest = yield* Manifest.CaseManifest;
-        const cases = yield* manifest.load(evaluationRoot);
+        // The six phase 1 cases, for which this test holds hand-written findings.
+        const cases = (yield* manifest.load(evaluationRoot)).filter(
+          (loaded) => loaded.record.id in emitted,
+        );
         return yield* Effect.forEach(cases, (loaded) =>
           Effect.gen(function* () {
             const outcome = yield* Adjudicator.readReferenceOutcome(loaded);

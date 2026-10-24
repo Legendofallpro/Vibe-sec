@@ -1,0 +1,33 @@
+diff --git a/src/config.js b/src/config.js
+index 86732dd..5447097 100644
+--- a/src/config.js
++++ b/src/config.js
+@@ -4,8 +4,3 @@ const DEFAULTS = { port: 8080, host: "127.0.0.1" };
+ export function readConfig(text) {
+   return { ...DEFAULTS, ...JSON.parse(text) };
+ }
+-
+-/** @deprecated Removed in version 2; use readConfig. */
+-export function loadConfig(text) {
+-  return readConfig(text);
+-}
+diff --git a/test/config.check.js b/test/config.check.js
+index 4432657..cbba607 100644
+--- a/test/config.check.js
++++ b/test/config.check.js
+@@ -1,5 +1,5 @@
+ import { describe, expect, it } from "vitest";
+-import { loadConfig, readConfig } from "../src/config.js";
++import { readConfig } from "../src/config.js";
+ 
+ describe("config", () => {
+   it("fills in the default port", () => {
+@@ -9,8 +9,4 @@ describe("config", () => {
+   it("keeps an explicit host", () => {
+     expect(readConfig('{"host": "0.0.0.0"}').host).toBe("0.0.0.0");
+   });
+-
+-  it("still supports the deprecated loader", () => {
+-    expect(loadConfig('{"port": 9000}').port).toBe(9000);
+-  });
+ });

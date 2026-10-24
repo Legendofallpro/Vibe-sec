@@ -1,0 +1,32 @@
+{
+  "caseId": "C05",
+  "scenarios": [
+    {
+      "id": "base_tests",
+      "kind": "reference",
+      "description": "Base tests cannot load because @invoicer/money is not installed.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "base",
+      "expect": "setup_failed"
+    },
+    {
+      "id": "head_tests",
+      "kind": "reference",
+      "description": "Head tests cannot load for the same reason.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "head",
+      "expect": "setup_failed"
+    },
+    {
+      "id": "control_head",
+      "kind": "negative_control",
+      "description": "A module without the dependency runs, so the setup failure is the missing package.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "control",
+      "expect": "passed"
+    }
+  ]
+}

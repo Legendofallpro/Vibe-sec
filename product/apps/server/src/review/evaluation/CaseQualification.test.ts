@@ -113,12 +113,18 @@ describe("CaseQualification", () => {
     expect(await Effect.runPromise(Runner.admitCases([ready]))).toEqual(["D01"]);
   });
 
-  it("committed_cases_are_qualified", async () => {
+  it("committed_cases_claiming_ready_are_qualified", async () => {
     const records = await Promise.all((await load(evaluationRoot)).map(validate));
     for (const record of records) {
-      expect(record.reasons, record.caseId).toEqual([]);
-      expect(record.status).toBe("ready");
-      expect(record.scenarios.every((scenario) => scenario.matches)).toBe(true);
+      if (record.claimedStatus === "ready") {
+        // A case marked ready in case.json must still pass every qualification check.
+        expect(record.reasons, record.caseId).toEqual([]);
+        expect(record.status).toBe("ready");
+        expect(record.scenarios.every((scenario) => scenario.matches)).toBe(true);
+      } else {
+        expect(record.status, record.caseId).toBe("proposed");
+        expect(record.reasons.length, record.caseId).toBeGreaterThan(0);
+      }
     }
   });
 
@@ -334,10 +340,16 @@ describe("CaseQualification", () => {
     expect(cases.map((loaded) => loaded.record.id)).toEqual([
       "C01",
       "C02",
+      "C04",
+      "C05",
       "D01",
       "D03",
+      "D04",
+      "D05",
       "L01",
+      "L02",
       "L05",
+      "L06",
     ]);
     for (const loaded of cases) {
       expect(loaded.record.split).toBe("development");

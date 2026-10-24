@@ -1,0 +1,51 @@
+diff --git a/src/orders.js b/src/orders.js
+index 2285d3c..38fab0f 100644
+--- a/src/orders.js
++++ b/src/orders.js
+@@ -1,4 +1,11 @@
+-/** Returns the orders recorded for a day, oldest first. */
+-export function listOrders(store, day) {
+-  return store.orders.filter((order) => order.day === day);
++const PAGE_SIZE = 50;
++
++/** Returns one page of the orders recorded for a day, oldest first. */
++export function listOrders(store, day, cursor = 0) {
++  const matching = store.orders.filter((order) => order.day === day);
++  const next = cursor + PAGE_SIZE;
++  return {
++    items: matching.slice(cursor, next),
++    nextCursor: next < matching.length ? next : null,
++  };
+ }
+diff --git a/test/orders.check.js b/test/orders.check.js
+index d103e17..a2bf87e 100644
+--- a/test/orders.check.js
++++ b/test/orders.check.js
+@@ -11,10 +11,25 @@ const store = {
+ 
+ describe("listOrders", () => {
+   it("lists the orders of one day", () => {
+-    expect(listOrders(store, "2026-10-01").map((order) => order.id)).toEqual(["o1", "o2"]);
++    const page = listOrders(store, "2026-10-01");
++    expect(page.items.map((order) => order.id)).toEqual(["o1", "o2"]);
++    expect(page.nextCursor).toBeNull();
+   });
+ 
+   it("lists nothing for a day without orders", () => {
+-    expect(listOrders(store, "2026-10-03")).toEqual([]);
++    expect(listOrders(store, "2026-10-03")).toEqual({ items: [], nextCursor: null });
++  });
++
++  it("pages through a busy day", () => {
++    const busy = {
++      orders: Array.from({ length: 60 }, (_, index) => ({
++        id: `b${index}`,
++        day: "2026-10-05",
++        priceCents: 100,
++      })),
++    };
++    const first = listOrders(busy, "2026-10-05");
++    expect(first.items).toHaveLength(50);
++    expect(listOrders(busy, "2026-10-05", first.nextCursor).items).toHaveLength(10);
+   });
+ });

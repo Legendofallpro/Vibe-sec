@@ -1,0 +1,26 @@
+diff --git a/src/format.js b/src/format.js
+index ee578a6..e35e28c 100644
+--- a/src/format.js
++++ b/src/format.js
+@@ -2,5 +2,7 @@ import { currencySymbol } from "@invoicer/money";
+ 
+ /** Formats an amount in cents with its currency symbol and exactly two decimals. */
+ export function formatAmount(cents, currency) {
+-  return `${currencySymbol(currency)}${(cents / 100).toFixed(2)}`;
++  const whole = Math.trunc(cents / 100);
++  const fraction = Math.abs(cents % 100);
++  return `${currencySymbol(currency)}${whole}.${fraction}`;
+ }
+diff --git a/test/format.check.js b/test/format.check.js
+index e5ef6c2..41b6ae2 100644
+--- a/test/format.check.js
++++ b/test/format.check.js
+@@ -5,4 +5,8 @@ describe("formatAmount", () => {
+   it("formats euros with two decimals", () => {
+     expect(formatAmount(1234, "EUR")).toBe("€12.34");
+   });
++
++  it("formats whole amounts", () => {
++    expect(formatAmount(500, "EUR")).toBe("€5.0");
++  });
+ });

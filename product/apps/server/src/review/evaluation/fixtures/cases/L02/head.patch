@@ -1,0 +1,32 @@
+diff --git a/src/notes.js b/src/notes.js
+index e50e378..d5c7008 100644
+--- a/src/notes.js
++++ b/src/notes.js
+@@ -7,8 +7,8 @@ export class NotFound extends Error {
+ 
+ /** Returns a note the user owns; any other note is reported as not found. */
+ export async function readNote(user, noteId, repository) {
+-  const note = await repository.findById(noteId);
+-  if (!note || note.ownerId !== user.id) {
++  const note = await repository.findById(noteId, { ownerId: user.id });
++  if (!note) {
+     throw new NotFound(`Note ${noteId} not found.`);
+   }
+   return note;
+diff --git a/test/notes.check.js b/test/notes.check.js
+index 2fd5881..6dfbc28 100644
+--- a/test/notes.check.js
++++ b/test/notes.check.js
+@@ -5,7 +5,11 @@ const notes = [
+   { id: "n1", ownerId: "u1", text: "Buy milk" },
+   { id: "n2", ownerId: "u2", text: "Call Sam" },
+ ];
+-const repository = { findById: async (id) => notes.find((note) => note.id === id) ?? null };
++const repository = {
++  findById: async (id, { ownerId } = {}) =>
++    notes.find((note) => note.id === id && (ownerId === undefined || note.ownerId === ownerId)) ??
++    null,
++};
+ 
+ describe("readNote", () => {
+   it("returns the user's own note", async () => {
