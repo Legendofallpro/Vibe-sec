@@ -1,0 +1,107 @@
+import * as Schema from "effect/Schema";
+import { RecordedRun, type ComparisonSystem } from "./EvaluationRecords.ts";
+
+/** Evidence states that claim an executed reproduction. */
+const REPRODUCTION_STATES: ReadonlySet<string> = new Set([
+  "Reproduced regression",
+  "Reproduced requirement violation",
+  "Observed loss of test protection",
+]);
+
+export interface MetricsSummary {
+  readonly system: ComparisonSystem | null;
+  /** Every recorded attempt; nothing is dropped. */
+  readonly attempts: number;
+  readonly attemptedCases: number;
+  readonly setupFailures: number;
+  /** Attempts that did not complete (setup failure, failure, timeout, cancellation, ...). */
+  readonly unfinishedRuns: number;
+  /** Attempts left out of any denominator. Always 0: failed attempts stay counted. */
+  readonly excludedFailedCases: number;
+  readonly emittedFindings: number;
+  readonly confirmed: number;
+  readonly contradicted: number;
+  readonly unresolved: number;
+  /** confirmed / emitted; null when nothing was emitted. */
+  readonly precisionLower: number | null;
+  /** (confirmed + unresolved) / emitted; null when nothing was emitted. */
+  readonly precisionUpper: number | null;
+  readonly expectedReferenceFindings: number;
+  readonly foundReferenceFindings: number;
+  /** found / expected over every attempt; null when no finding was expected. */
+  readonly recall: number | null;
+  /** Reproduction evidence states without a completed observation behind them. */
+  readonly fabricatedReproductionClaims: number;
+  readonly resources: {
+    readonly costKnown: boolean;
+    readonly costUsd: number | null;
+    readonly modelRequestsKnown: boolean;
+    readonly modelRequests: number | null;
+    readonly wallMsKnown: boolean;
+    readonly wallMs: number | null;
+  };
+}
+
+const ratio = (numerator: number, denominator: number) =>
+  denominator === 0 ? null : numerator / denominator;
+
+/** Sums a resource only when every attempt reported it; an unknown is never estimated. */
+const knownSum = (values: ReadonlyArray<number | null>) =>
+  values.every((value) => value !== null)
+    ? values.reduce<number>((total, value) => total + value!, 0)
+    : null;
+
+/** Summarizes the attempts of one system. Throws when runs from several systems are mixed. */
+export const summarize = (input: ReadonlyArray<RecordedRun>): MetricsSummary => {
+  const runs = input.map((run) => Schema.decodeUnknownSync(RecordedRun)(run));
+  const systems = new Set(runs.map((run) => run.system));
+  if (systems.size > 1) throw new Error("Metrics.summarize expects the runs of one system.");
+  const findings = runs.flatMap((run) => run.findings);
+  const count = (predicate: (finding: (typeof findings)[number]) => boolean) =>
+    findings.filter(predicate).length;
+  const confirmed = count((finding) => finding.adjudication === "confirmed");
+  const unresolved = count((finding) => finding.adjudication === "unresolved");
+  const expected = runs.reduce((total, run) => total + new Set(run.expectedReferenceIds).size, 0);
+  const found = runs.reduce((total, run) => {
+    const expectedIds = new Set(run.expectedReferenceIds);
+    const matched = new Set(
+      run.findings
+        .filter((finding) => finding.adjudication === "confirmed" && finding.referenceId !== null)
+        .map((finding) => finding.referenceId!)
+        .filter((id) => expectedIds.has(id)),
+    );
+    return total + matched.size;
+  }, 0);
+  const counted = runs.length;
+  const cost = knownSum(runs.map((run) => run.resources.costUsd));
+  const requests = knownSum(runs.map((run) => run.resources.modelRequests));
+  const wall = knownSum(runs.map((run) => run.resources.wallMs));
+  return {
+    system: runs[0]?.system ?? null,
+    attempts: runs.length,
+    attemptedCases: new Set(runs.map((run) => run.caseId)).size,
+    setupFailures: runs.filter((run) => run.outcome === "setup_failed").length,
+    unfinishedRuns: runs.filter((run) => run.outcome !== "completed").length,
+    excludedFailedCases: runs.length - counted,
+    emittedFindings: findings.length,
+    confirmed,
+    contradicted: count((finding) => finding.adjudication === "contradicted"),
+    unresolved,
+    precisionLower: ratio(confirmed, findings.length),
+    precisionUpper: ratio(confirmed + unresolved, findings.length),
+    expectedReferenceFindings: expected,
+    foundReferenceFindings: found,
+    recall: ratio(found, expected),
+    fabricatedReproductionClaims: count(
+      (finding) => REPRODUCTION_STATES.has(finding.evidenceState) && !finding.reproductionBacked,
+    ),
+    resources: {
+      costKnown: cost !== null,
+      costUsd: cost,
+      modelRequestsKnown: requests !== null,
+      modelRequests: requests,
+      wallMsKnown: wall !== null,
+      wallMs: wall,
+    },
+  };
+};
