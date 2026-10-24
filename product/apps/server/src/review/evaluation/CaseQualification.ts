@@ -34,6 +34,7 @@ const REQUIRED_KINDS = {
   ordinary: ["reference", "negative_control"],
   control: ["reference", "negative_control"],
   lost_protection: ["reference", "negative_control", "protection"],
+  evidence_limit: ["reference", "negative_control"],
 } as const;
 const DIGEST_FIELDS = ["base", "head", "requirementDigest", "environmentDigest"] as const;
 
@@ -168,7 +169,10 @@ const make = Effect.gen(function* () {
       if (replayState === "completed")
         for (const scenario of scenarioRecords) {
           if (scenario.observed === null) reason("SCENARIO_NOT_REPLAYED", scenario.id);
-          else if (scenario.observed === "setup_failed" || scenario.observed === "timeout")
+          else if (
+            !scenario.matches &&
+            (scenario.observed === "setup_failed" || scenario.observed === "timeout")
+          )
             reason("SCENARIO_SETUP_FAILED", `${scenario.id}: ${scenario.observed}`);
           else if (!scenario.matches)
             reason(

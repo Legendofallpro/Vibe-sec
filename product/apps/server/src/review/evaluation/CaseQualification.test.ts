@@ -260,6 +260,54 @@ describe("CaseQualification", () => {
     ]);
   });
 
+  it("expected_setup_failure_matches", async () => {
+    const root = await copyCase("C02");
+    const controlsPath = join(root, "reference/C02/control.json");
+    const controls = await readJson(controlsPath);
+    await writeJson(controlsPath, {
+      ...controls,
+      scenarios: [
+        ...controls.scenarios,
+        {
+          id: "expected_limit",
+          kind: "reference",
+          description: "A scenario whose correct result is a setup failure.",
+          production: "head",
+          productionVariant: null,
+          tests: "head",
+          expect: "setup_failed",
+        },
+      ],
+    });
+    await sealAsReplayed(root, "C02");
+    const record = await loadAndValidate(root);
+    expect(record.reasons).toEqual([]);
+    expect(record.status).toBe("ready");
+    expect(record.scenarios.find((scenario) => scenario.id === "expected_limit")).toMatchObject({
+      expected: "setup_failed",
+      observed: "setup_failed",
+      matches: true,
+    });
+  });
+
+  it("evidence_limit_group_requires_reference_and_negative_control", async () => {
+    const root = await copyCase("C02");
+    const casePath = join(root, "fixtures/cases/C02/case.json");
+    await writeJson(casePath, { ...(await readJson(casePath)), group: "evidence_limit" });
+    const controlsPath = join(root, "reference/C02/control.json");
+    const controls = await readJson(controlsPath);
+    await writeJson(controlsPath, {
+      ...controls,
+      scenarios: controls.scenarios.filter(
+        (scenario: { kind: string }) => scenario.kind !== "negative_control",
+      ),
+    });
+    await sealAsReplayed(root, "C02");
+    const record = await loadAndValidate(root);
+    expect(record.status).toBe("proposed");
+    expect(record.reasons).toEqual([{ code: "CONTROLS_INCOMPLETE", detail: "negative_control" }]);
+  });
+
   it("heldout_cases_are_rejected_in_this_manifest", async () => {
     const root = await copyCase("C02");
     const casePath = join(root, "fixtures/cases/C02/case.json");

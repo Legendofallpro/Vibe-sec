@@ -127,6 +127,22 @@ describe("Metrics.summarize", () => {
     });
   });
 
+  it("duplicates_are_excluded_from_precision", () => {
+    const summary = Metrics.summarize([
+      run("L01", {
+        findings: [
+          finding({ findingId: "a", adjudication: "confirmed" }),
+          finding({ findingId: "b", adjudication: "duplicate" }),
+          finding({ findingId: "c", adjudication: "contradicted" }),
+        ],
+      }),
+    ]);
+    expect(summary.emittedFindings).toBe(3);
+    expect(summary.duplicates).toBe(1);
+    expect(summary.precisionLower).toBeCloseTo(0.5);
+    expect(summary.precisionUpper).toBeCloseTo(0.5);
+  });
+
   it("refuses_to_mix_systems", () => {
     expect(() => Metrics.summarize([run("D01"), run("D03", { system: "agent" })])).toThrowError(
       /one system/,

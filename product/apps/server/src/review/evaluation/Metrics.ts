@@ -22,9 +22,11 @@ export interface MetricsSummary {
   readonly confirmed: number;
   readonly contradicted: number;
   readonly unresolved: number;
-  /** confirmed / emitted; null when nothing was emitted. */
+  /** Extra matches of an already confirmed expected finding; in no precision bound. */
+  readonly duplicates: number;
+  /** confirmed / (emitted - duplicates); null when nothing but duplicates was emitted. */
   readonly precisionLower: number | null;
-  /** (confirmed + unresolved) / emitted; null when nothing was emitted. */
+  /** (confirmed + unresolved) / (emitted - duplicates); null likewise. */
   readonly precisionUpper: number | null;
   readonly expectedReferenceFindings: number;
   readonly foundReferenceFindings: number;
@@ -61,6 +63,8 @@ export const summarize = (input: ReadonlyArray<RecordedRun>): MetricsSummary => 
     findings.filter(predicate).length;
   const confirmed = count((finding) => finding.adjudication === "confirmed");
   const unresolved = count((finding) => finding.adjudication === "unresolved");
+  const duplicates = count((finding) => finding.adjudication === "duplicate");
+  const judged = findings.length - duplicates;
   const expected = runs.reduce((total, run) => total + new Set(run.expectedReferenceIds).size, 0);
   const found = runs.reduce((total, run) => {
     const expectedIds = new Set(run.expectedReferenceIds);
@@ -87,8 +91,9 @@ export const summarize = (input: ReadonlyArray<RecordedRun>): MetricsSummary => 
     confirmed,
     contradicted: count((finding) => finding.adjudication === "contradicted"),
     unresolved,
-    precisionLower: ratio(confirmed, findings.length),
-    precisionUpper: ratio(confirmed + unresolved, findings.length),
+    duplicates,
+    precisionLower: ratio(confirmed, judged),
+    precisionUpper: ratio(confirmed + unresolved, judged),
     expectedReferenceFindings: expected,
     foundReferenceFindings: found,
     recall: ratio(found, expected),

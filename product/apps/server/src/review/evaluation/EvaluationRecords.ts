@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import * as C from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaParser from "effect/SchemaParser";
 
@@ -13,7 +14,13 @@ export const Digest = Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}
 export const CaseId = Schema.String.check(Schema.isPattern(/^[A-Z][0-9]{2}$/));
 export type CaseId = typeof CaseId.Type;
 
-export const CaseGroup = Schema.Literals(["ordinary", "lost_protection", "control"]);
+export const CaseGroup = Schema.Literals([
+  "ordinary",
+  "lost_protection",
+  "control",
+  "evidence_limit",
+]);
+export type CaseGroup = typeof CaseGroup.Type;
 export const Provenance = Schema.Literals(["public", "synthetic"]);
 export const Split = Schema.Literals(["development", "heldout"]);
 export const QualificationStatus = Schema.Literals(["proposed", "ready"]);
@@ -61,8 +68,18 @@ export const ReferenceOutcome = Schema.Struct({
       type: C.FindingType,
       requirementIds: Schema.Array(Text),
       explanation: Text,
+      /** When present, only findings claiming one of these evidence states match. */
+      evidenceStates: Schema.optionalKey(Schema.Array(C.EvidenceState)),
     }),
   ),
+  /** Execution limits that are the correct result for this case, by replay scenario. */
+  expectedLimits: Schema.Array(
+    Schema.Struct({
+      scenarioId: Text,
+      kind: Schema.Literals(["setup_limit", "execution_unavailable"]),
+      description: Text,
+    }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
 });
 export type ReferenceOutcome = typeof ReferenceOutcome.Type;
 
@@ -98,7 +115,7 @@ export const ReplayScenario = Schema.Struct({
   production: Schema.Literals(["base", "head"]),
   productionVariant: Schema.NullOr(Schema.Literals(["variant.patch"])),
   tests: Schema.Literals(["base", "head", "witness", "control", "intervention"]),
-  expect: Schema.Literals(["passed", "failed"]),
+  expect: Schema.Literals(["passed", "failed", "setup_failed"]),
 });
 export type ReplayScenario = typeof ReplayScenario.Type;
 
@@ -163,7 +180,7 @@ export const QualificationRecord = Schema.Struct({
     Schema.Struct({
       id: Text,
       kind: ScenarioKind,
-      expected: Schema.Literals(["passed", "failed"]),
+      expected: Schema.Literals(["passed", "failed", "setup_failed"]),
       observed: Schema.NullOr(ScenarioOutcome),
       matches: Schema.Boolean,
     }),
@@ -207,7 +224,7 @@ export const RecordedRun = Schema.Struct({
       type: C.FindingType,
       evidenceState: C.EvidenceState,
       reproductionBacked: Schema.Boolean,
-      adjudication: Schema.Literals(["confirmed", "contradicted", "unresolved"]),
+      adjudication: Schema.Literals(["confirmed", "contradicted", "unresolved", "duplicate"]),
       referenceId: Schema.NullOr(Text),
     }),
   ),
@@ -219,6 +236,29 @@ export const RecordedRun = Schema.Struct({
   }),
 });
 export type RecordedRun = typeof RecordedRun.Type;
+
+/**
+ * A finding as a compared system emitted it, before adjudication. Our reviewer's report export
+ * and a baseline agent's output are both converted into this shape. `evidenceState` is null when
+ * the system does not label evidence.
+ */
+export const EmittedFinding = Schema.Struct({
+  findingId: Text,
+  type: C.FindingType,
+  claim: Text,
+  path: Text,
+  lineStart: Line,
+  lineEnd: Line,
+  evidenceState: Schema.NullOr(C.EvidenceState),
+  requirementIds: Schema.Array(Text),
+  executedObservationIds: Schema.Array(Text),
+}).check(
+  Schema.makeFilter((value) => value.lineEnd >= value.lineStart, {
+    expected: "lineEnd at or after lineStart",
+  }),
+);
+export type EmittedFinding = typeof EmittedFinding.Type;
+export const EmittedFindings = Schema.Struct({ findings: Schema.Array(EmittedFinding) });
 
 /** Decodes evaluator JSON, rejecting unknown fields. */
 export const decodeStrict = <S extends Schema.Top>(schema: S) =>
