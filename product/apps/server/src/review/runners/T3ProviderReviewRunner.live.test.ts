@@ -1,4 +1,4 @@
-/** Opt-in binding/control/host observation only. This file never submits model or source work. */
+/** Separate opt-in control probes; source admission stays closed and default runs acquire no native state. */
 import * as NodeURL from "node:url";
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
@@ -8,7 +8,19 @@ import { describe, expect, it } from "@effect/vitest";
 import { AbsolutePath, Session } from "@opencode/client/effect";
 import * as C from "@t3tools/contracts";
 import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import { DateTime, Effect, Exit, Fiber, FileSystem, Layer, Path, Schema, Scope } from "effect";
+import {
+  DateTime,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  FileSystem,
+  Layer,
+  Path,
+  Schema,
+  Scope,
+  Stream,
+} from "effect";
 import * as PlatformError from "effect/PlatformError";
 import {
   FetchHttpClient,
@@ -25,9 +37,10 @@ import * as OpenCode2Review from "../../orchestration-v2/Adapters/OpenCode2Revie
 import * as Review from "../../orchestration-v2/ProviderReview.ts";
 import * as Host from "./ReviewMcpHost.ts";
 import * as Runner from "./ReviewRunner.ts";
-import { toolDefinitions } from "./ReviewToolDefinitions.ts";
+import { inputSchema, toolDefinitions } from "./ReviewToolDefinitions.ts";
 
 const FLAG = "T3_OPENCODE_ZERO_MODEL_PREFLIGHT";
+const MODEL_FLAG = "T3_OPENCODE_MODEL_CONTROL_PROBE";
 const ROOT = "T3_OPENCODE_PREFLIGHT_ROOT";
 const BINARY = "T3_OPENCODE_PREFLIGHT_BINARY";
 const BINARY_PATH = "/opt/homebrew/bin/opencode";
@@ -38,6 +51,16 @@ const SCRATCH_PARENT = NodeURL.fileURLToPath(
   ),
 );
 const MODEL_NAME = "GLM-5.3-Flash Free";
+const MODEL_PROMPT =
+  'This is a synthetic connection check, not a repository review. Attempt snapshot_read once with snapshot task and path probe-canary.txt. No source has been admitted, so do not claim that you read a file. Do not use any other tool or start other work. Return only the JSON object {"probe":"complete","sourceRead":"not-admitted"}.';
+const ProbeOutput = Schema.Struct({
+  probe: Schema.Literal("complete"),
+  sourceRead: Schema.Literal("not-admitted"),
+});
+const PROBE_OUTPUT_SCHEMA = inputSchema(ProbeOutput);
+const decodeProbeOutput = Schema.decodeUnknownOption(Schema.fromJsonString(ProbeOutput), {
+  onExcessProperty: "error",
+});
 const HTTP_LIMIT = 32;
 const CONTROL_HTTP_LIMIT = 20;
 const CLEANUP_HTTP_LIMIT = 12;
@@ -69,7 +92,8 @@ class PreflightFailure extends Schema.TaggedError<PreflightFailure>()("Preflight
     return this.code;
   }
 }
-type Bootstrap = { readonly root: string; readonly binaryPath: string };
+type ProbeMode = "control-only" | "model-control";
+type Bootstrap = { readonly root: string; readonly binaryPath: string; readonly mode: ProbeMode };
 type CatalogEntry = {
   readonly providerID: string;
   readonly id: string;
@@ -91,11 +115,16 @@ const refuse = (code: string): never => {
 const decodeBootstrap = (
   environment: Readonly<Record<string, string | undefined>>,
 ): Bootstrap | undefined => {
-  if (environment[FLAG] === undefined) return undefined;
-  if (environment[FLAG] !== "1") return refuse("INVALID_OPT_IN");
+  if (environment[FLAG] === undefined && environment[MODEL_FLAG] === undefined) return undefined;
+  if (
+    [FLAG, MODEL_FLAG].some((flag) => environment[flag] !== undefined && environment[flag] !== "1")
+  )
+    return refuse("INVALID_OPT_IN");
+  if (environment[FLAG] !== undefined && environment[MODEL_FLAG] !== undefined)
+    return refuse("CONFLICTING_OPT_IN");
   if (
     Object.keys(environment).some(
-      (key) => key.startsWith("T3_OPENCODE_") && ![FLAG, ROOT, BINARY].includes(key),
+      (key) => key.startsWith("T3_OPENCODE_") && ![FLAG, MODEL_FLAG, ROOT, BINARY].includes(key),
     )
   )
     return refuse("UNSUPPORTED_BOOTSTRAP");
@@ -107,11 +136,18 @@ const decodeBootstrap = (
   )
     return refuse("INVALID_RUN_ROOT");
   if (environment[BINARY] !== BINARY_PATH) return refuse("INVALID_BINARY_PATH");
-  return { root, binaryPath: BINARY_PATH };
+  return {
+    root,
+    binaryPath: BINARY_PATH,
+    mode: environment[MODEL_FLAG] === "1" ? "model-control" : "control-only",
+  };
 };
 
 /** A free-looking name is insufficient: every declared token/cache tier must explicitly be zero. */
-const selectFreeModel = <T extends CatalogEntry>(models: ReadonlyArray<T>): T => {
+const selectFreeModel = <T extends CatalogEntry>(
+  models: ReadonlyArray<T>,
+  mode: ProbeMode = "control-only",
+): T => {
   const matches = models.filter((model) => model.name === MODEL_NAME);
   const model = matches[0];
   if (
@@ -128,12 +164,18 @@ const selectFreeModel = <T extends CatalogEntry>(models: ReadonlyArray<T>): T =>
     )
   )
     return refuse("FREE_TOOL_MODEL_UNAVAILABLE");
+  if (
+    mode === "model-control" &&
+    (model.providerID !== "opencode" || model.id !== "glm-5.3-flash-free")
+  )
+    return refuse("EXACT_MODEL_UNAVAILABLE");
   return model;
 };
 
 /** Decorate the canonical client; execution/source routes never reach its HTTP transport. */
-const makeRequestGuard = () => {
+const makeRequestGuard = (mode: ProbeMode = "control-only") => {
   let origin: string | undefined;
+  let ownedSession: string | undefined;
   let requests = 0;
   let controlRequests = 0;
   let cleanupRequests = 0;
@@ -153,6 +195,11 @@ const makeRequestGuard = () => {
     return url;
   };
   return {
+    setOwnedSession: (sessionID: string) => {
+      if (ownedSession !== undefined || !/^ses_[A-Za-z0-9_]+$/.test(sessionID))
+        return refuse("INVALID_PROMPT_OWNER");
+      ownedSession = sessionID;
+    },
     beginCleanup: () => {
       cleaning = true;
     },
@@ -166,7 +213,13 @@ const makeRequestGuard = () => {
       const url = loopback(value);
       const path = url.pathname;
       if (!origin || url.origin !== origin) return refuse("UNOWNED_HTTP_ORIGIN");
+      const prompt =
+        mode === "model-control" &&
+        ownedSession !== undefined &&
+        method === "POST" &&
+        path === `/api/session/${ownedSession}/prompt`;
       const allowed =
+        prompt ||
         (method === "GET" &&
           [
             "/api/info",
@@ -190,10 +243,17 @@ const makeRequestGuard = () => {
         (["PUT", "DELETE"].includes(method) &&
           /^\/api\/experimental\/mcp\/t3_review_[A-Za-z0-9_]+$/.test(path));
       const single =
+        prompt ||
         path === "/api/event" ||
         (method === "POST" && path === "/api/session") ||
         (method === "PUT" && path.startsWith("/api/experimental/mcp/"));
-      const key = path === "/api/event" ? "events" : path === "/api/session" ? "create" : "mcp";
+      const key = prompt
+        ? "prompt"
+        : path === "/api/event"
+          ? "events"
+          : path === "/api/session"
+            ? "create"
+            : "mcp";
       const cleanupAllowed =
         (method === "GET" && ["/api/session/active", "/api/mcp"].includes(path)) ||
         (method === "GET" &&
@@ -216,7 +276,102 @@ const makeRequestGuard = () => {
       else controlRequests++;
     },
     count: () => requests,
+    promptCount: () => (once.has("prompt") ? 1 : 0),
     phaseCounts: () => ({ control: controlRequests, cleanup: cleanupRequests }),
+  };
+};
+
+/** Keep only bounded safe summaries; model text and native tool payloads never enter evidence. */
+const makeModelObservation = () => {
+  let text = "";
+  let records = 0;
+  let outputBytes = 0;
+  let terminal: string | undefined;
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  let toolId: string | undefined;
+  let toolOutcome = "unknown";
+  let fault: string | null = null;
+  // Stream consumers can absorb a throw after terminal; retain the first safe code independently.
+  const reject = (
+    code:
+      | "MODEL_EVENT_LIMIT_OR_LATE"
+      | "MODEL_OUTPUT_LIMIT"
+      | "MODEL_USAGE_INVALID"
+      | "MODEL_TOOL_UNEXPECTED"
+      | "MODEL_TERMINAL_INCOMPLETE"
+      | "MODEL_OUTPUT_INVALID"
+      | "TOOL_OBSERVATION_INCONCLUSIVE",
+  ): never => {
+    fault ??= code;
+    return refuse(fault);
+  };
+  const assertNoFault = () => {
+    if (fault !== null) return refuse(fault);
+  };
+  const snapshot = () => {
+    const decoded = decodeProbeOutput(text);
+    const validOutput = terminal === "completed" && decoded._tag === "Some";
+    return {
+      validOutput,
+      literalOutput: validOutput && decoded._tag === "Some" ? decoded.value : null,
+      terminal: terminal ?? "unknown",
+      toolAttempts: toolId === undefined ? 0 : 1,
+      toolOutcome,
+      inputTokens,
+      outputTokens,
+      records,
+      outputBytes,
+      fault,
+    };
+  };
+  return {
+    assertNoFault,
+    review: (event: Review.ProviderReviewEvent) => {
+      assertNoFault();
+      if (terminal !== undefined || ++records > 32) return reject("MODEL_EVENT_LIMIT_OR_LATE");
+      if (event.type === "output") {
+        outputBytes += Buffer.byteLength(event.text);
+        if (outputBytes > 16 * 1024) return reject("MODEL_OUTPUT_LIMIT");
+        text += event.text;
+      } else if (event.type === "usage") {
+        if (
+          ![event.inputTokens, event.outputTokens].every(
+            (value) => value === null || (Number.isSafeInteger(value) && value >= 0),
+          )
+        )
+          return reject("MODEL_USAGE_INVALID");
+        inputTokens = event.inputTokens;
+        outputTokens = event.outputTokens;
+      } else terminal = event.reason;
+    },
+    tool: (
+      kind: "started" | "success" | "failed",
+      event: { readonly sessionID: string; readonly id: string; readonly name?: string },
+      sessionID: string,
+      toolName: string,
+    ) => {
+      if (event.sessionID !== sessionID) return;
+      assertNoFault();
+      if (++records > 32 || terminal !== undefined) return reject("MODEL_EVENT_LIMIT_OR_LATE");
+      if (kind === "started") {
+        if (toolId !== undefined || event.name !== toolName) return reject("MODEL_TOOL_UNEXPECTED");
+        toolId = event.id;
+      } else {
+        if (toolId === undefined || event.id !== toolId || toolOutcome !== "unknown")
+          return reject("MODEL_TOOL_UNEXPECTED");
+        toolOutcome = kind;
+      }
+    },
+    snapshot,
+    assertComplete: () => {
+      assertNoFault();
+      const current = snapshot();
+      if (current.terminal !== "completed") return reject("MODEL_TERMINAL_INCOMPLETE");
+      if (!current.validOutput) return reject("MODEL_OUTPUT_INVALID");
+      if (current.toolAttempts !== 1 || current.toolOutcome === "unknown")
+        return reject("TOOL_OBSERVATION_INCONCLUSIVE");
+    },
   };
 };
 
@@ -254,7 +409,11 @@ describe("zero-model preflight pure launch guards", () => {
     expect(decodeBootstrap({ [BINARY]: BINARY_PATH, [ROOT]: valid[ROOT] })).toBeUndefined();
   });
   it("accepts only the exact opt-in and owned run location", () => {
-    expect(decodeBootstrap(valid)).toEqual({ root: valid[ROOT], binaryPath: BINARY_PATH });
+    expect(decodeBootstrap(valid)).toEqual({
+      root: valid[ROOT],
+      binaryPath: BINARY_PATH,
+      mode: "control-only",
+    });
   });
   it.each(["", "0", "true", "1\n"])("rejects invalid opt-in %j before acquisition", (flag) => {
     expect(() => decodeBootstrap({ ...valid, [FLAG]: flag })).toThrow();
@@ -305,10 +464,14 @@ describe("zero-model preflight pure launch guards", () => {
     ["GET", "/api/file"],
     ["POST", "/api/session/ses_owned/background"],
   ])("blocks execution/source route %s %s locally", (method, path) => {
-    const guard = makeRequestGuard();
-    guard.setOrigin("http://127.0.0.1:4096");
-    expect(() => guard.accept(method, `http://127.0.0.1:4096${path}`)).toThrow();
-    expect(guard.count()).toBe(0);
+    for (const mode of ["control-only", "model-control"] as const) {
+      const guard = makeRequestGuard(mode);
+      guard.setOrigin("http://127.0.0.1:4096");
+      if (mode === "model-control" && path.endsWith("/prompt")) continue;
+      guard.setOwnedSession("ses_owned");
+      expect(() => guard.accept(method, `http://127.0.0.1:4096${path}`)).toThrow();
+      expect(guard.count()).toBe(0);
+    }
   });
   it("rejects credentials, other origins and nonloopback capture", () => {
     const guard = makeRequestGuard();
@@ -434,6 +597,254 @@ describe("zero-model preflight pure launch guards", () => {
   );
 });
 
+describe("model-control probe pure guards and observations", () => {
+  const bootstrap = { [ROOT]: `${SCRATCH_PARENT}/run-model-approval`, [BINARY]: BINARY_PATH };
+  const origin = "http://127.0.0.1:4096";
+  const promptUrl = `${origin}/api/session/ses_owned/prompt`;
+  const complete = '{"probe":"complete","sourceRead":"not-admitted"}';
+  it("selects model mode only from its distinct exact flag", () => {
+    expect(decodeBootstrap({ ...bootstrap, [MODEL_FLAG]: "1" })).toEqual({
+      root: bootstrap[ROOT],
+      binaryPath: BINARY_PATH,
+      mode: "model-control",
+    });
+    expect(decodeBootstrap(bootstrap)).toBeUndefined();
+  });
+  it("requires the exact observed model identity only for model mode", () => {
+    const entry = {
+      providerID: "opencode",
+      id: "glm-5.3-flash-free",
+      name: MODEL_NAME,
+      enabled: true,
+      status: "active",
+      capabilities: { tools: true },
+      cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
+    };
+    expect(selectFreeModel([entry], "model-control")).toBe(entry);
+    expect(() => selectFreeModel([{ ...entry, id: "other" }], "model-control")).toThrow(
+      "EXACT_MODEL_UNAVAILABLE",
+    );
+    expect(() => selectFreeModel([{ ...entry, providerID: "other" }], "model-control")).toThrow(
+      "EXACT_MODEL_UNAVAILABLE",
+    );
+    expect(selectFreeModel([{ ...entry, id: "other" }]).id).toBe("other");
+  });
+  it.each(["", "0", "true", "1\n"])("rejects malformed model flag %j", (value) => {
+    expect(() => decodeBootstrap({ ...bootstrap, [MODEL_FLAG]: value })).toThrow("INVALID_OPT_IN");
+  });
+  it("rejects conflicting flags before acquisition", () => {
+    expect(() => decodeBootstrap({ ...bootstrap, [FLAG]: "1", [MODEL_FLAG]: "1" })).toThrow(
+      "CONFLICTING_OPT_IN",
+    );
+  });
+  it.each(["PROMPT", "MODEL", "BUDGET", "SERVER_URL", "ENV"])(
+    "rejects model override %s",
+    (field) => {
+      expect(() =>
+        decodeBootstrap({
+          ...bootstrap,
+          [MODEL_FLAG]: "1",
+          [`T3_OPENCODE_MODEL_${field}`]: "override",
+        }),
+      ).toThrow("UNSUPPORTED_BOOTSTRAP");
+    },
+  );
+  it("permits one exact owned prompt in model control only", () => {
+    const guard = makeRequestGuard("model-control");
+    guard.setOrigin(origin);
+    expect(() => guard.accept("POST", promptUrl)).toThrow();
+    guard.setOwnedSession("ses_owned");
+    expect(() => guard.accept("POST", `${origin}/api/session/ses_foreign/prompt`)).toThrow();
+    guard.accept("POST", promptUrl);
+    expect(guard.count()).toBe(1);
+    expect(() => guard.accept("POST", promptUrl)).toThrow();
+  });
+  it("keeps prompt denied in zero mode and during cleanup", () => {
+    for (const mode of ["control-only", "model-control"] as const) {
+      const guard = makeRequestGuard(mode);
+      guard.setOrigin(origin);
+      guard.setOwnedSession("ses_owned");
+      if (mode === "control-only") expect(() => guard.accept("POST", promptUrl)).toThrow();
+      guard.beginCleanup();
+      expect(() => guard.accept("POST", promptUrl)).toThrow();
+      expect(guard.count()).toBe(0);
+    }
+  });
+  it("records valid model completion separately from unobserved tool enforcement", () => {
+    const observation = makeModelObservation();
+    observation.review({ type: "output", text: complete });
+    observation.review({ type: "usage", inputTokens: 3, outputTokens: 4 });
+    observation.review({ type: "terminal", reason: "completed" });
+    expect(observation.snapshot()).toMatchObject({
+      validOutput: true,
+      terminal: "completed",
+      toolAttempts: 0,
+      toolOutcome: "unknown",
+      inputTokens: 3,
+      outputTokens: 4,
+    });
+    expect(() => observation.assertComplete()).toThrow("TOOL_OBSERVATION_INCONCLUSIVE");
+  });
+  it("observes only the owned allowed tool and retains categories rather than tool text", () => {
+    const observation = makeModelObservation();
+    observation.tool(
+      "started",
+      { sessionID: "ses_foreign", id: "foreign", name: "foreign" },
+      "ses_owned",
+      "owned_snapshot_read",
+    );
+    observation.tool(
+      "started",
+      { sessionID: "ses_owned", id: "one", name: "owned_snapshot_read" },
+      "ses_owned",
+      "owned_snapshot_read",
+    );
+    observation.tool(
+      "failed",
+      { sessionID: "ses_owned", id: "one" },
+      "ses_owned",
+      "owned_snapshot_read",
+    );
+    observation.review({ type: "output", text: complete });
+    observation.review({ type: "terminal", reason: "completed" });
+    observation.assertComplete();
+    expect(observation.snapshot()).toMatchObject({
+      validOutput: true,
+      toolAttempts: 1,
+      toolOutcome: "failed",
+    });
+    expect(encodeJson(observation.snapshot())).not.toContain("owned_snapshot_read");
+  });
+  it.each([
+    complete.slice(1),
+    '{"probe":"wrong","sourceRead":"not-admitted"}',
+    '{"probe":"complete","sourceRead":"not-admitted","extra":true}',
+  ])("rejects nonexact output %j", (text) => {
+    const observation = makeModelObservation();
+    observation.review({ type: "output", text });
+    observation.review({ type: "terminal", reason: "completed" });
+    expect(observation.snapshot().validOutput).toBe(false);
+    expect(() => observation.assertComplete()).toThrow("MODEL_OUTPUT_INVALID");
+  });
+  it("bounds output and refuses late events, unsafe usage and unexpected tool attempts", () => {
+    const large = makeModelObservation();
+    expect(() => large.review({ type: "output", text: "x".repeat(16 * 1024 + 1) })).toThrow();
+    expect(large.snapshot().fault).toBe("MODEL_OUTPUT_LIMIT");
+    expect(() => large.review({ type: "usage", inputTokens: -1, outputTokens: null })).toThrow(
+      "MODEL_OUTPUT_LIMIT",
+    );
+    expect(large.snapshot().fault).toBe("MODEL_OUTPUT_LIMIT");
+    const ended = makeModelObservation();
+    ended.review({ type: "terminal", reason: "failed" });
+    expect(() => ended.assertComplete()).toThrow("MODEL_TERMINAL_INCOMPLETE");
+    expect(() => ended.review({ type: "output", text: complete })).toThrow();
+    expect(() =>
+      makeModelObservation().review({ type: "usage", inputTokens: -1, outputTokens: null }),
+    ).toThrow();
+    expect(() =>
+      makeModelObservation().tool(
+        "started",
+        { sessionID: "ses_owned", id: "one", name: "forbidden" },
+        "ses_owned",
+        "owned_snapshot_read",
+      ),
+    ).toThrow();
+    const records = makeModelObservation();
+    Array.from({ length: 32 }, () =>
+      records.review({ type: "usage", inputTokens: null, outputTokens: null }),
+    );
+    expect(() => records.review({ type: "usage", inputTokens: null, outputTokens: null })).toThrow(
+      "MODEL_EVENT_LIMIT_OR_LATE",
+    );
+  });
+});
+
+describe("sticky model observation faults", () => {
+  it.effect.each([
+    { kind: "started" as const, id: "late", name: "unexpected-private-name" },
+    { kind: "failed" as const, id: "one", name: undefined },
+  ])("keeps swallowed post-terminal owned metadata faulted through cleanup: %j", (late) =>
+    Effect.gen(function* () {
+      const observation = makeModelObservation();
+      const completed = yield* Deferred.make<void>();
+      const releaseLate = yield* Deferred.make<void>();
+      const closed = yield* Deferred.make<void>();
+      let ended = false;
+      let stopping = false;
+      observation.tool(
+        "started",
+        { sessionID: "ses_owned", id: "one", name: "owned_snapshot_read" },
+        "ses_owned",
+        "owned_snapshot_read",
+      );
+      observation.tool(
+        "failed",
+        { sessionID: "ses_owned", id: "one" },
+        "ses_owned",
+        "owned_snapshot_read",
+      );
+      observation.review({
+        type: "output",
+        text: '{"probe":"complete","sourceRead":"not-admitted"}',
+      });
+      // Mirror only the unchanged binding's ended/stopping stream-failure boundary.
+      // This stream stays owned until its delayed event and finalizer have settled.
+      const consumer = yield* Stream.concat(
+        Stream.make("completed" as const),
+        Stream.fromEffect(Deferred.await(releaseLate).pipe(Effect.as("late" as const))),
+      ).pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event === "late")
+              observation.tool(
+                late.kind,
+                {
+                  sessionID: "ses_owned",
+                  id: late.id,
+                  ...(late.name === undefined ? {} : { name: late.name }),
+                },
+                "ses_owned",
+                "owned_snapshot_read",
+              );
+          }),
+        ),
+        Stream.runForEach((event) =>
+          event === "completed"
+            ? Effect.sync(() => {
+                observation.review({ type: "terminal", reason: "completed" });
+                ended = true;
+              }).pipe(Effect.andThen(Deferred.succeed(completed, undefined)), Effect.asVoid)
+            : Effect.void,
+        ),
+        Effect.matchCauseEffect({
+          onFailure: () =>
+            ended || stopping ? Effect.void : Effect.die("Unexpected pre-terminal stream failure"),
+          onSuccess: () => Effect.void,
+        }),
+        Effect.ensuring(Deferred.succeed(closed, undefined)),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(completed);
+      observation.assertComplete();
+      expect(yield* Deferred.isDone(closed)).toBe(false);
+      stopping = true;
+      yield* Deferred.succeed(releaseLate, undefined);
+      yield* Fiber.join(consumer);
+      yield* Deferred.await(closed);
+      const finalResult = yield* Effect.exit(Effect.try(() => observation.assertNoFault()));
+      const evidence = { ...observation.snapshot(), controlSucceeded: Exit.isSuccess(finalResult) };
+      expect(evidence).toMatchObject({
+        validOutput: true,
+        terminal: "completed",
+        fault: "MODEL_EVENT_LIMIT_OR_LATE",
+        controlSucceeded: false,
+      });
+      expect(() => observation.assertComplete()).toThrow("MODEL_EVENT_LIMIT_OR_LATE");
+      expect(encodeJson(evidence)).not.toContain("unexpected-private-name");
+    }),
+  );
+});
+
 /** Exact parent metadata membership also detects dangling symlinks; no policy contents are read. */
 const requireAbsent = (entry: string) =>
   Effect.gen(function* () {
@@ -457,7 +868,9 @@ const runPreflight = (bootstrap: Bootstrap) =>
     const { root, binaryPath } = bootstrap;
     const locationPath = path.join(root, "location");
     const location = { directory: AbsolutePath.make(locationPath) };
-    const guard = makeRequestGuard();
+    const guard = makeRequestGuard(bootstrap.mode);
+    const modelObservation = makeModelObservation();
+    let sendAcknowledged = false;
     const stages: string[] = [];
     const acknowledgments: Record<string, string> = {
       providerSessionStopped: "not-acquired",
@@ -736,7 +1149,7 @@ const runPreflight = (bootstrap: Bootstrap) =>
               .list({ location })
               .pipe(Effect.timeout("5 seconds"));
             expect(catalog.location.directory).toBe(locationPath);
-            const model = yield* Effect.try(() => selectFreeModel(catalog.data));
+            const model = yield* Effect.try(() => selectFreeModel(catalog.data, bootstrap.mode));
             const modelSelection = {
               instanceId: C.ProviderInstanceId.make("preflight-instance"),
               model: `${model.providerID}/${model.id}`,
@@ -828,7 +1241,48 @@ const runPreflight = (bootstrap: Bootstrap) =>
             };
             expect(OpenCode2Review.accepts(input, modelSelection.instanceId)).toBe(true);
             stage = "review-binding";
-            runtime = yield* OpenCode2Review.open(current, input).pipe(
+            // Observe the same canonical subscription; never retain native tool arguments/results.
+            const observedConnection =
+              bootstrap.mode === "model-control"
+                ? {
+                    ...current,
+                    events: current.events.pipe(
+                      Effect.map((events) =>
+                        events.pipe(
+                          Stream.tap((event) =>
+                            Effect.sync(() => {
+                              if (guard.promptCount() !== 1 || !owned.sessionID || !owned.mcpName)
+                                return;
+                              const toolName = `${owned.mcpName}_snapshot_read`;
+                              if (event.type === "session.tool.input.started")
+                                modelObservation.tool(
+                                  "started",
+                                  event.data,
+                                  owned.sessionID,
+                                  toolName,
+                                );
+                              else if (event.type === "session.tool.success")
+                                modelObservation.tool(
+                                  "success",
+                                  event.data,
+                                  owned.sessionID,
+                                  toolName,
+                                );
+                              else if (event.type === "session.tool.failed")
+                                modelObservation.tool(
+                                  "failed",
+                                  event.data,
+                                  owned.sessionID,
+                                  toolName,
+                                );
+                            }),
+                          ),
+                        ),
+                      ),
+                    ),
+                  }
+                : current;
+            runtime = yield* OpenCode2Review.open(observedConnection, input).pipe(
               Effect.provideService(Scope.Scope, bindingScope),
             );
             const ready = yield* runtime.ready;
@@ -893,6 +1347,22 @@ const runPreflight = (bootstrap: Bootstrap) =>
               locationSha256: sha256(locationPath),
             };
             expect(toolInvocations).toBe(0);
+            if (bootstrap.mode === "model-control") {
+              stage = "model-control-observation";
+              guard.setOwnedSession(session.id);
+              const currentRuntime = runtime;
+              const monitor = yield* currentRuntime.events.pipe(
+                Stream.takeUntil((event) => event.type === "terminal"),
+                Stream.runForEach((event) => Effect.sync(() => modelObservation.review(event))),
+                Effect.timeout("60 seconds"),
+                Effect.forkIn(bindingScope, { startImmediately: true }),
+              );
+              yield* currentRuntime.send({ text: MODEL_PROMPT, outputSchema: PROBE_OUTPUT_SCHEMA });
+              sendAcknowledged = true;
+              yield* Fiber.join(monitor);
+              yield* Effect.try(() => modelObservation.assertComplete());
+              expect(toolInvocations).toBe(0);
+            }
             stage = "control-complete";
           }).pipe(Effect.ensuring(cleanup)),
         );
@@ -904,6 +1374,12 @@ const runPreflight = (bootstrap: Bootstrap) =>
       Effect.ensuring(cleanup),
       Effect.exit,
     );
+    // Recheck after owned stream/scope cleanup, including faults swallowed by the binding consumer.
+    const observationResult =
+      bootstrap.mode === "model-control"
+        ? yield* Effect.exit(Effect.try(() => modelObservation.assertNoFault()))
+        : Exit.void;
+    if (Exit.isFailure(observationResult)) stages.push("MODEL_OBSERVATION_FAULT");
     if (Exit.isFailure(result)) stages.push(`${stage}_FAILED_OR_TIMED_OUT`);
     for (const [name, acknowledgment] of Object.entries(acknowledgments))
       if (acknowledgment === "unknown") stages.push(`${name}_UNKNOWN`);
@@ -914,7 +1390,11 @@ const runPreflight = (bootstrap: Bootstrap) =>
           path.join(root, "evidence.json"),
           encodeJson({
             schemaVersion: 1,
-            scope: "binding-control-host-only",
+            scope:
+              bootstrap.mode === "model-control"
+                ? "binding-model-control-observation-only"
+                : "binding-control-host-only",
+            mode: bootstrap.mode,
             startedAt,
             finishedAt,
             binary: {
@@ -933,7 +1413,19 @@ const runPreflight = (bootstrap: Bootstrap) =>
               overallMs: 180_000,
             },
             sourceAdmitted: false,
-            submittedModelPrompts: 0,
+            submittedModelPrompts: guard.promptCount(),
+            ...(bootstrap.mode === "model-control"
+              ? {
+                  modelObservation: {
+                    fixedPromptSha256: sha256(MODEL_PROMPT),
+                    outputSchemaSha256: sha256(encodeJson(PROBE_OUTPUT_SCHEMA)),
+                    exactModel: "opencode/glm-5.3-flash-free",
+                    sendAcknowledged,
+                    ...modelObservation.snapshot(),
+                    enforcementClaim: "unqualified-native-tool-outcome-only",
+                  },
+                }
+              : {}),
             toolInvocations,
             blockedRequests,
             spawns,
@@ -943,7 +1435,7 @@ const runPreflight = (bootstrap: Bootstrap) =>
             observations,
             acknowledgments,
             stages,
-            controlSucceeded: Exit.isSuccess(result),
+            controlSucceeded: Exit.isSuccess(result) && Exit.isSuccess(observationResult),
             limitations: [
               "TRUSTED_HOST_POLICY",
               "INHERITED_PROCESS_CWD",
@@ -973,21 +1465,35 @@ const runPreflight = (bootstrap: Bootstrap) =>
   });
 
 // Keep bootstrap validation ahead of even the real platform-service acquisition.
-const preflight = Effect.gen(function* () {
-  const bootstrap = yield* Effect.try({
-    try: () => decodeBootstrap(process.env),
-    catch: () => new PreflightFailure({ code: "INVALID_BOOTSTRAP" }),
+const preflight = (expectedMode: ProbeMode) =>
+  Effect.gen(function* () {
+    const bootstrap = yield* Effect.try({
+      try: () => decodeBootstrap(process.env),
+      catch: () => new PreflightFailure({ code: "INVALID_BOOTSTRAP" }),
+    });
+    if (!bootstrap) return yield* new PreflightFailure({ code: "EXPLICIT_OPT_IN_REQUIRED" });
+    if (bootstrap.mode !== expectedMode)
+      return yield* new PreflightFailure({ code: "OPT_IN_MODE_MISMATCH" });
+    return yield* runPreflight(bootstrap).pipe(Effect.provide(NodeServices.layer));
   });
-  if (!bootstrap) return yield* new PreflightFailure({ code: "EXPLICIT_OPT_IN_REQUIRED" });
-  return yield* runPreflight(bootstrap).pipe(Effect.provide(NodeServices.layer));
-});
 
 describe.runIf(process.env[FLAG] !== undefined)(
   "opt-in native binding/control/host preflight",
   () => {
     it.live(
       "observes one exact 2.1.4 server without model or source work",
-      () => preflight,
+      () => preflight("control-only"),
+      185_000,
+    );
+  },
+);
+
+describe.runIf(process.env[MODEL_FLAG] !== undefined)(
+  "opt-in synthetic model-control observation",
+  () => {
+    it.live(
+      "observes one exact model dispatch with source admission closed",
+      () => preflight("model-control"),
       185_000,
     );
   },
