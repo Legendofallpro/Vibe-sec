@@ -9,7 +9,7 @@
   "requirementDigest": "sha256:62a605ba229ed6e867b9fc7fcd9d8dd6315937d3791c3cd8de70d7be22582fa2",
   "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
   "split": "development",
-  "qualificationStatus": "proposed",
+  "qualificationStatus": "ready",
   "referenceArtifactIds": [
     "evaluation-reference:L06/confirmation.json",
     "evaluation-reference:L06/control.json",
