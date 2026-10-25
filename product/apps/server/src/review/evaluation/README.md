@@ -66,3 +66,29 @@ container run map to a `RecordedRun` outcome:
 
 After every run the launcher checks that the agent container is gone, and records `closure: "confirmed"` only then.
 Otherwise it records `closure: "unknown"`.
+
+## Baseline isolation threat model
+
+**What the isolation protects against**
+
+- The agent reaching anything but the model provider. Its container is on an internal Docker
+  network with no route or DNS out. The only way out is `baseline/proxy.ts`, which tunnels to
+  `api.anthropic.com:443` and nothing else.
+- Fixture or agent code reading or changing the host. The root filesystem is read-only, capabilities
+  are dropped and the user is uid 1000. The only mount is a throwaway copy of the case workspace. No
+  host home, SSH, Claude or Docker configuration and no Docker socket is present.
+- Reference leakage. The workspace holds only what the reviewer gets.
+- Runaway runs. There is a 15-minute limit with confirmed container removal, process and memory
+  limits, and a 4 MiB output cap.
+
+`BaselineIsolation.live.test.ts` (`EVAL_ISOLATION_LIVE=1`) checks all of this with real containers
+and no credential. When it is skipped, isolation is unverified, not passed.
+
+**What it does not protect against**
+
+- While a key is present, any code the agent runs inside the container (including the project's
+  tests) can read `ANTHROPIC_API_KEY`. It can then use the allowed tunnel to call the provider with
+  that key. This is acceptable only because every fixture here is our own synthetic code. **Do not
+  point this runner at untrusted repositories.**
+- What the provider does with the prompt and workspace content the agent sends it.
+- Spending: the turn cap and the time limit bound a run, but the cost is only as reported by the CLI.

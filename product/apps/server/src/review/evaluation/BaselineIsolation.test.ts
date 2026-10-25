@@ -268,3 +268,42 @@ describe("container supervision", () => {
     expect(lingering.closure).toBe("unknown");
   });
 });
+
+describe("probe mode", () => {
+  it("runs_a_probe_command_without_passing_any_credential", () => {
+    const probe = agentRunArgs({
+      name: "agent-p",
+      network: "net-p",
+      proxyName: "proxy-p",
+      image: "sha256:abc",
+      workspace: "/tmp/work",
+      prompt: "unused",
+      maxTurns: 24,
+      command: ["node", "/workspace/probe.mjs"],
+      credential: "none",
+    });
+    expect(probe.slice(probe.indexOf("sha256:abc") + 1)).toEqual(["node", "/workspace/probe.mjs"]);
+    expect(probe.some((arg) => arg.includes("ANTHROPIC_API_KEY"))).toBe(false);
+    // Everything else about the container is identical to the agent run.
+    const agent = agentRunArgs({
+      name: "agent-p",
+      network: "net-p",
+      proxyName: "proxy-p",
+      image: "sha256:abc",
+      workspace: "/tmp/work",
+      prompt: "unused",
+      maxTurns: 24,
+    });
+    // Container options before the image, with the credential pair (--env NAME) removed.
+    const options = (args: ReadonlyArray<string>) => {
+      const before = args.slice(0, args.indexOf("sha256:abc"));
+      return before.filter(
+        (arg, i) =>
+          arg !== "ANTHROPIC_API_KEY" &&
+          !(arg === "--env" && before[i + 1] === "ANTHROPIC_API_KEY"),
+      );
+    };
+    expect(options(probe)).toEqual(options(agent));
+    expect(agent).toEqual(expect.arrayContaining(["--env", "ANTHROPIC_API_KEY"]));
+  });
+});

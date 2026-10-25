@@ -16,6 +16,14 @@ import { PROXY_PORT } from "./baseline/proxy.ts";
 
 const CREDENTIAL = "ANTHROPIC_API_KEY";
 
+/** Limits the agent container runs with; the live isolation test checks them from inside. */
+export const PIDS_LIMIT = 512;
+export const MEMORY_LIMIT_BYTES = 2 * 1024 * 1024 * 1024;
+
+/**
+ * The agent container's docker run arguments. A probe can replace the CLI command and drop the
+ * credential (`credential: "none"` passes no key name at all); every other option is the same.
+ */
 export const agentRunArgs = (input: {
   readonly name: string;
   readonly network: string;
@@ -24,6 +32,8 @@ export const agentRunArgs = (input: {
   readonly workspace: string;
   readonly prompt: string;
   readonly maxTurns: number;
+  readonly command?: ReadonlyArray<string>;
+  readonly credential?: "required" | "none";
 }) => [
   "run",
   "--rm",
@@ -33,8 +43,7 @@ export const agentRunArgs = (input: {
   input.network,
   "--env",
   `HTTPS_PROXY=http://${input.proxyName}:${PROXY_PORT}`,
-  "--env",
-  CREDENTIAL,
+  ...(input.credential === "none" ? [] : ["--env", CREDENTIAL]),
   "--env",
   "HOME=/home/agent",
   "--env",
@@ -61,9 +70,9 @@ export const agentRunArgs = (input: {
   "--security-opt",
   "no-new-privileges",
   "--pids-limit",
-  "512",
+  String(PIDS_LIMIT),
   "--memory",
-  "2g",
+  `${MEMORY_LIMIT_BYTES}b`,
   "--user",
   "1000:1000",
   "--mount",
@@ -71,16 +80,18 @@ export const agentRunArgs = (input: {
   "--workdir",
   "/workspace/repo",
   input.image,
-  "claude",
-  "-p",
-  input.prompt,
-  "--output-format",
-  "json",
-  "--max-turns",
-  String(input.maxTurns),
-  // The container is the sandbox: a throwaway workspace copy and egress to the provider only.
-  "--permission-mode",
-  "bypassPermissions",
+  ...(input.command ?? [
+    "claude",
+    "-p",
+    input.prompt,
+    "--output-format",
+    "json",
+    "--max-turns",
+    String(input.maxTurns),
+    // The container is the sandbox: a throwaway workspace copy and egress to the provider only.
+    "--permission-mode",
+    "bypassPermissions",
+  ]),
 ];
 
 export const redact = (text: string, secrets: ReadonlyArray<string | undefined>) =>
@@ -167,79 +178,106 @@ const dockerContainerExists = (name: string) => {
   return listed.status !== 0 || listed.stdout.trim().length > 0;
 };
 
+/**
+ * Runs one command in the isolated agent setup: an internal network, the allowlist proxy on that
+ * network and the default one, and the agent container (see agentRunArgs). Everything it created
+ * is removed afterwards, by name. The live isolation test drives this with a probe command and no
+ * credential; the launcher layer drives it with the CLI.
+ */
+export const launchIsolated = async (input: {
+  readonly image: string;
+  readonly workspace: string;
+  readonly prompt: string;
+  readonly maxTurns: number;
+  readonly timeoutMs: number;
+  readonly command?: ReadonlyArray<string>;
+  readonly credential: "required" | "none";
+}): Promise<
+  LaunchResult & { readonly names: { network: string; proxy: string; agent: string } }
+> => {
+  if (input.credential === "required" && process.env[CREDENTIAL] === undefined)
+    throw new Error(`${CREDENTIAL} is not set in the launcher environment.`);
+  const id = randomBytes(6).toString("hex");
+  const names = {
+    network: `vibe-sec-baseline-${id}`,
+    proxy: `vibe-sec-baseline-proxy-${id}`,
+    agent: `vibe-sec-baseline-agent-${id}`,
+  };
+  const created: Array<() => void> = [];
+  try {
+    const step = (args: ReadonlyArray<string>, what: string) => {
+      const result = docker(args);
+      if (result.status !== 0) throw new Error(`${what}: ${result.stderr.trim()}`);
+    };
+    step(["network", "create", "--internal", names.network], "create internal network");
+    created.push(() => docker(["network", "rm", names.network]));
+    step(
+      [
+        "run",
+        "--detach",
+        "--name",
+        names.proxy,
+        "--network",
+        names.network,
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--user",
+        "1000:1000",
+        input.image,
+        "node",
+        "/opt/baseline/proxy.ts",
+      ],
+      "start proxy",
+    );
+    created.unshift(() => docker(["rm", "--force", names.proxy]));
+    step(["network", "connect", "bridge", names.proxy], "connect proxy to the default network");
+    const args = agentRunArgs({
+      name: names.agent,
+      network: names.network,
+      proxyName: names.proxy,
+      image: input.image,
+      workspace: input.workspace,
+      prompt: input.prompt,
+      maxTurns: input.maxTurns,
+      credential: input.credential,
+      ...(input.command === undefined ? {} : { command: input.command }),
+    });
+    const result = await superviseContainer({
+      name: names.agent,
+      timeoutMs: input.timeoutMs,
+      outputLimit: OUTPUT_LIMIT,
+      spawnClient: () => spawn("docker", args, { stdio: ["ignore", "pipe", "pipe"] }),
+      // Stop only the container this launch created, by the name it was given.
+      removeContainer: (container) => docker(["rm", "--force", container]),
+      containerExists: dockerContainerExists,
+    });
+    const secrets = [process.env[CREDENTIAL]];
+    return {
+      ...result,
+      stdout: redact(result.stdout, secrets),
+      stderr: redact(result.stderr, secrets),
+      names,
+    };
+  } finally {
+    for (const cleanup of created) cleanup();
+  }
+};
+
 /** Docker launcher for the given baseline image id. */
 export const layer = (image: string) =>
   Layer.succeed(AgentLauncher, {
     launch: (input) =>
       Effect.tryPromise({
         try: async () => {
-          if (process.env[CREDENTIAL] === undefined)
-            throw new Error(`${CREDENTIAL} is not set in the launcher environment.`);
-          const id = randomBytes(6).toString("hex");
-          const network = `vibe-sec-baseline-${id}`;
-          const proxyName = `vibe-sec-baseline-proxy-${id}`;
-          const name = `vibe-sec-baseline-agent-${id}`;
-          const created: Array<() => void> = [];
-          try {
-            const step = (args: ReadonlyArray<string>, what: string) => {
-              const result = docker(args);
-              if (result.status !== 0) throw new Error(`${what}: ${result.stderr.trim()}`);
-            };
-            step(["network", "create", "--internal", network], "create internal network");
-            created.push(() => docker(["network", "rm", network]));
-            step(
-              [
-                "run",
-                "--detach",
-                "--name",
-                proxyName,
-                "--network",
-                network,
-                "--read-only",
-                "--cap-drop",
-                "ALL",
-                "--security-opt",
-                "no-new-privileges",
-                "--user",
-                "1000:1000",
-                image,
-                "node",
-                "/opt/baseline/proxy.ts",
-              ],
-              "start proxy",
-            );
-            created.unshift(() => docker(["rm", "--force", proxyName]));
-            step(
-              ["network", "connect", "bridge", proxyName],
-              "connect proxy to the default network",
-            );
-            const args = agentRunArgs({
-              name,
-              network,
-              proxyName,
-              image,
-              workspace: input.workspace,
-              prompt: input.prompt,
-              maxTurns: input.maxTurns,
-            });
-            const result = await superviseContainer({
-              name,
-              timeoutMs: input.timeoutMs,
-              outputLimit: OUTPUT_LIMIT,
-              spawnClient: () => spawn("docker", args, { stdio: ["ignore", "pipe", "pipe"] }),
-              // Stop only the container this launch created, by the name it was given.
-              removeContainer: (container) => docker(["rm", "--force", container]),
-              containerExists: dockerContainerExists,
-            });
-            const secrets = [process.env[CREDENTIAL]];
-            return {
-              ...result,
-              stdout: redact(result.stdout, secrets),
-              stderr: redact(result.stderr, secrets),
-            };
-          } finally {
-            for (const cleanup of created) cleanup();
-          }
+          const { names: _names, ...result } = await launchIsolated({
+            image,
+            credential: "required",
+            ...input,
+          });
+          return result;
         },
         catch: (cause) => new LaunchError({ detail: String(cause).slice(0, 2000), cause }),
       }),
