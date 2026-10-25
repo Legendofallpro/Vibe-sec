@@ -5,6 +5,7 @@ import * as NodeHttp from "node:http";
 import * as C from "@t3tools/contracts";
 import {
   Context,
+  DateTime,
   Deferred,
   Effect,
   Exit,
@@ -220,11 +221,17 @@ const make = Effect.gen(function* () {
           });
           if (message.method === "initialize") {
             const version = message.params?.protocolVersion;
-            if (!(Spec.mcpProtocolVersions as ReadonlyArray<unknown>).includes(version))
+            if (typeof version !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(version))
               return { status: 400 };
+            const date = DateTime.make(version);
+            if (date._tag === "None" || DateTime.formatIsoDate(date.value) !== version)
+              return { status: 400 };
+            // Unsupported offers negotiate an implemented protocol instead of newer semantics.
+            const protocolVersion =
+              Spec.mcpProtocolVersions.find((supported) => supported === version) ?? "2025-06-18";
             initialized = true;
             return result({
-              protocolVersion: version as string,
+              protocolVersion,
               capabilities: { tools: {} },
               serverInfo: { name: "review", version: "1" },
             });

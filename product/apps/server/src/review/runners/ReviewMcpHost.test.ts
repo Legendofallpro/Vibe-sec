@@ -159,6 +159,96 @@ const activate = (rig: Effect.Success<ReturnType<typeof fixture>>) =>
   });
 
 describe("shared review MCP authority", () => {
+  it.effect("negotiates the native initialize offer without admitting review tools", () =>
+    use((rig) =>
+      Effect.gen(function* () {
+        const reply = yield* rig.request({
+          jsonrpc: "2.0",
+          id: 0,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-11-25",
+            capabilities: { roots: {} },
+            clientInfo: { name: "synthetic-client", version: "synthetic-version" },
+          },
+        });
+        expect(reply.status).toBe(200);
+        expect(reply.body).toMatchObject({
+          jsonrpc: "2.0",
+          id: 0,
+          result: { protocolVersion: "2025-06-18" },
+        });
+        expect(rig.lease.initialized()).toBe(true);
+        expect(
+          (yield* rig.request({ jsonrpc: "2.0", method: "notifications/initialized" })).status,
+        ).toBe(202);
+        const listed = yield* rig.request({ jsonrpc: "2.0", id: "list", method: "tools/list" });
+        expect(listed.status).toBe(200);
+        expect((yield* decodeInventory(listed.body)).result.tools.map((tool) => tool.name)).toEqual(
+          ["snapshot_read", "snapshot_search", "check_request", "finding_submit"],
+        );
+        expect((yield* rig.request(call(1))).status).toBe(403);
+        expect(rig.invocations).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect.each(["2024-11-05", "2025-03-26", "2025-06-18"])(
+    "echoes supported initialize protocol %s",
+    (protocolVersion) =>
+      use((rig) =>
+        Effect.gen(function* () {
+          const reply = yield* rig.request({ ...initialize, params: { protocolVersion } });
+          expect(reply.status).toBe(200);
+          expect(reply.body).toMatchObject({ result: { protocolVersion } });
+          expect(rig.lease.initialized()).toBe(true);
+          expect((yield* rig.request(call(1))).status).toBe(403);
+          expect(rig.invocations).toEqual([]);
+        }),
+      ),
+  );
+
+  it.effect.each(["2024-10-07", "2026-01-01"])(
+    "selects its latest implemented version for unsupported protocol %s",
+    (protocolVersion) =>
+      use((rig) =>
+        Effect.gen(function* () {
+          const reply = yield* rig.request({ ...initialize, params: { protocolVersion } });
+          expect(reply.status).toBe(200);
+          expect(reply.body).toMatchObject({ result: { protocolVersion: "2025-06-18" } });
+          expect(rig.lease.initialized()).toBe(true);
+        }),
+      ),
+  );
+
+  it.effect.each([
+    { params: {} },
+    { params: { protocolVersion: null } },
+    { params: { protocolVersion: false } },
+    { params: { protocolVersion: 20251125 } },
+    { params: { protocolVersion: {} } },
+    { params: { protocolVersion: [] } },
+    { params: { protocolVersion: "" } },
+    { params: { protocolVersion: "2025-11-25\n" } },
+    { params: { protocolVersion: "v2025-11-25" } },
+    { params: { protocolVersion: "2025-13-01" } },
+    { params: { protocolVersion: "2025-02-30" } },
+  ])(
+    "rejects invalid initialize version %j without initializing or admitting tools",
+    ({ params }) =>
+      use((rig) =>
+        Effect.gen(function* () {
+          expect((yield* rig.request({ ...initialize, params })).status).toBe(400);
+          expect(rig.lease.initialized()).toBe(false);
+          expect(
+            (yield* rig.request({ jsonrpc: "2.0", id: "list", method: "tools/list" })).status,
+          ).toBe(403);
+          expect((yield* rig.request(call(1))).status).toBe(403);
+          expect(rig.invocations).toEqual([]);
+        }),
+      ),
+  );
+
   it.effect("lists exactly the four review schemas while source admission starts closed", () =>
     use((rig) =>
       Effect.gen(function* () {
