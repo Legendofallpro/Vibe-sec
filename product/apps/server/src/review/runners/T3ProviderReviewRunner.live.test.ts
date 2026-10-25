@@ -44,6 +44,7 @@ import { inputSchema, toolDefinitions } from "./ReviewToolDefinitions.ts";
 const FLAG = "T3_OPENCODE_ZERO_MODEL_PREFLIGHT";
 const MODEL_FLAG = "T3_OPENCODE_MODEL_CONTROL_PROBE";
 const CONSOLE_FLAG = "T3_OPENCODE_PROBE_CONSOLE_ACCOUNT";
+const FREE_MODEL_FLAG = "T3_OPENCODE_PROBE_FREE_MODEL";
 const ROOT = "T3_OPENCODE_PREFLIGHT_ROOT";
 const BINARY = "T3_OPENCODE_PREFLIGHT_BINARY";
 const BINARY_PATH = "/opt/homebrew/bin/opencode";
@@ -53,7 +54,20 @@ const SCRATCH_PARENT = NodeURL.fileURLToPath(
     import.meta.url,
   ),
 );
-const MODEL_NAME = "GLM-5.3-Flash Free";
+// Explicit manual fixtures only; never iterate this pair as fallback candidates.
+const GLM_FIXTURE = Object.freeze({
+  providerID: "opencode",
+  id: "glm-5.3-flash-free",
+  name: "GLM-5.3-Flash Free",
+} as const);
+const DEEPSEEK_FIXTURE = Object.freeze({
+  providerID: "opencode",
+  id: "deepseek-v4.1-flash-free",
+  name: "DeepSeek V4.1 Flash Free",
+} as const);
+type FreeModelFixture = typeof GLM_FIXTURE | typeof DEEPSEEK_FIXTURE;
+const MODEL_NAME = GLM_FIXTURE.name;
+const fixtureModel = (fixture: FreeModelFixture) => `${fixture.providerID}/${fixture.id}`;
 const CONSOLE_ROOT = `${SCRATCH_PARENT}/console-account-20261025`;
 const CONSOLE_DB = `${CONSOLE_ROOT}/native-data/account.db`;
 const MODEL_PROMPT =
@@ -103,6 +117,7 @@ type Bootstrap = {
   readonly binaryPath: string;
   readonly mode: ProbeMode;
   readonly consoleAccount: boolean;
+  readonly fixture: FreeModelFixture;
 };
 type CatalogEntry = {
   readonly providerID: string;
@@ -145,6 +160,15 @@ const probeDatabase = (consoleAccount: boolean, runRoot: string) =>
 const decodeBootstrap = (
   environment: Readonly<Record<string, string | undefined>>,
 ): Bootstrap | undefined => {
+  const selectedFixture = environment[FREE_MODEL_FLAG];
+  if (
+    selectedFixture !== undefined &&
+    selectedFixture !== GLM_FIXTURE.id &&
+    selectedFixture !== DEEPSEEK_FIXTURE.id
+  )
+    return refuse("INVALID_FREE_MODEL");
+  if (selectedFixture !== undefined && environment[MODEL_FLAG] !== "1")
+    return refuse("FREE_MODEL_MODEL_ONLY");
   if (environment[CONSOLE_FLAG] !== undefined && environment[CONSOLE_FLAG] !== "1")
     return refuse("INVALID_CONSOLE_ACCOUNT_MODE");
   if (environment[CONSOLE_FLAG] !== undefined && environment[MODEL_FLAG] !== "1")
@@ -160,7 +184,7 @@ const decodeBootstrap = (
     Object.keys(environment).some(
       (key) =>
         key.startsWith("T3_OPENCODE_") &&
-        ![FLAG, MODEL_FLAG, CONSOLE_FLAG, ROOT, BINARY].includes(key),
+        ![FLAG, MODEL_FLAG, CONSOLE_FLAG, FREE_MODEL_FLAG, ROOT, BINARY].includes(key),
     )
   )
     return refuse("UNSUPPORTED_BOOTSTRAP");
@@ -177,6 +201,7 @@ const decodeBootstrap = (
     binaryPath: BINARY_PATH,
     mode: environment[MODEL_FLAG] === "1" ? "model-control" : "control-only",
     consoleAccount: environment[CONSOLE_FLAG] === "1",
+    fixture: selectedFixture === DEEPSEEK_FIXTURE.id ? DEEPSEEK_FIXTURE : GLM_FIXTURE,
   };
 };
 
@@ -184,8 +209,9 @@ const decodeBootstrap = (
 const selectFreeModel = <T extends CatalogEntry>(
   models: ReadonlyArray<T>,
   mode: ProbeMode = "control-only",
+  fixture: FreeModelFixture = GLM_FIXTURE,
 ): T => {
-  const matches = models.filter((model) => model.name === MODEL_NAME);
+  const matches = models.filter((model) => model.name === fixture.name);
   const model = matches[0];
   if (
     matches.length !== 1 ||
@@ -203,7 +229,7 @@ const selectFreeModel = <T extends CatalogEntry>(
     return refuse("FREE_TOOL_MODEL_UNAVAILABLE");
   if (
     mode === "model-control" &&
-    (model.providerID !== "opencode" || model.id !== "glm-5.3-flash-free")
+    (model.providerID !== fixture.providerID || model.id !== fixture.id)
   )
     return refuse("EXACT_MODEL_UNAVAILABLE");
   return model;
@@ -451,6 +477,7 @@ describe("zero-model preflight pure launch guards", () => {
       binaryPath: BINARY_PATH,
       mode: "control-only",
       consoleAccount: false,
+      fixture: GLM_FIXTURE,
     });
   });
   it.each(["", "0", "true", "1\n"])("rejects invalid opt-in %j before acquisition", (flag) => {
@@ -646,6 +673,7 @@ describe("model-control probe pure guards and observations", () => {
       binaryPath: BINARY_PATH,
       mode: "model-control",
       consoleAccount: false,
+      fixture: GLM_FIXTURE,
     });
     expect(decodeBootstrap(bootstrap)).toBeUndefined();
   });
@@ -795,6 +823,78 @@ describe("model-control probe pure guards and observations", () => {
     expect(() => records.review({ type: "usage", inputTokens: null, outputTokens: null })).toThrow(
       "MODEL_EVENT_LIMIT_OR_LATE",
     );
+  });
+});
+
+describe("explicit free-model fixture guards", () => {
+  const bootstrap = {
+    [MODEL_FLAG]: "1",
+    [ROOT]: `${SCRATCH_PARENT}/run-second-fixture`,
+    [BINARY]: BINARY_PATH,
+  };
+  const deepseek = {
+    ...DEEPSEEK_FIXTURE,
+    enabled: true,
+    status: "active",
+    capabilities: { tools: true },
+    cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
+  };
+  it("keeps default GLM and explicitly selects DeepSeek consistently for dispatch/evidence", () => {
+    expect(decodeBootstrap(bootstrap)?.fixture).toEqual(GLM_FIXTURE);
+    expect(decodeBootstrap({ ...bootstrap, [FREE_MODEL_FLAG]: GLM_FIXTURE.id })?.fixture).toEqual(
+      GLM_FIXTURE,
+    );
+    const selected =
+      decodeBootstrap({ ...bootstrap, [FREE_MODEL_FLAG]: DEEPSEEK_FIXTURE.id }) ??
+      refuse("MISSING_FIXTURE_BOOTSTRAP");
+    expect(selected.fixture).toEqual(DEEPSEEK_FIXTURE);
+    const catalog = selectFreeModel([deepseek], selected.mode, selected.fixture);
+    expect(`${catalog.providerID}/${catalog.id}`).toBe("opencode/deepseek-v4.1-flash-free");
+    expect(fixtureModel(selected.fixture)).toBe(`${catalog.providerID}/${catalog.id}`);
+  });
+  it.each([
+    "",
+    "other",
+    "glm-5.3-flash",
+    "deepseek-v4.1-flash",
+    "opencode/deepseek-v4.1-flash-free",
+    "deepseek-v4.1-flash-free\n",
+  ])("rejects unsupported model selector %j before acquisition", (value) => {
+    expect(() => decodeBootstrap({ ...bootstrap, [FREE_MODEL_FLAG]: value })).toThrow(
+      "INVALID_FREE_MODEL",
+    );
+  });
+  it.each([GLM_FIXTURE.id, DEEPSEEK_FIXTURE.id])(
+    "rejects selector %s outside model mode",
+    (value) => {
+      expect(() => decodeBootstrap({ [FREE_MODEL_FLAG]: value })).toThrow("FREE_MODEL_MODEL_ONLY");
+      expect(() =>
+        decodeBootstrap({
+          ...bootstrap,
+          [MODEL_FLAG]: undefined,
+          [FLAG]: "1",
+          [FREE_MODEL_FLAG]: value,
+        }),
+      ).toThrow("FREE_MODEL_MODEL_ONLY");
+    },
+  );
+  it("never substitutes GLM when the explicitly selected DeepSeek is absent", () => {
+    expect(() =>
+      selectFreeModel([{ ...deepseek, ...GLM_FIXTURE }], "model-control", DEEPSEEK_FIXTURE),
+    ).toThrow("FREE_TOOL_MODEL_UNAVAILABLE");
+  });
+  it.each([
+    { change: { providerID: "other" }, code: "EXACT_MODEL_UNAVAILABLE" },
+    { change: { id: "paid-or-other-model" }, code: "EXACT_MODEL_UNAVAILABLE" },
+    { change: { name: GLM_FIXTURE.name }, code: "FREE_TOOL_MODEL_UNAVAILABLE" },
+    {
+      change: { cost: [...deepseek.cost, { input: 0, output: 0, cache: { read: 0, write: 1 } }] },
+      code: "FREE_TOOL_MODEL_UNAVAILABLE",
+    },
+  ])("refuses selected fixture identity/name/nonzero tier %j", ({ change, code }) => {
+    expect(() =>
+      selectFreeModel([{ ...deepseek, ...change }], "model-control", DEEPSEEK_FIXTURE),
+    ).toThrow(code);
   });
 });
 
@@ -1303,7 +1403,9 @@ const runPreflight = (bootstrap: Bootstrap) =>
               .list({ location })
               .pipe(Effect.timeout("5 seconds"));
             expect(catalog.location.directory).toBe(locationPath);
-            const model = yield* Effect.try(() => selectFreeModel(catalog.data, bootstrap.mode));
+            const model = yield* Effect.try(() =>
+              selectFreeModel(catalog.data, bootstrap.mode, bootstrap.fixture),
+            );
             const modelSelection = {
               instanceId: C.ProviderInstanceId.make("preflight-instance"),
               model: `${model.providerID}/${model.id}`,
@@ -1575,7 +1677,7 @@ const runPreflight = (bootstrap: Bootstrap) =>
                   modelObservation: {
                     fixedPromptSha256: sha256(MODEL_PROMPT),
                     outputSchemaSha256: sha256(encodeJson(PROBE_OUTPUT_SCHEMA)),
-                    exactModel: "opencode/glm-5.3-flash-free",
+                    exactModel: fixtureModel(bootstrap.fixture),
                     sendAcknowledged,
                     ...modelObservation.snapshot(),
                     enforcementClaim: "unqualified-native-tool-outcome-only",
