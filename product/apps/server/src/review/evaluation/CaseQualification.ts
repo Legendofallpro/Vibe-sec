@@ -9,12 +9,14 @@ import {
   ReferenceOutcome,
   ReplayControls,
   ReplayRecord,
+  REQUIRED_REPLAY_RUNS,
   decodeStrict,
   isReferenceInput,
   referenceArtifactId,
   type LoadedCase,
   type QualificationReasonCode,
   type QualificationRecord,
+  type ScenarioResult,
 } from "./EvaluationRecords.ts";
 
 export class CaseQualification extends Context.Service<
@@ -140,7 +142,8 @@ const make = Effect.gen(function* () {
       }
 
       const replay = yield* readReference(referenceDirectory, "replay.json", ReplayRecord);
-      const observed = new Map<string, QualificationRecord["scenarios"][number]["observed"]>();
+      // Every run's result per scenario id, in run order.
+      const observed = new Map<string, Array<ScenarioResult>>();
       let replayState: QualificationRecord["replay"] = "missing";
       if (replay.state === "missing") reason("REPLAY_MISSING", "replay.json");
       else if (replay.state === "invalid") reason("REFERENCE_FILE_INVALID", replay.detail);
@@ -153,22 +156,46 @@ const make = Effect.gen(function* () {
           (field) => replay.value.digests[field] !== computed[field],
         );
         if (stale.length > 0) reason("REPLAY_STALE", stale.join(", "));
-        for (const scenario of replay.value.scenarios) observed.set(scenario.id, scenario.outcome);
+        if (replay.value.runs.length < REQUIRED_REPLAY_RUNS)
+          reason(
+            "REPLAY_NOT_REPEATED",
+            `${replay.value.runs.length} run(s) recorded; ${REQUIRED_REPLAY_RUNS} are required`,
+          );
+        for (const run of replay.value.runs)
+          for (const result of run.scenarios)
+            observed.set(result.id, [...(observed.get(result.id) ?? []), result]);
       }
 
       const scenarioRecords = scenarios.map((scenario) => {
-        const outcome = replayState === "completed" ? (observed.get(scenario.id) ?? null) : null;
+        const results = replayState === "completed" ? (observed.get(scenario.id) ?? []) : [];
+        const outcome = results[0]?.outcome ?? null;
+        const stable = results.every((result) => result.outcome === outcome);
+        // A setup failure matches only when every run's load error names the intended cause.
+        const causeShown =
+          scenario.expectReason === undefined ||
+          results.every((result) => result.detail?.includes(scenario.expectReason!) === true);
         return {
           id: scenario.id,
           kind: scenario.kind,
           expected: scenario.expect,
           observed: outcome,
-          matches: outcome === scenario.expect,
+          matches: outcome === scenario.expect && stable && causeShown,
+          stable,
+          causeShown,
+          runs: results.length,
         };
       });
+      const recordedRuns = replay.state === "present" ? replay.value.runs.length : 0;
       if (replayState === "completed")
         for (const scenario of scenarioRecords) {
-          if (scenario.observed === null) reason("SCENARIO_NOT_REPLAYED", scenario.id);
+          if (scenario.observed === null || scenario.runs < recordedRuns)
+            reason("SCENARIO_NOT_REPLAYED", scenario.id);
+          else if (!scenario.stable) reason("SCENARIO_UNSTABLE", `${scenario.id}: runs disagree`);
+          else if (scenario.observed === scenario.expected && !scenario.causeShown)
+            reason(
+              "SCENARIO_REASON_MISMATCH",
+              `${scenario.id}: setup failure does not show the intended cause`,
+            );
           else if (
             !scenario.matches &&
             (scenario.observed === "setup_failed" || scenario.observed === "timeout")
@@ -189,7 +216,9 @@ const make = Effect.gen(function* () {
         status: reasons.length === 0 ? ("ready" as const) : ("proposed" as const),
         claimedStatus: record.qualificationStatus,
         replay: replayState,
-        scenarios: scenarioRecords,
+        scenarios: scenarioRecords.map(
+          ({ causeShown: _cause, runs: _runs, ...scenario }) => scenario,
+        ),
         confirmedBy,
         reasons,
       };

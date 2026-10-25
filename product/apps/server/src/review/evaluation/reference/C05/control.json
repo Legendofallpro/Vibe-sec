@@ -8,7 +8,8 @@
       "production": "base",
       "productionVariant": null,
       "tests": "base",
-      "expect": "setup_failed"
+      "expect": "setup_failed",
+      "expectReason": "@invoicer/money"
     },
     {
       "id": "head_tests",
@@ -17,7 +18,8 @@
       "production": "head",
       "productionVariant": null,
       "tests": "head",
-      "expect": "setup_failed"
+      "expect": "setup_failed",
+      "expectReason": "@invoicer/money"
     },
     {
       "id": "control_head",

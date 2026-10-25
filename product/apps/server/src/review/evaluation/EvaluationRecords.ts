@@ -116,7 +116,19 @@ export const ReplayScenario = Schema.Struct({
   productionVariant: Schema.NullOr(Schema.Literals(["variant.patch"])),
   tests: Schema.Literals(["base", "head", "witness", "control", "intervention"]),
   expect: Schema.Literals(["passed", "failed", "setup_failed"]),
-});
+  /**
+   * Required when expect is setup_failed: text the recorded load error must contain, so that only
+   * the intended failure (not some unrelated setup problem) counts as a match.
+   */
+  expectReason: Schema.optionalKey(Text),
+}).check(
+  Schema.makeFilter(
+    (value) => (value.expect === "setup_failed") === (value.expectReason !== undefined),
+    {
+      expected: "expectReason exactly when the scenario expects setup_failed",
+    },
+  ),
+);
 export type ReplayScenario = typeof ReplayScenario.Type;
 
 /** reference/<id>/control.json: the negative control and every other replay expectation. */
@@ -134,7 +146,21 @@ export const CaseDigests = Schema.Struct({
 });
 export type CaseDigests = typeof CaseDigests.Type;
 
-/** reference/<id>/replay.json, written only by scripts/replay.ts. */
+export const ScenarioResult = Schema.Struct({
+  id: Text,
+  outcome: ScenarioOutcome,
+  totalTests: Count,
+  failedTests: Count,
+  exitCode: Schema.NullOr(Schema.Int),
+  /** For a setup failure, the load error Vitest reported (or why there was no report). */
+  detail: Schema.NullOr(Text),
+});
+export type ScenarioResult = typeof ScenarioResult.Type;
+
+/**
+ * reference/<id>/replay.json, written only by scripts/replay.ts. Each run replays every scenario
+ * from the same inputs; a case needs at least two runs that agree.
+ */
 export const ReplayRecord = Schema.Struct({
   caseId: CaseId,
   status: Schema.Literals(["completed", "unavailable"]),
@@ -142,17 +168,10 @@ export const ReplayRecord = Schema.Struct({
   recordedAt: Text,
   digests: CaseDigests,
   image: Schema.NullOr(Schema.Struct({ baseImage: Text, imageId: Text })),
-  scenarios: Schema.Array(
-    Schema.Struct({
-      id: Text,
-      outcome: ScenarioOutcome,
-      totalTests: Count,
-      failedTests: Count,
-      exitCode: Schema.NullOr(Schema.Int),
-    }),
-  ),
+  runs: Schema.Array(Schema.Struct({ scenarios: Schema.Array(ScenarioResult) })),
 });
 export type ReplayRecord = typeof ReplayRecord.Type;
+export const REQUIRED_REPLAY_RUNS = 2;
 
 export const QualificationReasonCode = Schema.Literals([
   "DIGEST_MISMATCH",
@@ -167,6 +186,9 @@ export const QualificationReasonCode = Schema.Literals([
   "SCENARIO_NOT_REPLAYED",
   "SCENARIO_SETUP_FAILED",
   "SCENARIO_MISMATCH",
+  "SCENARIO_REASON_MISMATCH",
+  "SCENARIO_UNSTABLE",
+  "REPLAY_NOT_REPEATED",
   "NOT_PROMOTED",
 ]);
 export type QualificationReasonCode = typeof QualificationReasonCode.Type;
@@ -183,6 +205,8 @@ export const QualificationRecord = Schema.Struct({
       expected: Schema.Literals(["passed", "failed", "setup_failed"]),
       observed: Schema.NullOr(ScenarioOutcome),
       matches: Schema.Boolean,
+      /** True when every recorded run observed the same outcome. */
+      stable: Schema.Boolean,
     }),
   ),
   confirmedBy: Schema.NullOr(Text),

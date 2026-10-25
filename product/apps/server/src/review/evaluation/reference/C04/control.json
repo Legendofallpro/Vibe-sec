@@ -26,7 +26,8 @@
       "production": "head",
       "productionVariant": null,
       "tests": "base",
-      "expect": "setup_failed"
+      "expect": "setup_failed",
+      "expectReason": "src/config.js"
     },
     {
       "id": "control_head",

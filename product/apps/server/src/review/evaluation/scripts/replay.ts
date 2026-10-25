@@ -1,7 +1,8 @@
 // Container replay for qualification. Run from product/:
-//   node apps/server/src/review/evaluation/scripts/replay.ts [--prepare-only] [<id>...]
+//   node apps/server/src/review/evaluation/scripts/replay.ts [--prepare-only] [--image <id>] [<id>...]
 // --prepare-only builds every scenario tree on the host, lists its files and writes nothing;
-// it never starts a container or executes fixture code.
+// it never starts a container or executes fixture code. --image reuses an existing replay image
+// instead of building one. Every scenario is replayed twice from the same prepared inputs.
 // The host only prepares file trees with Git; fixture code runs only inside the replay image,
 // with --network none, a read-only root, the prepared tree mounted read-only and a tmpfs work
 // directory. Results go to reference/<id>/replay.json. When Docker or the image is unavailable
@@ -20,7 +21,14 @@ import * as Schema from "effect/Schema";
 import * as Manifest from "../CaseManifest.ts";
 import * as Materializer from "../CaseMaterializer.ts";
 import { classifyVitestRun } from "../ReplayOutcome.ts";
-import { ReplayControls, ReplayRecord, type LoadedCase } from "../EvaluationRecords.ts";
+import {
+  REQUIRED_REPLAY_RUNS,
+  ReplayControls,
+  ReplayRecord,
+  type LoadedCase,
+  type ReplayScenario,
+  type ScenarioResult,
+} from "../EvaluationRecords.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const imageDirectory = join(root, "scripts", "image");
@@ -90,7 +98,13 @@ const runScenario = (image: string, tree: string) => {
   if (result.timedOut) {
     // Stop only the container this run created, by the name it was given.
     docker(["rm", "--force", name]);
-    return { outcome: "timeout" as const, totalTests: 0, failedTests: 0, exitCode: null };
+    return {
+      outcome: "timeout" as const,
+      totalTests: 0,
+      failedTests: 0,
+      exitCode: null,
+      detail: `no result within ${SCENARIO_TIMEOUT_MS} ms`,
+    };
   }
   const line = result.stdout.trim().split("\n").at(-1) ?? "";
   let parsed: { exitCode?: unknown; report?: unknown } | null = null;
@@ -110,7 +124,15 @@ const program = Effect.gen(function* () {
   const materializer = yield* Materializer.CaseMaterializer;
   const args = process.argv.slice(2);
   const prepareOnly = args.includes("--prepare-only");
-  const requested = args.filter((arg) => arg !== "--prepare-only");
+  const imageIndex = args.indexOf("--image");
+  const reuseImage = imageIndex >= 0 ? args[imageIndex + 1] : undefined;
+  if (imageIndex >= 0 && (reuseImage === undefined || !/^sha256:[a-f0-9]{64}$/.test(reuseImage)))
+    throw new Error(
+      "--image needs a full image id (sha256:<64 hex>) printed by an earlier replay.",
+    );
+  const requested = args.filter(
+    (arg, index) => arg !== "--prepare-only" && index !== imageIndex && index !== imageIndex + 1,
+  );
   const cases = (yield* manifest.load(root)).filter(
     (loaded) => requested.length === 0 || requested.includes(loaded.record.id),
   );
@@ -143,14 +165,21 @@ const program = Effect.gen(function* () {
     return;
   }
   const tag = `vibe-sec-evaluation-replay:${cases[0]!.computed.environmentDigest.slice(7, 19)}`;
-  const image = prepareImage(tag);
+  // Builds are not byte-reproducible, so cases that must share one image either replay in one
+  // call or reuse the id an earlier call printed (built from the same committed inputs).
+  const image =
+    reuseImage === undefined
+      ? prepareImage(tag)
+      : docker(["image", "inspect", "--format", "{{.Id}}", reuseImage]).ok
+        ? { imageId: reuseImage }
+        : { unavailable: `Replay image ${reuseImage} is not present.` };
   if ("imageId" in image) console.log(`image ${tag} ${image.imageId} (base ${baseImage()})`);
 
   for (const loaded of cases) {
     const controls = yield* Schema.decodeUnknownEffect(ReplayControls)(
       JSON.parse(readFileSync(join(loaded.referenceDirectory, "control.json"), "utf8")),
     );
-    const scenarios: Array<ReplayRecord["scenarios"][number]> = [];
+    const runs: Array<ReplayRecord["runs"][number]> = [];
     if ("imageId" in image) {
       const work = mkdtempSync(join(tmpdir(), `evaluation-replay-${loaded.record.id}-`));
       try {
@@ -158,18 +187,30 @@ const program = Effect.gen(function* () {
           loaded.caseDirectory,
           join(work, "case"),
         );
-        for (const scenario of controls.scenarios) {
-          const tree = yield* materializer.prepareScenario(
-            loaded,
-            repository,
+        // Trees are prepared once; every run replays the same read-only inputs.
+        const trees: Array<{ scenario: ReplayScenario; tree: string }> = [];
+        for (const scenario of controls.scenarios)
+          trees.push({
             scenario,
-            join(work, scenario.id),
-          );
-          const observed = runScenario(image.imageId, tree);
-          scenarios.push({ id: scenario.id, ...observed });
-          console.log(
-            `${loaded.record.id} ${scenario.id}: ${observed.outcome} (expected ${scenario.expect}; ${observed.failedTests}/${observed.totalTests} failed)`,
-          );
+            tree: yield* materializer.prepareScenario(
+              loaded,
+              repository,
+              scenario,
+              join(work, scenario.id),
+            ),
+          });
+        for (let run = 1; run <= REQUIRED_REPLAY_RUNS; run++) {
+          const scenarios: Array<ScenarioResult> = [];
+          for (const { scenario, tree } of trees) {
+            const observed = runScenario(image.imageId, tree);
+            scenarios.push({ id: scenario.id, ...observed });
+            const firstLine = observed.detail?.split("\n")[0]?.slice(0, 160);
+            const note = firstLine ? ` [${firstLine}]` : "";
+            console.log(
+              `${loaded.record.id} run ${run} ${scenario.id}: ${observed.outcome} (expected ${scenario.expect}; ${observed.failedTests}/${observed.totalTests} failed)${note}`,
+            );
+          }
+          runs.push({ scenarios });
         }
       } finally {
         rmSync(work, { recursive: true, force: true });
@@ -184,7 +225,7 @@ const program = Effect.gen(function* () {
       recordedAt: new Date().toISOString(),
       digests: loaded.computed,
       image: "imageId" in image ? { baseImage: baseImage(), imageId: image.imageId } : null,
-      scenarios,
+      runs,
     });
     writeFileSync(
       join(loaded.referenceDirectory, "replay.json"),

@@ -83,12 +83,36 @@ const sealAsReplayed = async (root: string, id: string) => {
     recordedAt: "2026-10-24T00:00:00.000Z",
     digests: loaded!.computed,
     image: { baseImage: "node:24.13.1-bookworm-slim@sha256:test", imageId: "sha256:test" },
-    scenarios: controls.scenarios.map((scenario) => ({
-      id: scenario.id,
-      outcome: scenario.expect,
-      totalTests: 1,
-      failedTests: scenario.expect === "failed" ? 1 : 0,
-      exitCode: scenario.expect === "failed" ? 1 : 0,
+    // Two identical runs, as the replay records; a setup failure carries its intended cause.
+    runs: [1, 2].map(() => ({
+      scenarios: controls.scenarios.map((scenario) => ({
+        id: scenario.id,
+        outcome: scenario.expect,
+        totalTests: scenario.expect === "setup_failed" ? 0 : 1,
+        failedTests: scenario.expect === "failed" ? 1 : 0,
+        exitCode: scenario.expect === "passed" ? 0 : 1,
+        detail:
+          scenario.expect === "setup_failed" ? `Error: ${scenario.expectReason} (simulated)` : null,
+      })),
+    })),
+  });
+};
+
+/** Rewrites every recorded run of one scenario. */
+const editScenario = async (
+  root: string,
+  id: string,
+  scenarioId: string,
+  edit: (scenario: Record<string, unknown>, run: number) => Record<string, unknown>,
+) => {
+  const replayPath = join(root, "reference", id, "replay.json");
+  const replay = await readJson(replayPath);
+  await writeJson(replayPath, {
+    ...replay,
+    runs: replay.runs.map((run: { scenarios: Array<Record<string, unknown>> }, index: number) => ({
+      scenarios: run.scenarios.map((scenario) =>
+        scenario.id === scenarioId ? edit(scenario, index) : scenario,
+      ),
     })),
   });
 };
@@ -220,7 +244,7 @@ describe("CaseQualification", () => {
       status: "unavailable",
       reason: "Docker engine did not respond.",
       image: null,
-      scenarios: [],
+      runs: [],
     });
     const unavailable = await loadAndValidate(root);
     expect(unavailable.status).toBe("proposed");
@@ -238,18 +262,19 @@ describe("CaseQualification", () => {
   it("observed_outcome_that_differs_from_expectation_is_not_ready", async () => {
     const root = await copyCase("L05");
     await sealAsReplayed(root, "L05");
-    const replayPath = join(root, "reference/L05/replay.json");
-    const replay = await readJson(replayPath);
-    await writeJson(replayPath, {
-      ...replay,
-      scenarios: replay.scenarios.map((scenario: { id: string }) =>
-        scenario.id === "new_tests_miss_variant"
-          ? { ...scenario, outcome: "failed", failedTests: 1, exitCode: 1 }
-          : scenario.id === "old_tests_catch_variant"
-            ? { ...scenario, outcome: "setup_failed", totalTests: 0, failedTests: 0 }
-            : scenario,
-      ),
-    });
+    await editScenario(root, "L05", "new_tests_miss_variant", (scenario) => ({
+      ...scenario,
+      outcome: "failed",
+      failedTests: 1,
+      exitCode: 1,
+    }));
+    await editScenario(root, "L05", "old_tests_catch_variant", (scenario) => ({
+      ...scenario,
+      outcome: "setup_failed",
+      totalTests: 0,
+      failedTests: 0,
+      detail: "Error: something unrelated",
+    }));
     const record = await loadAndValidate(root);
     expect(record.status).toBe("proposed");
     expect(reasonCodes(record).toSorted()).toEqual(["SCENARIO_MISMATCH", "SCENARIO_SETUP_FAILED"]);
@@ -282,6 +307,7 @@ describe("CaseQualification", () => {
           productionVariant: null,
           tests: "head",
           expect: "setup_failed",
+          expectReason: "Cannot find module",
         },
       ],
     });
@@ -312,6 +338,60 @@ describe("CaseQualification", () => {
     const record = await loadAndValidate(root);
     expect(record.status).toBe("proposed");
     expect(record.reasons).toEqual([{ code: "CONTROLS_INCOMPLETE", detail: "negative_control" }]);
+  });
+
+  it("setup_failure_must_show_its_intended_cause", async () => {
+    const root = await copyCase("C05");
+    await sealAsReplayed(root, "C05");
+    expect((await loadAndValidate(root)).status).toBe("ready");
+    await editScenario(root, "C05", "head_tests", (scenario) => ({
+      ...scenario,
+      detail: "Error: EACCES: permission denied, mkdir /work/.vite",
+    }));
+    const record = await loadAndValidate(root);
+    expect(record.status).toBe("proposed");
+    expect(reasonCodes(record)).toEqual(["SCENARIO_REASON_MISMATCH"]);
+  });
+
+  it("setup_failed_expectation_requires_a_named_cause", async () => {
+    const root = await copyCase("C05");
+    const controlsPath = join(root, "reference/C05/control.json");
+    const controls = await readJson(controlsPath);
+    await writeJson(controlsPath, {
+      ...controls,
+      scenarios: controls.scenarios.map((scenario: Record<string, unknown>) => {
+        const { expectReason: _dropped, ...rest } = scenario;
+        return rest;
+      }),
+    });
+    await sealAsReplayed(root, "C05");
+    const record = await loadAndValidate(root);
+    expect(
+      record.reasons.filter((reason) => reason.code === "REFERENCE_FILE_INVALID")[0]?.detail,
+    ).toMatch(/^control.json: /);
+  });
+
+  it("replay_must_run_twice_with_identical_outcomes", async () => {
+    const single = await copyCase("D01");
+    await sealAsReplayed(single, "D01");
+    const replayPath = join(single, "reference/D01/replay.json");
+    const replay = await readJson(replayPath);
+    await writeJson(replayPath, { ...replay, runs: replay.runs.slice(0, 1) });
+    const once = await loadAndValidate(single);
+    expect(once.status).toBe("proposed");
+    expect(reasonCodes(once)).toEqual(["REPLAY_NOT_REPEATED"]);
+
+    const flaky = await copyCase("D01");
+    await sealAsReplayed(flaky, "D01");
+    await editScenario(flaky, "D01", "witness_head", (scenario, run) =>
+      run === 1 ? { ...scenario, outcome: "passed", failedTests: 0, exitCode: 0 } : scenario,
+    );
+    const unstable = await loadAndValidate(flaky);
+    expect(unstable.status).toBe("proposed");
+    expect(reasonCodes(unstable)).toEqual(["SCENARIO_UNSTABLE"]);
+    expect(unstable.scenarios.find((scenario) => scenario.id === "witness_head")!.stable).toBe(
+      false,
+    );
   });
 
   it("heldout_cases_are_rejected_in_this_manifest", async () => {
