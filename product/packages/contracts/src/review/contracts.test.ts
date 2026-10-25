@@ -3,6 +3,67 @@ import * as Schema from "effect/Schema";
 import * as Contracts from "./contracts.ts";
 const decodeRunnerResult = Schema.decodeUnknownSync(Contracts.RunnerResult);
 const encodeNativeFacts = Schema.encodeSync(Contracts.NativeExecutionFacts);
+const decodeReviewModel = Schema.decodeUnknownSync(Contracts.T3ProviderReviewModel);
+const encodeReviewModel = Schema.encodeSync(Contracts.T3ProviderReviewModel);
+
+describe("exact T3 review model identifiers", () => {
+  it("preserves the literal free suffix for fixed OpenRouter model routes", () => {
+    for (const model of [
+      "openrouter/recursive/flint-v1.0:free",
+      "openrouter/nvidia/nemotron-3-super-120b-a12b:free",
+      "openrouter/Vendor_1/Model.v2-beta:free",
+    ]) {
+      expect(decodeReviewModel(model)).toBe(model);
+      expect(encodeReviewModel(decodeReviewModel(model))).toBe(model);
+    }
+  });
+  it("retains existing unsuffixed identifiers and the 512-byte boundary", () => {
+    for (const model of [
+      "model-id",
+      "opencode/glm-5.3-flash-free",
+      "opencode-go/model-id",
+      "openrouter/vendor/model",
+      "Provider_1/Model.v2-beta",
+      "a".repeat(512),
+      `openrouter/${"a".repeat(496)}:free`,
+    ])
+      expect(decodeReviewModel(model)).toBe(model);
+    expect(() => decodeReviewModel("a".repeat(513))).toThrow();
+    expect(() => decodeReviewModel(`openrouter/${"a".repeat(497)}:free`)).toThrow();
+  });
+  it("refuses other suffixes, providers and unsafe model paths without normalization", () => {
+    for (const model of [
+      "openrouter:free",
+      "openrouter/:free",
+      "openrouter/vendor/:free",
+      "openrouter/vendor//model:free",
+      "openrouter/.model:free",
+      "openrouter/vendor/../model:free",
+      "openrouter/vendor/./model:free",
+      "/openrouter/vendor/model:free",
+      "https://openrouter/vendor/model:free",
+      "openrouter/vendor/model:free?key=value",
+      "openrouter/vendor/model:free#fragment",
+      "openrouter/vendor/model:free/other",
+      "openrouter/vendor:free/model",
+      "openrouter/vendor/model::free",
+      "openrouter/vendor/model:free:free",
+      "openrouter/vendor/model:paid",
+      "openrouter/vendor/model:FREE",
+      "OpenRouter/vendor/model:free",
+      "other/openrouter/vendor/model:free",
+      "opencode/model:free",
+      "opencode/model\n",
+      "openrouter/vendor/model:free ",
+      " openrouter/vendor/model:free",
+      "openrouter/vendor/model:free\n",
+      "openrouter/vendor/model\u0000:free",
+      "openrouter/vendor/modél:free",
+      "openrouter\\vendor\\model:free",
+    ])
+      expect(() => decodeReviewModel(model)).toThrow();
+  });
+});
 
 it("keeps T3 execution facts distinct, closed and conservative", () => {
   const facts = {

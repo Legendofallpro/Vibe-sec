@@ -90,9 +90,11 @@ export const NativeLimitationCode = Schema.Literals([
   "REMOTE_STOP_UNKNOWN",
 ]);
 export type NativeLimitationCode = typeof NativeLimitationCode.Type;
-/** Exact review model metadata, including qualified provider/model selections. */
+/** Preserve OpenRouter's literal :free suffix; valid route syntax does not imply qualification. */
 export const T3ProviderReviewModel = Schema.String.check(
-  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/),
+  Schema.isPattern(
+    /^(?:[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*|openrouter\/[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*:free)$/,
+  ),
   Schema.makeFilter((value) => new TextEncoder().encode(value).byteLength <= 512),
 );
 export const T3ProviderRuntimeVersion = Schema.String.check(
