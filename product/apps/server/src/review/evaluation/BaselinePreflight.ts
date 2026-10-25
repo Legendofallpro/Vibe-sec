@@ -27,3 +27,30 @@ export const preflightBaselineRun = (input: {
     }
     return { problems };
   });
+
+/** The `baseline.ts --dry-run` report: what a live run would do, and what it needs first. */
+export const renderDryRun = (input: {
+  readonly ready: ReadonlyArray<string>;
+  readonly blocked: ReadonlyArray<{
+    readonly caseId: string;
+    readonly reasons: ReadonlyArray<string>;
+  }>;
+  readonly timeoutMs: number;
+  readonly maxTurns: number;
+}) => {
+  const minutes = input.timeoutMs / 60_000;
+  return [
+    "Baseline dry run. No container was started and no provider was contacted.",
+    `Cases that would run (${input.ready.length}): ${input.ready.join(", ") || "none"}`,
+    input.blocked.length === 0
+      ? "Not runnable (0)"
+      : `Not runnable (${input.blocked.length}): ${input.blocked
+          .map((entry) => `${entry.caseId} (${entry.reasons.join("; ")})`)
+          .join(", ")}`,
+    `Budget per case: ${minutes} min wall clock, at most ${input.maxTurns} agent turns (claude -p --max-turns).`,
+    `Worst case: ${input.ready.length * input.maxTurns} agent turns and ${input.ready.length * minutes} min of agent time.`,
+    "Not capped: model requests and cost are unknown in advance; the CLI reports a cost estimate per case afterwards.",
+    "Required before a live run: written approval from the owner naming a spending cap and the account;",
+    "  then VIBE_SEC_BASELINE_APPROVED=1, ANTHROPIC_API_KEY for that account, and Docker running.",
+  ].join("\n");
+};

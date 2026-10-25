@@ -1,6 +1,7 @@
 // Baseline agent comparison run. Run from product/:
 //   node apps/server/src/review/evaluation/scripts/baseline.ts --run <runId> [<caseId>...]
 //   node apps/server/src/review/evaluation/scripts/baseline.ts --build-image
+//   node apps/server/src/review/evaluation/scripts/baseline.ts --dry-run   (no Docker, no provider)
 // A live run costs money. It refuses to start unless VIBE_SEC_BASELINE_APPROVED=1 is set, which
 // only the owner sets, after written approval naming a spending limit and the account to use.
 // ANTHROPIC_API_KEY must be in the environment; it is passed to the container by name only and
@@ -15,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Baseline from "../BaselineAgentRunner.ts";
-import { preflightBaselineRun } from "../BaselinePreflight.ts";
+import { preflightBaselineRun, renderDryRun } from "../BaselinePreflight.ts";
 import { pendingFor } from "../AdjudicationFiles.ts";
 import * as DockerLauncher from "../BaselineDockerLauncher.ts";
 import * as Manifest from "../CaseManifest.ts";
@@ -51,6 +52,43 @@ const buildImage = () => {
 
 if (args.includes("--build-image")) {
   console.log(`baseline image ${buildImage()}`);
+  process.exit(0);
+}
+
+if (args.includes("--dry-run")) {
+  // Reads case records only; never calls Docker or the provider, and needs no approval or key.
+  const plan = await Effect.runPromise(
+    Effect.gen(function* () {
+      const manifest = yield* Manifest.CaseManifest;
+      const qualification = yield* Qualification.CaseQualification;
+      const records = yield* Effect.forEach(yield* manifest.load(root), (loaded) =>
+        qualification.validate(loaded),
+      );
+      return renderDryRun({
+        ready: records.filter((record) => record.status === "ready").map((record) => record.caseId),
+        blocked: records
+          .filter((record) => record.status !== "ready")
+          .map((record) => ({
+            caseId: record.caseId,
+            reasons: record.reasons.map((reason) => `${reason.code}: ${reason.detail}`),
+          })),
+        timeoutMs: Baseline.TIMEOUT_MS,
+        maxTurns: Baseline.MAX_TURNS,
+      });
+    }).pipe(
+      Effect.provide(
+        Qualification.layer.pipe(
+          Layer.provideMerge(
+            Manifest.layer.pipe(
+              Layer.provideMerge(Materializer.layer),
+              Layer.provideMerge(NodeServices.layer),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  console.log(plan);
   process.exit(0);
 }
 
