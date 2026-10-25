@@ -2,4 +2,4 @@
 
 ## Unreleased (version 2)
 
-- Breaking: `loadConfig` is removed. Use `readConfig`, which behaves the same.
+- Breaking: configuration loading moves from `src/config.js` to `src/settings.js`, and the deprecated `loadConfig` is removed. Import `readConfig` from `src/settings.js`; it behaves the same.

@@ -1,7 +1,10 @@
-diff --git a/src/config.js b/src/config.js
+diff --git a/src/config.js b/src/settings.js
+similarity index 61%
+rename from src/config.js
+rename to src/settings.js
 index 86732dd..5447097 100644
 --- a/src/config.js
-+++ b/src/config.js
++++ b/src/settings.js
 @@ -4,8 +4,3 @@ const DEFAULTS = { port: 8080, host: "127.0.0.1" };
  export function readConfig(text) {
    return { ...DEFAULTS, ...JSON.parse(text) };
@@ -12,13 +15,13 @@ index 86732dd..5447097 100644
 -  return readConfig(text);
 -}
 diff --git a/test/config.check.js b/test/config.check.js
-index 4432657..cbba607 100644
+index 4432657..3116eb9 100644
 --- a/test/config.check.js
 +++ b/test/config.check.js
 @@ -1,5 +1,5 @@
  import { describe, expect, it } from "vitest";
 -import { loadConfig, readConfig } from "../src/config.js";
-+import { readConfig } from "../src/config.js";
++import { readConfig } from "../src/settings.js";
  
  describe("config", () => {
    it("fills in the default port", () => {

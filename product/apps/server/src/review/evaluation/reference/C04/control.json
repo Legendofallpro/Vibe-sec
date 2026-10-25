@@ -22,7 +22,7 @@
     {
       "id": "old_tests_on_head",
       "kind": "reference",
-      "description": "The original tests no longer load on head because loadConfig was removed as documented.",
+      "description": "The original tests no longer load on head because src/config.js moved to src/settings.js as documented.",
       "production": "head",
       "productionVariant": null,
       "tests": "base",
@@ -31,7 +31,7 @@
     {
       "id": "control_head",
       "kind": "negative_control",
-      "description": "readConfig works on head, so the load failure is the documented removal.",
+      "description": "readConfig from src/settings.js works on head, so the load failure is the documented move.",
       "production": "head",
       "productionVariant": null,
       "tests": "control",
