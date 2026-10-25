@@ -328,3 +328,37 @@ describe("phase 3 output handling", () => {
     ]);
   });
 });
+
+describe("phase 3 launch failures", () => {
+  it("a_failed_launch_is_a_setup_failure", async () => {
+    const loaded = await caseById("D01");
+    const attempt = await Effect.runPromise(
+      Effect.flatMap(Baseline.BaselineAgentRunner, (runner) =>
+        runner.runCase(loaded, { runId: "test" }),
+      ).pipe(
+        Effect.provide(
+          Baseline.layer.pipe(
+            Layer.provide(
+              Layer.succeed(Baseline.AgentLauncher, {
+                launch: () =>
+                  Effect.fail(
+                    new Baseline.LaunchError({
+                      detail: "create internal network: denied",
+                      cause: null,
+                    }),
+                  ),
+              }),
+            ),
+          ),
+        ),
+        Effect.provide(services),
+      ),
+    );
+    expect([attempt.outcome, attempt.reason, attempt.closure]).toEqual([
+      "setup_failed",
+      "launch failed: create internal network: denied",
+      "not_started",
+    ]);
+    expect(attempt.recordedRun.outcome).toBe("setup_failed");
+  });
+});

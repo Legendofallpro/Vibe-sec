@@ -74,6 +74,8 @@ export interface BaselineAttempt {
   readonly durationMs: number;
   readonly stdout: string;
   readonly stderr: string;
+  /** Whether the agent container was confirmed gone; not_started when none was launched. */
+  readonly closure: LaunchResult["closure"] | "not_started";
   readonly recordedRun: RecordedRun;
 }
 
@@ -257,7 +259,7 @@ const make = Effect.gen(function* () {
               .pipe(
                 Effect.map((result) => ({ ok: true as const, result })),
                 Effect.catch((error) =>
-                  Effect.succeed({ ok: false as const, reason: error.message }),
+                  Effect.succeed({ ok: false as const, reason: `launch failed: ${error.detail}` }),
                 ),
               )
           : null;
@@ -275,7 +277,8 @@ const make = Effect.gen(function* () {
         const [attemptOutcome, reason]: [RecordedRun["outcome"], string | null] = !prepared.ok
           ? ["setup_failed", `workspace preparation failed: ${prepared.reason}`]
           : launched === null || !launched.ok
-            ? ["failed", launched?.ok === false ? launched.reason : "not launched"]
+            ? // A launch that never started the agent is an evaluator setup problem.
+              ["setup_failed", launched?.ok === false ? launched.reason : "not launched"]
             : result!.timedOut
               ? ["timeout", `no result within ${timeoutMs} ms`]
               : result!.truncated
@@ -314,6 +317,7 @@ const make = Effect.gen(function* () {
           durationMs,
           stdout: result?.stdout.slice(0, OUTPUT_LIMIT) ?? "",
           stderr: result?.stderr.slice(0, 64 * 1024) ?? "",
+          closure: result?.closure ?? ("not_started" as const),
           recordedRun: Adjudicator.toRecordedRun({
             caseId: loaded.record.id,
             system: "agent",

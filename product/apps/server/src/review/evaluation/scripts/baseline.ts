@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Baseline from "../BaselineAgentRunner.ts";
+import { preflightBaselineRun } from "../BaselinePreflight.ts";
 import * as DockerLauncher from "../BaselineDockerLauncher.ts";
 import * as Manifest from "../CaseManifest.ts";
 import * as Materializer from "../CaseMaterializer.ts";
@@ -66,25 +67,38 @@ if (runId === undefined || !/^[A-Za-z0-9_-]+$/.test(runId)) {
 }
 const requested = args.filter((arg, index) => index !== runIndex && index !== runIndex + 1);
 
-const image = buildImage();
 const platform = Manifest.layer.pipe(
   Layer.provideMerge(Materializer.layer),
   Layer.provideMerge(NodeServices.layer),
 );
-const services = Layer.mergeAll(
-  Baseline.layer.pipe(Layer.provide(DockerLauncher.layer(image))),
-  Qualification.layer,
-).pipe(Layer.provideMerge(platform));
+
+// Everything that can refuse the run happens before the image is built or any case starts.
+const cases = await Effect.runPromise(
+  Effect.gen(function* () {
+    const manifest = yield* Manifest.CaseManifest;
+    const qualification = yield* Qualification.CaseQualification;
+    const selected = (yield* manifest.load(root)).filter(
+      (loaded) => requested.length === 0 || requested.includes(loaded.record.id),
+    );
+    const records = yield* Effect.forEach(selected, (loaded) => qualification.validate(loaded));
+    yield* Runner.admitCases(records);
+    const { problems } = yield* preflightBaselineRun({ cases: selected, env: process.env });
+    if (problems.length > 0) {
+      for (const problem of problems) console.error(problem);
+      process.exit(4);
+    }
+    return selected;
+  }).pipe(Effect.provide(Qualification.layer.pipe(Layer.provideMerge(platform)))),
+);
+
+const image = buildImage();
+const services = Baseline.layer.pipe(
+  Layer.provide(DockerLauncher.layer(image)),
+  Layer.provideMerge(platform),
+);
 
 const program = Effect.gen(function* () {
-  const manifest = yield* Manifest.CaseManifest;
-  const qualification = yield* Qualification.CaseQualification;
   const runner = yield* Baseline.BaselineAgentRunner;
-  const cases = (yield* manifest.load(root)).filter(
-    (loaded) => requested.length === 0 || requested.includes(loaded.record.id),
-  );
-  const records = yield* Effect.forEach(cases, (loaded) => qualification.validate(loaded));
-  yield* Runner.admitCases(records);
   const directory = join(root, "runs", runId, "agent");
   mkdirSync(directory, { recursive: true });
   const runs = [];
