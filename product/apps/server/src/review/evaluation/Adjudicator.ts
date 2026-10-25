@@ -43,7 +43,7 @@ export const readReferenceOutcome = (loaded: LoadedCase) =>
   );
 
 /** Lines of slack on each side of an emitted range when matching it to a reference location. */
-export const LINE_TOLERANCE = 3;
+const LINE_TOLERANCE = 3;
 
 const REPRODUCTION_STATES: ReadonlySet<string> = new Set([
   "Reproduced regression",
@@ -82,7 +82,7 @@ export interface Adjudication {
 }
 
 /** Normalizes a repository-relative path: POSIX separators, no leading ./ segments. */
-export const normalizePath = (path: string) =>
+const normalizePath = (path: string) =>
   path
     .replaceAll("\\", "/")
     .replace(/^(\.\/)+/, "")
