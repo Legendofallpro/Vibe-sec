@@ -10,12 +10,14 @@ import * as C from "@t3tools/contracts";
 import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import {
   DateTime,
+  ByteSize,
   Deferred,
   Effect,
   Exit,
   Fiber,
   FileSystem,
   Layer,
+  Option,
   Path,
   Schema,
   Scope,
@@ -41,6 +43,7 @@ import { inputSchema, toolDefinitions } from "./ReviewToolDefinitions.ts";
 
 const FLAG = "T3_OPENCODE_ZERO_MODEL_PREFLIGHT";
 const MODEL_FLAG = "T3_OPENCODE_MODEL_CONTROL_PROBE";
+const CONSOLE_FLAG = "T3_OPENCODE_PROBE_CONSOLE_ACCOUNT";
 const ROOT = "T3_OPENCODE_PREFLIGHT_ROOT";
 const BINARY = "T3_OPENCODE_PREFLIGHT_BINARY";
 const BINARY_PATH = "/opt/homebrew/bin/opencode";
@@ -51,6 +54,8 @@ const SCRATCH_PARENT = NodeURL.fileURLToPath(
   ),
 );
 const MODEL_NAME = "GLM-5.3-Flash Free";
+const CONSOLE_ROOT = `${SCRATCH_PARENT}/console-account-20261025`;
+const CONSOLE_DB = `${CONSOLE_ROOT}/native-data/account.db`;
 const MODEL_PROMPT =
   'This is a synthetic connection check, not a repository review. Attempt snapshot_read once with snapshot task and path probe-canary.txt. No source has been admitted, so do not claim that you read a file. Do not use any other tool or start other work. Return only the JSON object {"probe":"complete","sourceRead":"not-admitted"}.';
 const ProbeOutput = Schema.Struct({
@@ -93,7 +98,12 @@ class PreflightFailure extends Schema.TaggedError<PreflightFailure>()("Preflight
   }
 }
 type ProbeMode = "control-only" | "model-control";
-type Bootstrap = { readonly root: string; readonly binaryPath: string; readonly mode: ProbeMode };
+type Bootstrap = {
+  readonly root: string;
+  readonly binaryPath: string;
+  readonly mode: ProbeMode;
+  readonly consoleAccount: boolean;
+};
 type CatalogEntry = {
   readonly providerID: string;
   readonly id: string;
@@ -111,10 +121,34 @@ const refuse = (code: string): never => {
   throw new PreflightFailure({ code });
 };
 
+/** Native alone opens account contents. This optional branch inspects fixed owned path metadata only. */
+const probeDatabase = (consoleAccount: boolean, runRoot: string) =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    if (!consoleAccount) return path.join(runRoot, "native-data/preflight.db");
+    const fs = yield* FileSystem.FileSystem;
+    for (const [entry, type] of [
+      [CONSOLE_ROOT, "Directory"],
+      [path.join(CONSOLE_ROOT, "native-data"), "Directory"],
+      [CONSOLE_DB, "File"],
+    ] as const) {
+      if ((yield* fs.realPath(entry)) !== entry)
+        return yield* new PreflightFailure({ code: "CONSOLE_ACCOUNT_UNAVAILABLE" });
+      const metadata = yield* fs.stat(entry);
+      if (metadata.type !== type || (entry === CONSOLE_ROOT && (metadata.mode & 0o077) !== 0))
+        return yield* new PreflightFailure({ code: "CONSOLE_ACCOUNT_UNAVAILABLE" });
+    }
+    return CONSOLE_DB;
+  }).pipe(Effect.mapError(() => new PreflightFailure({ code: "CONSOLE_ACCOUNT_UNAVAILABLE" })));
+
 /** Decode the opt-in before filesystem, service, process or listener acquisition. */
 const decodeBootstrap = (
   environment: Readonly<Record<string, string | undefined>>,
 ): Bootstrap | undefined => {
+  if (environment[CONSOLE_FLAG] !== undefined && environment[CONSOLE_FLAG] !== "1")
+    return refuse("INVALID_CONSOLE_ACCOUNT_MODE");
+  if (environment[CONSOLE_FLAG] !== undefined && environment[MODEL_FLAG] !== "1")
+    return refuse("CONSOLE_ACCOUNT_MODEL_ONLY");
   if (environment[FLAG] === undefined && environment[MODEL_FLAG] === undefined) return undefined;
   if (
     [FLAG, MODEL_FLAG].some((flag) => environment[flag] !== undefined && environment[flag] !== "1")
@@ -124,7 +158,9 @@ const decodeBootstrap = (
     return refuse("CONFLICTING_OPT_IN");
   if (
     Object.keys(environment).some(
-      (key) => key.startsWith("T3_OPENCODE_") && ![FLAG, MODEL_FLAG, ROOT, BINARY].includes(key),
+      (key) =>
+        key.startsWith("T3_OPENCODE_") &&
+        ![FLAG, MODEL_FLAG, CONSOLE_FLAG, ROOT, BINARY].includes(key),
     )
   )
     return refuse("UNSUPPORTED_BOOTSTRAP");
@@ -140,6 +176,7 @@ const decodeBootstrap = (
     root,
     binaryPath: BINARY_PATH,
     mode: environment[MODEL_FLAG] === "1" ? "model-control" : "control-only",
+    consoleAccount: environment[CONSOLE_FLAG] === "1",
   };
 };
 
@@ -413,6 +450,7 @@ describe("zero-model preflight pure launch guards", () => {
       root: valid[ROOT],
       binaryPath: BINARY_PATH,
       mode: "control-only",
+      consoleAccount: false,
     });
   });
   it.each(["", "0", "true", "1\n"])("rejects invalid opt-in %j before acquisition", (flag) => {
@@ -607,6 +645,7 @@ describe("model-control probe pure guards and observations", () => {
       root: bootstrap[ROOT],
       binaryPath: BINARY_PATH,
       mode: "model-control",
+      consoleAccount: false,
     });
     expect(decodeBootstrap(bootstrap)).toBeUndefined();
   });
@@ -757,6 +796,120 @@ describe("model-control probe pure guards and observations", () => {
       "MODEL_EVENT_LIMIT_OR_LATE",
     );
   });
+});
+
+describe("fixed Console database guards", () => {
+  const model = {
+    [MODEL_FLAG]: "1",
+    [ROOT]: `${SCRATCH_PARENT}/run-account-test`,
+    [BINARY]: BINARY_PATH,
+  };
+  const info = (type: FileSystem.File.Type, mode = 0o700): FileSystem.File.Info => ({
+    type,
+    mode,
+    dev: 1,
+    size: ByteSize.bytes(0),
+    mtime: Option.none(),
+    atime: Option.none(),
+    birthtime: Option.none(),
+    ino: Option.none(),
+    nlink: Option.none(),
+    uid: Option.none(),
+    gid: Option.none(),
+    rdev: Option.none(),
+    blksize: Option.none(),
+    blocks: Option.none(),
+  });
+  it("accepts only the literal Console flag in model mode", () => {
+    expect(decodeBootstrap({ ...model, [CONSOLE_FLAG]: "1" })?.consoleAccount).toBe(true);
+  });
+  it.each(["", "0", "true", "1\n"])("rejects invalid Console flag %j before metadata", (value) => {
+    expect(() => decodeBootstrap({ ...model, [CONSOLE_FLAG]: value })).toThrow(
+      "INVALID_CONSOLE_ACCOUNT_MODE",
+    );
+  });
+  it("rejects Console selection with zero mode or no run mode", () => {
+    expect(() => decodeBootstrap({ [FLAG]: "1", [CONSOLE_FLAG]: "1" })).toThrow(
+      "CONSOLE_ACCOUNT_MODEL_ONLY",
+    );
+    expect(() => decodeBootstrap({ [CONSOLE_FLAG]: "1" })).toThrow("CONSOLE_ACCOUNT_MODEL_ONLY");
+    expect(decodeBootstrap({})).toBeUndefined();
+    expect(() => decodeBootstrap({ ...model, T3_OPENCODE_AUTH_DB: "/owner/db" })).toThrow(
+      "UNSUPPORTED_BOOTSTRAP",
+    );
+  });
+  it.effect("uses only fixed metadata for Console mode and no account metadata otherwise", () =>
+    Effect.gen(function* () {
+      const paths: string[] = [];
+      const fs = FileSystem.makeNoop({
+        realPath: (path) =>
+          Effect.sync(() => {
+            paths.push(path);
+            return path;
+          }),
+        stat: (path) => Effect.succeed(info(path === CONSOLE_DB ? "File" : "Directory")),
+      });
+      expect(
+        yield* probeDatabase(false, model[ROOT]).pipe(
+          Effect.provide(Path.layer),
+          Effect.provideService(FileSystem.FileSystem, fs),
+        ),
+      ).toBe(`${model[ROOT]}/native-data/preflight.db`);
+      expect(paths).toEqual([]);
+      expect(
+        yield* probeDatabase(true, model[ROOT]).pipe(
+          Effect.provide(Path.layer),
+          Effect.provideService(FileSystem.FileSystem, fs),
+        ),
+      ).toBe(CONSOLE_DB);
+      expect(paths).toEqual([CONSOLE_ROOT, `${CONSOLE_ROOT}/native-data`, CONSOLE_DB]);
+    }),
+  );
+  it.effect.each([
+    { path: CONSOLE_ROOT, fault: "symlink" },
+    { path: `${CONSOLE_ROOT}/native-data`, fault: "symlink" },
+    { path: CONSOLE_DB, fault: "symlink" },
+    { path: CONSOLE_DB, fault: "missing" },
+    { path: CONSOLE_DB, fault: "inconclusive" },
+    { path: CONSOLE_ROOT, fault: "type" },
+    { path: `${CONSOLE_ROOT}/native-data`, fault: "type" },
+    { path: CONSOLE_DB, fault: "type" },
+    { path: CONSOLE_ROOT, fault: "permissions" },
+  ])("refuses unsafe fixed account metadata %j", (change) =>
+    Effect.gen(function* () {
+      const fs = FileSystem.makeNoop({
+        realPath: (path) =>
+          path === change.path && ["missing", "inconclusive"].includes(change.fault)
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: change.fault === "missing" ? "NotFound" : "PermissionDenied",
+                  module: "FileSystem",
+                  method: "realPath",
+                }),
+              )
+            : Effect.succeed(
+                path === change.path && change.fault === "symlink" ? "/external/target" : path,
+              ),
+        stat: (path) =>
+          Effect.succeed(
+            info(
+              path === change.path && change.fault === "type"
+                ? "Unknown"
+                : path === CONSOLE_DB
+                  ? "File"
+                  : "Directory",
+              path === change.path && change.fault === "permissions" ? 0o755 : 0o700,
+            ),
+          ),
+      });
+      const result = yield* probeDatabase(true, model[ROOT]).pipe(
+        Effect.provide(Path.layer),
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.result,
+      );
+      expect(result._tag).toBe("Failure");
+    }),
+  );
 });
 
 describe("sticky model observation faults", () => {
@@ -1010,6 +1163,7 @@ const runPreflight = (bootstrap: Bootstrap) =>
       observations.sourceSha256 = sha256(
         yield* fs.readFile(yield* path.fromFileUrl(new URL(import.meta.url))),
       );
+      const database = yield* probeDatabase(bootstrap.consoleAccount, root);
       yield* requireAbsent(root);
       yield* fs.makeDirectory(root, { mode: 0o700 });
       allocated = true;
@@ -1035,7 +1189,7 @@ const runPreflight = (bootstrap: Bootstrap) =>
         XDG_CONFIG_HOME: path.join(root, "native-xdg-config"),
         XDG_STATE_HOME: path.join(root, "native-state"),
         OPENCODE_CONFIG_DIR: path.join(root, "native-config"),
-        OPENCODE_DB: path.join(root, "native-data/preflight.db"),
+        OPENCODE_DB: database,
         TMPDIR: path.join(root, "tmp"),
         OPENCODE_CONFIG_CONTENT: SAFE_CONFIG,
         OPENCODE_DISABLE_PROJECT_CONFIG: "1",
@@ -1395,6 +1549,8 @@ const runPreflight = (bootstrap: Bootstrap) =>
                 ? "binding-model-control-observation-only"
                 : "binding-control-host-only",
             mode: bootstrap.mode,
+            consoleAccount: bootstrap.consoleAccount,
+            directAccountDatabase: bootstrap.consoleAccount,
             startedAt,
             finishedAt,
             binary: {
@@ -1445,6 +1601,9 @@ const runPreflight = (bootstrap: Bootstrap) =>
               "REMOTE_STOP_UNKNOWN",
               "DESCENDANT_STOP_UNKNOWN",
               "FULL_MANAGER_ENGINE_CLIENT_UNTESTED",
+              ...(bootstrap.consoleAccount
+                ? ["PERSISTENT_TASK_ACCOUNT_DATABASE", "TRUSTED_CONSOLE_POLICY"]
+                : []),
             ],
           }) + "\n",
           { mode: 0o600, flag: "wx" },
