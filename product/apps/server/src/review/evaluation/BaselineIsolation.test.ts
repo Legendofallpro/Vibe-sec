@@ -2,7 +2,13 @@ import { readFileSync } from "node:fs";
 import { request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "@effect/vitest";
-import { agentRunArgs, redact } from "./BaselineDockerLauncher.ts";
+import { spawn } from "node:child_process";
+import {
+  agentRunArgs,
+  createOutputCollector,
+  redact,
+  superviseContainer,
+} from "./BaselineDockerLauncher.ts";
 import { isAllowedTarget, startProxy } from "./baseline/proxy.ts";
 
 describe("baseline proxy", () => {
@@ -168,5 +174,97 @@ describe("baseline environment review fixes", () => {
     expect(dockerfile).toContain(
       "node /opt/baseline/node_modules/@anthropic-ai/claude-code/install.cjs",
     );
+  });
+});
+
+describe("output collection", () => {
+  it("decodes_multi_byte_characters_split_across_chunks", () => {
+    const bytes = Buffer.from("total €12.05 ✓", "utf8");
+    const euro = bytes.indexOf(0xe2);
+    const chunks = [
+      bytes.subarray(0, euro + 1),
+      bytes.subarray(euro + 1, euro + 2),
+      bytes.subarray(euro + 2),
+    ];
+    const collector = createOutputCollector(1024);
+    for (const chunk of chunks) collector.push(chunk);
+    expect(collector.result()).toEqual({
+      text: "total €12.05 ✓",
+      bytes: bytes.length,
+      truncated: false,
+    });
+  });
+
+  it("caps_output_in_bytes_and_records_truncation", () => {
+    const collector = createOutputCollector(4);
+    collector.push(Buffer.from("€€", "utf8"));
+    const result = collector.result();
+    expect(result.truncated).toBe(true);
+    expect(result.bytes).toBe(4);
+  });
+});
+
+describe("container supervision", () => {
+  const sleeper = () =>
+    spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+  it("timeout_kills_the_client_and_confirms_the_container_is_gone", async () => {
+    const removed: Array<string> = [];
+    let client: ReturnType<typeof sleeper> | undefined;
+    const result = await superviseContainer({
+      name: "agent-t1",
+      timeoutMs: 300,
+      outputLimit: 1024,
+      spawnClient: () => (client = sleeper()),
+      removeContainer: (name) => removed.push(name),
+      containerExists: () => false,
+    });
+    expect(result).toMatchObject({ timedOut: true, closure: "confirmed" });
+    expect(removed).toEqual(["agent-t1"]);
+    expect(client!.killed || client!.exitCode !== null || client!.signalCode !== null).toBe(true);
+  });
+
+  it("unconfirmed_removal_is_recorded_as_unknown", async () => {
+    const result = await superviseContainer({
+      name: "agent-t2",
+      timeoutMs: 300,
+      outputLimit: 1024,
+      spawnClient: sleeper,
+      removeContainer: () => {},
+      containerExists: () => true,
+    });
+    expect(result).toMatchObject({ timedOut: true, closure: "unknown" });
+  });
+
+  it("normal_exit_still_checks_the_container_is_gone", async () => {
+    const quick = () =>
+      spawn(process.execPath, ["-e", "process.stdout.write('done')"], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    const gone = await superviseContainer({
+      name: "agent-t3",
+      timeoutMs: 10_000,
+      outputLimit: 1024,
+      spawnClient: quick,
+      removeContainer: () => {},
+      containerExists: () => false,
+    });
+    expect(gone).toMatchObject({
+      timedOut: false,
+      exitCode: 0,
+      stdout: "done",
+      closure: "confirmed",
+    });
+    const lingering = await superviseContainer({
+      name: "agent-t4",
+      timeoutMs: 10_000,
+      outputLimit: 1024,
+      spawnClient: quick,
+      removeContainer: () => {},
+      containerExists: () => true,
+    });
+    expect(lingering.closure).toBe("unknown");
   });
 });

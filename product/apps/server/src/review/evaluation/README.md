@@ -44,3 +44,25 @@ A case runs only when `CaseQualification.validate` returns `ready`. That require
 - a completed, current container replay reproduced every expected scenario, including a negative
   control;
 - the case was promoted.
+
+## Baseline agent attempt outcomes
+
+Every baseline attempt is recorded, whatever happened. How the CLI result (`claude -p --output-format json`) and the
+container run map to a `RecordedRun` outcome:
+
+| What happened                                                                              | Outcome        | Reason recorded                                         |
+| ------------------------------------------------------------------------------------------ | -------------- | ------------------------------------------------------- |
+| No result within the 15-minute limit; the client is killed and the container force-removed | `timeout`      | `no result within <ms> ms`                              |
+| stdout reached 4 MiB (counted in bytes) and was truncated                                  | `setup_failed` | `output limit exceeded: truncated at <n> bytes`         |
+| Exited non-zero without a CLI envelope (crash)                                             | `failed`       | `agent exited with <code> without a result`             |
+| Envelope `subtype: "error_max_turns"` (with or without `is_error`)                         | `failed`       | `turn budget exhausted (error_max_turns)`               |
+| Envelope `subtype: "error_during_execution"`                                               | `failed`       | `agent error during execution (error_during_execution)` |
+| Any other non-`success` subtype                                                            | `failed`       | `agent ended without a result (<subtype>)`              |
+| `is_error: true` with `subtype: "success"`                                                 | `failed`       | `agent reported an error (success)`                     |
+| Findings JSON contains `refusal`                                                           | `failed`       | `refusal: <text>`                                       |
+| No findings JSON, or a finding that does not match `EmittedFinding`                        | `setup_failed` | the parse reason                                        |
+| The launch itself fails (image, network, proxy)                                            | `setup_failed` | `launch failed: <detail>`                               |
+| Findings parsed                                                                            | `completed`    | none; findings are adjudicated                          |
+
+After every run the launcher checks that the agent container is gone, and records `closure: "confirmed"` only then.
+Otherwise it records `closure: "unknown"`.

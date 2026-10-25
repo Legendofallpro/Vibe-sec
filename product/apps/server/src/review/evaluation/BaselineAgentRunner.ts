@@ -25,10 +25,16 @@ const promptTemplatePath = fileURLToPath(new URL("./baseline/prompt.md", import.
 
 export interface LaunchResult {
   readonly exitCode: number | null;
+  /** Captured stdout, decoded once from bytes and capped at OUTPUT_LIMIT bytes. */
   readonly stdout: string;
   readonly stderr: string;
   readonly timedOut: boolean;
   readonly durationMs: number;
+  readonly stdoutBytes: number;
+  /** True when stdout reached OUTPUT_LIMIT bytes and the rest was dropped. */
+  readonly truncated: boolean;
+  /** "confirmed" only after the container was checked to be gone. */
+  readonly closure: "confirmed" | "unknown";
 }
 
 export class LaunchError extends Schema.TaggedError<LaunchError>()("LaunchError", {
@@ -118,6 +124,19 @@ const envelopeOf = (stdout: string) => {
   return decoded._tag === "Some" ? decoded.value : null;
 };
 
+/**
+ * Names a CLI result that did not succeed. The README lists this mapping; every one of these is
+ * recorded as a failed attempt with the reason below.
+ */
+const cliResultReason = (subtype: string) =>
+  subtype === "error_max_turns"
+    ? "turn budget exhausted (error_max_turns)"
+    : subtype === "error_during_execution"
+      ? "agent error during execution (error_during_execution)"
+      : subtype === "success"
+        ? "agent reported an error (success)"
+        : `agent ended without a result (${subtype})`;
+
 /** Top-level `{…}` spans of `text`, skipping braces inside JSON strings. */
 const topLevelObjects = (text: string) => {
   const spans: Array<string> = [];
@@ -157,12 +176,16 @@ const repositoryPath = (path: string) =>
  * the prose, last first; the first that decodes as findings wins. Anything else is unparsable.
  */
 export const parseAgentOutput = (stdout: string): Parsed => {
-  if (stdout.length > OUTPUT_LIMIT) return { kind: "unparsable", reason: "output limit exceeded" };
+  if (Buffer.byteLength(stdout, "utf8") > OUTPUT_LIMIT)
+    return { kind: "unparsable", reason: "output limit exceeded" };
   const envelope = envelopeOf(stdout);
   if (envelope === null)
     return { kind: "unparsable", reason: "stdout is not a CLI result envelope" };
-  if (envelope.is_error === true)
-    return { kind: "error", reason: `agent error: ${envelope.subtype ?? "unknown"}` };
+  if (
+    envelope.is_error === true ||
+    (envelope.subtype !== undefined && envelope.subtype !== "success")
+  )
+    return { kind: "error", reason: cliResultReason(envelope.subtype ?? "unknown") };
   const text = envelope.result ?? "";
   const fences = [...text.matchAll(/```[A-Za-z]*[ \t]*\n([\s\S]*?)\n```[ \t]*(?=\n|$)/g)].map(
     (match) => match[1]!,
@@ -255,15 +278,20 @@ const make = Effect.gen(function* () {
             ? ["failed", launched?.ok === false ? launched.reason : "not launched"]
             : result!.timedOut
               ? ["timeout", `no result within ${timeoutMs} ms`]
-              : result!.exitCode !== 0 && envelope === null
-                ? ["failed", `agent exited with ${result!.exitCode} without a result`]
-                : parsed!.kind === "unparsable"
-                  ? ["setup_failed", parsed!.reason]
-                  : parsed!.kind === "refusal" || parsed!.kind === "error"
-                    ? ["failed", parsed!.reason]
-                    : result!.exitCode !== 0
-                      ? ["failed", `agent exited with ${result!.exitCode}`]
-                      : ["completed", null];
+              : result!.truncated
+                ? [
+                    "setup_failed",
+                    `output limit exceeded: truncated at ${result!.stdoutBytes} bytes`,
+                  ]
+                : result!.exitCode !== 0 && envelope === null
+                  ? ["failed", `agent exited with ${result!.exitCode} without a result`]
+                  : parsed!.kind === "unparsable"
+                    ? ["setup_failed", parsed!.reason]
+                    : parsed!.kind === "refusal" || parsed!.kind === "error"
+                      ? ["failed", parsed!.reason]
+                      : result!.exitCode !== 0
+                        ? ["failed", `agent exited with ${result!.exitCode}`]
+                        : ["completed", null];
         const findings =
           attemptOutcome === "completed" && parsed?.kind === "findings" ? parsed.findings : [];
         const adjudication =

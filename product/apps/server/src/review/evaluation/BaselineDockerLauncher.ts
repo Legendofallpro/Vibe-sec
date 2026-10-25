@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -95,29 +95,77 @@ export const redact = (text: string, secrets: ReadonlyArray<string | undefined>)
 const docker = (args: ReadonlyArray<string>, timeout = 60_000) =>
   spawnSync("docker", args, { encoding: "utf8", timeout, maxBuffer: 16 << 20 });
 
-const runAgent = (args: ReadonlyArray<string>, name: string, timeoutMs: number) =>
+/**
+ * Collects a stream as bytes and decodes it once, so multi-byte characters split across chunks
+ * survive. Keeps at most `limit` bytes and records whether anything was dropped.
+ */
+export const createOutputCollector = (limit: number) => {
+  const chunks: Array<Buffer> = [];
+  let kept = 0;
+  let truncated = false;
+  return {
+    push: (chunk: Buffer) => {
+      if (kept >= limit) {
+        truncated ||= chunk.length > 0;
+        return;
+      }
+      const room = limit - kept;
+      if (chunk.length > room) truncated = true;
+      const part = chunk.subarray(0, room);
+      chunks.push(part);
+      kept += part.length;
+    },
+    result: () => ({ text: Buffer.concat(chunks).toString("utf8"), bytes: kept, truncated }),
+  };
+};
+
+/**
+ * Runs one container through its `docker run` client. On timeout it kills the client and
+ * force-removes the container by the name this launch gave it. On every exit it checks that the
+ * container is gone; closure is "confirmed" only when that check succeeds.
+ */
+export const superviseContainer = (input: {
+  readonly name: string;
+  readonly timeoutMs: number;
+  readonly outputLimit: number;
+  readonly spawnClient: () => ChildProcess;
+  readonly removeContainer: (name: string) => void;
+  readonly containerExists: (name: string) => boolean;
+}) =>
   new Promise<LaunchResult>((resolve) => {
     const started = Date.now();
-    const child = spawn("docker", args, { stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
+    const child = input.spawnClient();
+    const stdout = createOutputCollector(input.outputLimit);
+    const stderr = createOutputCollector(1 << 20);
     let timedOut = false;
-    child.stdout.on("data", (chunk: Buffer) => {
-      if (stdout.length <= OUTPUT_LIMIT) stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length <= 1 << 20) stderr += chunk.toString("utf8");
-    });
+    child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
     const timer = setTimeout(() => {
       timedOut = true;
-      // Stop only the container this launch created, by the name it was given.
-      docker(["rm", "--force", name]);
-    }, timeoutMs);
+      child.kill("SIGKILL");
+      input.removeContainer(input.name);
+    }, input.timeoutMs);
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ exitCode: code, stdout, stderr, timedOut, durationMs: Date.now() - started });
+      const out = stdout.result();
+      resolve({
+        exitCode: timedOut ? null : code,
+        stdout: out.text,
+        stderr: stderr.result().text,
+        timedOut,
+        durationMs: Date.now() - started,
+        stdoutBytes: out.bytes,
+        truncated: out.truncated,
+        closure: input.containerExists(input.name) ? "unknown" : "confirmed",
+      });
     });
   });
+
+/** True when `docker ps -a` still lists a container with exactly this name, or cannot answer. */
+const dockerContainerExists = (name: string) => {
+  const listed = docker(["ps", "--all", "--quiet", "--filter", `name=^/${name}$`]);
+  return listed.status !== 0 || listed.stdout.trim().length > 0;
+};
 
 /** Docker launcher for the given baseline image id. */
 export const layer = (image: string) =>
@@ -165,19 +213,24 @@ export const layer = (image: string) =>
               ["network", "connect", "bridge", proxyName],
               "connect proxy to the default network",
             );
-            const result = await runAgent(
-              agentRunArgs({
-                name,
-                network,
-                proxyName,
-                image,
-                workspace: input.workspace,
-                prompt: input.prompt,
-                maxTurns: input.maxTurns,
-              }),
+            const args = agentRunArgs({
               name,
-              input.timeoutMs,
-            );
+              network,
+              proxyName,
+              image,
+              workspace: input.workspace,
+              prompt: input.prompt,
+              maxTurns: input.maxTurns,
+            });
+            const result = await superviseContainer({
+              name,
+              timeoutMs: input.timeoutMs,
+              outputLimit: OUTPUT_LIMIT,
+              spawnClient: () => spawn("docker", args, { stdio: ["ignore", "pipe", "pipe"] }),
+              // Stop only the container this launch created, by the name it was given.
+              removeContainer: (container) => docker(["rm", "--force", container]),
+              containerExists: dockerContainerExists,
+            });
             const secrets = [process.env[CREDENTIAL]];
             return {
               ...result,

@@ -52,7 +52,16 @@ const fakeLauncher = (mode: string, seen: Array<Launch>) =>
           }, input.timeoutMs);
           child.on("close", (code) => {
             clearTimeout(timer);
-            resolve({ exitCode: code, stdout, stderr, timedOut, durationMs: Date.now() - started });
+            resolve({
+              exitCode: code,
+              stdout,
+              stderr,
+              timedOut,
+              durationMs: Date.now() - started,
+              stdoutBytes: Buffer.byteLength(stdout),
+              truncated: false,
+              closure: "confirmed",
+            });
           });
         });
       }),
@@ -173,7 +182,10 @@ describe("BaselineAgentRunner", () => {
     ]);
     expect((await runCase(loaded, "crash")).outcome).toBe("failed");
     const error = await runCase(loaded, "error");
-    expect([error.outcome, error.reason]).toEqual(["failed", "agent error: error_max_turns"]);
+    expect([error.outcome, error.reason]).toEqual([
+      "failed",
+      "turn budget exhausted (error_max_turns)",
+    ]);
   });
 
   it("prompt_does_not_name_case_group", async () => {
@@ -247,5 +259,72 @@ describe("parseAgentOutput review fixes", () => {
       expect(paths(Baseline.parseAgentOutput(envelope(result))), result.slice(0, 20)).toEqual([
         "src/a.js",
       ]);
+  });
+});
+
+describe("phase 3 output handling", () => {
+  const envelope = (fields: Record<string, unknown>) =>
+    JSON.stringify({ type: "result", num_turns: 3, ...fields });
+
+  it("names_each_cli_result_subtype", () => {
+    const cases: ReadonlyArray<[Record<string, unknown>, string]> = [
+      [{ subtype: "error_max_turns", is_error: false }, "turn budget exhausted (error_max_turns)"],
+      [{ subtype: "error_max_turns", is_error: true }, "turn budget exhausted (error_max_turns)"],
+      [
+        { subtype: "error_during_execution" },
+        "agent error during execution (error_during_execution)",
+      ],
+      [{ subtype: "error_something_new" }, "agent ended without a result (error_something_new)"],
+      [{ subtype: "success", is_error: true, result: "x" }, "agent reported an error (success)"],
+    ];
+    for (const [fields, reason] of cases)
+      expect(Baseline.parseAgentOutput(envelope(fields)), reason).toEqual({
+        kind: "error",
+        reason,
+      });
+  });
+
+  it("measures_the_output_limit_in_bytes", () => {
+    // 3 bytes per character: under the limit in characters, over it in bytes.
+    const result = "€".repeat(Math.floor(Baseline.OUTPUT_LIMIT / 3) + 10);
+    expect(result.length).toBeLessThan(Baseline.OUTPUT_LIMIT);
+    expect(Baseline.parseAgentOutput(envelope({ subtype: "success", result }))).toEqual({
+      kind: "unparsable",
+      reason: "output limit exceeded",
+    });
+  });
+
+  it("truncated_output_is_a_setup_failure", async () => {
+    const loaded = await caseById("D01");
+    const attempt = await Effect.runPromise(
+      Effect.flatMap(Baseline.BaselineAgentRunner, (runner) =>
+        runner.runCase(loaded, { runId: "test" }),
+      ).pipe(
+        Effect.provide(
+          Baseline.layer.pipe(
+            Layer.provide(
+              Layer.succeed(Baseline.AgentLauncher, {
+                launch: () =>
+                  Effect.succeed({
+                    exitCode: 0,
+                    stdout: '{"type":"result"',
+                    stderr: "",
+                    timedOut: false,
+                    durationMs: 5,
+                    truncated: true,
+                    stdoutBytes: Baseline.OUTPUT_LIMIT,
+                    closure: "confirmed" as const,
+                  }),
+              }),
+            ),
+          ),
+        ),
+        Effect.provide(services),
+      ),
+    );
+    expect([attempt.outcome, attempt.reason]).toEqual([
+      "setup_failed",
+      `output limit exceeded: truncated at ${Baseline.OUTPUT_LIMIT} bytes`,
+    ]);
   });
 });
