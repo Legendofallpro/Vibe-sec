@@ -76,6 +76,8 @@ export interface BaselineAttempt {
   readonly stderr: string;
   /** Whether the agent container was confirmed gone; not_started when none was launched. */
   readonly closure: LaunchResult["closure"] | "not_started";
+  /** The adjudication of the findings; null when the attempt produced none to adjudicate. */
+  readonly adjudication: Adjudicator.Adjudication | null;
   readonly recordedRun: RecordedRun;
 }
 
@@ -318,6 +320,7 @@ const make = Effect.gen(function* () {
           stdout: result?.stdout.slice(0, OUTPUT_LIMIT) ?? "",
           stderr: result?.stderr.slice(0, 64 * 1024) ?? "",
           closure: result?.closure ?? ("not_started" as const),
+          adjudication,
           recordedRun: Adjudicator.toRecordedRun({
             caseId: loaded.record.id,
             system: "agent",

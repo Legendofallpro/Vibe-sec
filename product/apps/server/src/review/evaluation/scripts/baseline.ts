@@ -5,7 +5,8 @@
 // only the owner sets, after written approval naming a spending limit and the account to use.
 // ANTHROPIC_API_KEY must be in the environment; it is passed to the container by name only and
 // redacted from everything this script writes. Only `ready` cases run. Output goes to
-// runs/<runId>/agent/ (git-ignored): per-case attempt (raw output), adjudication, and summary.
+// runs/<runId>/agent/ (git-ignored): per-case attempt (raw output), adjudication, pending human
+// labels, and summary.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -15,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Baseline from "../BaselineAgentRunner.ts";
 import { preflightBaselineRun } from "../BaselinePreflight.ts";
+import { pendingFor } from "../AdjudicationFiles.ts";
 import * as DockerLauncher from "../BaselineDockerLauncher.ts";
 import * as Manifest from "../CaseManifest.ts";
 import * as Materializer from "../CaseMaterializer.ts";
@@ -108,6 +110,22 @@ const program = Effect.gen(function* () {
       join(directory, `${loaded.record.id}.attempt.json`),
       `${JSON.stringify({ image, ...attempt }, null, 2)}\n`,
     );
+    // Same files as `adjudicate.ts run`, so unresolved findings reach the human queue.
+    if (attempt.adjudication !== null) {
+      const id = loaded.record.id;
+      const files = { system: "agent" as const, runId };
+      writeFileSync(
+        join(directory, `${id}.adjudication.json`),
+        `${JSON.stringify({ ...files, adjudication: attempt.adjudication }, null, 2)}\n`,
+      );
+      const pending = pendingFor({
+        caseId: id,
+        ...files,
+        adjudication: attempt.adjudication,
+        findings: attempt.findings,
+      });
+      writeFileSync(join(directory, `${id}.pending.json`), `${JSON.stringify(pending, null, 2)}\n`);
+    }
     console.log(
       `${loaded.record.id}: ${attempt.outcome}${attempt.reason ? ` (${attempt.reason})` : ""}; ${attempt.findings.length} finding(s); turns ${attempt.turns ?? "unknown"}`,
     );
