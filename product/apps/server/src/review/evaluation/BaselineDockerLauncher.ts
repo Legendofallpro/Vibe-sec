@@ -51,6 +51,11 @@ export const agentRunArgs = (input: {
   "/home/agent:rw,uid=1000,gid=1000,size=256m",
   "--tmpfs",
   "/tmp:rw,size=256m",
+  // Vite writes bundled configs and caches under the toolchain it resolves (read-only here).
+  "--tmpfs",
+  "/opt/toolchain/node_modules/.vite-temp:rw,uid=1000,gid=1000,size=64m",
+  "--tmpfs",
+  "/opt/toolchain/node_modules/.vite:rw,uid=1000,gid=1000,size=64m",
   "--cap-drop",
   "ALL",
   "--security-opt",

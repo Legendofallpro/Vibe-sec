@@ -145,4 +145,28 @@ describe("baseline environment review fixes", () => {
     expect(dockerfile).toContain("npm ci --prefix /opt/toolchain");
     expect(dockerfile).toMatch(/ln -s \/opt\/toolchain\/node_modules \/node_modules/);
   });
+
+  it("gives_vite_writable_scratch_dirs_in_the_read_only_toolchain", () => {
+    // Vite writes bundled configs to node_modules/.vite-temp and caches to node_modules/.vite of
+    // the toolchain it resolves, which sits on the read-only root.
+    for (const dir of [
+      "/opt/toolchain/node_modules/.vite-temp",
+      "/opt/toolchain/node_modules/.vite",
+    ]) {
+      expect(args).toEqual(
+        expect.arrayContaining(["--tmpfs", `${dir}:rw,uid=1000,gid=1000,size=64m`]),
+      );
+      expect(read("baseline/image/Dockerfile")).toContain(dir);
+    }
+  });
+
+  it("links_the_cli_native_binary_without_running_other_install_scripts", () => {
+    // npm ci runs with --ignore-scripts; the CLI's own postinstall only links its pinned
+    // platform binary (no network), so the image runs it explicitly.
+    const dockerfile = read("baseline/image/Dockerfile");
+    expect(dockerfile).toContain("npm ci --prefix /opt/baseline --ignore-scripts");
+    expect(dockerfile).toContain(
+      "node /opt/baseline/node_modules/@anthropic-ai/claude-code/install.cjs",
+    );
+  });
 });
