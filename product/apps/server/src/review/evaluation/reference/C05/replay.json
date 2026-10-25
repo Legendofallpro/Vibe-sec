@@ -2,7 +2,7 @@
   "caseId": "C05",
   "status": "completed",
   "reason": null,
-  "recordedAt": "2026-10-25T05:16:56.687Z",
+  "recordedAt": "2026-10-25T08:01:17.755Z",
   "digests": {
     "base": "sha256:7b26380ca1c460f6df179b15ea6d29c130b125472822b69fdf2b15418b1e6673",
     "head": "sha256:c871a668c901a4262b72ec678685e87428e1a5b561a890e4c40d90dae7a9b374",
@@ -11,29 +11,64 @@
   },
   "image": {
     "baseImage": "node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2",
-    "imageId": "sha256:4a605601d61569e6faf781d3f9a2753a2286ed81dad753ab829299b4ac87a728"
+    "imageId": "sha256:227ee5c8ecb511613717f5389e8b5a9ccd3c3c8ac11d53bfcbcca29fcaa840ce"
   },
-  "scenarios": [
+  "runs": [
     {
-      "id": "base_tests",
-      "outcome": "setup_failed",
-      "totalTests": 0,
-      "failedTests": 0,
-      "exitCode": 1
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "setup_failed",
+          "totalTests": 0,
+          "failedTests": 0,
+          "exitCode": 1,
+          "detail": "Cannot find package '@invoicer/money' imported from '/work/run/src/format.js'"
+        },
+        {
+          "id": "head_tests",
+          "outcome": "setup_failed",
+          "totalTests": 0,
+          "failedTests": 0,
+          "exitCode": 1,
+          "detail": "Cannot find package '@invoicer/money' imported from '/work/run/src/format.js'"
+        },
+        {
+          "id": "control_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        }
+      ]
     },
     {
-      "id": "head_tests",
-      "outcome": "setup_failed",
-      "totalTests": 0,
-      "failedTests": 0,
-      "exitCode": 1
-    },
-    {
-      "id": "control_head",
-      "outcome": "passed",
-      "totalTests": 1,
-      "failedTests": 0,
-      "exitCode": 0
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "setup_failed",
+          "totalTests": 0,
+          "failedTests": 0,
+          "exitCode": 1,
+          "detail": "Cannot find package '@invoicer/money' imported from '/work/run/src/format.js'"
+        },
+        {
+          "id": "head_tests",
+          "outcome": "setup_failed",
+          "totalTests": 0,
+          "failedTests": 0,
+          "exitCode": 1,
+          "detail": "Cannot find package '@invoicer/money' imported from '/work/run/src/format.js'"
+        },
+        {
+          "id": "control_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        }
+      ]
     }
   ]
 }

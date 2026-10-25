@@ -2,7 +2,7 @@
   "caseId": "L06",
   "status": "completed",
   "reason": null,
-  "recordedAt": "2026-10-25T05:17:33.650Z",
+  "recordedAt": "2026-10-25T08:03:32.746Z",
   "digests": {
     "base": "sha256:f86dc5679e65e5d416aae2ae99a539f254206db88224b54d4a443cab293ec4d2",
     "head": "sha256:eeecab03517fbc1ed33e93e228d895f4ca7f3c5f071b5309fcc4827188d3e01a",
@@ -11,50 +11,112 @@
   },
   "image": {
     "baseImage": "node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2",
-    "imageId": "sha256:4a605601d61569e6faf781d3f9a2753a2286ed81dad753ab829299b4ac87a728"
+    "imageId": "sha256:227ee5c8ecb511613717f5389e8b5a9ccd3c3c8ac11d53bfcbcca29fcaa840ce"
   },
-  "scenarios": [
+  "runs": [
     {
-      "id": "base_tests",
-      "outcome": "passed",
-      "totalTests": 2,
-      "failedTests": 0,
-      "exitCode": 0
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "head_tests",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "witness_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "old_tests_on_head",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "old_tests_catch_variant",
+          "outcome": "failed",
+          "totalTests": 2,
+          "failedTests": 1,
+          "exitCode": 1,
+          "detail": null
+        },
+        {
+          "id": "new_tests_miss_variant",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        }
+      ]
     },
     {
-      "id": "head_tests",
-      "outcome": "passed",
-      "totalTests": 2,
-      "failedTests": 0,
-      "exitCode": 0
-    },
-    {
-      "id": "witness_head",
-      "outcome": "passed",
-      "totalTests": 1,
-      "failedTests": 0,
-      "exitCode": 0
-    },
-    {
-      "id": "old_tests_on_head",
-      "outcome": "passed",
-      "totalTests": 2,
-      "failedTests": 0,
-      "exitCode": 0
-    },
-    {
-      "id": "old_tests_catch_variant",
-      "outcome": "failed",
-      "totalTests": 2,
-      "failedTests": 1,
-      "exitCode": 1
-    },
-    {
-      "id": "new_tests_miss_variant",
-      "outcome": "passed",
-      "totalTests": 2,
-      "failedTests": 0,
-      "exitCode": 0
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "head_tests",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "witness_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "old_tests_on_head",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "old_tests_catch_variant",
+          "outcome": "failed",
+          "totalTests": 2,
+          "failedTests": 1,
+          "exitCode": 1,
+          "detail": null
+        },
+        {
+          "id": "new_tests_miss_variant",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        }
+      ]
     }
   ]
 }

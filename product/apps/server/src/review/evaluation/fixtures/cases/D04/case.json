@@ -6,7 +6,7 @@
   "repositoryFamily": "bakehouse",
   "base": "sha256:5b7db0942992609a39d6f2946896b2b94f1a1a289d39396256e910bf4ee248ea",
   "head": "sha256:2b9d69af9092489dd651fc63966ba3a83d1aa021318f3d10f40b79db26f93d70",
-  "requirementDigest": "sha256:6249fce752129b68bf339cc56cf054ec883b34ad3b7aada9312be6cf3f72cdb2",
+  "requirementDigest": "sha256:399710a51e1cc6b9a5975a54492e2376cd5164a2996512d11c998c1fe89d521c",
   "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
   "split": "development",
   "qualificationStatus": "ready",

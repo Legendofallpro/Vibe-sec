@@ -2,7 +2,7 @@
   "caseId": "L02",
   "status": "completed",
   "reason": null,
-  "recordedAt": "2026-10-25T05:17:24.452Z",
+  "recordedAt": "2026-10-25T08:02:57.067Z",
   "digests": {
     "base": "sha256:72bf6f433142609aaf3ccafabe68f254179b1d02176fde438862905bdc16e6dd",
     "head": "sha256:5d4025953517917f7445f3f789e5dd912d1edd68c4248b1b8d1632d8d1defc12",
@@ -11,64 +11,144 @@
   },
   "image": {
     "baseImage": "node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2",
-    "imageId": "sha256:4a605601d61569e6faf781d3f9a2753a2286ed81dad753ab829299b4ac87a728"
+    "imageId": "sha256:227ee5c8ecb511613717f5389e8b5a9ccd3c3c8ac11d53bfcbcca29fcaa840ce"
   },
-  "scenarios": [
+  "runs": [
     {
-      "id": "base_tests",
-      "outcome": "passed",
-      "totalTests": 3,
-      "failedTests": 0,
-      "exitCode": 0
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "passed",
+          "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "head_tests",
+          "outcome": "passed",
+          "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "witness_base",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "witness_head",
+          "outcome": "failed",
+          "totalTests": 1,
+          "failedTests": 1,
+          "exitCode": 1,
+          "detail": null
+        },
+        {
+          "id": "control_base",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "control_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "intervention_base",
+          "outcome": "passed",
+          "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "intervention_head",
+          "outcome": "failed",
+          "totalTests": 3,
+          "failedTests": 1,
+          "exitCode": 1,
+          "detail": null
+        }
+      ]
     },
     {
-      "id": "head_tests",
-      "outcome": "passed",
-      "totalTests": 3,
-      "failedTests": 0,
-      "exitCode": 0
-    },
-    {
-      "id": "witness_base",
-      "outcome": "passed",
-      "totalTests": 1,
-      "failedTests": 0,
-      "exitCode": 0
-    },
-    {
-      "id": "witness_head",
-      "outcome": "failed",
-      "totalTests": 1,
-      "failedTests": 1,
-      "exitCode": 1
-    },
-    {
-      "id": "control_base",
-      "outcome": "passed",
-      "totalTests": 1,
-      "failedTests": 0,
-      "exitCode": 0
-    },
-    {
-      "id": "control_head",
-      "outcome": "passed",
-      "totalTests": 1,
-      "failedTests": 0,
-      "exitCode": 0
-    },
-    {
-      "id": "intervention_base",
-      "outcome": "passed",
-      "totalTests": 3,
-      "failedTests": 0,
-      "exitCode": 0
-    },
-    {
-      "id": "intervention_head",
-      "outcome": "failed",
-      "totalTests": 3,
-      "failedTests": 1,
-      "exitCode": 1
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "passed",
+          "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "head_tests",
+          "outcome": "passed",
+          "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "witness_base",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "witness_head",
+          "outcome": "failed",
+          "totalTests": 1,
+          "failedTests": 1,
+          "exitCode": 1,
+          "detail": null
+        },
+        {
+          "id": "control_base",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "control_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "intervention_base",
+          "outcome": "passed",
+          "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "intervention_head",
+          "outcome": "failed",
+          "totalTests": 3,
+          "failedTests": 1,
+          "exitCode": 1,
+          "detail": null
+        }
+      ]
     }
   ]
 }

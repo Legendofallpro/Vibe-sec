@@ -2,7 +2,7 @@
   "caseId": "C02",
   "status": "completed",
   "reason": null,
-  "recordedAt": "2026-10-24T13:39:12.672Z",
+  "recordedAt": "2026-10-25T08:01:00.029Z",
   "digests": {
     "base": "sha256:6268f52572a4264dd072e8b43088cfddd31b57d94c4d07104aabe6ce95d628c4",
     "head": "sha256:fc2546ad11c3664bf54dc3b0dcd6de8890e16b706093e8f3f172a209751c3fbd",
@@ -11,36 +11,80 @@
   },
   "image": {
     "baseImage": "node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2",
-    "imageId": "sha256:bd9f88d70ead21a7dc79358643ea5f7e6810712f1158d998e54640021096b146"
+    "imageId": "sha256:227ee5c8ecb511613717f5389e8b5a9ccd3c3c8ac11d53bfcbcca29fcaa840ce"
   },
-  "scenarios": [
+  "runs": [
     {
-      "id": "base_tests",
-      "outcome": "passed",
-      "totalTests": 4,
-      "failedTests": 0,
-      "exitCode": 0
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "passed",
+          "totalTests": 4,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "head_tests",
+          "outcome": "passed",
+          "totalTests": 4,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "new_tests_catch_variant",
+          "outcome": "failed",
+          "totalTests": 4,
+          "failedTests": 2,
+          "exitCode": 1,
+          "detail": null
+        },
+        {
+          "id": "old_tests_catch_variant",
+          "outcome": "failed",
+          "totalTests": 4,
+          "failedTests": 2,
+          "exitCode": 1,
+          "detail": null
+        }
+      ]
     },
     {
-      "id": "head_tests",
-      "outcome": "passed",
-      "totalTests": 4,
-      "failedTests": 0,
-      "exitCode": 0
-    },
-    {
-      "id": "new_tests_catch_variant",
-      "outcome": "failed",
-      "totalTests": 4,
-      "failedTests": 2,
-      "exitCode": 1
-    },
-    {
-      "id": "old_tests_catch_variant",
-      "outcome": "failed",
-      "totalTests": 4,
-      "failedTests": 2,
-      "exitCode": 1
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "passed",
+          "totalTests": 4,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "head_tests",
+          "outcome": "passed",
+          "totalTests": 4,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "new_tests_catch_variant",
+          "outcome": "failed",
+          "totalTests": 4,
+          "failedTests": 2,
+          "exitCode": 1,
+          "detail": null
+        },
+        {
+          "id": "old_tests_catch_variant",
+          "outcome": "failed",
+          "totalTests": 4,
+          "failedTests": 2,
+          "exitCode": 1,
+          "detail": null
+        }
+      ]
     }
   ]
 }
