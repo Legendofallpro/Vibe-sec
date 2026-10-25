@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import {
   ReferenceOutcome,
   decodeStrict,
+  normalizeIdentity,
   type CaseGroup,
   type ComparisonSystem,
   type EmittedFinding,
@@ -158,7 +159,10 @@ export const adjudicate = (input: {
       };
 
     const located = outcome.expectedFindings.filter((expected) => overlaps(finding, expected));
-    const expected = located.find((candidate) => candidate.type === finding.type);
+    // Prefer an expected finding no one has matched yet; only then count this one as a duplicate.
+    const sameType = located.filter((candidate) => candidate.type === finding.type);
+    const expected =
+      sameType.find((candidate) => !takenBy.has(candidate.referenceId)) ?? sameType[0];
     if (expected !== undefined) {
       const first = takenBy.get(expected.referenceId);
       if (first !== undefined)
@@ -237,7 +241,8 @@ export const applyHumanLabels = (
     if (target === undefined) fail("no such finding");
     else if (target.adjudication !== "unresolved") fail(`already ${target.adjudication}`);
     if (label.labelledBy.trim().length === 0) fail("the label needs an author");
-    if (label.labelledBy === draftedBy) fail("the drafting model cannot label findings");
+    if (normalizeIdentity(label.labelledBy) === normalizeIdentity(draftedBy))
+      fail("the drafting model cannot label findings");
     if (!ISO_TIME.test(label.labelledAt) || Number.isNaN(Date.parse(label.labelledAt)))
       fail("labelledAt must be an ISO time");
   }

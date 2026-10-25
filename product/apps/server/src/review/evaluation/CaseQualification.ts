@@ -12,6 +12,7 @@ import {
   REQUIRED_REPLAY_RUNS,
   decodeStrict,
   isReferenceInput,
+  normalizeIdentity,
   referenceArtifactId,
   type LoadedCase,
   type QualificationReasonCode,
@@ -101,7 +102,10 @@ const make = Effect.gen(function* () {
         const { draftedBy, requirementConfirmedBy, outcomeConfirmedBy, confirmedAt } =
           confirmation.value;
         // A model may draft a case, but only a person other than the drafter can confirm it.
-        const confirms = (who: string | null) => who !== null && who !== draftedBy;
+        const confirms = (who: string | null) =>
+          who !== null &&
+          normalizeIdentity(who).length > 0 &&
+          normalizeIdentity(who) !== normalizeIdentity(draftedBy);
         if (
           !confirms(requirementConfirmedBy) ||
           !confirms(outcomeConfirmedBy) ||

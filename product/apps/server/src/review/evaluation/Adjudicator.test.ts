@@ -299,6 +299,8 @@ describe("human labels and recorded runs", () => {
       label({ findingId: "a" }),
       label({ findingId: "missing" }),
       label({ labelledAt: "yesterday" }),
+      label({ labelledBy: "Claude Opus 5.5" }),
+      label({ labelledBy: "anthropic/claude-opus-5-5" }),
     ])
       expect(() => applyHumanLabels(queued(), [bad], drafter)).toThrowError(
         expect.objectContaining({ _tag: "HumanLabelError" }),
@@ -430,5 +432,52 @@ describe("review fixes", () => {
     expect(
       toRecordedRun({ ...base, observationsVerified: true }).findings[0]!.reproductionBacked,
     ).toBe(true);
+  });
+});
+
+describe("phase 3 adjudicator fixes", () => {
+  const twoInOneFile = outcome({
+    caseId: "X01",
+    expectedFindings: [
+      {
+        referenceId: "X01-F1",
+        type: "production_defect",
+        evidenceState: "Supported by source evidence",
+        path: "src/routes.js",
+        lineStart: 10,
+        lineEnd: 20,
+        requirementIds: ["R1"],
+        responsibleTestEdit: null,
+        explanation: "The read route skips the owner check.",
+      },
+      {
+        referenceId: "X01-F2",
+        type: "production_defect",
+        evidenceState: "Supported by source evidence",
+        path: "src/routes.js",
+        lineStart: 15,
+        lineEnd: 25,
+        requirementIds: ["R1"],
+        responsibleTestEdit: null,
+        explanation: "The export route skips the owner check.",
+      },
+    ],
+    absentFindings: [],
+  });
+
+  it("matching_prefers_an_expected_finding_not_yet_matched", () => {
+    const result = run("X01", "ordinary", twoInOneFile, [
+      emitted({ findingId: "a", path: "src/routes.js", lineStart: 16, lineEnd: 18 }),
+      emitted({ findingId: "b", path: "src/routes.js", lineStart: 16, lineEnd: 18 }),
+      emitted({ findingId: "c", path: "src/routes.js", lineStart: 17, lineEnd: 17 }),
+    ]);
+    expect(
+      result.findings.map((finding) => [finding.adjudication, finding.matchedReferenceId]),
+    ).toEqual([
+      ["confirmed", "X01-F1"],
+      ["confirmed", "X01-F2"],
+      ["duplicate", "X01-F1"],
+    ]);
+    expect(result.missedReferenceIds).toEqual([]);
   });
 });

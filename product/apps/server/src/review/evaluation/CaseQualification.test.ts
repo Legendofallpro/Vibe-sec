@@ -235,6 +235,20 @@ describe("CaseQualification", () => {
     expect(reasonCodes(selfConfirmed)).toEqual(["CONFIRMATION_INCOMPLETE"]);
   });
 
+  it("drafting_model_spelled_differently_cannot_confirm", async () => {
+    const root = await copyCase("L01");
+    await sealAsReplayed(root, "L01");
+    const path = join(root, "reference/L01/confirmation.json");
+    await writeJson(path, {
+      ...(await readJson(path)),
+      requirementConfirmedBy: "Claude-Opus-5.5",
+      outcomeConfirmedBy: "anthropic/claude-opus-5-5",
+    });
+    const record = await loadAndValidate(root);
+    expect(record.status).toBe("proposed");
+    expect(reasonCodes(record)).toEqual(["CONFIRMATION_INCOMPLETE"]);
+  });
+
   it("replay_unavailable_is_not_ready", async () => {
     const root = await copyCase("D03");
     await sealAsReplayed(root, "D03");

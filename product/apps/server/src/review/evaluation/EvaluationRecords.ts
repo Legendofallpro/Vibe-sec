@@ -318,3 +318,19 @@ export const referenceArtifactId = (caseId: string, file: string) =>
 
 /** Files under reference/<id>/ that are inputs; replay.json is generated output. */
 export const isReferenceInput = (file: string) => file !== "replay.json";
+
+/**
+ * A comparable identity for confirmers and labellers: case and surrounding space ignored, a
+ * parenthetical note, a provider prefix ("anthropic/") and a version suffix ("@2026-10-01")
+ * dropped, and runs of spaces, dots, underscores or dashes treated as one separator. Used so a
+ * drafting model cannot confirm or label its own work under another spelling.
+ */
+export const normalizeIdentity = (who: string) =>
+  who
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/@\S*/g, " ")
+    .replace(/^.*\//, "")
+    .trim()
+    .replace(/[\s._:-]+/g, "-")
+    .replace(/^-+|-+$/g, "");

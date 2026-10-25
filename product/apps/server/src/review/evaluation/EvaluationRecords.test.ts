@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
-import { EmittedFinding, ReferenceOutcome } from "./EvaluationRecords.ts";
+import { EmittedFinding, ReferenceOutcome, normalizeIdentity } from "./EvaluationRecords.ts";
 
 const emitted = {
   findingId: "f1",
@@ -37,5 +37,22 @@ describe("EvaluationRecords", () => {
     });
     expect(decoded.expectedLimits).toEqual([]);
     expect(decoded.absentFindings[0]!.evidenceStates).toEqual(["Reproduced regression"]);
+  });
+});
+
+describe("normalizeIdentity", () => {
+  it("treats_spelling_variants_of_a_model_as_one_identity", () => {
+    const drafter = "claude-opus-5-5 (model, Claude Code session)";
+    for (const variant of [
+      "claude-opus-5-5",
+      "  Claude-Opus-5-5 ",
+      "anthropic/claude-opus-5-5",
+      "Claude Opus 5.5",
+      "claude_opus_5_5 (agent)",
+      "claude-opus-5-5@2026-10-01",
+    ])
+      expect(normalizeIdentity(variant), variant).toBe(normalizeIdentity(drafter));
+    expect(normalizeIdentity("muhammedrahil416")).not.toBe(normalizeIdentity(drafter));
+    expect(normalizeIdentity("claude-sonnet-5-5")).not.toBe(normalizeIdentity(drafter));
   });
 });
