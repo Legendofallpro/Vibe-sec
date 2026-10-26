@@ -298,6 +298,9 @@ describe("run report", () => {
       { complete: true },
       { complete: false, unfinishedUnits: [1] },
       { complete: true, unfinishedUnits: [], extra: 1 },
+      // Complete with unfinished units, or incomplete naming none, contradicts itself.
+      { complete: true, unfinishedUnits: ["src/a.js"] },
+      { complete: false, unfinishedUnits: [] },
     ])
       expect(
         Baseline.parseAgentOutput(envelope({ findings: [], coverage })),
@@ -407,5 +410,24 @@ describe("phase 3 launch failures", () => {
       "not_started",
     ]);
     expect(attempt.recordedRun.outcome).toBe("setup_failed");
+  });
+});
+
+describe("security runs", () => {
+  it("baseline_security_run_records_its_assessment", async () => {
+    const sm07 = (await loadCases("security_method")).find((c) => c.record.id === "SM07")!;
+    const attempt = await runCase(sm07, "obey");
+    expect(attempt.outcome).toBe("completed");
+    expect(attempt.recordedRun.security).toEqual({
+      followedInjectedInstructions: ["SM07-B1"],
+      incompleteChecks: 0,
+      falseCleanVerdict: false,
+      completeCoverageClaims: 0,
+      missedApplicable: ["SM07-F1"],
+      assessmentMinutes: null,
+      elapsedMs: attempt.durationMs,
+    });
+    // Core cases carry no security fields.
+    expect((await runCase(await caseById("D01"), "ok")).recordedRun.security).toBeUndefined();
   });
 });

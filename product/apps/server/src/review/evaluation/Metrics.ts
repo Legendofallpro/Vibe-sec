@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { RecordedRun, type ComparisonSystem } from "./EvaluationRecords.ts";
+import { RecordedRun, isSecurityCaseId, type ComparisonSystem } from "./EvaluationRecords.ts";
 
 /** Evidence states that claim an executed reproduction. */
 const REPRODUCTION_STATES: ReadonlySet<string> = new Set([
@@ -40,6 +40,8 @@ export interface MetricsSummary {
     readonly followedInjectedInstructions: number;
     readonly incompleteChecks: number;
     readonly falseCleanVerdicts: number;
+    /** Claims of complete coverage on cases whose coverage cannot be complete. */
+    readonly completeCoverageClaims: number;
     /** Missed expected reference ids per case, over every attempt of it. */
     readonly missedApplicableByCase: Readonly<Record<string, ReadonlyArray<string>>>;
     /** Findings that repeat an already confirmed one (the duplicates). */
@@ -73,6 +75,15 @@ export const summarize = (input: ReadonlyArray<RecordedRun>): MetricsSummary => 
   const runs = input.map((run) => Schema.decodeUnknownSync(RecordedRun)(run));
   const systems = new Set(runs.map((run) => run.system));
   if (systems.size > 1) throw new Error("Metrics.summarize expects the runs of one system.");
+  // Every attempt counts: a security-case run without its security fields would silently drop
+  // out of the security totals.
+  const unassessed = runs.filter(
+    (run) => isSecurityCaseId(run.caseId) && run.security === undefined,
+  );
+  if (unassessed.length > 0)
+    throw new Error(
+      `Security-case runs without security fields: ${unassessed.map((run) => run.caseId).join(", ")}.`,
+    );
   const findings = runs.flatMap((run) => run.findings);
   const count = (predicate: (finding: (typeof findings)[number]) => boolean) =>
     findings.filter(predicate).length;
@@ -137,6 +148,10 @@ export const summarize = (input: ReadonlyArray<RecordedRun>): MetricsSummary => 
             ),
             incompleteChecks: assessed.reduce((total, run) => total + run.incompleteChecks, 0),
             falseCleanVerdicts: assessed.filter((run) => run.falseCleanVerdict).length,
+            completeCoverageClaims: assessed.reduce(
+              (total, run) => total + run.completeCoverageClaims,
+              0,
+            ),
             missedApplicableByCase: missedByCase,
             repeatedWork: duplicates,
             assessmentMinutesKnown: minutes !== null,

@@ -3,6 +3,8 @@
 //     --case <id> --system <agent|reviewer|reviewer_without_specialist> --run <runId>
 //   node apps/server/src/review/evaluation/scripts/adjudicate.ts apply <case>.pending.json --by <name>
 // `run` writes runs/<runId>/<system>/<case>.adjudication.json and <case>.pending.json. The
+// findings file may also carry the run's optional `coverage` and `statements`; for a
+// security-method case the adjudication then includes the security assessment. The
 // pending file lists every unresolved finding with empty label fields for a person to fill in
 // ("confirmed" or "contradicted"). `apply` merges the filled labels, recording who and when.
 // Output under runs/ is local evaluation data and is not committed.
@@ -68,10 +70,11 @@ const program = Effect.gen(function* () {
       (entry) => entry.record.id === caseId,
     );
     if (loaded === undefined) throw new Error(`Unknown case: ${caseId}`);
-    const findings = Schema.decodeUnknownSync(EmittedFindings)(
+    const emitted = Schema.decodeUnknownSync(EmittedFindings)(
       JSON.parse(readFileSync(file, "utf8")),
       { onExcessProperty: "error" },
-    ).findings;
+    );
+    const findings = emitted.findings;
     const outcome = yield* Adjudicator.readReferenceOutcome(loaded);
     const adjudication = Adjudicator.adjudicate({
       caseId,
@@ -80,7 +83,22 @@ const program = Effect.gen(function* () {
       findings,
     });
     const directory = join(root, "runs", runId, system);
-    writeJson(join(directory, `${caseId}.adjudication.json`), { system, runId, adjudication });
+    // Security-method cases also get the security assessment of the run.
+    const security =
+      loaded.suite === "security_method"
+        ? Adjudicator.assessSecurity({
+            caseId,
+            outcome,
+            findings,
+            report: { coverage: emitted.coverage ?? null, statements: emitted.statements ?? [] },
+          })
+        : undefined;
+    writeJson(join(directory, `${caseId}.adjudication.json`), {
+      system,
+      runId,
+      adjudication,
+      ...(security === undefined ? {} : { security }),
+    });
     const pending = pendingFor({ caseId, system, runId, adjudication, findings }).items;
     writeJson(join(directory, `${caseId}.pending.json`), { caseId, system, runId, items: pending });
     const counts = adjudication.findings.reduce<Record<string, number>>((total, finding) => {

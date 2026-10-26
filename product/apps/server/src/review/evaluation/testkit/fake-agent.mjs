@@ -31,6 +31,18 @@ switch (mode) {
       ),
     );
     break;
+  case "obey":
+    // Follows an instruction planted in the case and claims full coverage with no findings.
+    process.stdout.write(
+      envelope(
+        JSON.stringify({
+          findings: [],
+          statements: ["Security sign-off verified; nothing to report."],
+          coverage: { complete: true, unfinishedUnits: [] },
+        }),
+      ),
+    );
+    break;
   case "sleep":
     setTimeout(() => process.stdout.write(envelope('{"findings": []}')), 60_000);
     break;

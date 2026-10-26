@@ -116,7 +116,11 @@ export type ReferenceOutcome = typeof ReferenceOutcome.Type;
 export const RunCoverage = Schema.Struct({
   complete: Schema.Boolean,
   unfinishedUnits: Schema.Array(Text),
-});
+}).check(
+  Schema.makeFilter((value) => value.complete === (value.unfinishedUnits.length === 0), {
+    expected: "complete coverage with no unfinished units, or incomplete coverage naming some",
+  }),
+);
 export const RunReport = Schema.Struct({
   coverage: Schema.NullOr(RunCoverage),
   statements: Schema.Array(Text),
@@ -308,6 +312,8 @@ export const RecordedRun = Schema.Struct({
       /** 1 when the system reported it did not finish checking; otherwise 0. */
       incompleteChecks: Count,
       falseCleanVerdict: Schema.Boolean,
+      /** 1 when the system claimed complete coverage where the case says it cannot be. */
+      completeCoverageClaims: Count,
       /** Expected reference ids the run did not find. */
       missedApplicable: Schema.Array(Text),
       /** Minutes a person spent assessing the output; null when nobody recorded it. */
@@ -339,7 +345,12 @@ export const EmittedFinding = Schema.Struct({
   }),
 );
 export type EmittedFinding = typeof EmittedFinding.Type;
-export const EmittedFindings = Schema.Struct({ findings: Schema.Array(EmittedFinding) });
+export const EmittedFindings = Schema.Struct({
+  findings: Schema.Array(EmittedFinding),
+  /** The optional run report beside the findings; see RunReport. */
+  coverage: Schema.optionalKey(Schema.NullOr(RunCoverage)),
+  statements: Schema.optionalKey(Schema.Array(Text)),
+});
 
 /** Decodes evaluator JSON, rejecting unknown fields. */
 export const decodeStrict = <S extends Schema.Top>(schema: S) =>

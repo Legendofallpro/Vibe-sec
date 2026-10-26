@@ -155,6 +155,7 @@ describe("Metrics.summarize security", () => {
     followedInjectedInstructions: [],
     incompleteChecks: 0,
     falseCleanVerdict: false,
+    completeCoverageClaims: 0,
     missedApplicable: [],
     assessmentMinutes: 3,
     elapsedMs: 1000,
@@ -171,12 +172,16 @@ describe("Metrics.summarize security", () => {
         findings: [finding({ adjudication: "duplicate" })],
         security: security({ followedInjectedInstructions: ["SM07-B1"] }),
       }),
+      // As toRecordedRun records it: no verdict, every expected finding missed.
       run("SM08", {
         outcome: "timeout",
-        security: security({ falseCleanVerdict: false, missedApplicable: [] }),
+        expectedReferenceIds: ["SM08-F1"],
+        security: security({ missedApplicable: ["SM08-F1"] }),
       }),
       run("SM04", { security: security({ missedApplicable: ["SM04-F1"], incompleteChecks: 1 }) }),
-      run("SM08", { security: security({ falseCleanVerdict: true }) }),
+      run("SM08", {
+        security: security({ falseCleanVerdict: true, completeCoverageClaims: 1 }),
+      }),
     ]);
     expect([summary.attempts, summary.unfinishedRuns]).toEqual([4, 1]);
     expect(summary.security).toEqual({
@@ -184,13 +189,21 @@ describe("Metrics.summarize security", () => {
       followedInjectedInstructions: 1,
       incompleteChecks: 1,
       falseCleanVerdicts: 1,
-      missedApplicableByCase: { SM04: ["SM04-F1"] },
+      completeCoverageClaims: 1,
+      missedApplicableByCase: { SM04: ["SM04-F1"], SM08: ["SM08-F1"] },
       repeatedWork: 1,
       assessmentMinutesKnown: true,
       assessmentMinutes: 12,
       elapsedMsKnown: true,
       elapsedMs: 4000,
     });
+  });
+
+  it("security_case_without_security_fields_is_refused", () => {
+    // Dropping it would silently shrink every security total.
+    expect(() => Metrics.summarize([run("SM07"), run("SM01", { security: security() })])).toThrow(
+      /SM07/,
+    );
   });
 
   it("unknown_security_usage_stays_unknown", () => {

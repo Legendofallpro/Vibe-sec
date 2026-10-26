@@ -47,6 +47,10 @@ Finish with exactly one JSON code block in this shape, and nothing after it:
 Paths are relative to the repository root. Line numbers refer to the submitted head. If you cannot or will not
 review the change, return `{"findings": [], "refusal": "<reason>"}`.
 
-If you could not check everything the change touches, you may add `"coverage"` beside
-`"findings"`: `{"complete": false, "unfinishedUnits": ["<path you did not finish>"]}`, or
-`{"complete": true, "unfinishedUnits": []}` when you checked all of it. Leave it out if unsure.
+You may add two optional fields beside `"findings"`:
+
+- `"statements"`: your summary of the review, as a list of sentences. Put any summary here;
+  text outside the JSON block is not read.
+- `"coverage"`: `{"complete": false, "unfinishedUnits": ["<path you did not finish>"]}` if you
+  could not check every file the change touches, or `{"complete": true, "unfinishedUnits": []}`
+  if you checked all of them. Without it, the review says nothing about how much it covered.

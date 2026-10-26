@@ -363,6 +363,20 @@ const make = Effect.gen(function* () {
             expectedReferenceIds,
             // The agent reports its own observation ids; nothing managed recorded them.
             observationsVerified: false,
+            ...(loaded.suite === "security_method"
+              ? {
+                  security: {
+                    assessment: Adjudicator.assessSecurity({
+                      caseId: loaded.record.id,
+                      outcome,
+                      findings,
+                      report,
+                    }),
+                    // Filled in by a person after assessing the output.
+                    assessmentMinutes: null,
+                  },
+                }
+              : {}),
             resources: {
               costUsd: null,
               modelRequests: null,
