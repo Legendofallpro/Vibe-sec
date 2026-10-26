@@ -54,7 +54,7 @@ const SCRATCH_PARENT = NodeURL.fileURLToPath(
     import.meta.url,
   ),
 );
-// Explicit manual fixtures only; never iterate this pair as fallback candidates.
+// Explicit manual fixtures only; never iterate these as fallback candidates.
 const GLM_FIXTURE = Object.freeze({
   providerID: "opencode",
   id: "glm-5.3-flash-free",
@@ -65,7 +65,12 @@ const DEEPSEEK_FIXTURE = Object.freeze({
   id: "deepseek-v4.1-flash-free",
   name: "DeepSeek V4.1 Flash Free",
 } as const);
-type FreeModelFixture = typeof GLM_FIXTURE | typeof DEEPSEEK_FIXTURE;
+const OPENROUTER_FIXTURE = Object.freeze({
+  providerID: "openrouter",
+  id: "nvidia/nemotron-3-super-120b-a12b:free",
+  name: "Nemotron 3 Super (free)",
+} as const);
+type FreeModelFixture = typeof GLM_FIXTURE | typeof DEEPSEEK_FIXTURE | typeof OPENROUTER_FIXTURE;
 const MODEL_NAME = GLM_FIXTURE.name;
 const fixtureModel = (fixture: FreeModelFixture) => `${fixture.providerID}/${fixture.id}`;
 const CONSOLE_ROOT = `${SCRATCH_PARENT}/console-account-20261025`;
@@ -164,7 +169,8 @@ const decodeBootstrap = (
   if (
     selectedFixture !== undefined &&
     selectedFixture !== GLM_FIXTURE.id &&
-    selectedFixture !== DEEPSEEK_FIXTURE.id
+    selectedFixture !== DEEPSEEK_FIXTURE.id &&
+    selectedFixture !== OPENROUTER_FIXTURE.id
   )
     return refuse("INVALID_FREE_MODEL");
   if (selectedFixture !== undefined && environment[MODEL_FLAG] !== "1")
@@ -201,7 +207,12 @@ const decodeBootstrap = (
     binaryPath: BINARY_PATH,
     mode: environment[MODEL_FLAG] === "1" ? "model-control" : "control-only",
     consoleAccount: environment[CONSOLE_FLAG] === "1",
-    fixture: selectedFixture === DEEPSEEK_FIXTURE.id ? DEEPSEEK_FIXTURE : GLM_FIXTURE,
+    fixture:
+      selectedFixture === DEEPSEEK_FIXTURE.id
+        ? DEEPSEEK_FIXTURE
+        : selectedFixture === OPENROUTER_FIXTURE.id
+          ? OPENROUTER_FIXTURE
+          : GLM_FIXTURE,
   };
 };
 
@@ -839,6 +850,56 @@ describe("explicit free-model fixture guards", () => {
     capabilities: { tools: true },
     cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
   };
+  const openrouter = {
+    providerID: "openrouter",
+    id: "nvidia/nemotron-3-super-120b-a12b:free",
+    name: "Nemotron 3 Super (free)",
+  } as const;
+  const openrouterEntry = { ...deepseek, ...openrouter };
+  it.effect("carries the explicit OpenRouter catalog model into the role task and evidence", () =>
+    Effect.gen(function* () {
+      const selected =
+        decodeBootstrap({ ...bootstrap, [FREE_MODEL_FLAG]: openrouter.id }) ??
+        refuse("MISSING_FIXTURE_BOOTSTRAP");
+      expect(selected.fixture).toEqual(openrouter);
+      const catalog = selectFreeModel([deepseek, openrouterEntry], selected.mode, selected.fixture);
+      expect(catalog).toBe(openrouterEntry);
+      const model = `${catalog.providerID}/${catalog.id}`;
+      expect(model).toBe("openrouter/nvidia/nemotron-3-super-120b-a12b:free");
+      expect(isReviewModel(model)).toBe(true);
+      const task = yield* decodeTask({
+        id: "fixture-task",
+        reviewId: "fixture-review",
+        snapshotId: "fixture-snapshot",
+        role: "discovery",
+        route: { connectionId: "fixture-connection", model, options: {}, fallback: null },
+        remaining: {
+          jobMs: 1,
+          taskMs: 1,
+          checkMs: 1,
+          preparationMs: 1,
+          modelRequests: 1,
+          interventionsPerCandidate: 1,
+        },
+        contextArtifactIds: [],
+      });
+      expect(task.route.model).toBe("openrouter/nvidia/nemotron-3-super-120b-a12b:free");
+      expect(fixtureModel(selected.fixture)).toBe(task.route.model);
+    }),
+  );
+  it.each([
+    { change: { providerID: "other" }, code: "EXACT_MODEL_UNAVAILABLE" },
+    { change: { id: "nvidia/nemotron-3-super-120b-a12b" }, code: "EXACT_MODEL_UNAVAILABLE" },
+    { change: { name: "Nemotron 3 Super" }, code: "FREE_TOOL_MODEL_UNAVAILABLE" },
+    {
+      change: { cost: [...deepseek.cost, { input: 0, output: 1, cache: { read: 0, write: 0 } }] },
+      code: "FREE_TOOL_MODEL_UNAVAILABLE",
+    },
+  ])("refuses OpenRouter catalog identity/name/price near-matches %j", ({ change, code }) => {
+    expect(() =>
+      selectFreeModel([{ ...openrouterEntry, ...change }], "model-control", openrouter),
+    ).toThrow(code);
+  });
   it("keeps default GLM and explicitly selects DeepSeek consistently for dispatch/evidence", () => {
     expect(decodeBootstrap(bootstrap)?.fixture).toEqual(GLM_FIXTURE);
     expect(decodeBootstrap({ ...bootstrap, [FREE_MODEL_FLAG]: GLM_FIXTURE.id })?.fixture).toEqual(
@@ -859,12 +920,15 @@ describe("explicit free-model fixture guards", () => {
     "deepseek-v4.1-flash",
     "opencode/deepseek-v4.1-flash-free",
     "deepseek-v4.1-flash-free\n",
+    "nvidia/nemotron-3-super-120b-a12b",
+    "nvidia/nemotron-3-super-120b-a12b:free\n",
+    "openrouter/nvidia/nemotron-3-super-120b-a12b:free",
   ])("rejects unsupported model selector %j before acquisition", (value) => {
     expect(() => decodeBootstrap({ ...bootstrap, [FREE_MODEL_FLAG]: value })).toThrow(
       "INVALID_FREE_MODEL",
     );
   });
-  it.each([GLM_FIXTURE.id, DEEPSEEK_FIXTURE.id])(
+  it.each([GLM_FIXTURE.id, DEEPSEEK_FIXTURE.id, openrouter.id])(
     "rejects selector %s outside model mode",
     (value) => {
       expect(() => decodeBootstrap({ [FREE_MODEL_FLAG]: value })).toThrow("FREE_MODEL_MODEL_ONLY");
