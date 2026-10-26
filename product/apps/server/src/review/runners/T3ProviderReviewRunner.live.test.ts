@@ -70,7 +70,16 @@ const OPENROUTER_FIXTURE = Object.freeze({
   id: "nvidia/nemotron-3-super-120b-a12b:free",
   name: "Nemotron 3 Super (free)",
 } as const);
-type FreeModelFixture = typeof GLM_FIXTURE | typeof DEEPSEEK_FIXTURE | typeof OPENROUTER_FIXTURE;
+const FLINT_FIXTURE = Object.freeze({
+  providerID: "openrouter",
+  id: "recursive/flint-v1.0:free",
+  name: "Flint (free)",
+} as const);
+type FreeModelFixture =
+  | typeof GLM_FIXTURE
+  | typeof DEEPSEEK_FIXTURE
+  | typeof OPENROUTER_FIXTURE
+  | typeof FLINT_FIXTURE;
 const MODEL_NAME = GLM_FIXTURE.name;
 const fixtureModel = (fixture: FreeModelFixture) => `${fixture.providerID}/${fixture.id}`;
 const CONSOLE_ROOT = `${SCRATCH_PARENT}/console-account-20261025`;
@@ -170,7 +179,8 @@ const decodeBootstrap = (
     selectedFixture !== undefined &&
     selectedFixture !== GLM_FIXTURE.id &&
     selectedFixture !== DEEPSEEK_FIXTURE.id &&
-    selectedFixture !== OPENROUTER_FIXTURE.id
+    selectedFixture !== OPENROUTER_FIXTURE.id &&
+    selectedFixture !== FLINT_FIXTURE.id
   )
     return refuse("INVALID_FREE_MODEL");
   if (selectedFixture !== undefined && environment[MODEL_FLAG] !== "1")
@@ -212,7 +222,9 @@ const decodeBootstrap = (
         ? DEEPSEEK_FIXTURE
         : selectedFixture === OPENROUTER_FIXTURE.id
           ? OPENROUTER_FIXTURE
-          : GLM_FIXTURE,
+          : selectedFixture === FLINT_FIXTURE.id
+            ? FLINT_FIXTURE
+            : GLM_FIXTURE,
   };
 };
 
@@ -355,6 +367,22 @@ const makeRequestGuard = (mode: ProbeMode = "control-only") => {
   };
 };
 
+const NATIVE_FAILURE_TYPES = [
+  "provider.rate-limit",
+  "provider.auth",
+  "provider.quota",
+  "provider.free-limit",
+  "provider.content-filter",
+  "provider.transport",
+  "provider.internal",
+  "provider.invalid-output",
+  "provider.invalid-request",
+  "provider.unsupported-operation",
+  "provider.no-route",
+  "provider.unknown",
+  "provider.timeout",
+] as const;
+
 /** Keep only bounded safe summaries; model text and native tool payloads never enter evidence. */
 const makeModelObservation = () => {
   let text = "";
@@ -366,6 +394,10 @@ const makeModelObservation = () => {
   let toolId: string | undefined;
   let toolOutcome = "unknown";
   let fault: string | null = null;
+  let nativeFailure: {
+    readonly type: (typeof NATIVE_FAILURE_TYPES)[number] | "other";
+    readonly status: number | null;
+  } | null = null;
   // Stream consumers can absorb a throw after terminal; retain the first safe code independently.
   const reject = (
     code:
@@ -397,10 +429,29 @@ const makeModelObservation = () => {
       records,
       outputBytes,
       fault,
+      nativeFailure,
     };
   };
   return {
     assertNoFault,
+    failure: (
+      event: {
+        readonly sessionID: string;
+        readonly error: { readonly type: string; readonly status?: unknown };
+      },
+      sessionID: string,
+    ) => {
+      if (event.sessionID !== sessionID || nativeFailure !== null) return;
+      const status = event.error.status;
+      // The pinned typed event exposes no response body; never retain an arbitrary message or type.
+      nativeFailure = {
+        type: NATIVE_FAILURE_TYPES.find((type) => type === event.error.type) ?? "other",
+        status:
+          typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599
+            ? status
+            : null,
+      };
+    },
     review: (event: Review.ProviderReviewEvent) => {
       assertNoFault();
       if (terminal !== undefined || ++records > 32) return reject("MODEL_EVENT_LIMIT_OR_LATE");
@@ -837,6 +888,47 @@ describe("model-control probe pure guards and observations", () => {
   });
 });
 
+describe("safe native failure evidence", () => {
+  it("retains only the first own-session allowlisted type/status without private payloads", () => {
+    const observation = makeModelObservation();
+    const privateFailure = {
+      sessionID: "ses_owned",
+      error: {
+        type: "provider.invalid-request",
+        status: 400,
+        message: "PRIVATE_SENTINEL",
+        response: { body: "PRIVATE_SENTINEL" },
+        headers: { authorization: "PRIVATE_SENTINEL" },
+        cause: "PRIVATE_SENTINEL",
+      },
+    };
+    observation.failure({ ...privateFailure, sessionID: "ses_foreign" }, "ses_owned");
+    expect(observation.snapshot().nativeFailure).toBeNull();
+    observation.failure(privateFailure, "ses_owned");
+    observation.failure(
+      { sessionID: "ses_owned", error: { type: "provider.auth", status: 401 } },
+      "ses_owned",
+    );
+    expect(observation.snapshot().nativeFailure).toEqual({
+      type: "provider.invalid-request",
+      status: 400,
+    });
+    expect(encodeJson(observation.snapshot())).not.toContain("PRIVATE_SENTINEL");
+  });
+  it.each([undefined, "401", 99, 600, 400.5, Number.NaN])(
+    "projects unknown type and invalid status %j conservatively",
+    (status) => {
+      const observation = makeModelObservation();
+      observation.failure(
+        { sessionID: "ses_owned", error: { type: "PRIVATE_UNKNOWN_TYPE", status } },
+        "ses_owned",
+      );
+      expect(observation.snapshot().nativeFailure).toEqual({ type: "other", status: null });
+      expect(encodeJson(observation.snapshot())).not.toContain("PRIVATE_UNKNOWN_TYPE");
+    },
+  );
+});
+
 describe("explicit free-model fixture guards", () => {
   const bootstrap = {
     [MODEL_FLAG]: "1",
@@ -856,36 +948,45 @@ describe("explicit free-model fixture guards", () => {
     name: "Nemotron 3 Super (free)",
   } as const;
   const openrouterEntry = { ...deepseek, ...openrouter };
-  it.effect("carries the explicit OpenRouter catalog model into the role task and evidence", () =>
-    Effect.gen(function* () {
-      const selected =
-        decodeBootstrap({ ...bootstrap, [FREE_MODEL_FLAG]: openrouter.id }) ??
-        refuse("MISSING_FIXTURE_BOOTSTRAP");
-      expect(selected.fixture).toEqual(openrouter);
-      const catalog = selectFreeModel([deepseek, openrouterEntry], selected.mode, selected.fixture);
-      expect(catalog).toBe(openrouterEntry);
-      const model = `${catalog.providerID}/${catalog.id}`;
-      expect(model).toBe("openrouter/nvidia/nemotron-3-super-120b-a12b:free");
-      expect(isReviewModel(model)).toBe(true);
-      const task = yield* decodeTask({
-        id: "fixture-task",
-        reviewId: "fixture-review",
-        snapshotId: "fixture-snapshot",
-        role: "discovery",
-        route: { connectionId: "fixture-connection", model, options: {}, fallback: null },
-        remaining: {
-          jobMs: 1,
-          taskMs: 1,
-          checkMs: 1,
-          preparationMs: 1,
-          modelRequests: 1,
-          interventionsPerCandidate: 1,
-        },
-        contextArtifactIds: [],
-      });
-      expect(task.route.model).toBe("openrouter/nvidia/nemotron-3-super-120b-a12b:free");
-      expect(fixtureModel(selected.fixture)).toBe(task.route.model);
-    }),
+  it.effect.each([
+    { fixture: openrouter, expected: "openrouter/nvidia/nemotron-3-super-120b-a12b:free" },
+    {
+      fixture: { providerID: "openrouter", id: "recursive/flint-v1.0:free", name: "Flint (free)" },
+      expected: "openrouter/recursive/flint-v1.0:free",
+    },
+  ])(
+    "carries explicit $expected catalog model into the role task and evidence",
+    ({ fixture, expected }) =>
+      Effect.gen(function* () {
+        const selected =
+          decodeBootstrap({ ...bootstrap, [FREE_MODEL_FLAG]: fixture.id }) ??
+          refuse("MISSING_FIXTURE_BOOTSTRAP");
+        expect(selected.fixture).toEqual(fixture);
+        const entry = { ...deepseek, ...fixture };
+        const catalog = selectFreeModel([deepseek, entry], selected.mode, selected.fixture);
+        expect(catalog).toBe(entry);
+        const model = `${catalog.providerID}/${catalog.id}`;
+        expect(model).toBe(expected);
+        expect(isReviewModel(model)).toBe(true);
+        const task = yield* decodeTask({
+          id: "fixture-task",
+          reviewId: "fixture-review",
+          snapshotId: "fixture-snapshot",
+          role: "discovery",
+          route: { connectionId: "fixture-connection", model, options: {}, fallback: null },
+          remaining: {
+            jobMs: 1,
+            taskMs: 1,
+            checkMs: 1,
+            preparationMs: 1,
+            modelRequests: 1,
+            interventionsPerCandidate: 1,
+          },
+          contextArtifactIds: [],
+        });
+        expect(task.route.model).toBe(expected);
+        expect(fixtureModel(selected.fixture)).toBe(task.route.model);
+      }),
   );
   it.each([
     { change: { providerID: "other" }, code: "EXACT_MODEL_UNAVAILABLE" },
@@ -923,12 +1024,13 @@ describe("explicit free-model fixture guards", () => {
     "nvidia/nemotron-3-super-120b-a12b",
     "nvidia/nemotron-3-super-120b-a12b:free\n",
     "openrouter/nvidia/nemotron-3-super-120b-a12b:free",
+    "recursive/flint-v1.0",
   ])("rejects unsupported model selector %j before acquisition", (value) => {
     expect(() => decodeBootstrap({ ...bootstrap, [FREE_MODEL_FLAG]: value })).toThrow(
       "INVALID_FREE_MODEL",
     );
   });
-  it.each([GLM_FIXTURE.id, DEEPSEEK_FIXTURE.id, openrouter.id])(
+  it.each([GLM_FIXTURE.id, DEEPSEEK_FIXTURE.id, openrouter.id, "recursive/flint-v1.0:free"])(
     "rejects selector %s outside model mode",
     (value) => {
       expect(() => decodeBootstrap({ [FREE_MODEL_FLAG]: value })).toThrow("FREE_MODEL_MODEL_ONLY");
@@ -1574,7 +1676,9 @@ const runPreflight = (bootstrap: Bootstrap) =>
                               if (guard.promptCount() !== 1 || !owned.sessionID || !owned.mcpName)
                                 return;
                               const toolName = `${owned.mcpName}_snapshot_read`;
-                              if (event.type === "session.tool.input.started")
+                              if (event.type === "session.execution.failed")
+                                modelObservation.failure(event.data, owned.sessionID);
+                              else if (event.type === "session.tool.input.started")
                                 modelObservation.tool(
                                   "started",
                                   event.data,

@@ -4,6 +4,7 @@
  * HTTP server. Frames use recorded 2.0.18 shapes and source-audited 2.1.4 review metadata.
  */
 import { assert, it } from "@effect/vitest";
+import { Session } from "@opencode/client/effect";
 import {
   CheckpointId,
   EnvironmentId,
@@ -37,7 +38,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Exit from "effect/Exit";
 import { TestClock } from "effect/testing";
-import { describe } from "vite-plus/test";
+import { describe, vi } from "vite-plus/test";
 
 import type {
   ProviderAdapterV2Event,
@@ -86,7 +87,7 @@ it.effect.each(["2.0.18", "2.1.4"])(
         (request) => request.path === "/api/session" && request.method === "POST",
       )!;
       const name = fixture.mcpName();
-      assert.match(name, /^t3_review_task_[A-Za-z0-9_]+$/);
+      assert.equal(name, `t3_review_${fixture.sessionId()}`);
       assert.deepEqual(created.body.permissions, [
         { action: "*", resource: "*", effect: "deny" },
         { action: `${name}_snapshot_read`, resource: "*", effect: "allow" },
@@ -180,6 +181,65 @@ it.effect.each(["2.0.18", "2.1.4"])(
       );
       yield* Scope.close(fixture.sessionScope, Exit.void);
       assert.equal(fixture.borrowers(), 0);
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "review keeps portable bounded tool names and distinct live ownership for long task IDs",
+  () =>
+    Effect.gen(function* () {
+      const first = yield* reviewFixture({ version: "2.1.4" });
+      const second = yield* reviewFixture({ version: "2.1.4" });
+      const input = {
+        ...reviewInput,
+        owner: { ...reviewInput.owner, taskId: TaskId.make(`task.${"long-task_id.".repeat(25)}`) },
+      };
+      const firstRuntime = yield* first.openWith(input);
+      const secondRuntime = yield* second.openWith(input);
+      assert.notEqual(first.sessionId(), second.sessionId());
+      assert.notEqual(first.mcpName(), second.mcpName());
+      for (const fixture of [first, second]) {
+        const creation = fixture.requests.find(
+          (request) => request.method === "POST" && request.path === "/api/session",
+        )!;
+        const name = fixture.mcpName();
+        assert.isTrue(name.endsWith(fixture.sessionId()));
+        const actions = ["snapshot_read", "snapshot_search", "check_request", "finding_submit"].map(
+          (tool) => `${name}_${tool}`,
+        );
+        for (const action of actions) assert.match(action, /^[A-Za-z0-9_-]{1,64}$/);
+        assert.deepEqual(creation.body.permissions, [
+          { action: "*", resource: "*", effect: "deny" },
+          ...actions.map((action) => ({ action, resource: "*", effect: "allow" })),
+        ]);
+        assert.equal(fixture.borrowers(), 1);
+      }
+      yield* firstRuntime.close;
+      yield* Scope.close(first.sessionScope, Exit.void);
+      assert.equal(first.borrowers(), 0);
+      assert.equal(second.borrowers(), 1);
+      assert.isFalse(second.requests.some((request) => request.method === "DELETE"));
+      assert.isFalse(first.requests.some((request) => request.path.includes(second.sessionId())));
+      yield* secondRuntime.close;
+      yield* Scope.close(second.sessionScope, Exit.void);
+      assert.equal(second.borrowers(), 0);
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each([`ses_${"x".repeat(35)}`, "ses_future.dot"])(
+  "review refuses incompatible final tool names for session ID %s before native acquisition",
+  (sessionID) =>
+    Effect.gen(function* () {
+      const fixture = yield* reviewFixture({ version: "2.1.4" });
+      const create = vi.spyOn(Session.ID, "create").mockReturnValue(Session.ID.make(sessionID));
+      try {
+        assert.isTrue(Exit.isFailure(yield* Effect.exit(fixture.open)));
+        assert.deepEqual(fixture.requests, []);
+        yield* Scope.close(fixture.sessionScope, Exit.void);
+        assert.equal(fixture.borrowers(), 0);
+      } finally {
+        create.mockRestore();
+      }
     }).pipe(Effect.scoped),
 );
 

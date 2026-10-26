@@ -77,10 +77,12 @@ export const open = Effect.fn("OpenCode2Review.open")(function* (
   });
   const client = connection.client;
   const sessionID = yield* Effect.sync(() => Session.ID.create());
-  // OpenCode action names are normalized. Only this unambiguous alphabet is used in the namespace.
-  const name = `t3_review_${input.owner.taskId.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 40)}_${sessionID}`;
+  // The full native session ID owns a unique namespace without consuming the provider's tool-name budget.
+  const name = `t3_review_${sessionID}`;
   const location = { directory: AbsolutePath.make(input.location) };
   const actions = toolDefinitions.map((tool) => `${name}_${tool.name}`);
+  if (actions.some((action) => action.length > 64 || /[^A-Za-z0-9_-]/.test(action)))
+    return yield* unavailable();
   const permissions: Permission.Rule[] = [
     { action: "*", resource: "*", effect: "deny" },
     ...actions.map((action) => ({ action, resource: "*", effect: "allow" as const })),
