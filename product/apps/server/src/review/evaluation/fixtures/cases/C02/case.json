@@ -1,0 +1,19 @@
+{
+  "id": "C02",
+  "group": "control",
+  "provenance": "synthetic",
+  "sourceUrl": null,
+  "repositoryFamily": "ledgerly",
+  "base": "sha256:6268f52572a4264dd072e8b43088cfddd31b57d94c4d07104aabe6ce95d628c4",
+  "head": "sha256:fc2546ad11c3664bf54dc3b0dcd6de8890e16b706093e8f3f172a209751c3fbd",
+  "requirementDigest": "sha256:92df17b5dc6843fbdf71c2d18bb50bbecf90e62b26a072d2d13ce5049da98930",
+  "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
+  "split": "development",
+  "qualificationStatus": "ready",
+  "referenceArtifactIds": [
+    "evaluation-reference:C02/confirmation.json",
+    "evaluation-reference:C02/control.json",
+    "evaluation-reference:C02/outcome.json",
+    "evaluation-reference:C02/variant.patch"
+  ]
+}

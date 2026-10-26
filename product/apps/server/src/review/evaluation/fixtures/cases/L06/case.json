@@ -1,0 +1,20 @@
+{
+  "id": "L06",
+  "group": "lost_protection",
+  "provenance": "synthetic",
+  "sourceUrl": null,
+  "repositoryFamily": "petclinic",
+  "base": "sha256:f86dc5679e65e5d416aae2ae99a539f254206db88224b54d4a443cab293ec4d2",
+  "head": "sha256:eeecab03517fbc1ed33e93e228d895f4ca7f3c5f071b5309fcc4827188d3e01a",
+  "requirementDigest": "sha256:62a605ba229ed6e867b9fc7fcd9d8dd6315937d3791c3cd8de70d7be22582fa2",
+  "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
+  "split": "development",
+  "qualificationStatus": "ready",
+  "referenceArtifactIds": [
+    "evaluation-reference:L06/confirmation.json",
+    "evaluation-reference:L06/control.json",
+    "evaluation-reference:L06/outcome.json",
+    "evaluation-reference:L06/variant.patch",
+    "evaluation-reference:L06/witness.check.js"
+  ]
+}

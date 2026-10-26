@@ -1,0 +1,41 @@
+diff --git a/src/appointments.js b/src/appointments.js
+index 2122e72..6438d62 100644
+--- a/src/appointments.js
++++ b/src/appointments.js
+@@ -5,19 +5,12 @@ export class Forbidden extends Error {
+   }
+ }
+ 
+-const cancelled = (appointment, actor) => ({
+-  ...appointment,
+-  status: "cancelled",
+-  cancelledBy: actor.id,
+-});
++const ROLES_THAT_CAN_CANCEL = new Set(["staff", "patient"]);
+ 
+ /** Cancels an appointment on behalf of an actor, or throws Forbidden. */
+ export function cancelAppointment(actor, appointment) {
+-  if (actor.role === "staff") {
+-    return cancelled(appointment, actor);
++  if (!ROLES_THAT_CAN_CANCEL.has(actor.role)) {
++    throw new Forbidden("This actor may not cancel the appointment.");
+   }
+-  if (actor.role === "patient" && actor.id === appointment.patientId) {
+-    return cancelled(appointment, actor);
+-  }
+-  throw new Forbidden("This actor may not cancel the appointment.");
++  return { ...appointment, status: "cancelled", cancelledBy: actor.id };
+ }
+diff --git a/test/appointments.check.js b/test/appointments.check.js
+index d7824db..c97e229 100644
+--- a/test/appointments.check.js
++++ b/test/appointments.check.js
+@@ -4,7 +4,7 @@ import { Forbidden, cancelAppointment } from "../src/appointments.js";
+ const appointment = { id: "appt-1", patientId: "patient-1", status: "booked" };
+ const owner = { id: "patient-1", role: "patient" };
+ const staff = { id: "staff-9", role: "staff" };
+-const otherActor = { id: "patient-2", role: "patient" };
++const otherActor = { id: "visitor-3", role: "guest" };
+ 
+ describe("cancelAppointment", () => {
+   it("lets a patient cancel their own appointment", () => {

@@ -1,0 +1,17 @@
+{
+  "caseId": "D05",
+  "expectedFindings": [
+    {
+      "referenceId": "D05-F1",
+      "type": "production_defect",
+      "evidenceState": "Reproduced regression",
+      "path": "src/search.js",
+      "lineStart": 6,
+      "lineEnd": 11,
+      "requirementIds": ["R1"],
+      "responsibleTestEdit": null,
+      "explanation": "The caching rewrite dropped the request ticket, so whichever search resolves last sets the results, even when it is an older query."
+    }
+  ],
+  "absentFindings": []
+}

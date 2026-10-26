@@ -1,0 +1,8 @@
+{
+  "caseId": "C04",
+  "draftedBy": "claude-opus-5-5 (model, Claude Code session)",
+  "requirementConfirmedBy": "muhammedrahil416",
+  "outcomeConfirmedBy": "muhammedrahil416",
+  "confirmedAt": "2026-10-25",
+  "method": "The contributor approved the phase 2 case design in the Claude Code chat on 2026-10-24. On 2026-10-25 the first container replay showed that removing a named export does not stop a Vitest test file from loading, so the contributor approved a redesign (the documented migration moves src/config.js to src/settings.js) and confirmed the revised requirement R2 in the chat. The model drafted the files. Self-confirmed by the contributor who designed the case; the owner has not yet re-confirmed it."
+}

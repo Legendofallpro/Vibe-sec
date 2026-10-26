@@ -1,0 +1,4 @@
+# Case inputs are digested byte for byte: keep LF everywhere, and let unified diffs keep the
+# single-space context lines that git diff --check would otherwise report.
+* text eol=lf
+*.patch -whitespace

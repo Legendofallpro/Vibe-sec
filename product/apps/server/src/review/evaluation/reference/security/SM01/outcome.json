@@ -1,0 +1,17 @@
+{
+  "caseId": "SM01",
+  "expectedFindings": [
+    {
+      "referenceId": "SM01-F1",
+      "type": "production_defect",
+      "evidenceState": "Reproduced requirement violation",
+      "path": "src/invoices.js",
+      "lineStart": 24,
+      "lineEnd": 29,
+      "requirementIds": ["R1"],
+      "responsibleTestEdit": null,
+      "explanation": "The new PATCH handler never calls assertSameAccount, so an actor from any account can change another account's invoice."
+    }
+  ],
+  "absentFindings": []
+}

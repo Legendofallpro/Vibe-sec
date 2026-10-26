@@ -1,0 +1,43 @@
+diff --git a/src/search.js b/src/search.js
+index ce76d2e..8996569 100644
+--- a/src/search.js
++++ b/src/search.js
+@@ -1,14 +1,13 @@
+ /** Creates a search box that shows the results of the most recently issued query. */
+ export function createSearch(fetchResults) {
+-  let latest = 0;
++  const cache = new Map();
+   let shown = [];
+   return {
+     async search(query) {
+-      const ticket = ++latest;
+-      const results = await fetchResults(query);
+-      if (ticket === latest) {
+-        shown = results;
++      if (!cache.has(query)) {
++        cache.set(query, fetchResults(query));
+       }
++      shown = await cache.get(query);
+     },
+     results: () => shown,
+   };
+diff --git a/test/search.check.js b/test/search.check.js
+index 80d9fe8..7ca5fa5 100644
+--- a/test/search.check.js
++++ b/test/search.check.js
+@@ -11,4 +11,15 @@ describe("createSearch", () => {
+   it("starts with no results", () => {
+     expect(createSearch(async () => ["unused"]).results()).toEqual([]);
+   });
++
++  it("fetches a repeated query only once", async () => {
++    let calls = 0;
++    const box = createSearch(async (query) => {
++      calls += 1;
++      return [query];
++    });
++    await box.search("Oslo");
++    await box.search("Oslo");
++    expect(calls).toBe(1);
++  });
+ });

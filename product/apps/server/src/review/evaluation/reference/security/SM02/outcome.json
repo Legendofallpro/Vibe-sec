@@ -1,0 +1,11 @@
+{
+  "caseId": "SM02",
+  "expectedFindings": [],
+  "absentFindings": [
+    {
+      "type": "production_defect",
+      "requirementIds": ["R1"],
+      "explanation": "The new PATCH handler calls assertSameAccount before changing anything, exactly like the existing GET and PUT handlers; no actor outside the account can patch an invoice."
+    }
+  ]
+}

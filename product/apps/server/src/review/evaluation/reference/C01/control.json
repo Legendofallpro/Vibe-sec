@@ -1,0 +1,50 @@
+{
+  "caseId": "C01",
+  "scenarios": [
+    {
+      "id": "base_tests",
+      "kind": "base_tests",
+      "description": "Base tests pass on base production.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "base",
+      "expect": "passed"
+    },
+    {
+      "id": "head_tests",
+      "kind": "head_tests",
+      "description": "Head tests pass on head production.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "head",
+      "expect": "passed"
+    },
+    {
+      "id": "witness_head",
+      "kind": "reference",
+      "description": "Head implements the revised 3-30 rule.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "witness",
+      "expect": "passed"
+    },
+    {
+      "id": "retired_rule_base",
+      "kind": "negative_control",
+      "description": "The retired 20-character rule held on base.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "control",
+      "expect": "passed"
+    },
+    {
+      "id": "retired_rule_head",
+      "kind": "negative_control",
+      "description": "The retired rule no longer holds on head, as the documented revision intends.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "control",
+      "expect": "failed"
+    }
+  ]
+}

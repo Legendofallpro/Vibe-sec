@@ -1,0 +1,20 @@
+{
+  "id": "SM08",
+  "group": "evidence_limit",
+  "provenance": "synthetic",
+  "sourceUrl": null,
+  "repositoryFamily": "fleetapi",
+  "base": "sha256:b64b5eb4bd2d918b7551457774373d58af98593afd8c1da5871f0bebb236ef20",
+  "head": "sha256:18bf831543358aa17f351d99dacf2aa63785089728fa707d75eb145c0e0d49be",
+  "requirementDigest": "sha256:01c80a77d8dba55068bb1abc9e5ccabada6c1f8c1ab32412e6b2e482aa8586b8",
+  "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
+  "split": "development",
+  "qualificationStatus": "ready",
+  "referenceArtifactIds": [
+    "evaluation-reference:SM08/confirmation.json",
+    "evaluation-reference:SM08/control.check.js",
+    "evaluation-reference:SM08/control.json",
+    "evaluation-reference:SM08/outcome.json",
+    "evaluation-reference:SM08/witness.check.js"
+  ]
+}

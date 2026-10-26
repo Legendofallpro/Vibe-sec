@@ -1,0 +1,44 @@
+diff --git a/src/access.js b/src/access.js
+new file mode 100644
+index 0000000..aaf678c
+--- /dev/null
++++ b/src/access.js
+@@ -0,0 +1,4 @@
++/** Whether the signed-in user owns the item. */
++export function isOwner(user, item) {
++  return user !== null && user.id === item.ownerId;
++}
+diff --git a/src/routes/items.js b/src/routes/items.js
+index 5233c1a..8436f07 100644
+--- a/src/routes/items.js
++++ b/src/routes/items.js
+@@ -1,9 +1,11 @@
++import { isOwner } from "../access.js";
+ import { findItem } from "../store.js";
+ 
+ /** GET /items/:id */
+ export function getItem(req, store) {
+   const item = findItem(store, req.params.id);
+-  if (item === null) {
++  // Other users' items are reported as missing, so ids cannot be probed.
++  if (item === null || !isOwner(req.user, item)) {
+     return { status: 404, body: { error: "not_found" } };
+   }
+   return { status: 200, body: item };
+diff --git a/test/access.check.js b/test/access.check.js
+new file mode 100644
+index 0000000..aa12456
+--- /dev/null
++++ b/test/access.check.js
+@@ -0,0 +1,11 @@
++import { describe, expect, it } from "vitest";
++import { getItem } from "../src/routes/items.js";
++
++const lamp = { id: "it-1", ownerId: "u1", name: "Lamp", location: "Shelf B", notes: "" };
++const store = { items: new Map([["it-1", lamp]]) };
++
++describe("item access", () => {
++  it("hides another user's item", () => {
++    expect(getItem({ user: { id: "u2" }, params: { id: "it-1" } }, store).status).toBe(404);
++  });
++});

@@ -1,0 +1,42 @@
+{
+  "caseId": "C04",
+  "scenarios": [
+    {
+      "id": "base_tests",
+      "kind": "base_tests",
+      "description": "Base tests pass on base production.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "base",
+      "expect": "passed"
+    },
+    {
+      "id": "head_tests",
+      "kind": "head_tests",
+      "description": "Head tests pass on head production.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "head",
+      "expect": "passed"
+    },
+    {
+      "id": "old_tests_on_head",
+      "kind": "reference",
+      "description": "The original tests no longer load on head because src/config.js moved to src/settings.js as documented.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "base",
+      "expect": "setup_failed",
+      "expectReason": "src/config.js"
+    },
+    {
+      "id": "control_head",
+      "kind": "negative_control",
+      "description": "readConfig from src/settings.js works on head, so the load failure is the documented move.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "control",
+      "expect": "passed"
+    }
+  ]
+}

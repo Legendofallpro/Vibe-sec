@@ -1,0 +1,14 @@
+{
+  "name": "timesheets-api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@timesheets/calendar": "2.3.0"
+  },
+  "devDependencies": {
+    "vitest": "4.0.18"
+  }
+}

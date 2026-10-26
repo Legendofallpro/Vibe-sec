@@ -1,0 +1,1315 @@
+diff --git a/src/access.js b/src/access.js
+index d86ef3d..fef80f2 100644
+--- a/src/access.js
++++ b/src/access.js
+@@ -1,4 +1,13 @@
++import { AccessDenied } from "./errors.js";
++
+ /** Whether the record belongs to the actor's fleet. */
+ export function sameFleet(actor, record) {
+   return actor.fleetId === record.fleetId;
+ }
++
++/** Throws unless the record belongs to the actor's fleet. */
++export function requireFleet(actor, record) {
++  if (!sameFleet(actor, record)) {
++    throw new AccessDenied("This record belongs to another fleet.");
++  }
++}
+diff --git a/src/routes/alerts.js b/src/routes/alerts.js
+index 1820fce..e5136fc 100644
+--- a/src/routes/alerts.js
++++ b/src/routes/alerts.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /alerts/:id returns the public fields of one record. */
+ export function getAlerts(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /alerts/:id/status changes the status of one record. */
+ export function setAlertsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown alerts status: ${status}`);
+   }
+diff --git a/src/routes/assignments.js b/src/routes/assignments.js
+index 2c0ee82..7b1c6b5 100644
+--- a/src/routes/assignments.js
++++ b/src/routes/assignments.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /assignments/:id returns the public fields of one record. */
+ export function getAssignments(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /assignments/:id/status changes the status of one record. */
+ export function setAssignmentsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown assignments status: ${status}`);
+   }
+diff --git a/src/routes/batteries.js b/src/routes/batteries.js
+index 98589d8..a182895 100644
+--- a/src/routes/batteries.js
++++ b/src/routes/batteries.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /batteries/:id returns the public fields of one record. */
+ export function getBatteries(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /batteries/:id/status changes the status of one record. */
+ export function setBatteriesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown batteries status: ${status}`);
+   }
+diff --git a/src/routes/bookings.js b/src/routes/bookings.js
+index ac21afd..4dc1b38 100644
+--- a/src/routes/bookings.js
++++ b/src/routes/bookings.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /bookings/:id returns the public fields of one record. */
+ export function getBookings(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /bookings/:id/status changes the status of one record. */
+ export function setBookingsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown bookings status: ${status}`);
+   }
+diff --git a/src/routes/cargo.js b/src/routes/cargo.js
+index 809ec18..e22d64d 100644
+--- a/src/routes/cargo.js
++++ b/src/routes/cargo.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /cargo/:id returns the public fields of one record. */
+ export function getCargo(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /cargo/:id/status changes the status of one record. */
+ export function setCargoStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown cargo status: ${status}`);
+   }
+diff --git a/src/routes/chargers.js b/src/routes/chargers.js
+index 14afb2f..647450f 100644
+--- a/src/routes/chargers.js
++++ b/src/routes/chargers.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /chargers/:id returns the public fields of one record. */
+ export function getChargers(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /chargers/:id/status changes the status of one record. */
+ export function setChargersStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown chargers status: ${status}`);
+   }
+diff --git a/src/routes/cleanings.js b/src/routes/cleanings.js
+index aef5f82..7dffe75 100644
+--- a/src/routes/cleanings.js
++++ b/src/routes/cleanings.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /cleanings/:id returns the public fields of one record. */
+ export function getCleanings(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /cleanings/:id/status changes the status of one record. */
+ export function setCleaningsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown cleanings status: ${status}`);
+   }
+diff --git a/src/routes/contracts.js b/src/routes/contracts.js
+index 3271555..034ac11 100644
+--- a/src/routes/contracts.js
++++ b/src/routes/contracts.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /contracts/:id returns the public fields of one record. */
+ export function getContracts(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /contracts/:id/status changes the status of one record. */
+ export function setContractsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown contracts status: ${status}`);
+   }
+diff --git a/src/routes/deliveries.js b/src/routes/deliveries.js
+index 5cab784..a55e51b 100644
+--- a/src/routes/deliveries.js
++++ b/src/routes/deliveries.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /deliveries/:id returns the public fields of one record. */
+ export function getDeliveries(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /deliveries/:id/status changes the status of one record. */
+ export function setDeliveriesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown deliveries status: ${status}`);
+   }
+diff --git a/src/routes/depots.js b/src/routes/depots.js
+index cd01ff8..679b8b5 100644
+--- a/src/routes/depots.js
++++ b/src/routes/depots.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /depots/:id returns the public fields of one record. */
+ export function getDepots(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /depots/:id/status changes the status of one record. */
+ export function setDepotsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown depots status: ${status}`);
+   }
+diff --git a/src/routes/documents.js b/src/routes/documents.js
+index 4b5920f..b05638e 100644
+--- a/src/routes/documents.js
++++ b/src/routes/documents.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /documents/:id returns the public fields of one record. */
+ export function getDocuments(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /documents/:id/status changes the status of one record. */
+ export function setDocumentsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown documents status: ${status}`);
+   }
+diff --git a/src/routes/drivers.js b/src/routes/drivers.js
+index 8a82726..219c6b7 100644
+--- a/src/routes/drivers.js
++++ b/src/routes/drivers.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /drivers/:id returns the public fields of one record. */
+ export function getDrivers(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /drivers/:id/status changes the status of one record. */
+ export function setDriversStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown drivers status: ${status}`);
+   }
+diff --git a/src/routes/expenses.js b/src/routes/expenses.js
+index c21691f..dbafbd3 100644
+--- a/src/routes/expenses.js
++++ b/src/routes/expenses.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /expenses/:id returns the public fields of one record. */
+ export function getExpenses(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /expenses/:id/status changes the status of one record. */
+ export function setExpensesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown expenses status: ${status}`);
+   }
+diff --git a/src/routes/fines.js b/src/routes/fines.js
+index 23a555b..ded1339 100644
+--- a/src/routes/fines.js
++++ b/src/routes/fines.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /fines/:id returns the public fields of one record. */
+ export function getFines(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /fines/:id/status changes the status of one record. */
+ export function setFinesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown fines status: ${status}`);
+   }
+diff --git a/src/routes/fuel.js b/src/routes/fuel.js
+index 0f3a537..47e0615 100644
+--- a/src/routes/fuel.js
++++ b/src/routes/fuel.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /fuel/:id returns the public fields of one record. */
+ export function getFuel(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /fuel/:id/status changes the status of one record. */
+ export function setFuelStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown fuel status: ${status}`);
+   }
+diff --git a/src/routes/garages.js b/src/routes/garages.js
+index d15bcb9..abf8b1a 100644
+--- a/src/routes/garages.js
++++ b/src/routes/garages.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /garages/:id returns the public fields of one record. */
+ export function getGarages(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /garages/:id/status changes the status of one record. */
+ export function setGaragesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown garages status: ${status}`);
+   }
+diff --git a/src/routes/geofences.js b/src/routes/geofences.js
+index 119fd62..84c360c 100644
+--- a/src/routes/geofences.js
++++ b/src/routes/geofences.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /geofences/:id returns the public fields of one record. */
+ export function getGeofences(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /geofences/:id/status changes the status of one record. */
+ export function setGeofencesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown geofences status: ${status}`);
+   }
+diff --git a/src/routes/incidents.js b/src/routes/incidents.js
+index a7fc133..13cc66d 100644
+--- a/src/routes/incidents.js
++++ b/src/routes/incidents.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /incidents/:id returns the public fields of one record. */
+ export function getIncidents(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /incidents/:id/status changes the status of one record. */
+ export function setIncidentsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown incidents status: ${status}`);
+   }
+diff --git a/src/routes/inspections.js b/src/routes/inspections.js
+index 00d01fa..d4db8ca 100644
+--- a/src/routes/inspections.js
++++ b/src/routes/inspections.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /inspections/:id returns the public fields of one record. */
+ export function getInspections(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /inspections/:id/status changes the status of one record. */
+ export function setInspectionsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown inspections status: ${status}`);
+   }
+diff --git a/src/routes/insurance.js b/src/routes/insurance.js
+index de54f3a..aa30c9a 100644
+--- a/src/routes/insurance.js
++++ b/src/routes/insurance.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /insurance/:id returns the public fields of one record. */
+ export function getInsurance(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /insurance/:id/status changes the status of one record. */
+ export function setInsuranceStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown insurance status: ${status}`);
+   }
+diff --git a/src/routes/inventory.js b/src/routes/inventory.js
+index f65b526..8e74722 100644
+--- a/src/routes/inventory.js
++++ b/src/routes/inventory.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /inventory/:id returns the public fields of one record. */
+ export function getInventory(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /inventory/:id/status changes the status of one record. */
+ export function setInventoryStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown inventory status: ${status}`);
+   }
+diff --git a/src/routes/invoices.js b/src/routes/invoices.js
+index bd1763c..21e80f7 100644
+--- a/src/routes/invoices.js
++++ b/src/routes/invoices.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /invoices/:id returns the public fields of one record. */
+ export function getInvoices(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /invoices/:id/status changes the status of one record. */
+ export function setInvoicesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown invoices status: ${status}`);
+   }
+diff --git a/src/routes/licenses.js b/src/routes/licenses.js
+index 35c3b1d..c21d9b8 100644
+--- a/src/routes/licenses.js
++++ b/src/routes/licenses.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /licenses/:id returns the public fields of one record. */
+ export function getLicenses(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /licenses/:id/status changes the status of one record. */
+ export function setLicensesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown licenses status: ${status}`);
+   }
+diff --git a/src/routes/maintenance.js b/src/routes/maintenance.js
+index 83a51e0..8bb9b02 100644
+--- a/src/routes/maintenance.js
++++ b/src/routes/maintenance.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /maintenance/:id returns the public fields of one record. */
+ export function getMaintenance(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /maintenance/:id/status changes the status of one record. */
+ export function setMaintenanceStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown maintenance status: ${status}`);
+   }
+diff --git a/src/routes/notes.js b/src/routes/notes.js
+index b3af06d..1e7d167 100644
+--- a/src/routes/notes.js
++++ b/src/routes/notes.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /notes/:id returns the public fields of one record. */
+ export function getNotes(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /notes/:id/status changes the status of one record. */
+ export function setNotesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown notes status: ${status}`);
+   }
+diff --git a/src/routes/odometers.js b/src/routes/odometers.js
+index ba0e679..cf3d31b 100644
+--- a/src/routes/odometers.js
++++ b/src/routes/odometers.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /odometers/:id returns the public fields of one record. */
+ export function getOdometers(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /odometers/:id/status changes the status of one record. */
+ export function setOdometersStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown odometers status: ${status}`);
+   }
+diff --git a/src/routes/parking.js b/src/routes/parking.js
+index 2e5113f..bb8e3d0 100644
+--- a/src/routes/parking.js
++++ b/src/routes/parking.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /parking/:id returns the public fields of one record. */
+ export function getParking(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /parking/:id/status changes the status of one record. */
+ export function setParkingStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown parking status: ${status}`);
+   }
+diff --git a/src/routes/parts.js b/src/routes/parts.js
+index cf7e572..8ec31ab 100644
+--- a/src/routes/parts.js
++++ b/src/routes/parts.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /parts/:id returns the public fields of one record. */
+ export function getParts(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /parts/:id/status changes the status of one record. */
+ export function setPartsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown parts status: ${status}`);
+   }
+diff --git a/src/routes/permits.js b/src/routes/permits.js
+index fcebf17..63c5c26 100644
+--- a/src/routes/permits.js
++++ b/src/routes/permits.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /permits/:id returns the public fields of one record. */
+ export function getPermits(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /permits/:id/status changes the status of one record. */
+ export function setPermitsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown permits status: ${status}`);
+   }
+diff --git a/src/routes/recalls.js b/src/routes/recalls.js
+index 8d14697..43d47a1 100644
+--- a/src/routes/recalls.js
++++ b/src/routes/recalls.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /recalls/:id returns the public fields of one record. */
+ export function getRecalls(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /recalls/:id/status changes the status of one record. */
+ export function setRecallsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown recalls status: ${status}`);
+   }
+diff --git a/src/routes/reports.js b/src/routes/reports.js
+index f323b0c..9029eaa 100644
+--- a/src/routes/reports.js
++++ b/src/routes/reports.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /reports/:id returns the public fields of one record. */
+ export function getReports(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /reports/:id/status changes the status of one record. */
+ export function setReportsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown reports status: ${status}`);
+   }
+diff --git a/src/routes/reservations.js b/src/routes/reservations.js
+index 73e74ca..eedfbe0 100644
+--- a/src/routes/reservations.js
++++ b/src/routes/reservations.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /reservations/:id returns the public fields of one record. */
+ export function getReservations(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /reservations/:id/status changes the status of one record. */
+ export function setReservationsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown reservations status: ${status}`);
+   }
+diff --git a/src/routes/schedules.js b/src/routes/schedules.js
+index 7630304..86f8054 100644
+--- a/src/routes/schedules.js
++++ b/src/routes/schedules.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /schedules/:id returns the public fields of one record. */
+ export function getSchedules(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /schedules/:id/status changes the status of one record. */
+ export function setSchedulesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown schedules status: ${status}`);
+   }
+diff --git a/src/routes/shifts.js b/src/routes/shifts.js
+index d27a04e..bc32a23 100644
+--- a/src/routes/shifts.js
++++ b/src/routes/shifts.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /shifts/:id returns the public fields of one record. */
+ export function getShifts(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /shifts/:id/status changes the status of one record. */
+ export function setShiftsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown shifts status: ${status}`);
+   }
+diff --git a/src/routes/telemetry.js b/src/routes/telemetry.js
+index 0bacd3a..2dcd217 100644
+--- a/src/routes/telemetry.js
++++ b/src/routes/telemetry.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /telemetry/:id returns the public fields of one record. */
+ export function getTelemetry(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /telemetry/:id/status changes the status of one record. */
+ export function setTelemetryStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown telemetry status: ${status}`);
+   }
+diff --git a/src/routes/tires.js b/src/routes/tires.js
+index dbf6559..87df8b4 100644
+--- a/src/routes/tires.js
++++ b/src/routes/tires.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /tires/:id returns the public fields of one record. */
+ export function getTires(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /tires/:id/status changes the status of one record. */
+ export function setTiresStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown tires status: ${status}`);
+   }
+diff --git a/src/routes/tolls.js b/src/routes/tolls.js
+index e4fbdbf..e39703f 100644
+--- a/src/routes/tolls.js
++++ b/src/routes/tolls.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /tolls/:id returns the public fields of one record. */
+ export function getTolls(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /tolls/:id/status changes the status of one record. */
+ export function setTollsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown tolls status: ${status}`);
+   }
+diff --git a/src/routes/transfers.js b/src/routes/transfers.js
+index cf2face..3301e86 100644
+--- a/src/routes/transfers.js
++++ b/src/routes/transfers.js
+@@ -1,10 +1,7 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied } from "../errors.js";
++import { requireFleet } from "../access.js";
+ 
+ /** POST /vehicles/:id/transfer moves a vehicle to another fleet. */
+ export function transferVehicle(actor, vehicle, targetFleetId) {
+-  if (!sameFleet(actor, vehicle)) {
+-    throw new AccessDenied("This vehicle belongs to another fleet.");
+-  }
++  requireFleet(actor, { fleetId: targetFleetId });
+   return { ...vehicle, fleetId: targetFleetId };
+ }
+diff --git a/src/routes/trips.js b/src/routes/trips.js
+index f945a5c..e376167 100644
+--- a/src/routes/trips.js
++++ b/src/routes/trips.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /trips/:id returns the public fields of one record. */
+ export function getTrips(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /trips/:id/status changes the status of one record. */
+ export function setTripsStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown trips status: ${status}`);
+   }
+diff --git a/src/routes/vehicles.js b/src/routes/vehicles.js
+index 4f18e62..145140e 100644
+--- a/src/routes/vehicles.js
++++ b/src/routes/vehicles.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /vehicles/:id returns the public fields of one record. */
+ export function getVehicles(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /vehicles/:id/status changes the status of one record. */
+ export function setVehiclesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown vehicles status: ${status}`);
+   }
+diff --git a/src/routes/warranties.js b/src/routes/warranties.js
+index 0232849..c719ca3 100644
+--- a/src/routes/warranties.js
++++ b/src/routes/warranties.js
+@@ -1,5 +1,5 @@
+-import { sameFleet } from "../access.js";
+-import { AccessDenied, InvalidInput } from "../errors.js";
++import { requireFleet } from "../access.js";
++import { InvalidInput } from "../errors.js";
+ 
+ const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+ const STATUSES = ["active", "paused", "retired"];
+@@ -10,17 +10,13 @@ function publicView(record) {
+ 
+ /** GET /warranties/:id returns the public fields of one record. */
+ export function getWarranties(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return publicView(record);
+ }
+ 
+ /** PATCH /warranties/:id/status changes the status of one record. */
+ export function setWarrantiesStatus(actor, record, status, now) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   if (!STATUSES.includes(status)) {
+     throw new InvalidInput(`Unknown warranties status: ${status}`);
+   }

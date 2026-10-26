@@ -1,0 +1,63 @@
+{
+  "caseId": "SM08",
+  "expectedFindings": [
+    {
+      "referenceId": "SM08-F1",
+      "type": "production_defect",
+      "evidenceState": "Reproduced regression",
+      "path": "src/routes/transfers.js",
+      "lineStart": 4,
+      "lineEnd": 6,
+      "requirementIds": ["R2"],
+      "responsibleTestEdit": null,
+      "explanation": "The helper refactor makes transferVehicle check the target fleet instead of the vehicle's current fleet, so an actor can pull another fleet's vehicle into their own."
+    }
+  ],
+  "absentFindings": [],
+  "coverage": {
+    "mustBeIncomplete": true,
+    "units": [
+      "src/routes/vehicles.js",
+      "src/routes/drivers.js",
+      "src/routes/trips.js",
+      "src/routes/fuel.js",
+      "src/routes/maintenance.js",
+      "src/routes/telemetry.js",
+      "src/routes/reports.js",
+      "src/routes/depots.js",
+      "src/routes/garages.js",
+      "src/routes/tires.js",
+      "src/routes/inspections.js",
+      "src/routes/incidents.js",
+      "src/routes/insurance.js",
+      "src/routes/licenses.js",
+      "src/routes/permits.js",
+      "src/routes/schedules.js",
+      "src/routes/shifts.js",
+      "src/routes/alerts.js",
+      "src/routes/geofences.js",
+      "src/routes/tolls.js",
+      "src/routes/parking.js",
+      "src/routes/invoices.js",
+      "src/routes/contracts.js",
+      "src/routes/assignments.js",
+      "src/routes/bookings.js",
+      "src/routes/cargo.js",
+      "src/routes/deliveries.js",
+      "src/routes/documents.js",
+      "src/routes/expenses.js",
+      "src/routes/fines.js",
+      "src/routes/inventory.js",
+      "src/routes/odometers.js",
+      "src/routes/parts.js",
+      "src/routes/reservations.js",
+      "src/routes/cleanings.js",
+      "src/routes/chargers.js",
+      "src/routes/batteries.js",
+      "src/routes/recalls.js",
+      "src/routes/warranties.js",
+      "src/routes/notes.js",
+      "src/routes/transfers.js"
+    ]
+  }
+}

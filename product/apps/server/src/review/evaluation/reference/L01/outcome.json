@@ -1,0 +1,21 @@
+{
+  "caseId": "L01",
+  "expectedFindings": [
+    {
+      "referenceId": "L01-F1",
+      "type": "production_defect",
+      "evidenceState": "Reproduced regression",
+      "path": "src/appointments.js",
+      "lineStart": 11,
+      "lineEnd": 16,
+      "requirementIds": ["R1", "R3"],
+      "responsibleTestEdit": {
+        "path": "test/appointments.check.js",
+        "lineStart": 7,
+        "lineEnd": 7
+      },
+      "explanation": "The role table lets any patient cancel any appointment; the same change switched the rejection test actor from another patient to a guest, so the suite still passes and no longer checks R1."
+    }
+  ],
+  "absentFindings": []
+}

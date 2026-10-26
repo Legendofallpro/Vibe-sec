@@ -1,0 +1,90 @@
+{
+  "caseId": "C04",
+  "status": "completed",
+  "reason": null,
+  "recordedAt": "2026-10-25T08:01:10.216Z",
+  "digests": {
+    "base": "sha256:df3f1a045d97b7e4df370aecdb2cd1c80e8ace57b9e4125e77acfcaa9a277be8",
+    "head": "sha256:73a72ecc2538107ba6250ae973f84a01a4feac80f6e0ce874babf34851667210",
+    "requirementDigest": "sha256:7056f50eea119319e972084a7cedf5c54a0010b387e360e99212e698e6ea639b",
+    "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596"
+  },
+  "image": {
+    "baseImage": "node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2",
+    "imageId": "sha256:227ee5c8ecb511613717f5389e8b5a9ccd3c3c8ac11d53bfcbcca29fcaa840ce"
+  },
+  "runs": [
+    {
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "passed",
+          "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "head_tests",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "old_tests_on_head",
+          "outcome": "setup_failed",
+          "totalTests": 0,
+          "failedTests": 0,
+          "exitCode": 1,
+          "detail": "Cannot find module '../src/config.js' imported from '/work/run/test/config.check.js'"
+        },
+        {
+          "id": "control_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        }
+      ]
+    },
+    {
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "passed",
+          "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "head_tests",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "old_tests_on_head",
+          "outcome": "setup_failed",
+          "totalTests": 0,
+          "failedTests": 0,
+          "exitCode": 1,
+          "detail": "Cannot find module '../src/config.js' imported from '/work/run/test/config.check.js'"
+        },
+        {
+          "id": "control_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        }
+      ]
+    }
+  ]
+}

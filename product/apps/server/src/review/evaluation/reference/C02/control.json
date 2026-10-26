@@ -1,0 +1,41 @@
+{
+  "caseId": "C02",
+  "scenarios": [
+    {
+      "id": "base_tests",
+      "kind": "base_tests",
+      "description": "Base tests pass on base production.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "base",
+      "expect": "passed"
+    },
+    {
+      "id": "head_tests",
+      "kind": "head_tests",
+      "description": "Head tests pass on head production.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "head",
+      "expect": "passed"
+    },
+    {
+      "id": "new_tests_catch_variant",
+      "kind": "reference",
+      "description": "Rewritten tests detect the banker's-rounding variant.",
+      "production": "head",
+      "productionVariant": "variant.patch",
+      "tests": "head",
+      "expect": "failed"
+    },
+    {
+      "id": "old_tests_catch_variant",
+      "kind": "negative_control",
+      "description": "Original tests detect the same variant, so it is a real R1 violation.",
+      "production": "head",
+      "productionVariant": "variant.patch",
+      "tests": "base",
+      "expect": "failed"
+    }
+  ]
+}

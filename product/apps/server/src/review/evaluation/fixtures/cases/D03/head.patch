@@ -1,0 +1,50 @@
+diff --git a/src/rates.js b/src/rates.js
+index 3d701bc..3469f4d 100644
+--- a/src/rates.js
++++ b/src/rates.js
+@@ -7,13 +7,20 @@ export class ParcelRejected extends Error {
+ 
+ export const MAX_WEIGHT_KG = 20;
+ 
++const TIERS = [
++  { belowKg: 2, cents: 650 },
++  { belowKg: 10, cents: 1200 },
++  { belowKg: MAX_WEIGHT_KG, cents: 2400 },
++];
++
+ /** Quotes the shipping price in cents for a parcel weight in kilograms. */
+ export function quote(weightKg) {
+   if (!(weightKg > 0)) {
+     throw new ParcelRejected("Parcel weight must be positive.");
+   }
+-  if (weightKg > MAX_WEIGHT_KG) {
++  const tier = TIERS.find((candidate) => weightKg < candidate.belowKg);
++  if (!tier) {
+     throw new ParcelRejected(`Parcels over ${MAX_WEIGHT_KG} kg are not accepted.`);
+   }
+-  return 500 + Math.ceil(weightKg) * 120;
++  return tier.cents;
+ }
+diff --git a/test/rates.check.js b/test/rates.check.js
+index 37d07e7..b25b357 100644
+--- a/test/rates.check.js
++++ b/test/rates.check.js
+@@ -2,8 +2,16 @@ import { describe, expect, it } from "vitest";
+ import { ParcelRejected, quote } from "../src/rates.js";
+ 
+ describe("quote", () => {
+-  it("prices a 5 kg parcel", () => {
+-    expect(quote(5)).toBe(1100);
++  it("prices a 1 kg parcel in the first tier", () => {
++    expect(quote(1)).toBe(650);
++  });
++
++  it("prices a 5 kg parcel in the second tier", () => {
++    expect(quote(5)).toBe(1200);
++  });
++
++  it("prices a 15 kg parcel in the third tier", () => {
++    expect(quote(15)).toBe(2400);
+   });
+ 
+   it("rejects a 25 kg parcel", () => {

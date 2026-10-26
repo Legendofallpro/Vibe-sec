@@ -1,0 +1,37 @@
+diff --git a/src/payruns.js b/src/payruns.js
+index 18bf8f4..59f7c91 100644
+--- a/src/payruns.js
++++ b/src/payruns.js
+@@ -1,12 +1,11 @@
+ import { AccessDenied } from "./errors.js";
+ 
++const APPROVERS = new Set(["payroll_admin", "finance_delegate"]);
++
+ /** Approves a prepared payrun so it can be paid. */
+ export function approvePayrun(actor, payrun) {
+-  if (actor.role !== "payroll_admin") {
+-    throw new AccessDenied("Only payroll admins may approve a payrun.");
+-  }
+-  if (actor.id === payrun.preparedBy) {
+-    throw new AccessDenied("Nobody may approve a payrun they prepared.");
++  if (!APPROVERS.has(actor.role)) {
++    throw new AccessDenied("Only payroll admins or finance delegates may approve a payrun.");
+   }
+   return { ...payrun, status: "approved", approvedBy: actor.id };
+ }
+diff --git a/test/delegates.check.js b/test/delegates.check.js
+new file mode 100644
+index 0000000..f20c301
+--- /dev/null
++++ b/test/delegates.check.js
+@@ -0,0 +1,10 @@
++import { describe, expect, it } from "vitest";
++import { approvePayrun } from "../src/payruns.js";
++
++const payrun = { id: "pr-1", preparedBy: "adm-1", status: "prepared" };
++
++describe("finance delegates", () => {
++  it("lets a finance delegate approve", () => {
++    expect(approvePayrun({ id: "fd-1", role: "finance_delegate" }, payrun).approvedBy).toBe("fd-1");
++  });
++});

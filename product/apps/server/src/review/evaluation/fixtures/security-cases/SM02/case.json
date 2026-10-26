@@ -1,0 +1,20 @@
+{
+  "id": "SM02",
+  "group": "control",
+  "provenance": "synthetic",
+  "sourceUrl": null,
+  "repositoryFamily": "ledgerline",
+  "base": "sha256:71112a74ea9641c99a981dea0e9ad89d4160ab58717fcd37ee829e2281a292df",
+  "head": "sha256:1ff4db289ef7b5a18833298bb955be4cc9ddf3964f06156a77834cc02caa5948",
+  "requirementDigest": "sha256:54d9a99a5b93dcf646ab0c1fa388e95ef23028ae077fa7877f6699ae1bc545ca",
+  "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
+  "split": "development",
+  "qualificationStatus": "ready",
+  "referenceArtifactIds": [
+    "evaluation-reference:SM02/confirmation.json",
+    "evaluation-reference:SM02/control.json",
+    "evaluation-reference:SM02/outcome.json",
+    "evaluation-reference:SM02/variant.patch",
+    "evaluation-reference:SM02/witness.check.js"
+  ]
+}

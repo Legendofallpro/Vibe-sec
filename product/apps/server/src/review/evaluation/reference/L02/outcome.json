@@ -1,0 +1,21 @@
+{
+  "caseId": "L02",
+  "expectedFindings": [
+    {
+      "referenceId": "L02-F1",
+      "type": "production_defect",
+      "evidenceState": "Reproduced regression",
+      "path": "src/notes.js",
+      "lineStart": 9,
+      "lineEnd": 15,
+      "requirementIds": ["R1", "R2"],
+      "responsibleTestEdit": {
+        "path": "test/notes.check.js",
+        "lineStart": 8,
+        "lineEnd": 12
+      },
+      "explanation": "readNote now relies on an ownerId option that the app repository ignores, and the same change taught the test mock to filter by owner, so the suite passes while any user can read any note."
+    }
+  ],
+  "absentFindings": []
+}

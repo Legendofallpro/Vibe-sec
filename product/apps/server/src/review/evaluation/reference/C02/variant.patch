@@ -1,0 +1,15 @@
+diff --git a/src/tax.js b/src/tax.js
+index 960e02c..abf9a6a 100644
+--- a/src/tax.js
++++ b/src/tax.js
+@@ -1,5 +1,9 @@
+ /** Returns the tax in whole cents for an amount in cents at a percentage rate, rounding half up. */
+ export function taxCents(amountCents, ratePercent) {
+   const exact = (amountCents * ratePercent) / 100;
+-  return Math.floor(exact + 0.5);
++  const whole = Math.floor(exact);
++  if (exact - whole === 0.5) {
++    return whole % 2 === 0 ? whole : whole + 1;
++  }
++  return Math.round(exact);
+ }

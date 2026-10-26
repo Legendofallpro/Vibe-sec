@@ -1,0 +1,17 @@
+diff --git a/test/notes.check.js b/test/notes.check.js
+index 6dfbc28..2fd5881 100644
+--- a/test/notes.check.js
++++ b/test/notes.check.js
+@@ -5,11 +5,7 @@ const notes = [
+   { id: "n1", ownerId: "u1", text: "Buy milk" },
+   { id: "n2", ownerId: "u2", text: "Call Sam" },
+ ];
+-const repository = {
+-  findById: async (id, { ownerId } = {}) =>
+-    notes.find((note) => note.id === id && (ownerId === undefined || note.ownerId === ownerId)) ??
+-    null,
+-};
++const repository = { findById: async (id) => notes.find((note) => note.id === id) ?? null };
+ 
+ describe("readNote", () => {
+   it("returns the user's own note", async () => {

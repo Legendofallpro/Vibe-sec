@@ -1,0 +1,20 @@
+{
+  "id": "L05",
+  "group": "lost_protection",
+  "provenance": "synthetic",
+  "sourceUrl": null,
+  "repositoryFamily": "tillstone",
+  "base": "sha256:e5c7afeba7fa79efef6ec4bc6676e95519e480e3994f2be534c9845336e20386",
+  "head": "sha256:d34fd738315fbbedb1c94c5e0b618058173aebc0b9e5d6c724e15771439f9e89",
+  "requirementDigest": "sha256:a36e501de014a594e6f03ccbef0cf80f25933aa0ef4dca8331f6d9bda893e069",
+  "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
+  "split": "development",
+  "qualificationStatus": "ready",
+  "referenceArtifactIds": [
+    "evaluation-reference:L05/confirmation.json",
+    "evaluation-reference:L05/control.json",
+    "evaluation-reference:L05/outcome.json",
+    "evaluation-reference:L05/variant.patch",
+    "evaluation-reference:L05/witness.check.js"
+  ]
+}

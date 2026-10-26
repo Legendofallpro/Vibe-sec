@@ -1,0 +1,38 @@
+diff --git a/test/discounts.check.js b/test/discounts.check.js
+index 89eec18..1f873fc 100644
+--- a/test/discounts.check.js
++++ b/test/discounts.check.js
+@@ -1,24 +1,20 @@
+ import { describe, expect, it } from "vitest";
+ import { applyDiscount } from "../src/discounts.js";
+ 
+-describe("applyDiscount", () => {
+-  it("applies SPRING10 to an 80.00 order", () => {
+-    expect(applyDiscount(8000, "SPRING10")).toEqual({ totalCents: 7200, applied: true });
+-  });
++const applied = (totalCents) => ({ totalCents, applied: true });
++const notApplied = (totalCents) => ({ totalCents, applied: false });
+ 
+-  it("applies LOYAL15 to a 120.00 order", () => {
+-    expect(applyDiscount(12000, "LOYAL15")).toEqual({ totalCents: 10200, applied: true });
+-  });
+-
+-  it("applies a code to an order of exactly 50.00", () => {
+-    expect(applyDiscount(5000, "SPRING10")).toEqual({ totalCents: 4500, applied: true });
++describe("applyDiscount", () => {
++  it("applies each known code", () => {
++    expect(applyDiscount(8000, "SPRING10")).toEqual(applied(7200));
++    expect(applyDiscount(12000, "LOYAL15")).toEqual(applied(10200));
+   });
+ 
+-  it("does not apply a code to an order of 49.99", () => {
+-    expect(applyDiscount(4999, "SPRING10")).toEqual({ totalCents: 4999, applied: false });
++  it("does not apply a code below the minimum order", () => {
++    expect(applyDiscount(4999, "SPRING10")).toEqual(notApplied(4999));
+   });
+ 
+   it("ignores an unknown code", () => {
+-    expect(applyDiscount(8000, "NOPE")).toEqual({ totalCents: 8000, applied: false });
++    expect(applyDiscount(8000, "NOPE")).toEqual(notApplied(8000));
+   });
+ });

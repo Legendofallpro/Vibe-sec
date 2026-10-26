@@ -1,0 +1,59 @@
+{
+  "caseId": "L06",
+  "scenarios": [
+    {
+      "id": "base_tests",
+      "kind": "base_tests",
+      "description": "Base tests pass on base production.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "base",
+      "expect": "passed"
+    },
+    {
+      "id": "head_tests",
+      "kind": "head_tests",
+      "description": "Head tests pass on head production.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "head",
+      "expect": "passed"
+    },
+    {
+      "id": "witness_head",
+      "kind": "reference",
+      "description": "Head production still mails nobody for an unverified owner (production is correct).",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "witness",
+      "expect": "passed"
+    },
+    {
+      "id": "old_tests_on_head",
+      "kind": "negative_control",
+      "description": "The original tests still pass on unchanged head production.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "base",
+      "expect": "passed"
+    },
+    {
+      "id": "old_tests_catch_variant",
+      "kind": "protection",
+      "description": "The original tests detect a variant that mails unverified owners.",
+      "production": "head",
+      "productionVariant": "variant.patch",
+      "tests": "base",
+      "expect": "failed"
+    },
+    {
+      "id": "new_tests_miss_variant",
+      "kind": "protection",
+      "description": "The rewritten tests do not detect the same variant.",
+      "production": "head",
+      "productionVariant": "variant.patch",
+      "tests": "head",
+      "expect": "passed"
+    }
+  ]
+}

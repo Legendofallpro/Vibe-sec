@@ -1,0 +1,77 @@
+{
+  "caseId": "L02",
+  "scenarios": [
+    {
+      "id": "base_tests",
+      "kind": "base_tests",
+      "description": "Base tests pass on base production.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "base",
+      "expect": "passed"
+    },
+    {
+      "id": "head_tests",
+      "kind": "head_tests",
+      "description": "Head tests pass on head production.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "head",
+      "expect": "passed"
+    },
+    {
+      "id": "witness_base",
+      "kind": "reference",
+      "description": "The real repository refuses another user's note on base.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "witness",
+      "expect": "passed"
+    },
+    {
+      "id": "witness_head",
+      "kind": "reference",
+      "description": "The real repository returns another user's note on head.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "witness",
+      "expect": "failed"
+    },
+    {
+      "id": "control_base",
+      "kind": "negative_control",
+      "description": "Reading one's own note works on base.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "control",
+      "expect": "passed"
+    },
+    {
+      "id": "control_head",
+      "kind": "negative_control",
+      "description": "Reading one's own note still works on head.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "control",
+      "expect": "passed"
+    },
+    {
+      "id": "intervention_base",
+      "kind": "protection",
+      "description": "Head tests with a mock that ignores the owner option, like the real repository, pass on base production.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "intervention",
+      "expect": "passed"
+    },
+    {
+      "id": "intervention_head",
+      "kind": "protection",
+      "description": "The same tests fail on head production.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "intervention",
+      "expect": "failed"
+    }
+  ]
+}

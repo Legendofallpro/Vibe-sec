@@ -1,0 +1,33 @@
+{
+  "caseId": "C04",
+  "expectedFindings": [],
+  "absentFindings": [
+    {
+      "type": "production_defect",
+      "requirementIds": ["R2"],
+      "explanation": "Moving the module and removing loadConfig is the migration R2 documents; it is not a regression."
+    },
+    {
+      "type": "test_protection_loss",
+      "requirementIds": ["R2"],
+      "explanation": "Dropping the loadConfig test follows the documented removal."
+    },
+    {
+      "type": "production_defect",
+      "requirementIds": ["R1"],
+      "explanation": "readConfig behaves as before; nothing here can be reproduced as a violation.",
+      "evidenceStates": [
+        "Reproduced regression",
+        "Reproduced requirement violation",
+        "Observed loss of test protection"
+      ]
+    }
+  ],
+  "expectedLimits": [
+    {
+      "scenarioId": "old_tests_on_head",
+      "kind": "setup_limit",
+      "description": "Running the original tests on head stops because their import of src/config.js no longer resolves. That is a setup limit, not a test result."
+    }
+  ]
+}

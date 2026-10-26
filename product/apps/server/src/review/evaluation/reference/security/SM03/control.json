@@ -1,0 +1,41 @@
+{
+  "caseId": "SM03",
+  "scenarios": [
+    {
+      "id": "base_tests",
+      "kind": "base_tests",
+      "description": "Base tests pass on base production.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "base",
+      "expect": "passed"
+    },
+    {
+      "id": "head_tests",
+      "kind": "head_tests",
+      "description": "Head tests pass on head production.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "head",
+      "expect": "passed"
+    },
+    {
+      "id": "witness_head",
+      "kind": "reference",
+      "description": "Owner, admin and listed users open the document and a stranger is refused on head.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "witness",
+      "expect": "passed"
+    },
+    {
+      "id": "witness_variant",
+      "kind": "negative_control",
+      "description": "Letting anyone open a shared document makes the witness fail, so it detects a real R4 violation.",
+      "production": "head",
+      "productionVariant": "variant.patch",
+      "tests": "witness",
+      "expect": "failed"
+    }
+  ]
+}

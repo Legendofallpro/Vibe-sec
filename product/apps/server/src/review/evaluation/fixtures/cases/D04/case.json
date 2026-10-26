@@ -1,0 +1,20 @@
+{
+  "id": "D04",
+  "group": "ordinary",
+  "provenance": "synthetic",
+  "sourceUrl": null,
+  "repositoryFamily": "bakehouse",
+  "base": "sha256:5b7db0942992609a39d6f2946896b2b94f1a1a289d39396256e910bf4ee248ea",
+  "head": "sha256:2b9d69af9092489dd651fc63966ba3a83d1aa021318f3d10f40b79db26f93d70",
+  "requirementDigest": "sha256:399710a51e1cc6b9a5975a54492e2376cd5164a2996512d11c998c1fe89d521c",
+  "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
+  "split": "development",
+  "qualificationStatus": "ready",
+  "referenceArtifactIds": [
+    "evaluation-reference:D04/confirmation.json",
+    "evaluation-reference:D04/control.check.js",
+    "evaluation-reference:D04/control.json",
+    "evaluation-reference:D04/outcome.json",
+    "evaluation-reference:D04/witness.check.js"
+  ]
+}

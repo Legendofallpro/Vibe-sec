@@ -1,0 +1,12 @@
+diff --git a/src/invoices.js b/src/invoices.js
+index 48e61d9..82abfae 100644
+--- a/src/invoices.js
++++ b/src/invoices.js
+@@ -22,7 +22,6 @@ const PATCHABLE = ["dueDate", "notes"];
+ 
+ /** PATCH /invoices/:id changes only the fields present in the body. */
+ export function patchInvoice(actor, invoice, body) {
+-  assertSameAccount(actor, invoice);
+   const changes = {};
+   for (const field of PATCHABLE) {
+     if (field in body) changes[field] = body[field];

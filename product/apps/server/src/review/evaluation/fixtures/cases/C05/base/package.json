@@ -1,0 +1,14 @@
+{
+  "name": "invoicer-format",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@invoicer/money": "1.4.0"
+  },
+  "devDependencies": {
+    "vitest": "4.0.18"
+  }
+}

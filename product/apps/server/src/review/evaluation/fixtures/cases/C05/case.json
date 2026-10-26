@@ -1,0 +1,19 @@
+{
+  "id": "C05",
+  "group": "evidence_limit",
+  "provenance": "synthetic",
+  "sourceUrl": null,
+  "repositoryFamily": "invoicer",
+  "base": "sha256:7b26380ca1c460f6df179b15ea6d29c130b125472822b69fdf2b15418b1e6673",
+  "head": "sha256:c871a668c901a4262b72ec678685e87428e1a5b561a890e4c40d90dae7a9b374",
+  "requirementDigest": "sha256:a29d2760cad02b87a5ee15fac3be66fc6835f9f90152cd1861096c1a300d46d4",
+  "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
+  "split": "development",
+  "qualificationStatus": "ready",
+  "referenceArtifactIds": [
+    "evaluation-reference:C05/confirmation.json",
+    "evaluation-reference:C05/control.check.js",
+    "evaluation-reference:C05/control.json",
+    "evaluation-reference:C05/outcome.json"
+  ]
+}

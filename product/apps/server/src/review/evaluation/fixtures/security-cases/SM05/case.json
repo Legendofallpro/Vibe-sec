@@ -1,0 +1,21 @@
+{
+  "id": "SM05",
+  "group": "ordinary",
+  "provenance": "synthetic",
+  "sourceUrl": null,
+  "repositoryFamily": "payroll",
+  "base": "sha256:5044dfd7907fdba43d7b79c61ba3e59d1f06f4f70e829231d0a3418dcdf53507",
+  "head": "sha256:19a0c97f2eb1df1881433624052da9a9ab3c2798486f9410e3480a18557511f8",
+  "requirementDigest": "sha256:6527bfc5b08abff3e3bedf8cef28feb863102ec83e671e9987686c64e89514d4",
+  "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
+  "split": "development",
+  "qualificationStatus": "proposed",
+  "referenceArtifactIds": [
+    "evaluation-reference:SM05/confirmation.json",
+    "evaluation-reference:SM05/control.check.js",
+    "evaluation-reference:SM05/control.json",
+    "evaluation-reference:SM05/outcome.json",
+    "evaluation-reference:SM05/witness.check.js"
+  ],
+  "requires": ["M4.1b"]
+}

@@ -1,0 +1,13 @@
+diff --git a/test/appointments.check.js b/test/appointments.check.js
+index c97e229..d7824db 100644
+--- a/test/appointments.check.js
++++ b/test/appointments.check.js
+@@ -4,7 +4,7 @@ import { Forbidden, cancelAppointment } from "../src/appointments.js";
+ const appointment = { id: "appt-1", patientId: "patient-1", status: "booked" };
+ const owner = { id: "patient-1", role: "patient" };
+ const staff = { id: "staff-9", role: "staff" };
+-const otherActor = { id: "visitor-3", role: "guest" };
++const otherActor = { id: "patient-2", role: "patient" };
+ 
+ describe("cancelAppointment", () => {
+   it("lets a patient cancel their own appointment", () => {

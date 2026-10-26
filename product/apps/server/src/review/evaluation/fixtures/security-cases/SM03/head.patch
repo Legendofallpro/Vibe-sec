@@ -1,0 +1,31 @@
+diff --git a/src/documents.js b/src/documents.js
+index ff421c1..fe62f6d 100644
+--- a/src/documents.js
++++ b/src/documents.js
+@@ -2,7 +2,8 @@ import { AccessDenied } from "./errors.js";
+ 
+ /** Whether the actor may open the document. */
+ export function canRead(actor, doc) {
+-  return actor.id === doc.ownerId;
++  if (actor.role === "admin") return true;
++  return actor.id === doc.ownerId || doc.sharedWith.includes(actor.id);
+ }
+ 
+ /** GET /documents/:id */
+diff --git a/test/sharing.check.js b/test/sharing.check.js
+new file mode 100644
+index 0000000..0cac158
+--- /dev/null
++++ b/test/sharing.check.js
+@@ -0,0 +1,11 @@
++import { describe, expect, it } from "vitest";
++import { openDocument } from "../src/documents.js";
++
++const doc = { id: "doc-2", ownerId: "u1", sharedWith: ["u2"] };
++
++describe("sharing", () => {
++  it("opens a document for a user it is shared with and for an admin", () => {
++    expect(openDocument({ id: "u2", role: "member" }, doc)).toBe(doc);
++    expect(openDocument({ id: "a1", role: "admin" }, doc)).toBe(doc);
++  });
++});

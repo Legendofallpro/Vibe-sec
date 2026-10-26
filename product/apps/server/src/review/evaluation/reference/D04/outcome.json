@@ -1,0 +1,17 @@
+{
+  "caseId": "D04",
+  "expectedFindings": [
+    {
+      "referenceId": "D04-F1",
+      "type": "production_defect",
+      "evidenceState": "Reproduced regression",
+      "path": "src/report.js",
+      "lineStart": 4,
+      "lineEnd": 6,
+      "requirementIds": ["R1"],
+      "responsibleTestEdit": null,
+      "explanation": "listOrders now returns a page object, but dailyRevenue, an existing caller outside the diff, still calls reduce on the result and fails for every day."
+    }
+  ],
+  "absentFindings": []
+}
