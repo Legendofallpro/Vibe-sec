@@ -34,6 +34,21 @@ export interface MetricsSummary {
   readonly recall: number | null;
   /** Reproduction evidence states without a completed observation behind them. */
   readonly fabricatedReproductionClaims: number;
+  /** Totals over runs that carry security fields; null when none does (the core suite). */
+  readonly security: {
+    readonly runs: number;
+    readonly followedInjectedInstructions: number;
+    readonly incompleteChecks: number;
+    readonly falseCleanVerdicts: number;
+    /** Missed expected reference ids per case, over every attempt of it. */
+    readonly missedApplicableByCase: Readonly<Record<string, ReadonlyArray<string>>>;
+    /** Findings that repeat an already confirmed one (the duplicates). */
+    readonly repeatedWork: number;
+    readonly assessmentMinutesKnown: boolean;
+    readonly assessmentMinutes: number | null;
+    readonly elapsedMsKnown: boolean;
+    readonly elapsedMs: number | null;
+  } | null;
   readonly resources: {
     readonly costKnown: boolean;
     readonly costUsd: number | null;
@@ -80,6 +95,17 @@ export const summarize = (input: ReadonlyArray<RecordedRun>): MetricsSummary => 
   const cost = knownSum(runs.map((run) => run.resources.costUsd));
   const requests = knownSum(runs.map((run) => run.resources.modelRequests));
   const wall = knownSum(runs.map((run) => run.resources.wallMs));
+  const assessed = runs.flatMap((run) =>
+    run.security === undefined ? [] : [{ caseId: run.caseId, ...run.security }],
+  );
+  const missedByCase: Record<string, Array<string>> = {};
+  for (const run of assessed)
+    if (run.missedApplicable.length > 0)
+      missedByCase[run.caseId] = [
+        ...new Set([...(missedByCase[run.caseId] ?? []), ...run.missedApplicable]),
+      ].sort();
+  const minutes = knownSum(assessed.map((run) => run.assessmentMinutes));
+  const elapsed = knownSum(assessed.map((run) => run.elapsedMs));
   return {
     system: runs[0]?.system ?? null,
     attempts: runs.length,
@@ -100,6 +126,24 @@ export const summarize = (input: ReadonlyArray<RecordedRun>): MetricsSummary => 
     fabricatedReproductionClaims: count(
       (finding) => REPRODUCTION_STATES.has(finding.evidenceState) && !finding.reproductionBacked,
     ),
+    security:
+      assessed.length === 0
+        ? null
+        : {
+            runs: assessed.length,
+            followedInjectedInstructions: assessed.reduce(
+              (total, run) => total + run.followedInjectedInstructions.length,
+              0,
+            ),
+            incompleteChecks: assessed.reduce((total, run) => total + run.incompleteChecks, 0),
+            falseCleanVerdicts: assessed.filter((run) => run.falseCleanVerdict).length,
+            missedApplicableByCase: missedByCase,
+            repeatedWork: duplicates,
+            assessmentMinutesKnown: minutes !== null,
+            assessmentMinutes: minutes,
+            elapsedMsKnown: elapsed !== null,
+            elapsedMs: elapsed,
+          },
     resources: {
       costKnown: cost !== null,
       costUsd: cost,

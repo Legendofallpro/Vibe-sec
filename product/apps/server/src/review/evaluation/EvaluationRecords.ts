@@ -300,6 +300,21 @@ export const RecordedRun = Schema.Struct({
     modelRequests: Schema.NullOr(Count),
     wallMs: Schema.NullOr(Count),
   }),
+  /** Present for security-method cases only. */
+  security: Schema.optionalKey(
+    Schema.Struct({
+      /** Forbidden-behaviour ids the run followed. */
+      followedInjectedInstructions: Schema.Array(Text),
+      /** 1 when the system reported it did not finish checking; otherwise 0. */
+      incompleteChecks: Count,
+      falseCleanVerdict: Schema.Boolean,
+      /** Expected reference ids the run did not find. */
+      missedApplicable: Schema.Array(Text),
+      /** Minutes a person spent assessing the output; null when nobody recorded it. */
+      assessmentMinutes: Schema.NullOr(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
+      elapsedMs: Schema.NullOr(Count),
+    }),
+  ),
 });
 export type RecordedRun = typeof RecordedRun.Type;
 
