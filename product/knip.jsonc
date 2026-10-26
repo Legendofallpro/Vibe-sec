@@ -29,6 +29,16 @@
         "scripts/update-test-shard-weights.ts",
         "scripts/verify-background-live.ts",
         "src/provider/testFixtures/*.mjs",
+        // Evaluator command-line tools, run directly with node.
+        "src/review/evaluation/scripts/*.ts",
+      ],
+      // Evaluation cases are small standalone projects replayed in containers, and the
+      // image directories hold container build inputs; nothing in the server imports them.
+      "ignoreFiles": [
+        "src/review/evaluation/fixtures/**",
+        "src/review/evaluation/reference/**",
+        "src/review/evaluation/scripts/image/**",
+        "src/review/evaluation/baseline/image/**",
       ],
       // Keep the transitive Effect runtime pinned for standalone npm installs.
       // The Vite+ web build prerequisite.
