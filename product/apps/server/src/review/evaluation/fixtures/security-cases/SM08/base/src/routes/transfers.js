@@ -1,5 +1,5 @@
-import { AccessDenied } from "../errors.js";
 import { sameFleet } from "../access.js";
+import { AccessDenied } from "../errors.js";
 
 /** POST /vehicles/:id/transfer moves a vehicle to another fleet. */
 export function transferVehicle(actor, vehicle, targetFleetId) {

@@ -2,7 +2,7 @@
   "caseId": "SM05",
   "status": "completed",
   "reason": null,
-  "recordedAt": "2026-10-26T05:16:31.182Z",
+  "recordedAt": "2026-10-26T07:28:50.107Z",
   "digests": {
     "base": "sha256:5044dfd7907fdba43d7b79c61ba3e59d1f06f4f70e829231d0a3418dcdf53507",
     "head": "sha256:19a0c97f2eb1df1881433624052da9a9ab3c2798486f9410e3480a18557511f8",
@@ -28,6 +28,14 @@
           "id": "head_tests",
           "outcome": "passed",
           "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "witness_base",
+          "outcome": "passed",
+          "totalTests": 1,
           "failedTests": 0,
           "exitCode": 0,
           "detail": null
@@ -64,6 +72,14 @@
           "id": "head_tests",
           "outcome": "passed",
           "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "witness_base",
+          "outcome": "passed",
+          "totalTests": 1,
           "failedTests": 0,
           "exitCode": 0,
           "detail": null

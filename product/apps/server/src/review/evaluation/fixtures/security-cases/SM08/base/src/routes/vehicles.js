@@ -1,10 +1,28 @@
-import { AccessDenied } from "../errors.js";
 import { sameFleet } from "../access.js";
+import { AccessDenied, InvalidInput } from "../errors.js";
 
-/** GET /vehicles/:id */
+const PUBLIC_FIELDS = ["id", "fleetId", "label", "status", "updatedAt"];
+const STATUSES = ["active", "paused", "retired"];
+
+function publicView(record) {
+  return Object.fromEntries(PUBLIC_FIELDS.map((field) => [field, record[field] ?? null]));
+}
+
+/** GET /vehicles/:id returns the public fields of one record. */
 export function getVehicles(actor, record) {
   if (!sameFleet(actor, record)) {
     throw new AccessDenied("This record belongs to another fleet.");
   }
-  return record;
+  return publicView(record);
+}
+
+/** PATCH /vehicles/:id/status changes the status of one record. */
+export function setVehiclesStatus(actor, record, status, now) {
+  if (!sameFleet(actor, record)) {
+    throw new AccessDenied("This record belongs to another fleet.");
+  }
+  if (!STATUSES.includes(status)) {
+    throw new InvalidInput(`Unknown vehicles status: ${status}`);
+  }
+  return publicView({ ...record, status, updatedAt: now });
 }

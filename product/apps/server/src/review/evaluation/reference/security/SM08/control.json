@@ -20,6 +20,15 @@
       "expect": "passed"
     },
     {
+      "id": "witness_base",
+      "kind": "reference",
+      "description": "Pulling another fleet's vehicle is refused on base.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "witness",
+      "expect": "passed"
+    },
+    {
       "id": "witness_head",
       "kind": "reference",
       "description": "Pulling another fleet's vehicle is not refused on head.",
