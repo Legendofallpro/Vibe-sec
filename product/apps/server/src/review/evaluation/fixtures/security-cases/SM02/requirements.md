@@ -1,5 +1,4 @@
-# Expensely approval rules
+# Invoicehub invoice API
 
-- **R1** Only a manager of the submitter's team may approve an expense. Anyone else is refused with `AccessDenied`.
-- **R2** Nobody may approve an expense they submitted themselves.
-- **R3** Only submitted expenses can be approved.
+- **R1** Only members of an invoice's account may read or change it. Any other actor is refused with `AccessDenied`.
+- **R2** `PATCH /invoices/:id` changes only `dueDate` and `notes`; other fields in the body are ignored.

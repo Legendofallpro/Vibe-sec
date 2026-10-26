@@ -1,5 +1,4 @@
-# Projectboard visibility rules
+# Stashbox item privacy
 
-- **R1** Only members of a project may see its tasks, through every route that returns them (the task list and the CSV export).
-- **R2** Once a project is archived, only its owner may see its tasks, through every route that returns them.
-- **R3** Only the owner may archive a project.
+- **R1** An item is visible only to its owner, through every route that returns it (`GET /items/:id` and `GET /items/:id/export`). For anyone else the item does not exist: the response is `404`.
+- **R2** The export returns the item as CSV with the columns `id`, `name`, `location` and `notes`.

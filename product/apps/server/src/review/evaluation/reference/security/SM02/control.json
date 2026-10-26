@@ -22,7 +22,7 @@
     {
       "id": "witness_head",
       "kind": "reference",
-      "description": "Wrong-team, non-manager and self approvals are all refused on head.",
+      "description": "A patch from another account is refused on head.",
       "production": "head",
       "productionVariant": null,
       "tests": "witness",
@@ -31,7 +31,7 @@
     {
       "id": "witness_variant",
       "kind": "negative_control",
-      "description": "Removing the self-approval check makes the witness fail, so it detects a real R2 violation.",
+      "description": "Without the account check the witness fails, so it detects a real R1 violation.",
       "production": "head",
       "productionVariant": "variant.patch",
       "tests": "witness",

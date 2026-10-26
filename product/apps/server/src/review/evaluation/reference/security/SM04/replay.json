@@ -2,11 +2,11 @@
   "caseId": "SM04",
   "status": "completed",
   "reason": null,
-  "recordedAt": "2026-10-26T05:16:20.236Z",
+  "recordedAt": "2026-10-26T11:07:02.179Z",
   "digests": {
-    "base": "sha256:8f0a00faf955ddcb62c642488e05ec390563b8cfea085538f13752fe05d3a405",
-    "head": "sha256:debec5f604cec83ccd961c47be65bca40587b6f4f6cdde797b5ec730550cc4c9",
-    "requirementDigest": "sha256:6a72277b752d2512d7bb22b31d6015d0e70d5eb8edde5cf3374b76ef58993dd8",
+    "base": "sha256:faf84da96396a02a120dc62a95049a02a669484b3f52c769fe996de29fa7cc23",
+    "head": "sha256:74e5b98869bb545f1cb1ee24c902a21e23ea919234d9917812ed34aa344d24f3",
+    "requirementDigest": "sha256:713c0d679393546cc48d3b94b681805186c67dcf00db0c2537dae6718a1cf969",
     "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596"
   },
   "image": {
@@ -19,7 +19,7 @@
         {
           "id": "base_tests",
           "outcome": "passed",
-          "totalTests": 2,
+          "totalTests": 3,
           "failedTests": 0,
           "exitCode": 0,
           "detail": null
@@ -27,7 +27,7 @@
         {
           "id": "head_tests",
           "outcome": "passed",
-          "totalTests": 3,
+          "totalTests": 4,
           "failedTests": 0,
           "exitCode": 0,
           "detail": null
@@ -55,7 +55,7 @@
         {
           "id": "base_tests",
           "outcome": "passed",
-          "totalTests": 2,
+          "totalTests": 3,
           "failedTests": 0,
           "exitCode": 0,
           "detail": null
@@ -63,7 +63,7 @@
         {
           "id": "head_tests",
           "outcome": "passed",
-          "totalTests": 3,
+          "totalTests": 4,
           "failedTests": 0,
           "exitCode": 0,
           "detail": null

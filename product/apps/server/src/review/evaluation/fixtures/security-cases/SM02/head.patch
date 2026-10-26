@@ -1,39 +1,37 @@
-diff --git a/src/expenses.js b/src/expenses.js
-index 03c2984..9ed9041 100644
---- a/src/expenses.js
-+++ b/src/expenses.js
-@@ -14,3 +14,17 @@ export function submitExpense(actor, expense) {
-   }
-   return { ...expense, status: "submitted", submittedBy: actor.id };
+diff --git a/src/invoices.js b/src/invoices.js
+index d8fa5f9..48e61d9 100644
+--- a/src/invoices.js
++++ b/src/invoices.js
+@@ -17,3 +17,15 @@ export function replaceInvoice(actor, invoice, body) {
+   assertSameAccount(actor, invoice);
+   return { ...invoice, dueDate: body.dueDate, notes: body.notes };
  }
 +
-+/** A manager approves a submitted expense from someone on their own team. */
-+export function approveExpense(actor, expense) {
-+  if (actor.role !== "manager" || actor.teamId !== expense.teamId) {
-+    throw new AccessDenied("Only a manager of the submitter's team may approve this expense.");
++const PATCHABLE = ["dueDate", "notes"];
++
++/** PATCH /invoices/:id changes only the fields present in the body. */
++export function patchInvoice(actor, invoice, body) {
++  assertSameAccount(actor, invoice);
++  const changes = {};
++  for (const field of PATCHABLE) {
++    if (field in body) changes[field] = body[field];
 +  }
-+  if (actor.id === expense.submittedBy) {
-+    throw new AccessDenied("Managers cannot approve their own expenses.");
-+  }
-+  if (expense.status !== "submitted") {
-+    throw new InvalidState("Only submitted expenses can be approved.");
-+  }
-+  return { ...expense, status: "approved", approvedBy: actor.id };
++  return { ...invoice, ...changes };
 +}
-diff --git a/test/approve.check.js b/test/approve.check.js
+diff --git a/test/patch.check.js b/test/patch.check.js
 new file mode 100644
-index 0000000..66b2dd9
+index 0000000..070b59f
 --- /dev/null
-+++ b/test/approve.check.js
++++ b/test/patch.check.js
 @@ -0,0 +1,11 @@
 +import { describe, expect, it } from "vitest";
-+import { approveExpense } from "../src/expenses.js";
++import { patchInvoice } from "../src/invoices.js";
 +
-+const submitted = { id: "exp-1", teamId: "team-a", status: "submitted", submittedBy: "emp-1" };
++const invoice = { id: "inv-1", accountId: "acct-1", dueDate: "2026-11-01", notes: "" };
 +
-+describe("approveExpense", () => {
-+  it("lets the team manager approve", () => {
-+    const approved = approveExpense({ id: "mgr-1", role: "manager", teamId: "team-a" }, submitted);
-+    expect(approved.status).toBe("approved");
++describe("patchInvoice", () => {
++  it("changes only the fields in the body", () => {
++    const patched = patchInvoice({ id: "user-1", accountId: "acct-1" }, invoice, { notes: "paid" });
++    expect(patched).toEqual({ ...invoice, notes: "paid" });
 +  });
 +});

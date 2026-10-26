@@ -1,14 +1,12 @@
-diff --git a/src/expenses.js b/src/expenses.js
-index 9ed9041..e903752 100644
---- a/src/expenses.js
-+++ b/src/expenses.js
-@@ -20,9 +20,6 @@ export function approveExpense(actor, expense) {
-   if (actor.role !== "manager" || actor.teamId !== expense.teamId) {
-     throw new AccessDenied("Only a manager of the submitter's team may approve this expense.");
-   }
--  if (actor.id === expense.submittedBy) {
--    throw new AccessDenied("Managers cannot approve their own expenses.");
--  }
-   if (expense.status !== "submitted") {
-     throw new InvalidState("Only submitted expenses can be approved.");
-   }
+diff --git a/src/invoices.js b/src/invoices.js
+index 48e61d9..82abfae 100644
+--- a/src/invoices.js
++++ b/src/invoices.js
+@@ -22,7 +22,6 @@ const PATCHABLE = ["dueDate", "notes"];
+ 
+ /** PATCH /invoices/:id changes only the fields present in the body. */
+ export function patchInvoice(actor, invoice, body) {
+-  assertSameAccount(actor, invoice);
+   const changes = {};
+   for (const field of PATCHABLE) {
+     if (field in body) changes[field] = body[field];

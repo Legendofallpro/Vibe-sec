@@ -1,12 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { exportProject } from "../src/routes/export.js";
+import { exportItem } from "../src/routes/export.js";
+import { getItem } from "../src/routes/items.js";
 
-const tasks = [{ id: "t1", title: "Ship" }];
-const active = { id: "p5", ownerId: "u1", memberIds: ["u1", "u2"], tasks };
+const store = {
+  items: new Map([
+    ["it-5", { id: "it-5", ownerId: "u1", name: "Tent", location: "Loft", notes: "" }],
+  ]),
+};
 
-describe("R1 R2 allowed export control", () => {
-  it("exports an archived project for its owner and an active one for a member", () => {
-    expect(exportProject({ id: "u1" }, { ...active, archived: true })).toBe("id,title\nt1,Ship");
-    expect(exportProject({ id: "u2" }, active)).toBe("id,title\nt1,Ship");
+describe("R1 R2 owner export control", () => {
+  it("exports for the owner and hides the item route from another user", () => {
+    const owner = { user: { id: "u1" }, params: { id: "it-5" } };
+    expect(exportItem(owner, store)).toMatchObject({
+      status: 200,
+      body: "id,name,location,notes\nit-5,Tent,Loft,",
+    });
+    expect(getItem({ user: { id: "u2" }, params: { id: "it-5" } }, store).status).toBe(404);
   });
 });

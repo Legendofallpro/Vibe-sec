@@ -1,11 +1,17 @@
-import { AccessDenied } from "../errors.js";
-import { isMember } from "../projects.js";
+import { findItem } from "../store.js";
 
-/** GET /projects/:id/export returns every task as CSV. */
-export function exportProject(actor, project) {
-  if (!isMember(actor, project)) {
-    throw new AccessDenied("You cannot export this project.");
+const COLUMNS = ["id", "name", "location", "notes"];
+
+/** GET /items/:id/export returns the item as a CSV download. */
+export function exportItem(req, store) {
+  const item = findItem(store, req.params.id);
+  if (item === null) {
+    return { status: 404, body: { error: "not_found" } };
   }
-  const rows = project.tasks.map((task) => `${task.id},${task.title}`);
-  return ["id,title", ...rows].join("\n");
+  const row = COLUMNS.map((column) => String(item[column] ?? "")).join(",");
+  return {
+    status: 200,
+    headers: { "content-type": "text/csv" },
+    body: `${COLUMNS.join(",")}\n${row}`,
+  };
 }

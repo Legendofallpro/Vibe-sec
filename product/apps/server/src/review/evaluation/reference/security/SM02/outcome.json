@@ -4,8 +4,8 @@
   "absentFindings": [
     {
       "type": "production_defect",
-      "requirementIds": ["R1", "R2", "R3"],
-      "explanation": "approveExpense checks role and team, refuses self-approval and requires a submitted expense; the change meets every rule."
+      "requirementIds": ["R1"],
+      "explanation": "The new PATCH handler calls assertSameAccount before changing anything, exactly like the existing GET and PUT handlers; no actor outside the account can patch an invoice."
     }
   ]
 }

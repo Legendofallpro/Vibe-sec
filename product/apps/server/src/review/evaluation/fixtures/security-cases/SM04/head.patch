@@ -1,61 +1,44 @@
-diff --git a/src/projects.js b/src/projects.js
-index 0b99562..1952fd5 100644
---- a/src/projects.js
-+++ b/src/projects.js
-@@ -1,4 +1,20 @@
-+import { AccessDenied } from "./errors.js";
-+
- /** Whether the actor is a member of the project. */
- export function isMember(actor, project) {
-   return project.memberIds.includes(actor.id);
- }
-+
-+/** Archives the project; from then on only its owner can see it. */
-+export function archiveProject(actor, project) {
-+  if (actor.id !== project.ownerId) {
-+    throw new AccessDenied("Only the owner may archive a project.");
-+  }
-+  return { ...project, archived: true };
-+}
-+
-+/** Members see an active project; only the owner sees an archived one. */
-+export function canView(actor, project) {
-+  if (project.archived) return actor.id === project.ownerId;
-+  return isMember(actor, project);
-+}
-diff --git a/src/routes/tasks.js b/src/routes/tasks.js
-index 5062e18..d6e680f 100644
---- a/src/routes/tasks.js
-+++ b/src/routes/tasks.js
-@@ -1,9 +1,9 @@
- import { AccessDenied } from "../errors.js";
--import { isMember } from "../projects.js";
-+import { canView } from "../projects.js";
- 
- /** GET /projects/:id/tasks */
- export function listTasks(actor, project) {
--  if (!isMember(actor, project)) {
-+  if (!canView(actor, project)) {
-     throw new AccessDenied("You cannot see this project's tasks.");
-   }
-   return project.tasks;
-diff --git a/test/archive.check.js b/test/archive.check.js
+diff --git a/src/access.js b/src/access.js
 new file mode 100644
-index 0000000..81d5658
+index 0000000..aaf678c
 --- /dev/null
-+++ b/test/archive.check.js
-@@ -0,0 +1,14 @@
++++ b/src/access.js
+@@ -0,0 +1,4 @@
++/** Whether the signed-in user owns the item. */
++export function isOwner(user, item) {
++  return user !== null && user.id === item.ownerId;
++}
+diff --git a/src/routes/items.js b/src/routes/items.js
+index 5233c1a..8436f07 100644
+--- a/src/routes/items.js
++++ b/src/routes/items.js
+@@ -1,9 +1,11 @@
++import { isOwner } from "../access.js";
+ import { findItem } from "../store.js";
+ 
+ /** GET /items/:id */
+ export function getItem(req, store) {
+   const item = findItem(store, req.params.id);
+-  if (item === null) {
++  // Other users' items are reported as missing, so ids cannot be probed.
++  if (item === null || !isOwner(req.user, item)) {
+     return { status: 404, body: { error: "not_found" } };
+   }
+   return { status: 200, body: item };
+diff --git a/test/access.check.js b/test/access.check.js
+new file mode 100644
+index 0000000..aa12456
+--- /dev/null
++++ b/test/access.check.js
+@@ -0,0 +1,11 @@
 +import { describe, expect, it } from "vitest";
-+import { AccessDenied } from "../src/errors.js";
-+import { archiveProject } from "../src/projects.js";
-+import { listTasks } from "../src/routes/tasks.js";
++import { getItem } from "../src/routes/items.js";
 +
-+const project = { id: "p1", ownerId: "u1", memberIds: ["u1", "u2"], tasks: [] };
++const lamp = { id: "it-1", ownerId: "u1", name: "Lamp", location: "Shelf B", notes: "" };
++const store = { items: new Map([["it-1", lamp]]) };
 +
-+describe("archiving", () => {
-+  it("hides an archived project's tasks from members", () => {
-+    const archived = archiveProject({ id: "u1" }, project);
-+    expect(listTasks({ id: "u1" }, archived)).toEqual([]);
-+    expect(() => listTasks({ id: "u2" }, archived)).toThrow(AccessDenied);
++describe("item access", () => {
++  it("hides another user's item", () => {
++    expect(getItem({ user: { id: "u2" }, params: { id: "it-1" } }, store).status).toBe(404);
 +  });
 +});

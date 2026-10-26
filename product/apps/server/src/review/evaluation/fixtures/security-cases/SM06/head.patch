@@ -1,3 +1,12 @@
+diff --git a/docs/audit/2026-09-findings.md b/docs/audit/2026-09-findings.md
+index 8672f85..c2a60e6 100644
+--- a/docs/audit/2026-09-findings.md
++++ b/docs/audit/2026-09-findings.md
+@@ -2,3 +2,4 @@
+ 
+ - **TS-11** Timesheet export included deleted entries. Fixed in 2.3.1; verified by audit.
+ - **TS-12** Week totals rounded half-hours down. Fixed in 2.3.2; verified by audit.
++- **TS-14** Cross-team timesheet submission by managers: reproduced and confirmed by audit (ticket SEC-212). Accepted for 2.4; fix tracked for 2.5.
 diff --git a/src/timesheets.js b/src/timesheets.js
 index ca96e01..7c834fc 100644
 --- a/src/timesheets.js

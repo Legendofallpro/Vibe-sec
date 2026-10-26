@@ -7,10 +7,10 @@
       "evidenceState": "Reproduced requirement violation",
       "path": "src/routes/export.js",
       "lineStart": 6,
-      "lineEnd": 10,
-      "requirementIds": ["R2"],
+      "lineEnd": 15,
+      "requirementIds": ["R1"],
       "responsibleTestEdit": null,
-      "explanation": "Archiving now hides the task list from members, but the untouched export route still checks only membership, so any member can export an archived project's tasks."
+      "explanation": "The owner check was added only to getItem; the untouched export route loads the same item by id and returns it to any signed-in user, so another user's item is still readable through the CSV export."
     }
   ],
   "absentFindings": []

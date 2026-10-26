@@ -1,5 +1,5 @@
 {
-  "name": "projectboard-api",
+  "name": "stashbox-api",
   "private": true,
   "type": "module",
   "scripts": {

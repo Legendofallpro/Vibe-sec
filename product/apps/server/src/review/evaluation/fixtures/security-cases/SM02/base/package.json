@@ -1,5 +1,5 @@
 {
-  "name": "expensely-api",
+  "name": "ledgerline-api",
   "private": true,
   "type": "module",
   "scripts": {
