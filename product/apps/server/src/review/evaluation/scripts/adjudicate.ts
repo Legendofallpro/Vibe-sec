@@ -17,7 +17,12 @@ import * as Adjudicator from "../Adjudicator.ts";
 import { applyPending, pendingFor } from "../AdjudicationFiles.ts";
 import * as Manifest from "../CaseManifest.ts";
 import * as Materializer from "../CaseMaterializer.ts";
-import { ComparisonSystem, Confirmation, EmittedFindings } from "../EvaluationRecords.ts";
+import {
+  ComparisonSystem,
+  Confirmation,
+  EmittedFindings,
+  isSecurityCaseId,
+} from "../EvaluationRecords.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const services = Manifest.layer.pipe(
@@ -40,6 +45,9 @@ const draftedByOf = (referenceDirectory: string) =>
     JSON.parse(readFileSync(join(referenceDirectory, "confirmation.json"), "utf8")),
   ).draftedBy;
 
+// The case id names its suite, so adjudication needs no --suite option.
+const suiteOf = (caseId: string) => (isSecurityCaseId(caseId) ? "security_method" : "core");
+
 const program = Effect.gen(function* () {
   const [command, file, ...rest] = process.argv.slice(2);
   if ((command !== "run" && command !== "apply") || file === undefined) {
@@ -56,7 +64,9 @@ const program = Effect.gen(function* () {
     const system = Schema.decodeUnknownSync(ComparisonSystem)(option(rest, "--system"));
     const runId = option(rest, "--run");
     if (!/^[A-Za-z0-9_-]+$/.test(runId)) throw new Error("--run must be letters, digits, _ or -.");
-    const loaded = (yield* manifest.load(root)).find((entry) => entry.record.id === caseId);
+    const loaded = (yield* manifest.load(root, { suite: suiteOf(caseId) })).find(
+      (entry) => entry.record.id === caseId,
+    );
     if (loaded === undefined) throw new Error(`Unknown case: ${caseId}`);
     const findings = Schema.decodeUnknownSync(EmittedFindings)(
       JSON.parse(readFileSync(file, "utf8")),
@@ -86,7 +96,9 @@ const program = Effect.gen(function* () {
 
   const by = option(rest, "--by");
   const pending = JSON.parse(readFileSync(file, "utf8")) as { caseId?: unknown };
-  const loaded = (yield* manifest.load(root)).find((entry) => entry.record.id === pending.caseId);
+  const loaded = (yield* manifest.load(root, { suite: suiteOf(String(pending.caseId)) })).find(
+    (entry) => entry.record.id === pending.caseId,
+  );
   if (loaded === undefined) throw new Error(`Unknown case: ${String(pending.caseId)}`);
   const adjudicationPath = join(
     dirname(file),

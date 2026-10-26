@@ -4,6 +4,7 @@
 //   node apps/server/src/review/evaluation/scripts/cases.ts promote <id>...
 // `seal` freezes the current digests and resets the case to proposed. `promote` marks a case
 // ready only when qualification has nothing left to object to except the promotion itself.
+// Add `--suite security_method` to work on the security-method suite instead of the core one.
 // This tool reads and writes only files under the evaluation directory.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -11,10 +12,16 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Manifest from "../CaseManifest.ts";
 import * as Materializer from "../CaseMaterializer.ts";
 import * as Qualification from "../CaseQualification.ts";
-import { isReferenceInput, referenceArtifactId, type LoadedCase } from "../EvaluationRecords.ts";
+import {
+  Suite,
+  isReferenceInput,
+  referenceArtifactId,
+  type LoadedCase,
+} from "../EvaluationRecords.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const services = Layer.mergeAll(Manifest.layer, Qualification.layer).pipe(
@@ -22,7 +29,12 @@ const services = Layer.mergeAll(Manifest.layer, Qualification.layer).pipe(
   Layer.provideMerge(NodeServices.layer),
 );
 
-const [command, ...ids] = process.argv.slice(2);
+const argv = process.argv.slice(2);
+const suiteIndex = argv.indexOf("--suite");
+const suite = Schema.decodeUnknownSync(Suite)(suiteIndex >= 0 ? argv[suiteIndex + 1] : "core");
+const [command, ...ids] = argv.filter(
+  (_, index) => suiteIndex < 0 || (index !== suiteIndex && index !== suiteIndex + 1),
+);
 
 const select = (cases: ReadonlyArray<LoadedCase>) => {
   if (ids.length === 0 || ids.includes("all")) return cases;
@@ -40,7 +52,7 @@ const rewriteCase = (loaded: LoadedCase, changes: Record<string, unknown>) => {
 const program = Effect.gen(function* () {
   const manifest = yield* Manifest.CaseManifest;
   const qualification = yield* Qualification.CaseQualification;
-  const cases = select(yield* manifest.load(root));
+  const cases = select(yield* manifest.load(root, { suite }));
   switch (command) {
     case "seal":
       for (const loaded of cases) {

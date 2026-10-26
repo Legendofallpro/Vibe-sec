@@ -408,6 +408,65 @@ describe("CaseQualification", () => {
     );
   });
 
+  it("security_suite_loads_only_its_own_directories", async () => {
+    const root = await copyCase("D01");
+    await cp(join(root, "fixtures/cases/D01"), join(root, "fixtures/security-cases/SM91"), {
+      recursive: true,
+    });
+    await cp(join(root, "reference/D01"), join(root, "reference/security/SM91"), {
+      recursive: true,
+    });
+    const casePath = join(root, "fixtures/security-cases/SM91/case.json");
+    const record = await readJson(casePath);
+    await writeJson(casePath, {
+      ...record,
+      id: "SM91",
+      referenceArtifactIds: record.referenceArtifactIds.map((id: string) =>
+        id.replace("D01/", "SM91/"),
+      ),
+    });
+    const loadSuite = (suite: "core" | "security_method") =>
+      run(Effect.flatMap(Manifest.CaseManifest, (manifest) => manifest.load(root, { suite })));
+    const core = await loadSuite("core");
+    expect(core.map((loaded) => [loaded.record.id, loaded.suite])).toEqual([["D01", "core"]]);
+    const security = await loadSuite("security_method");
+    expect(security.map((loaded) => [loaded.record.id, loaded.suite])).toEqual([
+      ["SM91", "security_method"],
+    ]);
+    expect(security[0]!.referenceDirectory.split(/[\\/]/).slice(-3)).toEqual([
+      "reference",
+      "security",
+      "SM91",
+    ]);
+    expect((await load(root)).map((loaded) => loaded.record.id)).toEqual(["D01"]);
+  });
+
+  it("core_suite_rejects_an_sm_case_directory", async () => {
+    const root = await copyCase("D01");
+    await cp(join(root, "fixtures/cases/D01"), join(root, "fixtures/cases/SM92"), {
+      recursive: true,
+    });
+    const casePath = join(root, "fixtures/cases/SM92/case.json");
+    await writeJson(casePath, { ...(await readJson(casePath)), id: "SM92" });
+    const error = await runExit(
+      Effect.flatMap(Manifest.CaseManifest, (manifest) => manifest.load(root)),
+    );
+    expect(error._tag).toBe("ManifestError");
+    expect(error._tag === "ManifestError" && error.detail).toMatch(/security-method case/);
+  });
+
+  it("case_requiring_unavailable_feature_stays_proposed", async () => {
+    const root = await copyCase("D01");
+    const casePath = join(root, "fixtures/cases/D01/case.json");
+    await writeJson(casePath, { ...(await readJson(casePath)), requires: ["M4.1b"] });
+    await sealAsReplayed(root, "D01");
+    const record = await loadAndValidate(root);
+    expect(record.status).toBe("proposed");
+    expect(record.reasons).toEqual([
+      { code: "REQUIRES_ENGINE_FEATURE", detail: "M4.1b is not available yet" },
+    ]);
+  });
+
   it("heldout_cases_are_rejected_in_this_manifest", async () => {
     const root = await copyCase("C02");
     const casePath = join(root, "fixtures/cases/C02/case.json");

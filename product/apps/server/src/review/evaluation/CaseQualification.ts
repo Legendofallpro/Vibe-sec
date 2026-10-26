@@ -11,6 +11,7 @@ import {
   ReplayRecord,
   REQUIRED_REPLAY_RUNS,
   decodeStrict,
+  AVAILABLE_ENGINE_FEATURES,
   isReferenceInput,
   normalizeIdentity,
   referenceArtifactId,
@@ -68,6 +69,9 @@ const make = Effect.gen(function* () {
 
       for (const field of DIGEST_FIELDS)
         if (record[field] !== computed[field]) reason("DIGEST_MISMATCH", field);
+      for (const feature of record.requires ?? [])
+        if (!AVAILABLE_ENGINE_FEATURES.includes(feature))
+          reason("REQUIRES_ENGINE_FEATURE", `${feature} is not available yet`);
 
       const present = (yield* fs
         .readDirectory(referenceDirectory)

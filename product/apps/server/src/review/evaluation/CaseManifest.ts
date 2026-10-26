@@ -9,9 +9,11 @@ import {
   EvaluationCase,
   contentDigest,
   decodeStrict,
+  isSecurityCaseId,
   treeDigest,
   type CaseDigests,
   type LoadedCase,
+  type Suite,
 } from "./EvaluationRecords.ts";
 
 export class ManifestError extends Schema.TaggedError<ManifestError>()("ManifestError", {
@@ -38,12 +40,14 @@ export class CaseManifest extends Context.Service<
   CaseManifest,
   {
     /**
-     * Loads `<root>/fixtures/cases/<id>/case.json` for every case, decodes it strictly, and
+     * Loads every case of one suite (core: `fixtures/cases`, `reference/`; security_method:
+     * `fixtures/security-cases`, `reference/security/`), decodes case.json strictly, and
      * recomputes its digests from the files. Recorded and computed digests are both returned;
      * CaseQualification decides what a mismatch means.
      */
     readonly load: (
       root: string,
+      options?: { readonly suite?: Suite },
     ) => Effect.Effect<ReadonlyArray<LoadedCase>, ManifestError | HeldoutCaseRejected>;
     /** Recomputes the digests of one case directory. */
     readonly digests: (
@@ -95,9 +99,20 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const load = (root: string) =>
+  // Each suite has its own directories, so the core suite can never pick up a security case.
+  const SUITE_DIRECTORIES = {
+    core: { cases: ["fixtures", "cases"], reference: ["reference"] },
+    security_method: {
+      cases: ["fixtures", "security-cases"],
+      reference: ["reference", "security"],
+    },
+  } as const;
+
+  const load = (root: string, options?: { readonly suite?: Suite }) =>
     Effect.gen(function* () {
-      const casesDirectory = path.join(root, "fixtures", "cases");
+      const suite = options?.suite ?? "core";
+      const directories = SUITE_DIRECTORIES[suite];
+      const casesDirectory = path.join(root, ...directories.cases);
       const ids = (yield* fs
         .readDirectory(casesDirectory)
         .pipe(invalid(casesDirectory, "missing case directory"))).sort();
@@ -120,11 +135,20 @@ const make = Effect.gen(function* () {
             detail: `case id ${record.id} does not match its directory`,
             cause: null,
           });
+        if (isSecurityCaseId(id) !== (suite === "security_method"))
+          return yield* new ManifestError({
+            path: casePath,
+            detail: isSecurityCaseId(id)
+              ? `${id} is a security-method case; it belongs in fixtures/security-cases`
+              : `${id} is a core case; it belongs in fixtures/cases`,
+            cause: null,
+          });
         if (record.split !== "development") return yield* new HeldoutCaseRejected({ caseId: id });
         loaded.push({
+          suite,
           record,
           caseDirectory,
-          referenceDirectory: path.join(root, "reference", id),
+          referenceDirectory: path.join(root, ...directories.reference, id),
           computed: yield* digests(root, caseDirectory),
         });
       }

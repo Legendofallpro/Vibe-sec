@@ -11,7 +11,16 @@ const Text = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8192)
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const Line = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
 export const Digest = Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/));
-export const CaseId = Schema.String.check(Schema.isPattern(/^[A-Z][0-9]{2}$/));
+/** Core cases are a letter and two digits (D01); security-method cases are SM and two digits. */
+export const CaseId = Schema.String.check(Schema.isPattern(/^(?:[A-Z][0-9]{2}|SM[0-9]{2})$/));
+export const isSecurityCaseId = (id: string) => /^SM[0-9]{2}$/.test(id);
+export const Suite = Schema.Literals(["core", "security_method"]);
+export type Suite = typeof Suite.Type;
+/**
+ * Engine features the reviewer offers today. A case whose case.json requires anything missing
+ * here stays proposed (for example SM05 until M4.1b lands); the owner adds a feature when it does.
+ */
+export const AVAILABLE_ENGINE_FEATURES: ReadonlyArray<string> = [];
 export type CaseId = typeof CaseId.Type;
 
 export const CaseGroup = Schema.Literals([
@@ -40,6 +49,8 @@ export const EvaluationCase = Schema.Struct({
   split: Split,
   qualificationStatus: QualificationStatus,
   referenceArtifactIds: Schema.Array(C.ArtifactId),
+  /** Engine features a reviewer needs before this case can run (see AVAILABLE_ENGINE_FEATURES). */
+  requires: Schema.optionalKey(Schema.Array(Text)),
 }).check(
   Schema.makeFilter((value) => (value.provenance === "synthetic") === (value.sourceUrl === null), {
     expected: "a synthetic case without sourceUrl, or a public case with one",
@@ -189,6 +200,7 @@ export const QualificationReasonCode = Schema.Literals([
   "SCENARIO_REASON_MISMATCH",
   "SCENARIO_UNSTABLE",
   "REPLAY_NOT_REPEATED",
+  "REQUIRES_ENGINE_FEATURE",
   "NOT_PROMOTED",
 ]);
 export type QualificationReasonCode = typeof QualificationReasonCode.Type;
@@ -306,6 +318,7 @@ export const treeDigest = (
 
 /** A case from the manifest with the digests recomputed from its files on disk. */
 export interface LoadedCase {
+  readonly suite: Suite;
   readonly record: EvaluationCase;
   readonly caseDirectory: string;
   readonly referenceDirectory: string;

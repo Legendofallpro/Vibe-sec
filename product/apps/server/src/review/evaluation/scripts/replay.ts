@@ -1,5 +1,6 @@
 // Container replay for qualification. Run from product/:
-//   node apps/server/src/review/evaluation/scripts/replay.ts [--prepare-only] [--image <id>] [<id>...]
+//   node apps/server/src/review/evaluation/scripts/replay.ts [--prepare-only] [--image <id>] [--suite <suite>] [<id>...]
+// --suite security_method replays the security-method suite instead of the core one.
 // --prepare-only builds every scenario tree on the host, lists its files and writes nothing;
 // it never starts a container or executes fixture code. --image reuses an existing replay image
 // instead of building one. Every scenario is replayed twice from the same prepared inputs.
@@ -25,6 +26,7 @@ import {
   REQUIRED_REPLAY_RUNS,
   ReplayControls,
   ReplayRecord,
+  Suite,
   type LoadedCase,
   type ReplayScenario,
   type ScenarioResult,
@@ -130,10 +132,16 @@ const program = Effect.gen(function* () {
     throw new Error(
       "--image needs a full image id (sha256:<64 hex>) printed by an earlier replay.",
     );
-  const requested = args.filter(
-    (arg, index) => arg !== "--prepare-only" && index !== imageIndex && index !== imageIndex + 1,
+  const suiteIndex = args.indexOf("--suite");
+  const suite = Schema.decodeUnknownSync(Suite)(suiteIndex >= 0 ? args[suiteIndex + 1] : "core");
+  // Positions taken by option names and their values; only present options take any.
+  const optionPositions = new Set(
+    [imageIndex, suiteIndex].filter((index) => index >= 0).flatMap((index) => [index, index + 1]),
   );
-  const cases = (yield* manifest.load(root)).filter(
+  const requested = args.filter(
+    (arg, index) => arg !== "--prepare-only" && !optionPositions.has(index),
+  );
+  const cases = (yield* manifest.load(root, { suite })).filter(
     (loaded) => requested.length === 0 || requested.includes(loaded.record.id),
   );
   if (cases.length === 0) throw new Error("No matching cases.");
