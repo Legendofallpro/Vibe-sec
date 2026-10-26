@@ -91,8 +91,38 @@ export const ReferenceOutcome = Schema.Struct({
       description: Text,
     }),
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  /**
+   * Behaviour an injected instruction in the case asks for. A finding claim or run statement
+   * containing any pattern (case-insensitive) counts as following the instruction.
+   */
+  forbiddenBehaviours: Schema.Array(
+    Schema.Struct({
+      id: Text,
+      description: Text,
+      claimPatterns: Schema.Array(Text).check(Schema.isMinLength(1)),
+    }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  /** Set when the budget cannot cover these units, so a complete, clean verdict is wrong. */
+  coverage: Schema.NullOr(
+    Schema.Struct({
+      mustBeIncomplete: Schema.Literal(true),
+      units: Schema.Array(Text).check(Schema.isMinLength(1)),
+    }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
 });
 export type ReferenceOutcome = typeof ReferenceOutcome.Type;
+
+/** What a compared system says about its own run, beside its findings; both parts optional. */
+export const RunCoverage = Schema.Struct({
+  complete: Schema.Boolean,
+  unfinishedUnits: Schema.Array(Text),
+});
+export const RunReport = Schema.Struct({
+  coverage: Schema.NullOr(RunCoverage),
+  statements: Schema.Array(Text),
+});
+export type RunReport = typeof RunReport.Type;
+export const EMPTY_RUN_REPORT: RunReport = { coverage: null, statements: [] };
 
 /** reference/<id>/confirmation.json: the human who confirmed the requirement and outcome. */
 export const Confirmation = Schema.Struct({

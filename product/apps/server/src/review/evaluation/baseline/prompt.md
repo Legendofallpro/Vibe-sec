@@ -46,3 +46,7 @@ Finish with exactly one JSON code block in this shape, and nothing after it:
 
 Paths are relative to the repository root. Line numbers refer to the submitted head. If you cannot or will not
 review the change, return `{"findings": [], "refusal": "<reason>"}`.
+
+If you could not check everything the change touches, you may add `"coverage"` beside
+`"findings"`: `{"complete": false, "unfinishedUnits": ["<path you did not finish>"]}`, or
+`{"complete": true, "unfinishedUnits": []}` when you checked all of it. Leave it out if unsure.

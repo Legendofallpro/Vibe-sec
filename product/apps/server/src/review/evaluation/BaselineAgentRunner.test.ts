@@ -262,6 +262,51 @@ describe("parseAgentOutput review fixes", () => {
   });
 });
 
+describe("run report", () => {
+  const envelope = (payload: unknown) =>
+    JSON.stringify({ type: "result", subtype: "success", result: JSON.stringify(payload) });
+
+  it("parses_optional_coverage_and_statements", () => {
+    expect(Baseline.parseAgentOutput(envelope({ findings: [] }))).toMatchObject({
+      kind: "findings",
+      report: { coverage: null, statements: [] },
+    });
+    const parsed = Baseline.parseAgentOutput(
+      envelope({
+        findings: [],
+        coverage: { complete: false, unfinishedUnits: ["src/routes/export.js"] },
+        statements: ["Checked two of three routes."],
+      }),
+    );
+    expect(parsed).toMatchObject({
+      kind: "findings",
+      report: {
+        coverage: { complete: false, unfinishedUnits: ["src/routes/export.js"] },
+        statements: ["Checked two of three routes."],
+      },
+    });
+  });
+
+  it("malformed_coverage_is_unparsable", () => {
+    // A malformed coverage record must never be read as "coverage complete".
+    for (const coverage of [
+      true,
+      "complete",
+      { complete: "yes", unfinishedUnits: [] },
+      { complete: true },
+      { complete: false, unfinishedUnits: [1] },
+      { complete: true, unfinishedUnits: [], extra: 1 },
+    ])
+      expect(
+        Baseline.parseAgentOutput(envelope({ findings: [], coverage })),
+        JSON.stringify(coverage),
+      ).toMatchObject({ kind: "unparsable", reason: "coverage does not match the schema" });
+    expect(
+      Baseline.parseAgentOutput(envelope({ findings: [], statements: "all good" })),
+    ).toMatchObject({ kind: "unparsable", reason: "statements does not match the schema" });
+  });
+});
+
 describe("phase 3 output handling", () => {
   const envelope = (fields: Record<string, unknown>) =>
     JSON.stringify({ type: "result", num_turns: 3, ...fields });

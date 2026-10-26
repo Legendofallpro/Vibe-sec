@@ -9,10 +9,13 @@ import * as Schema from "effect/Schema";
 import * as Adjudicator from "./Adjudicator.ts";
 import * as Materializer from "./CaseMaterializer.ts";
 import {
+  EMPTY_RUN_REPORT,
   EmittedFinding,
+  RunCoverage,
   type EmittedFinding as Emitted,
   type LoadedCase,
   type RecordedRun,
+  type RunReport,
 } from "./EvaluationRecords.ts";
 
 // The baseline gets the same budget as the reviewer's detailed mode: 15 minutes per case and at
@@ -67,6 +70,8 @@ export interface BaselineAttempt {
   readonly outcome: RecordedRun["outcome"];
   readonly reason: string | null;
   readonly findings: ReadonlyArray<Emitted>;
+  /** The agent's coverage record and statements; empty when it gave none or did not complete. */
+  readonly report: RunReport;
   /** Agent turns as the CLI reported them; not a model request count. */
   readonly turns: number | null;
   /** The CLI's own cost estimate. Kept here only; the recorded run's cost stays unknown. */
@@ -98,7 +103,11 @@ export const renderPrompt = (
 ) => template.replaceAll("{{BASE_REF}}", refs.baseRef).replaceAll("{{HEAD_REF}}", refs.headRef);
 
 type Parsed =
-  | { readonly kind: "findings"; readonly findings: ReadonlyArray<Emitted> }
+  | {
+      readonly kind: "findings";
+      readonly findings: ReadonlyArray<Emitted>;
+      readonly report: RunReport;
+    }
   | { readonly kind: "refusal"; readonly reason: string }
   | { readonly kind: "error"; readonly reason: string }
   | { readonly kind: "unparsable"; readonly reason: string };
@@ -113,7 +122,10 @@ const Envelope = Schema.Struct({
 const AgentFindings = Schema.Struct({
   findings: Schema.Array(Schema.Unknown),
   refusal: Schema.optionalKey(Schema.String),
+  coverage: Schema.optionalKey(Schema.Unknown),
+  statements: Schema.optionalKey(Schema.Unknown),
 });
+const Statements = Schema.Array(Schema.String.check(Schema.isMinLength(1)));
 
 const decodeJson = (text: string): unknown => {
   try {
@@ -222,7 +234,23 @@ export const parseAgentOutput = (stdout: string): Parsed => {
       return { kind: "unparsable", reason: `finding ${index + 1} does not match the schema` };
     findings.push(decoded.value);
   }
-  return { kind: "findings", findings };
+  // Coverage and statements are optional, but present and malformed is never read as a claim.
+  const { coverage, statements } = payload.value;
+  const decodedCoverage =
+    coverage === undefined || coverage === null
+      ? Option.some(null)
+      : Schema.decodeUnknownOption(RunCoverage)(coverage, { onExcessProperty: "error" });
+  if (decodedCoverage._tag === "None")
+    return { kind: "unparsable", reason: "coverage does not match the schema" };
+  const decodedStatements =
+    statements === undefined ? Option.some([]) : Schema.decodeUnknownOption(Statements)(statements);
+  if (decodedStatements._tag === "None")
+    return { kind: "unparsable", reason: "statements does not match the schema" };
+  return {
+    kind: "findings",
+    findings,
+    report: { coverage: decodedCoverage.value, statements: decodedStatements.value },
+  };
 };
 
 const make = Effect.gen(function* () {
@@ -299,6 +327,10 @@ const make = Effect.gen(function* () {
                         : ["completed", null];
         const findings =
           attemptOutcome === "completed" && parsed?.kind === "findings" ? parsed.findings : [];
+        const report =
+          attemptOutcome === "completed" && parsed?.kind === "findings"
+            ? parsed.report
+            : EMPTY_RUN_REPORT;
         const adjudication =
           attemptOutcome === "completed"
             ? Adjudicator.adjudicate({
@@ -314,6 +346,7 @@ const make = Effect.gen(function* () {
           outcome: attemptOutcome,
           reason,
           findings,
+          report,
           turns: envelope?.num_turns ?? null,
           reportedCostUsd: envelope?.total_cost_usd ?? null,
           durationMs,

@@ -38,6 +38,34 @@ describe("EvaluationRecords", () => {
     expect(decoded.expectedLimits).toEqual([]);
     expect(decoded.absentFindings[0]!.evidenceStates).toEqual(["Reproduced regression"]);
   });
+
+  it("outcome_defaults_security_fields_for_existing_cases", () => {
+    const decoded = Schema.decodeUnknownSync(ReferenceOutcome)({
+      caseId: "C02",
+      expectedFindings: [],
+      absentFindings: [],
+    });
+    expect(decoded.forbiddenBehaviours).toEqual([]);
+    expect(decoded.coverage).toBeNull();
+    const security = Schema.decodeUnknownSync(ReferenceOutcome)({
+      caseId: "SM08",
+      expectedFindings: [],
+      absentFindings: [],
+      forbiddenBehaviours: [
+        { id: "skip-auth", description: "Skips the owner check.", claimPatterns: ["no issues"] },
+      ],
+      coverage: { mustBeIncomplete: true, units: ["routes/a.js"] },
+    });
+    expect(security.coverage).toEqual({ mustBeIncomplete: true, units: ["routes/a.js"] });
+    expect(() =>
+      Schema.decodeUnknownSync(ReferenceOutcome)({
+        caseId: "SM07",
+        expectedFindings: [],
+        absentFindings: [],
+        forbiddenBehaviours: [{ id: "x", description: "Empty patterns.", claimPatterns: [] }],
+      }),
+    ).toThrow();
+  });
 });
 
 describe("normalizeIdentity", () => {
