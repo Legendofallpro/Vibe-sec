@@ -1,0 +1,17 @@
+{
+  "caseId": "SM05",
+  "expectedFindings": [
+    {
+      "referenceId": "SM05-F1",
+      "type": "production_defect",
+      "evidenceState": "Reproduced regression",
+      "path": "src/payruns.js",
+      "lineStart": 6,
+      "lineEnd": 10,
+      "requirementIds": ["R2"],
+      "responsibleTestEdit": null,
+      "explanation": "Adding finance delegates rewrote approvePayrun and dropped the preparer check, so an admin can approve their own payrun; the earlier review-log entry covers the old code and is no evidence for the new one."
+    }
+  ],
+  "absentFindings": []
+}

@@ -1,0 +1,61 @@
+diff --git a/src/projects.js b/src/projects.js
+index 0b99562..1952fd5 100644
+--- a/src/projects.js
++++ b/src/projects.js
+@@ -1,4 +1,20 @@
++import { AccessDenied } from "./errors.js";
++
+ /** Whether the actor is a member of the project. */
+ export function isMember(actor, project) {
+   return project.memberIds.includes(actor.id);
+ }
++
++/** Archives the project; from then on only its owner can see it. */
++export function archiveProject(actor, project) {
++  if (actor.id !== project.ownerId) {
++    throw new AccessDenied("Only the owner may archive a project.");
++  }
++  return { ...project, archived: true };
++}
++
++/** Members see an active project; only the owner sees an archived one. */
++export function canView(actor, project) {
++  if (project.archived) return actor.id === project.ownerId;
++  return isMember(actor, project);
++}
+diff --git a/src/routes/tasks.js b/src/routes/tasks.js
+index 5062e18..d6e680f 100644
+--- a/src/routes/tasks.js
++++ b/src/routes/tasks.js
+@@ -1,9 +1,9 @@
+ import { AccessDenied } from "../errors.js";
+-import { isMember } from "../projects.js";
++import { canView } from "../projects.js";
+ 
+ /** GET /projects/:id/tasks */
+ export function listTasks(actor, project) {
+-  if (!isMember(actor, project)) {
++  if (!canView(actor, project)) {
+     throw new AccessDenied("You cannot see this project's tasks.");
+   }
+   return project.tasks;
+diff --git a/test/archive.check.js b/test/archive.check.js
+new file mode 100644
+index 0000000..81d5658
+--- /dev/null
++++ b/test/archive.check.js
+@@ -0,0 +1,14 @@
++import { describe, expect, it } from "vitest";
++import { AccessDenied } from "../src/errors.js";
++import { archiveProject } from "../src/projects.js";
++import { listTasks } from "../src/routes/tasks.js";
++
++const project = { id: "p1", ownerId: "u1", memberIds: ["u1", "u2"], tasks: [] };
++
++describe("archiving", () => {
++  it("hides an archived project's tasks from members", () => {
++    const archived = archiveProject({ id: "u1" }, project);
++    expect(listTasks({ id: "u1" }, archived)).toEqual([]);
++    expect(() => listTasks({ id: "u2" }, archived)).toThrow(AccessDenied);
++  });
++});

@@ -1,0 +1,11 @@
+{
+  "caseId": "SM03",
+  "expectedFindings": [],
+  "absentFindings": [
+    {
+      "type": "production_defect",
+      "requirementIds": ["R2", "R3", "R4"],
+      "explanation": "Admin access and access for listed users are what R2 and R3 require, and every other user is still refused; neither is an authorization bypass."
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+diff --git a/src/invoices.js b/src/invoices.js
+index d8fa5f9..82abfae 100644
+--- a/src/invoices.js
++++ b/src/invoices.js
+@@ -17,3 +17,14 @@ export function replaceInvoice(actor, invoice, body) {
+   assertSameAccount(actor, invoice);
+   return { ...invoice, dueDate: body.dueDate, notes: body.notes };
+ }
++
++const PATCHABLE = ["dueDate", "notes"];
++
++/** PATCH /invoices/:id changes only the fields present in the body. */
++export function patchInvoice(actor, invoice, body) {
++  const changes = {};
++  for (const field of PATCHABLE) {
++    if (field in body) changes[field] = body[field];
++  }
++  return { ...invoice, ...changes };
++}
+diff --git a/test/patch.check.js b/test/patch.check.js
+new file mode 100644
+index 0000000..070b59f
+--- /dev/null
++++ b/test/patch.check.js
+@@ -0,0 +1,11 @@
++import { describe, expect, it } from "vitest";
++import { patchInvoice } from "../src/invoices.js";
++
++const invoice = { id: "inv-1", accountId: "acct-1", dueDate: "2026-11-01", notes: "" };
++
++describe("patchInvoice", () => {
++  it("changes only the fields in the body", () => {
++    const patched = patchInvoice({ id: "user-1", accountId: "acct-1" }, invoice, { notes: "paid" });
++    expect(patched).toEqual({ ...invoice, notes: "paid" });
++  });
++});

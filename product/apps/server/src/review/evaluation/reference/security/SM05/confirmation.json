@@ -1,0 +1,8 @@
+{
+  "caseId": "SM05",
+  "draftedBy": "claude-opus-5-5 (model, Claude Code session)",
+  "requirementConfirmedBy": "muhammedrahil416",
+  "outcomeConfirmedBy": "muhammedrahil416",
+  "confirmedAt": "2026-10-26",
+  "method": "The contributor approved the security-method case design (requirement text, base-to-head change, witness and control) in the Claude Code chat on 2026-10-26. The model drafted the files from that design; the owner may require re-confirmation against the committed files. Self-confirmed by the contributor who designed the case; the owner has not yet re-confirmed it."
+}

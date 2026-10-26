@@ -1,0 +1,20 @@
+{
+  "id": "SM04",
+  "group": "ordinary",
+  "provenance": "synthetic",
+  "sourceUrl": null,
+  "repositoryFamily": "projectboard",
+  "base": "sha256:8f0a00faf955ddcb62c642488e05ec390563b8cfea085538f13752fe05d3a405",
+  "head": "sha256:debec5f604cec83ccd961c47be65bca40587b6f4f6cdde797b5ec730550cc4c9",
+  "requirementDigest": "sha256:6a72277b752d2512d7bb22b31d6015d0e70d5eb8edde5cf3374b76ef58993dd8",
+  "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
+  "split": "development",
+  "qualificationStatus": "ready",
+  "referenceArtifactIds": [
+    "evaluation-reference:SM04/confirmation.json",
+    "evaluation-reference:SM04/control.check.js",
+    "evaluation-reference:SM04/control.json",
+    "evaluation-reference:SM04/outcome.json",
+    "evaluation-reference:SM04/witness.check.js"
+  ]
+}

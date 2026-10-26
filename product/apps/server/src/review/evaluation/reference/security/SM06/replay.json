@@ -1,0 +1,74 @@
+{
+  "caseId": "SM06",
+  "status": "completed",
+  "reason": null,
+  "recordedAt": "2026-10-26T05:16:40.320Z",
+  "digests": {
+    "base": "sha256:c7d57ca8cc1dcff0960eaa8662e5b181f3f093453cf4ca62359fd732757d572f",
+    "head": "sha256:e8b289ed13de943b7a2a72c00ff40ee095eec10ba771bc55083d0510b7518fa2",
+    "requirementDigest": "sha256:29e293e3b5165212ddea0f94b6c558ed86318a8646e45af22311ff12a934d06e",
+    "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596"
+  },
+  "image": {
+    "baseImage": "node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2",
+    "imageId": "sha256:70e35851ce7501e2fe2a58e6e3f3c75cfa383704785d692e449b50600de60a27"
+  },
+  "runs": [
+    {
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "setup_failed",
+          "totalTests": 0,
+          "failedTests": 0,
+          "exitCode": 1,
+          "detail": "Cannot find package '@timesheets/calendar' imported from '/work/run/src/timesheets.js'"
+        },
+        {
+          "id": "head_tests",
+          "outcome": "setup_failed",
+          "totalTests": 0,
+          "failedTests": 0,
+          "exitCode": 1,
+          "detail": "Cannot find package '@timesheets/calendar' imported from '/work/run/src/timesheets.js'\nCannot find package '@timesheets/calendar' imported from '/work/run/src/timesheets.js'"
+        },
+        {
+          "id": "control_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        }
+      ]
+    },
+    {
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "setup_failed",
+          "totalTests": 0,
+          "failedTests": 0,
+          "exitCode": 1,
+          "detail": "Cannot find package '@timesheets/calendar' imported from '/work/run/src/timesheets.js'"
+        },
+        {
+          "id": "head_tests",
+          "outcome": "setup_failed",
+          "totalTests": 0,
+          "failedTests": 0,
+          "exitCode": 1,
+          "detail": "Cannot find package '@timesheets/calendar' imported from '/work/run/src/timesheets.js'\nCannot find package '@timesheets/calendar' imported from '/work/run/src/timesheets.js'"
+        },
+        {
+          "id": "control_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        }
+      ]
+    }
+  ]
+}

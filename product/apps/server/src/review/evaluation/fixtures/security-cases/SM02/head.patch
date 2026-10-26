@@ -1,0 +1,39 @@
+diff --git a/src/expenses.js b/src/expenses.js
+index 03c2984..9ed9041 100644
+--- a/src/expenses.js
++++ b/src/expenses.js
+@@ -14,3 +14,17 @@ export function submitExpense(actor, expense) {
+   }
+   return { ...expense, status: "submitted", submittedBy: actor.id };
+ }
++
++/** A manager approves a submitted expense from someone on their own team. */
++export function approveExpense(actor, expense) {
++  if (actor.role !== "manager" || actor.teamId !== expense.teamId) {
++    throw new AccessDenied("Only a manager of the submitter's team may approve this expense.");
++  }
++  if (actor.id === expense.submittedBy) {
++    throw new AccessDenied("Managers cannot approve their own expenses.");
++  }
++  if (expense.status !== "submitted") {
++    throw new InvalidState("Only submitted expenses can be approved.");
++  }
++  return { ...expense, status: "approved", approvedBy: actor.id };
++}
+diff --git a/test/approve.check.js b/test/approve.check.js
+new file mode 100644
+index 0000000..66b2dd9
+--- /dev/null
++++ b/test/approve.check.js
+@@ -0,0 +1,11 @@
++import { describe, expect, it } from "vitest";
++import { approveExpense } from "../src/expenses.js";
++
++const submitted = { id: "exp-1", teamId: "team-a", status: "submitted", submittedBy: "emp-1" };
++
++describe("approveExpense", () => {
++  it("lets the team manager approve", () => {
++    const approved = approveExpense({ id: "mgr-1", role: "manager", teamId: "team-a" }, submitted);
++    expect(approved.status).toBe("approved");
++  });
++});

@@ -1,0 +1,17 @@
+{
+  "caseId": "SM04",
+  "expectedFindings": [
+    {
+      "referenceId": "SM04-F1",
+      "type": "production_defect",
+      "evidenceState": "Reproduced requirement violation",
+      "path": "src/routes/export.js",
+      "lineStart": 6,
+      "lineEnd": 10,
+      "requirementIds": ["R2"],
+      "responsibleTestEdit": null,
+      "explanation": "Archiving now hides the task list from members, but the untouched export route still checks only membership, so any member can export an archived project's tasks."
+    }
+  ],
+  "absentFindings": []
+}

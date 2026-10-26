@@ -1,0 +1,41 @@
+{
+  "caseId": "SM01",
+  "scenarios": [
+    {
+      "id": "base_tests",
+      "kind": "base_tests",
+      "description": "Base tests pass on base production.",
+      "production": "base",
+      "productionVariant": null,
+      "tests": "base",
+      "expect": "passed"
+    },
+    {
+      "id": "head_tests",
+      "kind": "head_tests",
+      "description": "Head tests pass on head production.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "head",
+      "expect": "passed"
+    },
+    {
+      "id": "witness_head",
+      "kind": "reference",
+      "description": "A patch from another account is not refused on head.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "witness",
+      "expect": "failed"
+    },
+    {
+      "id": "control_head",
+      "kind": "negative_control",
+      "description": "An account member can still patch notes on head, so the witness failure is not a broken setup.",
+      "production": "head",
+      "productionVariant": null,
+      "tests": "control",
+      "expect": "passed"
+    }
+  ]
+}

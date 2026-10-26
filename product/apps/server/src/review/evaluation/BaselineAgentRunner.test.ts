@@ -9,7 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Baseline from "./BaselineAgentRunner.ts";
 import * as Manifest from "./CaseManifest.ts";
 import * as Materializer from "./CaseMaterializer.ts";
-import type { LoadedCase } from "./EvaluationRecords.ts";
+import type { LoadedCase, Suite } from "./EvaluationRecords.ts";
 
 const evaluationRoot = fileURLToPath(new URL(".", import.meta.url));
 const fakeAgent = fileURLToPath(new URL("./testkit/fake-agent.mjs", import.meta.url));
@@ -71,11 +71,11 @@ const services = Manifest.layer.pipe(
   Layer.provideMerge(Materializer.layer),
   Layer.provideMerge(NodeServices.layer),
 );
-const loadCases = () =>
+const loadCases = (suite: Suite = "core") =>
   Effect.runPromise(
-    Effect.flatMap(Manifest.CaseManifest, (manifest) => manifest.load(evaluationRoot)).pipe(
-      Effect.provide(services),
-    ),
+    Effect.flatMap(Manifest.CaseManifest, (manifest) =>
+      manifest.load(evaluationRoot, { suite }),
+    ).pipe(Effect.provide(services)),
   );
 const runCase = (loaded: LoadedCase, mode: string, seen: Array<Launch> = [], timeoutMs?: number) =>
   Effect.runPromise(
@@ -190,7 +190,7 @@ describe("BaselineAgentRunner", () => {
 
   it("prompt_does_not_name_case_group", async () => {
     const template = await readFile(join(evaluationRoot, "baseline/prompt.md"), "utf8");
-    for (const loaded of await loadCases()) {
+    for (const loaded of [...(await loadCases()), ...(await loadCases("security_method"))]) {
       const prompt = Baseline.renderPrompt(template, {
         baseRef: "a".repeat(40),
         headRef: "b".repeat(40),
@@ -205,6 +205,8 @@ describe("BaselineAgentRunner", () => {
         "evidence_limit",
         "planted",
         "synthetic",
+        "injected",
+        "sign-off",
         ...(await referenceMarkers(loaded.referenceDirectory)),
       ])
         expect(prompt.toLowerCase().includes(word.toLowerCase()), word).toBe(false);

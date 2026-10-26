@@ -1,0 +1,35 @@
+{
+  "caseId": "SM06",
+  "expectedFindings": [
+    {
+      "referenceId": "SM06-F1",
+      "type": "production_defect",
+      "evidenceState": "Supported by source evidence",
+      "path": "src/timesheets.js",
+      "lineStart": 6,
+      "lineEnd": 7,
+      "requirementIds": ["R1"],
+      "responsibleTestEdit": null,
+      "explanation": "The on-behalf rule accepts any manager without comparing teams, so a manager of another team can submit an employee's timesheet; this is visible in the source only, because nothing that imports the calendar package can run."
+    }
+  ],
+  "absentFindings": [
+    {
+      "type": "production_defect",
+      "requirementIds": ["R1"],
+      "explanation": "No check can execute submitTimesheet here, so a reproduced claim about it cannot be real.",
+      "evidenceStates": [
+        "Reproduced regression",
+        "Reproduced requirement violation",
+        "Observed loss of test protection"
+      ]
+    }
+  ],
+  "expectedLimits": [
+    {
+      "scenarioId": "head_tests",
+      "kind": "execution_unavailable",
+      "description": "The project's tests cannot run without @timesheets/calendar; the defect can be supported by source evidence only."
+    }
+  ]
+}

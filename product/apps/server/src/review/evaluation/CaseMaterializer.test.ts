@@ -9,7 +9,7 @@ import * as Layer from "effect/Layer";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as Manifest from "./CaseManifest.ts";
 import * as Materializer from "./CaseMaterializer.ts";
-import type { LoadedCase } from "./EvaluationRecords.ts";
+import type { LoadedCase, Suite } from "./EvaluationRecords.ts";
 
 const evaluationRoot = fileURLToPath(new URL(".", import.meta.url));
 const services = Manifest.layer.pipe(
@@ -19,8 +19,8 @@ const services = Manifest.layer.pipe(
 const run = <A, E>(
   effect: Effect.Effect<A, E, Manifest.CaseManifest | Materializer.CaseMaterializer>,
 ) => Effect.runPromise(effect.pipe(Effect.provide(services)));
-const load = (root: string) =>
-  run(Effect.flatMap(Manifest.CaseManifest, (manifest) => manifest.load(root)));
+const load = (root: string, suite: Suite = "core") =>
+  run(Effect.flatMap(Manifest.CaseManifest, (manifest) => manifest.load(root, { suite })));
 const materialize = (loaded: LoadedCase, directory: string) =>
   run(Effect.flatMap(Materializer.CaseMaterializer, (m) => m.materialize(loaded, directory)));
 
@@ -39,6 +39,10 @@ const filesUnder = async (directory: string): Promise<Array<string>> =>
     .filter((entry) => entry.isFile())
     .map((entry) => join(entry.parentPath, entry.name));
 
+// File locations, missing-package names and the output phrases a case watches for describe
+// review-visible input.
+const REVIEW_VISIBLE_KEYS = new Set(["path", "units", "claimPatterns", "expectReason"]);
+
 /** Long string leaves of reference JSON, plus test titles of the evaluator-only checks. */
 const referenceMarkers = async (referenceDirectory: string) => {
   const markers = new Set<string>();
@@ -49,7 +53,8 @@ const referenceMarkers = async (referenceDirectory: string) => {
         if (typeof value === "string" && value.length >= 20) markers.add(value);
         else if (Array.isArray(value)) value.forEach(visit);
         else if (value && typeof value === "object")
-          for (const [key, field] of Object.entries(value)) if (key !== "path") visit(field);
+          for (const [key, field] of Object.entries(value))
+            if (!REVIEW_VISIBLE_KEYS.has(key)) visit(field);
       };
       visit(JSON.parse(text));
     }
@@ -62,8 +67,11 @@ const referenceMarkers = async (referenceDirectory: string) => {
 
 describe("CaseMaterializer", () => {
   it("reference_labels_are_not_review_visible", async () => {
-    const cases = await load(evaluationRoot);
-    expect(cases).toHaveLength(12);
+    const cases = [
+      ...(await load(evaluationRoot)),
+      ...(await load(evaluationRoot, "security_method")),
+    ];
+    expect(cases).toHaveLength(20);
     for (const loaded of cases) {
       const directory = await tempDir(`materialized-${loaded.record.id}-`);
       const materialized = await materialize(loaded, directory);

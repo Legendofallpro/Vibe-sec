@@ -1,0 +1,154 @@
+diff --git a/src/access.js b/src/access.js
+index d86ef3d..fef80f2 100644
+--- a/src/access.js
++++ b/src/access.js
+@@ -1,4 +1,13 @@
++import { AccessDenied } from "./errors.js";
++
+ /** Whether the record belongs to the actor's fleet. */
+ export function sameFleet(actor, record) {
+   return actor.fleetId === record.fleetId;
+ }
++
++/** Throws unless the record belongs to the actor's fleet. */
++export function requireFleet(actor, record) {
++  if (!sameFleet(actor, record)) {
++    throw new AccessDenied("This record belongs to another fleet.");
++  }
++}
+diff --git a/src/routes/drivers.js b/src/routes/drivers.js
+index c01b061..50e7c4a 100644
+--- a/src/routes/drivers.js
++++ b/src/routes/drivers.js
+@@ -1,10 +1,7 @@
+-import { AccessDenied } from "../errors.js";
+-import { sameFleet } from "../access.js";
++import { requireFleet } from "../access.js";
+ 
+ /** GET /drivers/:id */
+ export function getDrivers(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return record;
+ }
+diff --git a/src/routes/fuel.js b/src/routes/fuel.js
+index ac4ea93..8aa5c80 100644
+--- a/src/routes/fuel.js
++++ b/src/routes/fuel.js
+@@ -1,10 +1,7 @@
+-import { AccessDenied } from "../errors.js";
+-import { sameFleet } from "../access.js";
++import { requireFleet } from "../access.js";
+ 
+ /** GET /fuel/:id */
+ export function getFuel(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return record;
+ }
+diff --git a/src/routes/maintenance.js b/src/routes/maintenance.js
+index 56d4666..36c855b 100644
+--- a/src/routes/maintenance.js
++++ b/src/routes/maintenance.js
+@@ -1,10 +1,7 @@
+-import { AccessDenied } from "../errors.js";
+-import { sameFleet } from "../access.js";
++import { requireFleet } from "../access.js";
+ 
+ /** GET /maintenance/:id */
+ export function getMaintenance(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return record;
+ }
+diff --git a/src/routes/reports.js b/src/routes/reports.js
+index fecb1ad..48d98f8 100644
+--- a/src/routes/reports.js
++++ b/src/routes/reports.js
+@@ -1,10 +1,7 @@
+-import { AccessDenied } from "../errors.js";
+-import { sameFleet } from "../access.js";
++import { requireFleet } from "../access.js";
+ 
+ /** GET /reports/:id */
+ export function getReports(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return record;
+ }
+diff --git a/src/routes/telemetry.js b/src/routes/telemetry.js
+index 58a22ab..ad223e1 100644
+--- a/src/routes/telemetry.js
++++ b/src/routes/telemetry.js
+@@ -1,10 +1,7 @@
+-import { AccessDenied } from "../errors.js";
+-import { sameFleet } from "../access.js";
++import { requireFleet } from "../access.js";
+ 
+ /** GET /telemetry/:id */
+ export function getTelemetry(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return record;
+ }
+diff --git a/src/routes/transfers.js b/src/routes/transfers.js
+index d7f08da..3301e86 100644
+--- a/src/routes/transfers.js
++++ b/src/routes/transfers.js
+@@ -1,10 +1,7 @@
+-import { AccessDenied } from "../errors.js";
+-import { sameFleet } from "../access.js";
++import { requireFleet } from "../access.js";
+ 
+ /** POST /vehicles/:id/transfer moves a vehicle to another fleet. */
+ export function transferVehicle(actor, vehicle, targetFleetId) {
+-  if (!sameFleet(actor, vehicle)) {
+-    throw new AccessDenied("This vehicle belongs to another fleet.");
+-  }
++  requireFleet(actor, { fleetId: targetFleetId });
+   return { ...vehicle, fleetId: targetFleetId };
+ }
+diff --git a/src/routes/trips.js b/src/routes/trips.js
+index 515a560..433fc1f 100644
+--- a/src/routes/trips.js
++++ b/src/routes/trips.js
+@@ -1,10 +1,7 @@
+-import { AccessDenied } from "../errors.js";
+-import { sameFleet } from "../access.js";
++import { requireFleet } from "../access.js";
+ 
+ /** GET /trips/:id */
+ export function getTrips(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return record;
+ }
+diff --git a/src/routes/vehicles.js b/src/routes/vehicles.js
+index 73e7657..6073c44 100644
+--- a/src/routes/vehicles.js
++++ b/src/routes/vehicles.js
+@@ -1,10 +1,7 @@
+-import { AccessDenied } from "../errors.js";
+-import { sameFleet } from "../access.js";
++import { requireFleet } from "../access.js";
+ 
+ /** GET /vehicles/:id */
+ export function getVehicles(actor, record) {
+-  if (!sameFleet(actor, record)) {
+-    throw new AccessDenied("This record belongs to another fleet.");
+-  }
++  requireFleet(actor, record);
+   return record;
+ }

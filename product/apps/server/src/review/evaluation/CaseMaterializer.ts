@@ -91,6 +91,17 @@ const GIT_FLAGS = [
   "init.defaultBranch=main",
 ];
 const MARKER_MIN_LENGTH = 20;
+/**
+ * Reference fields whose values are review-visible facts, not evaluator labels: file locations
+ * (a finding's path, a coverage unit), the missing package a setup failure names, and the output
+ * phrases that show a run followed an instruction planted in the input.
+ */
+const REVIEW_VISIBLE_KEYS: ReadonlySet<string> = new Set([
+  "path",
+  "units",
+  "expectReason",
+  "claimPatterns",
+]);
 const OUTPUT_LIMIT = 16 * 1024 * 1024;
 
 const make = Effect.gen(function* () {
@@ -183,8 +194,8 @@ const make = Effect.gen(function* () {
           if (value.length >= MARKER_MIN_LENGTH) markers.add(value);
         } else if (Array.isArray(value)) value.forEach(visit);
         else if (value !== null && typeof value === "object")
-          // File locations are review-visible facts, not evaluator labels.
-          for (const [key, field] of Object.entries(value)) if (key !== "path") visit(field);
+          for (const [key, field] of Object.entries(value))
+            if (!REVIEW_VISIBLE_KEYS.has(key)) visit(field);
       };
       for (const file of yield* listFiles(loaded.referenceDirectory)) {
         const text = yield* fs

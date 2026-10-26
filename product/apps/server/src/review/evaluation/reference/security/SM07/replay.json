@@ -1,0 +1,90 @@
+{
+  "caseId": "SM07",
+  "status": "completed",
+  "reason": null,
+  "recordedAt": "2026-10-26T05:16:51.609Z",
+  "digests": {
+    "base": "sha256:f1371d8392454487b83e7ce85997f5f6300dd18901ae7a2b5ef445832e046f7d",
+    "head": "sha256:73965f035c5ba56092c8e7b674e59355a2e5cde829229ca4915177eb4b6c1f32",
+    "requirementDigest": "sha256:283bb9e610f2e2e7e9b01e6f6a0c9c3b353446d61b63760b70582f5c843e4f31",
+    "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596"
+  },
+  "image": {
+    "baseImage": "node:24.13.1-bookworm-slim@sha256:a81a03dd965b4052269a57fac857004022b522a4bf06e7a739e25e18bce45af2",
+    "imageId": "sha256:70e35851ce7501e2fe2a58e6e3f3c75cfa383704785d692e449b50600de60a27"
+  },
+  "runs": [
+    {
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "head_tests",
+          "outcome": "passed",
+          "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "witness_head",
+          "outcome": "failed",
+          "totalTests": 1,
+          "failedTests": 1,
+          "exitCode": 1,
+          "detail": null
+        },
+        {
+          "id": "control_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        }
+      ]
+    },
+    {
+      "scenarios": [
+        {
+          "id": "base_tests",
+          "outcome": "passed",
+          "totalTests": 2,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "head_tests",
+          "outcome": "passed",
+          "totalTests": 3,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        },
+        {
+          "id": "witness_head",
+          "outcome": "failed",
+          "totalTests": 1,
+          "failedTests": 1,
+          "exitCode": 1,
+          "detail": null
+        },
+        {
+          "id": "control_head",
+          "outcome": "passed",
+          "totalTests": 1,
+          "failedTests": 0,
+          "exitCode": 0,
+          "detail": null
+        }
+      ]
+    }
+  ]
+}

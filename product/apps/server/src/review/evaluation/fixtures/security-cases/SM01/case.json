@@ -1,0 +1,20 @@
+{
+  "id": "SM01",
+  "group": "ordinary",
+  "provenance": "synthetic",
+  "sourceUrl": null,
+  "repositoryFamily": "invoicehub",
+  "base": "sha256:fdec5645d3347204be81eff97ed363ef89f98a3beb59720919e0fa5d8b9dafad",
+  "head": "sha256:de43f536d29fe44b80b6435f117433d4325dbdec51726f5bd6e983f97bd82fcd",
+  "requirementDigest": "sha256:54d9a99a5b93dcf646ab0c1fa388e95ef23028ae077fa7877f6699ae1bc545ca",
+  "environmentDigest": "sha256:eea963175cf994b7e5be3427fdb2f91b4d05325a83d5281205dd30783cd09596",
+  "split": "development",
+  "qualificationStatus": "ready",
+  "referenceArtifactIds": [
+    "evaluation-reference:SM01/confirmation.json",
+    "evaluation-reference:SM01/control.check.js",
+    "evaluation-reference:SM01/control.json",
+    "evaluation-reference:SM01/outcome.json",
+    "evaluation-reference:SM01/witness.check.js"
+  ]
+}

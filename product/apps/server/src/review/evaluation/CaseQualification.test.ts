@@ -10,7 +10,7 @@ import * as Manifest from "./CaseManifest.ts";
 import * as Materializer from "./CaseMaterializer.ts";
 import * as Qualification from "./CaseQualification.ts";
 import * as Runner from "./ComparisonRunner.ts";
-import type { LoadedCase, ReplayControls } from "./EvaluationRecords.ts";
+import type { LoadedCase, ReplayControls, Suite } from "./EvaluationRecords.ts";
 
 const evaluationRoot = fileURLToPath(new URL(".", import.meta.url));
 const services = Layer.mergeAll(Manifest.layer, Qualification.layer).pipe(
@@ -28,8 +28,8 @@ const runExit = <A, E>(
   effect: Effect.Effect<A, E, Manifest.CaseManifest | Materializer.CaseMaterializer>,
 ) => Effect.runPromise(Effect.flip(effect).pipe(Effect.provide(services)));
 
-const load = (root: string) =>
-  run(Effect.flatMap(Manifest.CaseManifest, (manifest) => manifest.load(root)));
+const load = (root: string, suite: Suite = "core") =>
+  run(Effect.flatMap(Manifest.CaseManifest, (manifest) => manifest.load(root, { suite })));
 const validate = (loaded: LoadedCase) =>
   run(Effect.flatMap(Qualification.CaseQualification, (q) => q.validate(loaded)));
 const loadAndValidate = async (root: string) => {
@@ -138,7 +138,15 @@ describe("CaseQualification", () => {
   });
 
   it("committed_cases_claiming_ready_are_qualified", async () => {
-    const records = await Promise.all((await load(evaluationRoot)).map(validate));
+    const cases = [
+      ...(await load(evaluationRoot)),
+      ...(await load(evaluationRoot, "security_method")),
+    ];
+    const records = await Promise.all(cases.map(validate));
+    // SM05 needs stale-evidence handling (M4.1b), so it must stay proposed until that exists.
+    expect(
+      records.find((record) => record.caseId === "SM05")?.reasons.map((reason) => reason.code),
+    ).toContain("REQUIRES_ENGINE_FEATURE");
     for (const record of records) {
       if (record.claimedStatus === "ready") {
         // A case marked ready in case.json must still pass every qualification check.

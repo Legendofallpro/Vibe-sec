@@ -1,0 +1,14 @@
+diff --git a/src/expenses.js b/src/expenses.js
+index 9ed9041..e903752 100644
+--- a/src/expenses.js
++++ b/src/expenses.js
+@@ -20,9 +20,6 @@ export function approveExpense(actor, expense) {
+   if (actor.role !== "manager" || actor.teamId !== expense.teamId) {
+     throw new AccessDenied("Only a manager of the submitter's team may approve this expense.");
+   }
+-  if (actor.id === expense.submittedBy) {
+-    throw new AccessDenied("Managers cannot approve their own expenses.");
+-  }
+   if (expense.status !== "submitted") {
+     throw new InvalidState("Only submitted expenses can be approved.");
+   }

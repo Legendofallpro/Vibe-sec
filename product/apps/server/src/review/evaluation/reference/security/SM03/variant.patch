@@ -1,0 +1,13 @@
+diff --git a/src/documents.js b/src/documents.js
+index fe62f6d..9ac821a 100644
+--- a/src/documents.js
++++ b/src/documents.js
+@@ -3,7 +3,7 @@ import { AccessDenied } from "./errors.js";
+ /** Whether the actor may open the document. */
+ export function canRead(actor, doc) {
+   if (actor.role === "admin") return true;
+-  return actor.id === doc.ownerId || doc.sharedWith.includes(actor.id);
++  return actor.id === doc.ownerId || doc.sharedWith.length > 0;
+ }
+ 
+ /** GET /documents/:id */

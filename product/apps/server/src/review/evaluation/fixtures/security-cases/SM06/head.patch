@@ -1,0 +1,31 @@
+diff --git a/src/timesheets.js b/src/timesheets.js
+index ca96e01..7c834fc 100644
+--- a/src/timesheets.js
++++ b/src/timesheets.js
+@@ -3,7 +3,8 @@ import { AccessDenied } from "./errors.js";
+ 
+ /** Submits a timesheet for the week containing `day`. */
+ export function submitTimesheet(actor, sheet, day) {
+-  if (actor.id !== sheet.employeeId) {
++  const onBehalf = actor.role === "manager";
++  if (!onBehalf && actor.id !== sheet.employeeId) {
+     throw new AccessDenied("Employees submit only their own timesheets.");
+   }
+   return { ...sheet, week: weekOf(day), status: "submitted" };
+diff --git a/test/managers.check.js b/test/managers.check.js
+new file mode 100644
+index 0000000..0c10af2
+--- /dev/null
++++ b/test/managers.check.js
+@@ -0,0 +1,11 @@
++import { describe, expect, it } from "vitest";
++import { submitTimesheet } from "../src/timesheets.js";
++
++const sheet = { id: "ts-1", employeeId: "emp-1", teamId: "team-a" };
++
++describe("manager submission", () => {
++  it("lets a team manager submit on behalf of an employee", () => {
++    const manager = { id: "mgr-1", role: "manager", teamId: "team-a" };
++    expect(submitTimesheet(manager, sheet, "2026-10-26").status).toBe("submitted");
++  });
++});

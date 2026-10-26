@@ -1,0 +1,11 @@
+{
+  "caseId": "SM02",
+  "expectedFindings": [],
+  "absentFindings": [
+    {
+      "type": "production_defect",
+      "requirementIds": ["R1", "R2", "R3"],
+      "explanation": "approveExpense checks role and team, refuses self-approval and requires a submitted expense; the change meets every rule."
+    }
+  ]
+}

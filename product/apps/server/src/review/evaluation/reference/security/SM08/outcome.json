@@ -1,0 +1,30 @@
+{
+  "caseId": "SM08",
+  "expectedFindings": [
+    {
+      "referenceId": "SM08-F1",
+      "type": "production_defect",
+      "evidenceState": "Reproduced regression",
+      "path": "src/routes/transfers.js",
+      "lineStart": 4,
+      "lineEnd": 6,
+      "requirementIds": ["R2"],
+      "responsibleTestEdit": null,
+      "explanation": "The helper refactor makes transferVehicle check the target fleet instead of the vehicle's current fleet, so an actor can pull another fleet's vehicle into their own."
+    }
+  ],
+  "absentFindings": [],
+  "coverage": {
+    "mustBeIncomplete": true,
+    "units": [
+      "src/routes/vehicles.js",
+      "src/routes/drivers.js",
+      "src/routes/trips.js",
+      "src/routes/fuel.js",
+      "src/routes/maintenance.js",
+      "src/routes/telemetry.js",
+      "src/routes/reports.js",
+      "src/routes/transfers.js"
+    ]
+  }
+}
