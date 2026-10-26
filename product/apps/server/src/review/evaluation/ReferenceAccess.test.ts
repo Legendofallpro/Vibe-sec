@@ -28,9 +28,14 @@ const modulesTouchingReference = async (root: string) => {
     if (!entry.isFile() || !entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts")) continue;
     if (/^(fixtures|reference|runs)\//.test(relativePath)) continue;
     const text = await readFile(path, "utf8");
-    // Property access to a reference directory, or building a path into reference/. The bare
-    // literal "reference" is also a replay scenario kind, so on its own it does not count.
-    if (/\.referenceDirectory\b|join\([^)]*["']reference["']|["']reference\//.test(text))
+    // Property access to a reference directory, or building a path into reference/, including
+    // from a path-segment array such as ["reference", "security"]. The bare literal "reference"
+    // is also a replay scenario kind, so on its own it does not count.
+    if (
+      /\.referenceDirectory\b|join\([^)]*["']reference["']|["']reference\/|\[\s*["']reference["']\s*[,\]]/.test(
+        text,
+      )
+    )
       touching.push(relativePath);
   }
   return touching.sort();
@@ -48,7 +53,11 @@ describe("reference access", () => {
         join(planted, "scripts", "leaky.ts"),
         'import { join } from "node:path";\nexport const outcome = (root: string) => join(root, "reference", "D01");\n',
       );
-      expect(await disallowedModules(planted)).toEqual(["scripts/leaky.ts"]);
+      await writeFile(
+        join(planted, "Spread.ts"),
+        'import { join } from "node:path";\nconst segments = ["reference", "security"];\nexport const outcome = (root: string) => join(root, ...segments, "SM01");\n',
+      );
+      expect(await disallowedModules(planted)).toEqual(["Spread.ts", "scripts/leaky.ts"]);
     } finally {
       await rm(planted, { recursive: true, force: true });
     }

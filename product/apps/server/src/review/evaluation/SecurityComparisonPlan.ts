@@ -29,10 +29,24 @@ export class PlanRefusedError extends Schema.TaggedError<PlanRefusedError>()("Pl
 const AUTOMATIC_MODE_CASES: ReadonlySet<string> = new Set(["SM08"]);
 const AUTOMATIC_MODE_LIMITS = { jobMs: 90_000, modelRequests: 6 } as const;
 
+/** The automatic-mode budget; no per-task limit may exceed the job limit it sits inside. */
+const automaticModeBudget = (limits: C.ReviewLimits): C.ReviewLimits => ({
+  ...limits,
+  ...AUTOMATIC_MODE_LIMITS,
+  taskMs: Math.min(limits.taskMs, AUTOMATIC_MODE_LIMITS.jobMs),
+  checkMs: Math.min(limits.checkMs, AUTOMATIC_MODE_LIMITS.jobMs),
+  preparationMs: Math.min(limits.preparationMs, AUTOMATIC_MODE_LIMITS.jobMs),
+});
+
 export interface SecurityPlanCase {
   readonly caseId: string;
   /** Digests of the review inputs; a runner materializes them from the case directory. */
   readonly inputs: CaseDigests;
+  /**
+   * The same for every system. The agent baseline counts turns, not model requests, so a runner
+   * applies `jobMs` as its wall-clock limit and `modelRequests` as its turn limit; one turn
+   * makes at least one request, so the agent never gets more requests than the reviewer.
+   */
   readonly budget: C.ReviewLimits;
 }
 
@@ -64,7 +78,13 @@ export const buildSecurityComparisonPlan = (input: {
   readonly records: ReadonlyArray<QualificationRecord>;
   readonly promptDigest: string;
 }): Effect.Effect<SecurityComparisonPlan, PlanRefusedError> => {
+  if (input.cases.length === 0)
+    return Effect.fail(new PlanRefusedError({ caseIds: [], reasons: ["the plan has no cases"] }));
   const refused: Array<{ caseId: string; reason: string }> = [];
+  const ids = input.cases.map((loaded) => loaded.record.id);
+  for (const caseId of new Set(ids))
+    if (ids.indexOf(caseId) !== ids.lastIndexOf(caseId))
+      refused.push({ caseId, reason: `${caseId} is listed twice` });
   for (const loaded of input.cases) {
     const caseId = loaded.record.id;
     const record = input.records.find((entry) => entry.caseId === caseId);
@@ -92,7 +112,7 @@ export const buildSecurityComparisonPlan = (input: {
     caseId: loaded.record.id,
     inputs: { ...loaded.computed },
     budget: AUTOMATIC_MODE_CASES.has(loaded.record.id)
-      ? { ...input.baseProfile.limits, ...AUTOMATIC_MODE_LIMITS }
+      ? automaticModeBudget(input.baseProfile.limits)
       : { ...input.baseProfile.limits },
   }));
   const reviewer = (securityMethod: SecurityMethod): SecurityRunSpec => ({

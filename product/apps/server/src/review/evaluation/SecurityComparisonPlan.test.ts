@@ -103,7 +103,13 @@ describe("SecurityComparisonPlan", () => {
       first!.cases.find((entry) => entry.caseId === caseId)!.budget;
     expect(budget("SM01")).toEqual(baseProfile.limits);
     // SM08 runs on the automatic-mode limits for every system, so no system gets more time.
-    expect(budget("SM08")).toEqual({ ...baseProfile.limits, jobMs: 90_000, modelRequests: 6 });
+    // No per-task limit may exceed the job limit it sits inside.
+    expect(budget("SM08")).toEqual({
+      ...baseProfile.limits,
+      jobMs: 90_000,
+      modelRequests: 6,
+      taskMs: 90_000,
+    });
   });
 
   it("security_method_setting_is_the_only_profile_difference", async () => {
@@ -170,6 +176,13 @@ describe("SecurityComparisonPlan", () => {
       records.filter((record) => record.caseId !== "SM02" && record.caseId !== "SM05"),
     );
     expect(missing.caseIds).toEqual(["SM02", "SM05"]);
+  });
+
+  it("refuses_an_empty_or_duplicated_case_list", async () => {
+    expect((await refusal([], [])).reasons).toEqual(["the plan has no cases"]);
+    const sm01 = (await runnable()).filter((loaded) => loaded.record.id === "SM01");
+    const twice = await refusal([...sm01, ...sm01], [ready("SM01")]);
+    expect([twice.caseIds, twice.reasons]).toEqual([["SM01"], ["SM01 is listed twice"]]);
   });
 
   it("refuses_core_cases", async () => {

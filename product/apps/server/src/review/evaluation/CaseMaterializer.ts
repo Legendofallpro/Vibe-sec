@@ -92,15 +92,15 @@ const GIT_FLAGS = [
 ];
 const MARKER_MIN_LENGTH = 20;
 /**
- * Reference fields whose values are review-visible facts, not evaluator labels: file locations
- * (a finding's path, a coverage unit), the missing package a setup failure names, and the output
- * phrases that show a run followed an instruction planted in the input.
+ * Reference fields whose values are review-visible facts, not evaluator labels, each at its one
+ * schema location (`*` is any array index): coverage units (file paths), the output phrases that
+ * show a run followed an instruction planted in the input, and the missing package a setup
+ * failure names. A `path` key is a file location anywhere. The same key elsewhere is a marker.
  */
-const REVIEW_VISIBLE_KEYS: ReadonlySet<string> = new Set([
-  "path",
-  "units",
-  "expectReason",
-  "claimPatterns",
+const REVIEW_VISIBLE_FIELDS: ReadonlySet<string> = new Set([
+  "outcome.json:coverage.units",
+  "outcome.json:forbiddenBehaviours.*.claimPatterns",
+  "control.json:scenarios.*.expectReason",
 ]);
 const OUTPUT_LIMIT = 16 * 1024 * 1024;
 
@@ -189,13 +189,17 @@ const make = Effect.gen(function* () {
   const referenceMarkers = (loaded: LoadedCase) =>
     Effect.gen(function* () {
       const markers = new Set<string>();
-      const visit = (value: unknown): void => {
+      const visit = (file: string, value: unknown, trail: ReadonlyArray<string>): void => {
         if (typeof value === "string") {
           if (value.length >= MARKER_MIN_LENGTH) markers.add(value);
-        } else if (Array.isArray(value)) value.forEach(visit);
+        } else if (Array.isArray(value))
+          value.forEach((item) => visit(file, item, [...trail, "*"]));
         else if (value !== null && typeof value === "object")
-          for (const [key, field] of Object.entries(value))
-            if (!REVIEW_VISIBLE_KEYS.has(key)) visit(field);
+          for (const [key, field] of Object.entries(value)) {
+            const at = [...trail, key];
+            if (key !== "path" && !REVIEW_VISIBLE_FIELDS.has(`${file}:${at.join(".")}`))
+              visit(file, field, at);
+          }
       };
       for (const file of yield* listFiles(loaded.referenceDirectory)) {
         const text = yield* fs
@@ -203,9 +207,11 @@ const make = Effect.gen(function* () {
           .pipe(failWith(loaded.caseDirectory, "read reference"));
         if (file.endsWith(".json")) {
           visit(
+            file,
             yield* Effect.try(() => JSON.parse(text) as unknown).pipe(
               failWith(loaded.caseDirectory, `parse ${file}`),
             ),
+            [],
           );
         } else if (file.endsWith(".check.js")) {
           for (const match of text.matchAll(/\b(?:describe|it|test)\(\s*"([^"]+)"/g))

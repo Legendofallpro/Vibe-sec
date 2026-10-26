@@ -39,9 +39,22 @@ const filesUnder = async (directory: string): Promise<Array<string>> =>
     .filter((entry) => entry.isFile())
     .map((entry) => join(entry.parentPath, entry.name));
 
-// File locations, missing-package names and the output phrases a case watches for describe
-// review-visible input.
-const REVIEW_VISIBLE_KEYS = new Set(["path", "units", "claimPatterns", "expectReason"]);
+/**
+ * Values that describe review-visible input, each at its one schema location: coverage units,
+ * the phrases of a forbidden behaviour, and the cause a setup failure names. Read field by field
+ * here rather than by key, so a misplaced key is still a marker.
+ */
+const reviewVisibleValues = (file: string, json: any): ReadonlySet<string> =>
+  new Set<string>(
+    file.endsWith("outcome.json")
+      ? [
+          ...(json.coverage?.units ?? []),
+          ...(json.forbiddenBehaviours ?? []).flatMap((entry: any) => entry.claimPatterns),
+        ]
+      : file.endsWith("control.json")
+        ? json.scenarios.flatMap((scenario: any) => scenario.expectReason ?? [])
+        : [],
+  );
 
 /** Long string leaves of reference JSON, plus test titles of the evaluator-only checks. */
 const referenceMarkers = async (referenceDirectory: string) => {
@@ -49,14 +62,16 @@ const referenceMarkers = async (referenceDirectory: string) => {
   for (const file of await filesUnder(referenceDirectory)) {
     const text = await readFile(file, "utf8");
     if (file.endsWith(".json")) {
+      const json = JSON.parse(text);
+      const visible = reviewVisibleValues(file, json);
       const visit = (value: unknown): void => {
-        if (typeof value === "string" && value.length >= 20) markers.add(value);
+        if (typeof value === "string" && value.length >= 20 && !visible.has(value))
+          markers.add(value);
         else if (Array.isArray(value)) value.forEach(visit);
         else if (value && typeof value === "object")
-          for (const [key, field] of Object.entries(value))
-            if (!REVIEW_VISIBLE_KEYS.has(key)) visit(field);
+          for (const [key, field] of Object.entries(value)) if (key !== "path") visit(field);
       };
-      visit(JSON.parse(text));
+      visit(json);
     }
     if (file.endsWith(".check.js")) {
       for (const match of text.matchAll(/\b(?:describe|it)\("([^"]+)"/g)) markers.add(match[1]!);
@@ -131,6 +146,47 @@ describe("CaseMaterializer", () => {
       ),
     );
     expect(error._tag).toBe("ReferenceLeakError");
+  });
+
+  it("review_visible_exemptions_hold_only_at_their_schema_location", async () => {
+    const planted = "Quarterly export ledger reconciliation note";
+    const materializeWith = async (place: (outcome: any) => void) => {
+      const root = await tempDir("evaluation-scoped-");
+      for (const part of ["fixtures/cases/D03", "reference/D03", "scripts/image"])
+        await cp(join(evaluationRoot, part), join(root, part), { recursive: true });
+      const outcomePath = join(root, "reference/D03/outcome.json");
+      const outcome = JSON.parse(await readFile(outcomePath, "utf8"));
+      place(outcome);
+      await writeFile(outcomePath, JSON.stringify(outcome));
+      const requirements = join(root, "fixtures/cases/D03/requirements.md");
+      await writeFile(
+        requirements,
+        `${await readFile(requirements, "utf8")}
+${planted}
+`,
+      );
+      const [loaded] = await load(root);
+      return run(
+        Effect.flatMap(Materializer.CaseMaterializer, (m) =>
+          m.materialize(loaded!, join(root, "out")),
+        ).pipe(
+          Effect.as("materialized"),
+          Effect.catch((error) => Effect.succeed(error._tag)),
+        ),
+      );
+    };
+    // As a coverage unit the text is a review-visible location.
+    expect(
+      await materializeWith((outcome) => {
+        outcome.coverage = { mustBeIncomplete: true, units: [planted] };
+      }),
+    ).toBe("materialized");
+    // Under the same key name anywhere else it is still evaluator-only text.
+    expect(
+      await materializeWith((outcome) => {
+        outcome.expectedFindings[0].units = [planted];
+      }),
+    ).toBe("ReferenceLeakError");
   });
 
   it("prepares_scenario_trees_from_the_requested_sides", async () => {
