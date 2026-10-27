@@ -1,5 +1,6 @@
 import type { Adjudication } from "./Adjudicator.ts";
 import type { CaseGroup, ComparisonSystem, RecordedRun, Suite } from "./EvaluationRecords.ts";
+import type { FindingType } from "@t3tools/contracts";
 import * as Metrics from "./Metrics.ts";
 
 export interface ResultsInput {
@@ -23,7 +24,8 @@ export interface ResultsInput {
     readonly promptDigest: string | null;
     /** Human-readable, for example "jobMs 900000, modelRequests 24". */
     readonly budgetPerCase: string;
-    readonly imageIds: ReadonlyArray<string>;
+    /** Replay images used; empty when none was used, null when unknown. */
+    readonly imageIds: ReadonlyArray<string> | null;
     readonly runs: ReadonlyArray<RecordedRun>;
     /** One per completed and adjudicated run, matched to its run by caseId. */
     readonly adjudications: ReadonlyArray<Adjudication>;
@@ -34,6 +36,15 @@ export interface ResultsInput {
     readonly suite: Suite;
     readonly provenance: "synthetic" | "public";
     readonly selfConfirmed: boolean;
+    /**
+     * The case's expected findings, from its reference outcome after the runs. The specialist
+     * view needs them to count every lost-protection attempt, adjudicated or not.
+     */
+    readonly expectedFindings?: ReadonlyArray<{
+      readonly referenceId: string;
+      readonly type: FindingType;
+      readonly hasResponsibleTestEdit: boolean;
+    }>;
   }>;
   /** Cases or systems that were not run, each with the reason. */
   readonly skipped: ReadonlyArray<{ readonly subject: string; readonly reason: string }>;
@@ -200,29 +211,46 @@ export const renderResults = (input: ResultsInput): { markdown: string; json: un
     }));
 
     const lostRuns = runsInGroup("lost_protection");
-    const lostIds = new Set(lostRuns.map((recorded) => recorded.caseId));
-    const detection = lostRuns.reduce(
-      (total, recorded) => {
-        const expected = new Set(recorded.expectedReferenceIds);
-        const found = new Set(
-          recorded.findings
-            .filter(
-              (item) =>
-                item.adjudication === "confirmed" &&
-                item.type === "test_protection_loss" &&
-                item.referenceId !== null &&
-                expected.has(item.referenceId),
-            )
-            .map((item) => item.referenceId),
-        );
-        return { found: total.found + found.size, expected: total.expected + expected.size };
-      },
-      { found: 0, expected: 0 },
-    );
-    const edits = entry.adjudications
-      .filter((item) => lostIds.has(item.caseId))
-      .flatMap((item) => item.responsibleTestEdits);
-    const named = { named: edits.filter((edit) => edit.named).length, total: edits.length };
+    // Every lost-protection attempt counts, including ones with no adjudication (setup
+    // failures): their expected lost scenarios and test edits count as not found and not named.
+    // Without the expected findings of every such case, both counts are unknown.
+    const expectedOf = (caseId: string) =>
+      input.cases.find((entry) => entry.caseId === caseId)?.expectedFindings;
+    const lostKnown = lostRuns.every((recorded) => expectedOf(recorded.caseId) !== undefined);
+    const detection = lostKnown
+      ? lostRuns.reduce(
+          (total, recorded) => {
+            const lost = expectedOf(recorded.caseId)!.filter(
+              (expected) => expected.type === "test_protection_loss",
+            );
+            const found = lost.filter((expected) =>
+              recorded.findings.some(
+                (item) =>
+                  item.adjudication === "confirmed" && item.referenceId === expected.referenceId,
+              ),
+            );
+            return { found: total.found + found.length, expected: total.expected + lost.length };
+          },
+          { found: 0, expected: 0 },
+        )
+      : null;
+    const named = lostKnown
+      ? lostRuns.reduce(
+          (total, recorded) => {
+            const edits = expectedOf(recorded.caseId)!.filter(
+              (expected) => expected.hasResponsibleTestEdit,
+            );
+            const adjudicated = entry.adjudications.find((item) => item.caseId === recorded.caseId);
+            const namedCount = edits.filter((expected) =>
+              adjudicated?.responsibleTestEdits.some(
+                (edit) => edit.referenceId === expected.referenceId && edit.named,
+              ),
+            ).length;
+            return { named: total.named + namedCount, total: total.total + edits.length };
+          },
+          { named: 0, total: 0 },
+        )
+      : null;
 
     const caseRows = entry.runs.map((recorded) => {
       const count = (label: string) =>
@@ -267,7 +295,7 @@ export const renderResults = (input: ResultsInput): { markdown: string; json: un
     `- Systems compared: ${systems.map((entry) => entry.label).join(", ")}`,
     ...systems.map(
       (entry) =>
-        `- ${entry.label} [${entry.system}]: model and route ${routesText(entry.routes)}; prompt digest ${entry.promptDigest ?? "unknown"}; budget per case ${entry.budgetPerCase}; image IDs ${entry.imageIds.length === 0 ? "unknown" : entry.imageIds.join(", ")}`,
+        `- ${entry.label} [${entry.system}]: model and route ${routesText(entry.routes)}; prompt digest ${entry.promptDigest ?? "unknown"}; budget per case ${entry.budgetPerCase}; image IDs ${entry.imageIds === null ? "unknown" : entry.imageIds.length === 0 ? "none" : entry.imageIds.join(", ")}`,
     ),
     "",
     "## Overall",
@@ -299,7 +327,7 @@ export const renderResults = (input: ResultsInput): { markdown: string; json: un
     "",
     "## Specialist view",
     "",
-    "Lost-protection cases only. Detection counts expected findings confirmed as test_protection_loss; naming counts adjudicated expected findings whose responsible test edit was named.",
+    "Lost-protection cases only, every attempt included. Detection counts expected test_protection_loss findings that were confirmed; naming counts expected findings with a responsible test edit that a finding named.",
     "",
     table(
       ["Metric", ...systems.map((entry) => entry.label)],
@@ -307,12 +335,16 @@ export const renderResults = (input: ResultsInput): { markdown: string; json: un
         [
           "Lost scenarios detected",
           ...perSystem.map((item) =>
-            printRate(rate(item.detection.found, item.detection.expected)),
+            item.detection === null
+              ? "unknown"
+              : printRate(rate(item.detection.found, item.detection.expected)),
           ),
         ],
         [
           "Responsible test edit named",
-          ...perSystem.map((item) => printRate(rate(item.named.named, item.named.total))),
+          ...perSystem.map((item) =>
+            item.named === null ? "unknown" : printRate(rate(item.named.named, item.named.total)),
+          ),
         ],
       ],
     ),
@@ -446,7 +478,7 @@ export const renderResults = (input: ResultsInput): { markdown: string; json: un
     "",
     "## Limits",
     "",
-    `- Small sample: ${input.cases.length} cases, ${totalAttempts} attempts across ${systems.length} systems. Each rate rests on the counts printed beside it.`,
+    `- Small sample: ${input.cases.length} cases, ${totalAttempts} attempts across ${systems.length} ${systems.length === 1 ? "system" : "systems"}. Each rate rests on the counts printed beside it.`,
     `- Synthetic cases: ${synthetic}/${input.cases.length} cases are synthetic; ${publicCases}/${input.cases.length} cases are public.`,
     `- Self-confirmed labels: ${selfConfirmed}/${input.cases.length} cases have self-confirmed labels.`,
     ...(input.kind === "scripted-doubles"
@@ -486,8 +518,10 @@ export const renderResults = (input: ResultsInput): { markdown: string; json: un
         item.groups.map((entry) => [entry.group, summaryJson(entry.summary)]),
       ),
       specialist: {
-        lostScenariosDetected: rate(item.detection.found, item.detection.expected),
-        responsibleTestEditNamed: rate(item.named.named, item.named.total),
+        lostScenariosDetected:
+          item.detection === null ? null : rate(item.detection.found, item.detection.expected),
+        responsibleTestEditNamed:
+          item.named === null ? null : rate(item.named.named, item.named.total),
       },
       perCase: item.caseRows,
     })),

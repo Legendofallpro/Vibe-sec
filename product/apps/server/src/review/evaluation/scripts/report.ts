@@ -7,6 +7,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as Schema from "effect/Schema";
+import * as C from "@t3tools/contracts";
 import { CaseGroup, ComparisonSystem, RecordedRun, Suite } from "../EvaluationRecords.ts";
 import { renderResults } from "../ResultsReport.ts";
 
@@ -52,7 +53,7 @@ const ResultsInput = Schema.Struct({
       ),
       promptDigest: Schema.NullOr(Schema.String),
       budgetPerCase: Schema.String,
-      imageIds: Schema.Array(Schema.String),
+      imageIds: Schema.NullOr(Schema.Array(Schema.String)),
       runs: Schema.Array(RecordedRun),
       adjudications: Schema.Array(Adjudication),
     }),
@@ -64,6 +65,15 @@ const ResultsInput = Schema.Struct({
       suite: Suite,
       provenance: Schema.Literals(["synthetic", "public"]),
       selfConfirmed: Schema.Boolean,
+      expectedFindings: Schema.optionalKey(
+        Schema.Array(
+          Schema.Struct({
+            referenceId: Schema.String,
+            type: C.FindingType,
+            hasResponsibleTestEdit: Schema.Boolean,
+          }),
+        ),
+      ),
     }),
   ),
   skipped: Schema.Array(Schema.Struct({ subject: Schema.String, reason: Schema.String })),

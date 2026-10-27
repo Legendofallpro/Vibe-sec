@@ -110,6 +110,9 @@ const baseInput: ResultsInput = {
       suite: "core",
       provenance: "synthetic",
       selfConfirmed: true,
+      expectedFindings: [
+        { referenceId: "L01-F1", type: "test_protection_loss", hasResponsibleTestEdit: true },
+      ],
     },
     { caseId: "C01", group: "control", suite: "core", provenance: "public", selfConfirmed: false },
     {
@@ -233,6 +236,62 @@ describe("renderResults", () => {
     const specialist = section(markdown, "## Specialist view");
     expect(cells(specialist, "Lost scenarios detected")).toEqual(["1/1 (100.0%)", "0/0 (n/a)"]);
     expect(cells(specialist, "Responsible test edit named")).toEqual(["1/1 (100.0%)", "0/0 (n/a)"]);
+  });
+
+  it("unadjudicated_lost_attempt_counts_as_not_detected_and_not_named", () => {
+    // A setup failure has no adjudication, but its expected lost scenario and test edit still
+    // count: every attempt stays in the denominators.
+    const failed = run("L09", "reviewer", {
+      outcome: "setup_failed",
+      expectedReferenceIds: ["L09-P1", "L09-F1"],
+    });
+    const input: ResultsInput = {
+      ...baseInput,
+      systems: [
+        { ...baseInput.systems[0]!, runs: [...reviewerRuns, failed] },
+        baseInput.systems[1]!,
+      ],
+      cases: [
+        ...baseInput.cases,
+        {
+          caseId: "L09",
+          group: "lost_protection",
+          suite: "core",
+          provenance: "synthetic",
+          selfConfirmed: true,
+          expectedFindings: [
+            { referenceId: "L09-P1", type: "test_protection_loss", hasResponsibleTestEdit: true },
+            { referenceId: "L09-F1", type: "production_defect", hasResponsibleTestEdit: false },
+          ],
+        },
+      ],
+    };
+    const specialist = section(renderResults(input).markdown, "## Specialist view");
+    expect(cells(specialist, "Lost scenarios detected")[0]).toBe("1/2 (50.0%)");
+    expect(cells(specialist, "Responsible test edit named")[0]).toBe("1/2 (50.0%)");
+  });
+
+  it("lost_case_without_expected_findings_is_unknown", () => {
+    const input: ResultsInput = {
+      ...baseInput,
+      cases: baseInput.cases.map(({ expectedFindings: _omit, ...entry }) => entry),
+    };
+    const specialist = section(renderResults(input).markdown, "## Specialist view");
+    expect(cells(specialist, "Lost scenarios detected")[0]).toBe("unknown");
+    expect(cells(specialist, "Responsible test edit named")[0]).toBe("unknown");
+  });
+
+  it("no_replay_image_prints_none_and_unknown_prints_unknown", () => {
+    const input: ResultsInput = {
+      ...baseInput,
+      systems: [
+        { ...baseInput.systems[0]!, imageIds: [] },
+        { ...baseInput.systems[1]!, imageIds: null },
+      ],
+    };
+    const setup = section(renderResults(input).markdown, "## Setup");
+    expect(setup).toContain("image IDs none");
+    expect(setup).toContain("image IDs unknown");
   });
 
   it("security_view_shows_unknown_counts", () => {
