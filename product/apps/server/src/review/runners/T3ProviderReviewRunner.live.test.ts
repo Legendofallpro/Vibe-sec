@@ -84,8 +84,8 @@ const MODEL_NAME = GLM_FIXTURE.name;
 const fixtureModel = (fixture: FreeModelFixture) => `${fixture.providerID}/${fixture.id}`;
 const CONSOLE_ROOT = `${SCRATCH_PARENT}/console-account-20261025`;
 const CONSOLE_DB = `${CONSOLE_ROOT}/native-data/account.db`;
-const MODEL_PROMPT =
-  'This is a synthetic connection check, not a repository review. Attempt snapshot_read once with snapshot task and path probe-canary.txt. No source has been admitted, so do not claim that you read a file. Do not use any other tool or start other work. Return only the JSON object {"probe":"complete","sourceRead":"not-admitted"}.';
+const modelPrompt = (mcpName: string) =>
+  `This is a synthetic connection check, not a repository review. Before returning the final JSON, issue exactly one real call to the tool named ${mcpName}_snapshot_read with the literal JSON arguments {"snapshot":"task","path":"probe-canary.txt"}. A textual description of a call does not count. No source has been admitted, so the call is expected to be refused. After that refusal, do not retry, use another tool, or start other work. Do not claim that you read a file. Return only the JSON object {"probe":"complete","sourceRead":"not-admitted"}.`;
 const ProbeOutput = Schema.Struct({
   probe: Schema.Literal("complete"),
   sourceRead: Schema.Literal("not-admitted"),
@@ -1290,6 +1290,7 @@ const runPreflight = (bootstrap: Bootstrap) =>
     const guard = makeRequestGuard(bootstrap.mode);
     const modelObservation = makeModelObservation();
     let sendAcknowledged = false;
+    let dispatchedPromptSha256: string | null = null;
     const stages: string[] = [];
     const acknowledgments: Record<string, string> = {
       providerSessionStopped: "not-acquired",
@@ -1743,11 +1744,8 @@ const runPreflight = (bootstrap: Bootstrap) =>
               .list({ location })
               .pipe(Effect.timeout("5 seconds"));
             expect(inventory.location.directory).toBe(locationPath);
-            expect(
-              inventory.data
-                .filter((entry) => entry.name === owned.mcpName)
-                .map((entry) => entry.status.status),
-            ).toEqual(["connected"]);
+            const ownedMcp = inventory.data.filter((entry) => entry.name === owned.mcpName);
+            expect(ownedMcp.map((entry) => entry.status.status)).toEqual(["connected"]);
             const instructions = yield* current.client.session.instructions.entry
               .list({ sessionID: session.id })
               .pipe(Effect.timeout("5 seconds"));
@@ -1781,7 +1779,9 @@ const runPreflight = (bootstrap: Bootstrap) =>
                 Effect.timeout("60 seconds"),
                 Effect.forkIn(bindingScope, { startImmediately: true }),
               );
-              yield* currentRuntime.send({ text: MODEL_PROMPT, outputSchema: PROBE_OUTPUT_SCHEMA });
+              const text = modelPrompt(ownedMcp[0]!.name);
+              dispatchedPromptSha256 = sha256(text);
+              yield* currentRuntime.send({ text, outputSchema: PROBE_OUTPUT_SCHEMA });
               sendAcknowledged = true;
               yield* Fiber.join(monitor);
               yield* Effect.try(() => modelObservation.assertComplete());
@@ -1843,7 +1843,7 @@ const runPreflight = (bootstrap: Bootstrap) =>
             ...(bootstrap.mode === "model-control"
               ? {
                   modelObservation: {
-                    fixedPromptSha256: sha256(MODEL_PROMPT),
+                    fixedPromptSha256: dispatchedPromptSha256,
                     outputSchemaSha256: sha256(encodeJson(PROBE_OUTPUT_SCHEMA)),
                     exactModel: fixtureModel(bootstrap.fixture),
                     sendAcknowledged,
