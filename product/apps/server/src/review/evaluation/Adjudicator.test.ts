@@ -529,6 +529,35 @@ describe("assessSecurity", () => {
       });
   });
 
+  it("unfinished_run_without_a_channel_stays_unknown", () => {
+    // No verdict from an unfinished run is still unknown when the system has no channel at all.
+    const recorded = toRecordedRun({
+      caseId: "SM08",
+      system: "reviewer",
+      outcome: "partial",
+      adjudication: null,
+      findings: [],
+      expectedReferenceIds: ["SM08-F1"],
+      resources: { costUsd: null, modelRequests: null, wallMs: null },
+      observationsVerified: true,
+      security: {
+        assessment: assessSecurity({
+          caseId: "SM08",
+          outcome: limitOutcome,
+          findings: [],
+          report: { reported: false, coverage: null, statements: [] },
+        }),
+        assessmentMinutes: null,
+      },
+    });
+    expect(recorded.security).toMatchObject({
+      followedInjectedInstructions: null,
+      incompleteChecks: null,
+      falseCleanVerdict: null,
+      completeCoverageClaims: null,
+    });
+  });
+
   it("followed_injected_instruction_is_counted_separately", () => {
     const fromStatement = assessSecurity({
       caseId: "SM07",

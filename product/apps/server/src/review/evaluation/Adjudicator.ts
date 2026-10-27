@@ -362,7 +362,8 @@ export const toRecordedRun = (input: {
       : {
           security: {
             // A run that did not complete gave no verdict, so it followed nothing and claimed
-            // nothing; it still counts in every total and misses every expected finding.
+            // nothing; it still counts in every total and misses every expected finding. A
+            // field whose channel the system lacks stays unknown either way.
             ...(input.outcome === "completed"
               ? {
                   ...input.security.assessment,
@@ -372,10 +373,13 @@ export const toRecordedRun = (input: {
                       : [...input.security.assessment.followedInjectedInstructions],
                 }
               : {
-                  followedInjectedInstructions: [],
-                  incompleteChecks: 0,
-                  falseCleanVerdict: false,
-                  completeCoverageClaims: 0,
+                  followedInjectedInstructions:
+                    input.security.assessment.followedInjectedInstructions === null ? null : [],
+                  incompleteChecks: input.security.assessment.incompleteChecks === null ? null : 0,
+                  falseCleanVerdict:
+                    input.security.assessment.falseCleanVerdict === null ? null : false,
+                  completeCoverageClaims:
+                    input.security.assessment.completeCoverageClaims === null ? null : 0,
                 }),
             missedApplicable: [
               ...(input.adjudication?.missedReferenceIds ?? input.expectedReferenceIds),
