@@ -309,32 +309,121 @@ describe("reviewer report converter", () => {
       expect(() => Schema.decodeUnknownSync(EmittedFinding)(finding)).not.toThrow();
   });
 
-  it("unknown_report_shape_fails_loudly", async () => {
+  it("missing_required_report_field_fails_loudly", async () => {
     const json = await renderRealExport();
     const variants: ReadonlyArray<(report: Json) => void> = [
-      (report) => (report.findings[0].extra = true),
-      (report) => delete report.findings[0].potentialImpact,
-      (report) => {
-        report.findings[0].candidate.lineNumber = report.findings[0].candidate.line;
-        delete report.findings[0].candidate.line;
-      },
-      (report) => (report.findings[0].decision.surprise = 1),
-      (report) => (report.checks[0].surprise = 1),
-      (report) => (report.checks[0].phases[1].surprise = 1),
+      (report) => delete report.findings[0].candidate.line,
+      (report) => (report.findings[0].candidate.line = "1"),
+      (report) => delete report.findings[0].candidate,
+      (report) => delete report.findings[0].decision.observationIds,
+      (report) => delete report.checks[0].phases[1].stdout,
+      (report) => delete report.checks[0].executionCompleteness,
+      (report) => (report.checks[0].phases[1].stdout.truncated = "no"),
+      (report) => delete report.version,
       (report) => (report.version = 2),
       (report) => (report.state = "finished"),
       (report) => delete report.checks,
       (report) => (report.findings = {}),
+      (report) => (report.actualRoutes = [{ taskId: "t", usage: null }]),
     ];
     for (const mutate of variants)
       expect(() => convert(derive(json, mutate))).toThrow(ReportShapeError);
     expect(() => convert("not json")).toThrow(ReportShapeError);
-    // Unknown top-level fields stay allowed: the export carries many fields this does not read.
-    expect(() => convert(derive(json, (report) => (report.newTopLevel = 1)))).not.toThrow();
     for (const state of ["queued", "running", "cancelling"])
       expect(() => convert(derive(json, (report) => (report.state = state)))).toThrow(
         ReportShapeError,
       );
+  });
+
+  it("extra_report_fields_are_ignored", async () => {
+    const json = await renderRealExport();
+    const expected = convert(json);
+    const extra = derive(json, (report) => {
+      report.newTopLevel = { providerFacts: [1] };
+      report.findings[0].extra = true;
+      report.findings[0].candidate.confidence = 0.9;
+      report.findings[0].decision.surprise = "x";
+      report.checks[0].surprise = 1;
+      report.checks[0].phases[1].surprise = 1;
+      report.checks[0].phases[1].stdout.encoding = "utf8";
+      report.checks[0].phases[1].completion.newProofField = true;
+    });
+    expect(convert(extra)).toEqual(expected);
+  });
+
+  it("provider_usage_is_copied_when_every_attempt_reports_it", async () => {
+    const json = await renderRealExport();
+    const converted = convert(
+      derive(json, (report) => {
+        report.requestCount = 4;
+        report.actualRoutes = [
+          {
+            taskId: "a",
+            actualModel: "model-b",
+            usage: { providerUsage: { input_tokens: 9, output_tokens: 3, cost_usd: 0.5 } },
+          },
+          {
+            taskId: "b",
+            actualModel: "model-a",
+            usage: { inputTokens: 1, outputTokens: 2, total_cost_usd: 0.25 },
+          },
+          {
+            taskId: "c",
+            actualModel: "model-a",
+            usage: { costUsd: 0.25, input_tokens: 5, outputTokens: 0 },
+          },
+        ];
+      }),
+    );
+    expect(converted.usage).toEqual({
+      modelRequests: 4,
+      costUsd: 1,
+      inputTokens: 15,
+      outputTokens: 5,
+      actualModels: ["model-a", "model-b"],
+      actualModelsComplete: true,
+    });
+  });
+
+  it("usage_stays_unknown_when_any_attempt_lacks_it", async () => {
+    const json = await renderRealExport();
+    const withRoutes = (routes: ReadonlyArray<unknown> | undefined, requestCount?: unknown) =>
+      convert(
+        derive(json, (report) => {
+          report.requestCount = requestCount;
+          if (routes === undefined) delete report.actualRoutes;
+          else report.actualRoutes = routes;
+        }),
+      ).usage;
+    const full = { actualModel: "m", usage: { input_tokens: 1, output_tokens: 1, cost_usd: 1 } };
+    const unknown = {
+      modelRequests: null,
+      costUsd: null,
+      inputTokens: null,
+      outputTokens: null,
+      actualModels: [],
+      actualModelsComplete: false,
+    };
+    // Nothing reported by the report at all.
+    expect(withRoutes(undefined)).toEqual(unknown);
+    expect(withRoutes([])).toEqual(unknown);
+    // One attempt without cost, model "unknown", and junk numbers: those totals stay unknown.
+    expect(
+      withRoutes(
+        [full, { actualModel: "unknown", usage: { input_tokens: 2, output_tokens: -1 } }],
+        -3,
+      ),
+    ).toEqual({
+      ...unknown,
+      inputTokens: 3,
+      actualModels: ["m"],
+    });
+    expect(
+      withRoutes([full, { actualModel: "m", usage: null }, { actualModel: "m" }], 1.5),
+    ).toEqual({ ...unknown, actualModels: ["m"], actualModelsComplete: true });
+    expect(withRoutes([{ actualModel: "m", usage: { input_tokens: "9", cost_usd: "1" } }])).toEqual(
+      { ...unknown, actualModels: ["m"], actualModelsComplete: true },
+    );
   });
 
   it("reproduction_backed_only_by_completed_observation_in_same_report", async () => {

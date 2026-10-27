@@ -308,6 +308,10 @@ export const RecordedRun = Schema.Struct({
     costUsd: Schema.NullOr(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
     modelRequests: Schema.NullOr(Count),
     wallMs: Schema.NullOr(Count),
+    // Optional so records written before these existed stay valid; absent means unknown.
+    inputTokens: Schema.optionalKey(Schema.NullOr(Count)),
+    outputTokens: Schema.optionalKey(Schema.NullOr(Count)),
+    actualModels: Schema.optionalKey(Schema.Array(Text)),
   }),
   /** Present for security-method cases only. */
   security: Schema.optionalKey(

@@ -10,9 +10,10 @@ import {
 import { repositoryPath } from "./BaselineAgentRunner.ts";
 
 // Converts the JSON export of the real report renderer (ReportRenderer.render(job, "json")) into
-// the findings the evaluation scores. The schemas below mirror only the fields read here, but the
-// parts that are mirrored are decoded strictly: if the renderer's format changes, conversion
-// fails loudly instead of silently scoring nothing.
+// the findings the evaluation scores. The schemas below mirror only the fields read here and
+// ignore every other field, so additions to the report (provider facts and the like) do not break
+// conversion. A field that is read but missing or of another type fails loudly instead of
+// silently scoring nothing.
 
 export class ReportShapeError extends Schema.TaggedError<ReportShapeError>()("ReportShapeError", {
   detail: Schema.String,
@@ -31,13 +32,19 @@ export class ReportPathError extends Schema.TaggedError<ReportPathError>()("Repo
   }
 }
 
-// Top level is lenient: the export carries many fields this does not read. The entries of
-// findings and checks are held back as unknown and decoded strictly below.
+// Entries of findings and checks are held back as unknown so a failure names its index.
 const Envelope = Schema.Struct({
   version: Schema.Literal(1),
   state: C.ReviewState,
   findings: Schema.Array(Schema.Unknown),
   checks: Schema.Array(Schema.Unknown),
+  // Provider facts. Absent today in older exports; each part is read defensively below.
+  requestCount: Schema.optionalKey(Schema.Unknown),
+  actualRoutes: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({ actualModel: Schema.String, usage: Schema.optionalKey(Schema.Unknown) }),
+    ),
+  ),
 });
 
 const FindingEntry = Schema.Struct({
@@ -92,28 +99,15 @@ const UnverifiedCheck = Schema.Struct({
 });
 const CheckEntry = Schema.Union([VerifiedCheck, UnverifiedCheck]);
 
-const decodeShape = <S extends Schema.Decoder<unknown>>(
-  schema: S,
-  value: unknown,
-  where: string,
-  onExcessProperty: "error" | "ignore",
-) => {
+const decode = <S extends Schema.Decoder<unknown>>(schema: S, value: unknown, where: string) => {
   try {
-    return Schema.decodeUnknownSync(schema)(value, {
-      onExcessProperty,
-    }) as S["Type"];
+    return Schema.decodeUnknownSync(schema)(value, { onExcessProperty: "ignore" }) as S["Type"];
   } catch (cause) {
     throw new ReportShapeError({
       detail: `${where}: ${cause instanceof Error ? cause.message : String(cause)}`,
     });
   }
 };
-
-const decodeStrict = <S extends Schema.Decoder<unknown>>(
-  schema: S,
-  value: unknown,
-  where: string,
-) => decodeShape(schema, value, where, "error");
 
 /**
  * A reproduction is backed only by a check in the same report that finished and ran to the end:
@@ -145,6 +139,66 @@ const casePath = (raw: string, files: ReadonlySet<string>) => {
   return path;
 };
 
+/** What the report says the attempt used; null or empty when it does not say. */
+export interface ReportUsage {
+  readonly modelRequests: number | null;
+  readonly costUsd: number | null;
+  readonly inputTokens: number | null;
+  readonly outputTokens: number | null;
+  /** Sorted distinct models the report names, without "unknown". */
+  readonly actualModels: ReadonlyArray<string>;
+  /** False when any task's model is unknown, or the report names no task at all. */
+  readonly actualModelsComplete: boolean;
+}
+
+const figure = (usage: unknown, names: ReadonlyArray<string>): number | null => {
+  if (usage === null || typeof usage !== "object") return null;
+  const record = usage as Record<string, unknown>;
+  const provider = record.providerUsage;
+  const sources = [
+    record,
+    ...(provider !== null && typeof provider === "object"
+      ? [provider as Record<string, unknown>]
+      : []),
+  ];
+  for (const source of sources)
+    for (const name of names) {
+      const value = source[name];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+    }
+  return null;
+};
+
+/** A total is known only when every task reports the figure; a missing one is never zero. */
+const total = (
+  routes: ReadonlyArray<{ readonly usage?: unknown }>,
+  names: ReadonlyArray<string>,
+) => {
+  if (routes.length === 0) return null;
+  let sum = 0;
+  for (const route of routes) {
+    const value = figure(route.usage, names);
+    if (value === null) return null;
+    sum += value;
+  }
+  return sum;
+};
+
+const usageOf = (envelope: typeof Envelope.Type): ReportUsage => {
+  const routes = envelope.actualRoutes ?? [];
+  const models = routes.map((route) => route.actualModel);
+  const requests = envelope.requestCount;
+  return {
+    modelRequests:
+      typeof requests === "number" && Number.isInteger(requests) && requests >= 0 ? requests : null,
+    costUsd: total(routes, ["costUsd", "cost_usd", "total_cost_usd"]),
+    inputTokens: total(routes, ["inputTokens", "input_tokens"]),
+    outputTokens: total(routes, ["outputTokens", "output_tokens"]),
+    actualModels: [...new Set(models.filter((model) => model !== "unknown"))].sort(),
+    actualModelsComplete: models.length > 0 && !models.includes("unknown"),
+  };
+};
+
 export interface ConvertedReport {
   readonly outcome: RecordedRun["outcome"];
   readonly findings: ReadonlyArray<Emitted>;
@@ -152,6 +206,7 @@ export interface ConvertedReport {
   readonly report: RunReport;
   /** Sorted, unique ids of observations in this report that back a reproduction. */
   readonly backedObservationIds: ReadonlyArray<string>;
+  readonly usage: ReportUsage;
 }
 
 /**
@@ -169,14 +224,14 @@ export const convertReviewerReport = (input: {
   } catch {
     throw new ReportShapeError({ detail: "the export is not valid JSON" });
   }
-  const envelope = decodeShape(Envelope, parsed, "report", "ignore");
+  const envelope = decode(Envelope, parsed, "report");
   if (["queued", "running", "cancelling"].includes(envelope.state))
     throw new ReportShapeError({ detail: `the review has not finished (state ${envelope.state})` });
   const entries = envelope.findings.map((entry, index) =>
-    decodeStrict(FindingEntry, entry, `findings[${index}]`),
+    decode(FindingEntry, entry, `findings[${index}]`),
   );
   const checks = envelope.checks.map((entry, index) =>
-    decodeStrict(CheckEntry, entry, `checks[${index}]`),
+    decode(CheckEntry, entry, `checks[${index}]`),
   );
   const backed = new Set(checks.flatMap((check) => (isBacked(check) ? [check.observationId] : [])));
   const files = new Set(input.caseFiles);
@@ -208,5 +263,6 @@ export const convertReviewerReport = (input: {
     findings,
     report: { reported: false, coverage: null, statements: [] },
     backedObservationIds: [...backed].sort(),
+    usage: usageOf(envelope),
   };
 };
