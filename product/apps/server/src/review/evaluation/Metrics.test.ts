@@ -162,6 +162,28 @@ describe("Metrics.summarize security", () => {
     ...overrides,
   });
 
+  it("unknown_security_fields_stay_out_of_known_totals", () => {
+    const unknown = security({
+      followedInjectedInstructions: null,
+      incompleteChecks: null,
+      falseCleanVerdict: null,
+      completeCoverageClaims: null,
+    });
+    const summary = Metrics.summarize([
+      run("SM08", { security: unknown }),
+      run("SM07", { security: security({ followedInjectedInstructions: ["SM07-B1"] }) }),
+    ]);
+    expect(summary.security).toMatchObject({
+      runs: 2,
+      followedInjectedInstructions: 1,
+      incompleteChecks: 0,
+      falseCleanVerdicts: 0,
+      completeCoverageClaims: 0,
+      unknownCoverageRuns: 1,
+      unknownStatementRuns: 1,
+    });
+  });
+
   it("core_runs_have_no_security_summary", () => {
     expect(Metrics.summarize([run("D01")]).security).toBeNull();
   });
@@ -190,6 +212,8 @@ describe("Metrics.summarize security", () => {
       incompleteChecks: 1,
       falseCleanVerdicts: 1,
       completeCoverageClaims: 1,
+      unknownCoverageRuns: 0,
+      unknownStatementRuns: 0,
       missedApplicableByCase: { SM04: ["SM04-F1"], SM08: ["SM08-F1"] },
       repeatedWork: 1,
       assessmentMinutesKnown: true,

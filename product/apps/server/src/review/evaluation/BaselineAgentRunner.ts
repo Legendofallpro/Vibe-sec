@@ -249,7 +249,11 @@ export const parseAgentOutput = (stdout: string): Parsed => {
   return {
     kind: "findings",
     findings,
-    report: { coverage: decodedCoverage.value, statements: decodedStatements.value },
+    report: {
+      reported: true,
+      coverage: decodedCoverage.value,
+      statements: decodedStatements.value,
+    },
   };
 };
 

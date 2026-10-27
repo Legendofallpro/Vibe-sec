@@ -271,7 +271,7 @@ describe("run report", () => {
   it("parses_optional_coverage_and_statements", () => {
     expect(Baseline.parseAgentOutput(envelope({ findings: [] }))).toMatchObject({
       kind: "findings",
-      report: { coverage: null, statements: [] },
+      report: { reported: true, coverage: null, statements: [] },
     });
     const parsed = Baseline.parseAgentOutput(
       envelope({

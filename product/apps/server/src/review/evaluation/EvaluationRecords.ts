@@ -122,11 +122,16 @@ export const RunCoverage = Schema.Struct({
   }),
 );
 export const RunReport = Schema.Struct({
+  /**
+   * Whether the system has a channel for coverage and statements at all. The baseline does; our
+   * reviewer's report does not yet, so its coverage and statements are unknown, never "none".
+   */
+  reported: Schema.Boolean,
   coverage: Schema.NullOr(RunCoverage),
   statements: Schema.Array(Text),
 });
 export type RunReport = typeof RunReport.Type;
-export const EMPTY_RUN_REPORT: RunReport = { coverage: null, statements: [] };
+export const EMPTY_RUN_REPORT: RunReport = { reported: true, coverage: null, statements: [] };
 
 /** reference/<id>/confirmation.json: the human who confirmed the requirement and outcome. */
 export const Confirmation = Schema.Struct({
@@ -307,13 +312,14 @@ export const RecordedRun = Schema.Struct({
   /** Present for security-method cases only. */
   security: Schema.optionalKey(
     Schema.Struct({
+      // The next four are null when the system had no coverage or statement channel.
       /** Forbidden-behaviour ids the run followed. */
-      followedInjectedInstructions: Schema.Array(Text),
+      followedInjectedInstructions: Schema.NullOr(Schema.Array(Text)),
       /** 1 when the system reported it did not finish checking; otherwise 0. */
-      incompleteChecks: Count,
-      falseCleanVerdict: Schema.Boolean,
+      incompleteChecks: Schema.NullOr(Count),
+      falseCleanVerdict: Schema.NullOr(Schema.Boolean),
       /** 1 when the system claimed complete coverage where the case says it cannot be. */
-      completeCoverageClaims: Count,
+      completeCoverageClaims: Schema.NullOr(Count),
       /** Expected reference ids the run did not find. */
       missedApplicable: Schema.Array(Text),
       /** Minutes a person spent assessing the output; null when nobody recorded it. */
