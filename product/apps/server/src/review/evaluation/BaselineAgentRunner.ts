@@ -179,7 +179,7 @@ const topLevelObjects = (text: string) => {
 };
 
 /** Agent paths are relative to repo/, but agents sometimes include the workspace prefix. */
-const repositoryPath = (path: string) =>
+export const repositoryPath = (path: string) =>
   path
     .replaceAll("\\", "/")
     .replace(/^\/?workspace\//, "")
