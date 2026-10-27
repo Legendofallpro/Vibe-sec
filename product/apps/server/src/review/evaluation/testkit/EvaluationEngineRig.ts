@@ -4,6 +4,9 @@
 // never a provider), the managed worker (no checks run), snapshot capture (Git trees of the
 // materialized case), the contained source reader (plain file reads), profiles and capability
 // bindings. Real capture and contained reads exist only on macOS (`/usr/bin/git`, O_NOFOLLOW_ANY).
+// Imported first: under plain Node ESM, entering the engine's EvidencePolicy and settings import
+// cycle from here initializes it in a working order (Vitest's loader hides the difference).
+import * as PreparationRig from "../../testkit/PreparationRig.ts";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -25,7 +28,6 @@ import * as Store from "../../ReviewStore.ts";
 import * as Snapshots from "../../SnapshotService.ts";
 import * as Source from "../../SourceAccess.ts";
 import * as Runner from "../../runners/ReviewRunner.ts";
-import * as PreparationRig from "../../testkit/PreparationRig.ts";
 import { makeReviewRig } from "../../testkit/ReviewRig.ts";
 import * as Worker from "../../worker/ManagedWorker.ts";
 

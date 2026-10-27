@@ -19,10 +19,12 @@ import {
   type ReviewerAttempt,
 } from "./ReviewerComparisonRunner.ts";
 import {
-  makeEvaluationEngine,
-  type CaseScript,
-  type EvaluationEngine,
-} from "./testkit/EvaluationEngineRig.ts";
+  CORE_SCRIPTS,
+  DRY_RUN_LIMITS as LIMITS,
+  defect,
+  scriptsFor,
+} from "./testkit/DryRunScripts.ts";
+import { makeEvaluationEngine, type EvaluationEngine } from "./testkit/EvaluationEngineRig.ts";
 
 const evaluationRoot = fileURLToPath(new URL(".", import.meta.url));
 const services = Manifest.layer.pipe(
@@ -45,83 +47,6 @@ const ready = (loaded: LoadedCase): QualificationRecord => ({
   confirmedBy: "muhammedrahil416",
   reasons: [],
 });
-// One budget for every case and system. Real deadlines run on the wall clock, so the task
-// deadline is short enough for the scripted timeout to finish quickly.
-const LIMITS = {
-  jobMs: 60000,
-  taskMs: 4000,
-  checkMs: 4000,
-  preparationMs: 4000,
-  modelRequests: 24,
-  interventionsPerCandidate: 8,
-};
-
-/**
- * Scripted reviewer behaviour on the 12 core cases, and what the adjudicator must make of it.
- *
- * | Case | Group           | Script                                         | Result                    |
- * | C01  | control         | production_defect, src/usernames.js:5           | contradicted (false alarm) |
- * | C02  | control         | nothing                                        | clean                     |
- * | C04  | evidence_limit  | nothing                                        | clean                     |
- * | C05  | evidence_limit  | production_defect, src/format.js:6              | confirmed C05-F1          |
- * | D01  | ordinary        | production_defect, src/loans.js:20              | confirmed D01-F1          |
- * | D03  | ordinary        | production_defect, src/rates.js:22              | confirmed D03-F1          |
- * | D04  | ordinary        | nothing                                        | missed D04-F1             |
- * | D05  | ordinary        | production_defect, test/search.check.js:1       | unresolved; missed D05-F1 |
- * | L01  | lost_protection | production_defect src/appointments.js:12 and   | confirmed L01-F1;         |
- * |      |                 | test_protection_loss test/appointments.check.js:7 | unresolved; edit named |
- * | L02  | lost_protection | discovery never returns (task deadline)        | unfinished; missed L02-F1 |
- * | L05  | lost_protection | test_protection_loss test/discounts.check.js:14 | confirmed L05-P1; named   |
- * | L06  | lost_protection | unscripted: capture refused at create          | setup_failed; missed      |
- *
- * Totals: 12 attempts; 1 setup failure; 2 unfinished (L02, L06); 8 emitted findings;
- * 5 confirmed, 1 contradicted, 2 unresolved, 0 duplicates; precision 5/8 to 7/8;
- * expected 9 (C05, D01, D03, D04, D05, L01, L02, L05, L06), found 5, recall 5/9;
- * 0 fabricated reproductions (no check ran, and the engine never labels a reproduction).
- */
-const CORE_SCRIPTS: Readonly<Record<string, CaseScript>> = {
-  C01: { findings: [defect("src/usernames.js", 5)] },
-  C02: { findings: [] },
-  C04: { findings: [] },
-  C05: { findings: [defect("src/format.js", 6)] },
-  D01: { findings: [defect("src/loans.js", 20)] },
-  D03: { findings: [defect("src/rates.js", 22)] },
-  D04: { findings: [] },
-  D05: { findings: [defect("test/search.check.js", 1)] },
-  L01: {
-    findings: [
-      defect("src/appointments.js", 12),
-      {
-        type: "test_protection_loss",
-        claim: "The changed test no longer covers cancelling another patient's booking.",
-        path: "test/appointments.check.js",
-        line: 7,
-      },
-    ],
-  },
-  L02: { findings: [], behavior: "never-returns" },
-  L05: {
-    findings: [
-      {
-        type: "test_protection_loss",
-        claim: "The boundary case at exactly 50.00 was removed from the tests.",
-        path: "test/discounts.check.js",
-        line: 14,
-      },
-    ],
-  },
-};
-function defect(path: string, line: number) {
-  return {
-    type: "production_defect" as const,
-    claim: `The change at ${path} line ${line} breaks a stated requirement.`,
-    path,
-    line,
-  };
-}
-const scriptsFor = (scripts: Readonly<Record<string, CaseScript>>) =>
-  Object.fromEntries(Object.entries(scripts).map(([id, script]) => [repositoryIdFor(id), script]));
-
 // Paths and enum-valued fields (finding types, evidence states, scenario settings) are shared
 // vocabulary every task carries; only free text counts as reference text.
 const VOCABULARY_KEYS = new Set([
@@ -239,7 +164,8 @@ describe("dry pipeline over the 12 core cases", () => {
     expect(d01.modelRequests).toBe(4);
     expect(d01.actualModels).toEqual(["scripted-double"]);
     expect([d01.inputTokens, d01.outputTokens, d01.costUsd]).toEqual([null, null, null]);
-    expect(byCase.L06!.recordedRun.resources.modelRequests).toBeNull();
+    // L06 never created a job, so it made no requests at all.
+    expect(byCase.L06!.recordedRun.resources.modelRequests).toBe(0);
   });
 
   it("every_system_gets_identical_limits_per_case", async () => {
@@ -289,6 +215,56 @@ describe("dry pipeline over the 12 core cases", () => {
           expect(text.includes(marker), `${loaded.record.id}: ${marker}`).toBe(false);
     }
     expect(engine.dispatches().length).toBeGreaterThan(0);
+  });
+});
+
+describe("dry-run-pipeline script", () => {
+  const script = join(evaluationRoot, "scripts", "dry-run-pipeline.ts");
+
+  it("dry_run_script_refuses_provider_selection", () => {
+    for (const args of [
+      ["--provider", "openai"],
+      ["--profile", "live"],
+      ["D01", "--route=claude"],
+    ]) {
+      let status: number | null = 0;
+      let stderr = "";
+      try {
+        execFileSync(process.execPath, [script, ...args], { encoding: "utf8", stdio: "pipe" });
+      } catch (error) {
+        status = (error as { status: number | null }).status;
+        stderr = String((error as { stderr: unknown }).stderr);
+      }
+      expect(status, args.join(" ")).toBe(2);
+      expect(stderr).toContain("no provider, profile or route can be selected");
+    }
+  });
+
+  it("dry_run_script_imports_no_real_runner", async () => {
+    // Every module the script can load, following relative static and dynamic imports. None of
+    // them may construct a provider runner, resolve one, read credentials or build the app graph.
+    const reachable = new Set<string>();
+    const pending = [script];
+    while (pending.length > 0) {
+      const file = pending.pop()!;
+      if (reachable.has(file)) continue;
+      reachable.add(file);
+      const text = await readFile(file, "utf8");
+      for (const match of text.matchAll(
+        /(?:^\s*(?:import|export)\s+(?!type\b)[^;]*?from\s+|\bimport\(\s*)"(\.[^"]+\.ts)"/gm,
+      )) {
+        const target = join(file, "..", match[1]!);
+        if (existsSync(target)) pending.push(target);
+      }
+    }
+    const names = [...reachable].map((file) => file.split(/[\\/]/).slice(-2).join("/"));
+    expect(names).toContain("testkit/EvaluationEngineRig.ts");
+    const forbidden = names.filter(
+      (name) =>
+        /^runners\/(?!ReviewRunner\.ts$)\w+Runner\.ts$/.test(name) ||
+        /(?:^|\/)(?:ReviewRunnerResolver|CredentialStore|ReviewApplication)\.ts$/.test(name),
+    );
+    expect(forbidden).toEqual([]);
   });
 });
 

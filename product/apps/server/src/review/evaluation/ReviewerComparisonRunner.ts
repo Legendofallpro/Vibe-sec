@@ -33,7 +33,7 @@ export interface ReviewEngine {
   >;
 }
 
-export class SystemUnavailableError extends Schema.TaggedError<SystemUnavailableError>()(
+class SystemUnavailableError extends Schema.TaggedError<SystemUnavailableError>()(
   "SystemUnavailableError",
   { system: Schema.String, reason: Schema.String },
 ) {
@@ -55,6 +55,12 @@ export interface ReviewerAttempt {
   readonly adjudication: Adjudicator.Adjudication | null;
   /** The limits of the job the engine created; null when no job was created. */
   readonly jobLimits: C.ReviewLimits | null;
+  /** The case's expected findings, read from its reference after the review. */
+  readonly expectedFindings: ReadonlyArray<{
+    readonly referenceId: string;
+    readonly type: C.FindingType;
+    readonly hasResponsibleTestEdit: boolean;
+  }>;
   readonly reason: string | null;
 }
 
@@ -144,7 +150,8 @@ export const runReviewerCases = (input: {
             resources: {
               // Provider facts are copied only when the report carries them; else unknown.
               costUsd: usage?.costUsd ?? null,
-              modelRequests: usage?.modelRequests ?? null,
+              // No job means no dispatch: zero requests is a known fact, not an unknown.
+              modelRequests: job === null ? 0 : (usage?.modelRequests ?? null),
               wallMs: Date.now() - started,
               ...(usage === null
                 ? {}
@@ -179,6 +186,11 @@ export const runReviewerCases = (input: {
             recordedRun,
             adjudication,
             jobLimits: job === null ? null : effectiveLimits(job),
+            expectedFindings: reference.expectedFindings.map((expected) => ({
+              referenceId: expected.referenceId,
+              type: expected.type,
+              hasResponsibleTestEdit: expected.responsibleTestEdit !== null,
+            })),
             reason,
           });
         });
