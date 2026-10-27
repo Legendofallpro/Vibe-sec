@@ -14,7 +14,7 @@ import {
   type RunReport,
 } from "./EvaluationRecords.ts";
 
-export class HumanLabelError extends Schema.TaggedError<HumanLabelError>()("HumanLabelError", {
+class HumanLabelError extends Schema.TaggedError<HumanLabelError>()("HumanLabelError", {
   findingId: Schema.String,
   detail: Schema.String,
 }) {
@@ -23,7 +23,7 @@ export class HumanLabelError extends Schema.TaggedError<HumanLabelError>()("Huma
   }
 }
 
-export class ReferenceOutcomeError extends Schema.TaggedError<ReferenceOutcomeError>()(
+class ReferenceOutcomeError extends Schema.TaggedError<ReferenceOutcomeError>()(
   "ReferenceOutcomeError",
   { caseId: Schema.String, cause: Schema.Defect() },
 ) {

@@ -8,7 +8,7 @@ import type {
   RecordedRun,
 } from "./EvaluationRecords.ts";
 
-export class UnqualifiedCaseError extends Schema.TaggedError<UnqualifiedCaseError>()(
+class UnqualifiedCaseError extends Schema.TaggedError<UnqualifiedCaseError>()(
   "UnqualifiedCaseError",
   { caseIds: Schema.Array(Schema.String) },
 ) {

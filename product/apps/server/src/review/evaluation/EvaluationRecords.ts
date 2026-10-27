@@ -10,7 +10,7 @@ import * as SchemaParser from "effect/SchemaParser";
 const Text = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8192));
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const Line = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
-export const Digest = Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/));
+const Digest = Schema.String.check(Schema.isPattern(/^sha256:[a-f0-9]{64}$/));
 /** Core cases are a letter and two digits (D01); security-method cases are SM and two digits. */
 export const CaseId = Schema.String.check(Schema.isPattern(/^(?:[A-Z][0-9]{2}|SM[0-9]{2})$/));
 export const isSecurityCaseId = (id: string) => /^SM[0-9]{2}$/.test(id);
@@ -30,9 +30,9 @@ export const CaseGroup = Schema.Literals([
   "evidence_limit",
 ]);
 export type CaseGroup = typeof CaseGroup.Type;
-export const Provenance = Schema.Literals(["public", "synthetic"]);
-export const Split = Schema.Literals(["development", "heldout"]);
-export const QualificationStatus = Schema.Literals(["proposed", "ready"]);
+const Provenance = Schema.Literals(["public", "synthetic"]);
+const Split = Schema.Literals(["development", "heldout"]);
+const QualificationStatus = Schema.Literals(["proposed", "ready"]);
 export type QualificationStatus = typeof QualificationStatus.Type;
 
 /** case.json. Strictly decoded so no reference outcome can ride along as an extra field. */
@@ -139,7 +139,7 @@ export const Confirmation = Schema.Struct({
 });
 export type Confirmation = typeof Confirmation.Type;
 
-export const ScenarioKind = Schema.Literals([
+const ScenarioKind = Schema.Literals([
   "base_tests",
   "head_tests",
   "reference",
