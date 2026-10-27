@@ -32,7 +32,8 @@ export class ReportPathError extends Schema.TaggedError<ReportPathError>()("Repo
   }
 }
 
-// Entries of findings and checks are held back as unknown so a failure names its index.
+// Entries of findings and checks are held back as unknown so a failure names its index. Every
+// struct below lists only the fields this converter reads; the rest of the export may change.
 const Envelope = Schema.Struct({
   version: Schema.Literal(1),
   state: C.ReviewState,
@@ -42,60 +43,55 @@ const Envelope = Schema.Struct({
   requestCount: Schema.optionalKey(Schema.Unknown),
   actualRoutes: Schema.optionalKey(
     Schema.Array(
-      Schema.Struct({ actualModel: Schema.String, usage: Schema.optionalKey(Schema.Unknown) }),
+      Schema.Struct({
+        actualModel: Schema.String,
+        usage: Schema.optionalKey(Schema.Unknown),
+        // A native route's internal requests and cost are not known to the renderer.
+        native: Schema.optionalKey(Schema.Unknown),
+        nativeFacts: Schema.optionalKey(Schema.String),
+      }),
     ),
   ),
 });
 
 const FindingEntry = Schema.Struct({
-  candidate: C.Candidate,
-  decision: Schema.NullOr(C.FindingDecision),
-  potentialImpact: Schema.Unknown,
-  semanticAssessment: Schema.Unknown,
-  groupedCandidateIds: Schema.Array(Schema.String),
+  candidate: Schema.Struct({
+    id: Schema.String,
+    type: C.FindingType,
+    claim: Schema.String,
+    path: Schema.String,
+    line: Schema.Number,
+    requirementIds: Schema.Array(Schema.String),
+  }),
+  decision: Schema.NullOr(
+    Schema.Struct({
+      evidenceState: C.EvidenceState,
+      requirementIds: Schema.Array(Schema.String),
+      observationIds: Schema.Array(Schema.String),
+    }),
+  ),
 });
 
-const Output = Schema.Struct({
-  text: Schema.String,
-  bytes: Schema.Int,
-  truncated: Schema.Boolean,
-});
+const Truncatable = Schema.Struct({ truncated: Schema.Boolean });
 const Phase = Schema.NullOr(
   Schema.Struct({
     phase: Schema.Literals(["preparation", "check"]),
     termination: Schema.Literals(["exited", "timeout", "cancelled", "interrupted"]),
-    exitCode: Schema.NullOr(Schema.Int),
-    stopped: Schema.Boolean,
-    // Only `completed` is read; the rest of the completion proof may grow.
-    completion: Schema.NullOr(
-      Schema.StructWithRest(Schema.Struct({ completed: Schema.Boolean }), [
-        Schema.Record(Schema.String, Schema.Unknown),
-      ]),
-    ),
-    stdout: Output,
-    stderr: Output,
-    result: Schema.NullOr(Output),
+    completion: Schema.NullOr(Schema.Struct({ completed: Schema.Boolean })),
+    stdout: Truncatable,
+    stderr: Truncatable,
+    result: Schema.NullOr(Truncatable),
   }),
 );
 const VerifiedCheck = Schema.Struct({
   observationId: Schema.String,
-  checkId: Schema.String,
-  taskId: Schema.String,
-  snapshotId: Schema.String,
-  resultArtifactId: Schema.String,
   outcome: Schema.Literals(["completed", "setup_failed", "timeout", "cancelled", "interrupted"]),
   executionCompleteness: Schema.Literals(["executed", "inconclusive"]),
-  tests: Schema.Unknown,
-  limits: Schema.Unknown,
-  environment: Schema.Unknown,
-  preparationPlan: Schema.Unknown,
   phases: Schema.Array(Phase),
 });
 const UnverifiedCheck = Schema.Struct({
   observationId: Schema.optionalKey(Schema.String),
-  checkId: Schema.NullOr(Schema.String),
   verified: Schema.Literal(false),
-  limitation: Schema.String,
 });
 const CheckEntry = Schema.Union([VerifiedCheck, UnverifiedCheck]);
 
@@ -111,13 +107,17 @@ const decode = <S extends Schema.Decoder<unknown>>(schema: S, value: unknown, wh
 
 /**
  * A reproduction is backed only by a check in the same report that finished and ran to the end:
- * completed outcome, executed, every phase that ran exited with a completion proof, and nothing
- * truncated. Anything else (missing, unverified, failed, inconclusive) backs nothing.
+ * completed outcome, executed, at least one check phase with a captured result, every phase that
+ * ran exited with a completion proof, and nothing truncated. Anything else (missing, unverified,
+ * failed, inconclusive) backs nothing.
  */
 const isBacked = (check: typeof CheckEntry.Type): check is typeof VerifiedCheck.Type =>
   "outcome" in check &&
   check.outcome === "completed" &&
   check.executionCompleteness === "executed" &&
+  check.phases.some(
+    (phase) => phase !== null && phase.phase === "check" && phase.result !== null,
+  ) &&
   check.phases.every(
     (phase) =>
       phase === null ||
@@ -188,9 +188,15 @@ const usageOf = (envelope: typeof Envelope.Type): ReportUsage => {
   const routes = envelope.actualRoutes ?? [];
   const models = routes.map((route) => route.actualModel);
   const requests = envelope.requestCount;
+  const native = routes.some(
+    (route) =>
+      (route.native !== undefined && route.native !== null) || route.nativeFacts === "recorded",
+  );
   return {
     modelRequests:
-      typeof requests === "number" && Number.isInteger(requests) && requests >= 0 ? requests : null,
+      !native && typeof requests === "number" && Number.isInteger(requests) && requests >= 0
+        ? requests
+        : null,
     costUsd: total(routes, ["costUsd", "cost_usd", "total_cost_usd"]),
     inputTokens: total(routes, ["inputTokens", "input_tokens"]),
     outputTokens: total(routes, ["outputTokens", "output_tokens"]),

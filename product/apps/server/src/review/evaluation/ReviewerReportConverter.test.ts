@@ -319,6 +319,9 @@ describe("reviewer report converter", () => {
       (report) => delete report.checks[0].phases[1].stdout,
       (report) => delete report.checks[0].executionCompleteness,
       (report) => (report.checks[0].phases[1].stdout.truncated = "no"),
+      (report) => delete report.checks[0].phases[1].phase,
+      (report) => delete report.checks[0].observationId,
+      (report) => delete report.findings[0].candidate.requirementIds,
       (report) => delete report.version,
       (report) => (report.version = 2),
       (report) => (report.state = "finished"),
@@ -333,6 +336,60 @@ describe("reviewer report converter", () => {
       expect(() => convert(derive(json, (report) => (report.state = state)))).toThrow(
         ReportShapeError,
       );
+  });
+
+  it("unused_report_fields_may_be_missing", async () => {
+    const json = await renderRealExport();
+    const expected = convert(json);
+    const unused: ReadonlyArray<(report: Json) => void> = [
+      ...["conditions", "expected", "sourceArtifactIds"].map(
+        (key) => (report: Json) => delete report.findings[0].candidate[key],
+      ),
+      ...["findingId", "type", "severity", "limitations"].map(
+        (key) => (report: Json) => delete report.findings[0].decision[key],
+      ),
+      ...["potentialImpact", "semanticAssessment", "groupedCandidateIds"].map(
+        (key) => (report: Json) => delete report.findings[0][key],
+      ),
+      ...[
+        "checkId",
+        "taskId",
+        "snapshotId",
+        "resultArtifactId",
+        "tests",
+        "limits",
+        "environment",
+        "preparationPlan",
+      ].map((key) => (report: Json) => delete report.checks[0][key]),
+      ...["exitCode", "stopped"].map(
+        (key) => (report: Json) => delete report.checks[0].phases[1][key],
+      ),
+      ...["text", "bytes"].flatMap((key) =>
+        ["stdout", "stderr", "result"].map(
+          (stream) => (report: Json) => delete report.checks[0].phases[1][stream][key],
+        ),
+      ),
+    ];
+    for (const mutate of unused) expect(convert(derive(json, mutate))).toEqual(expected);
+    // An unverified entry needs only its marker.
+    expect(convert(derive(json, (report) => report.checks.push({ verified: false })))).toEqual(
+      expected,
+    );
+  });
+
+  it("native_route_leaves_request_count_unknown", async () => {
+    const json = await renderRealExport();
+    const requests = (routes: ReadonlyArray<unknown>) =>
+      convert(
+        derive(json, (report) => {
+          report.requestCount = 3;
+          report.actualRoutes = routes;
+        }),
+      ).usage.modelRequests;
+    expect(requests([{ actualModel: "m", native: null, nativeFacts: "not recorded" }])).toBe(3);
+    expect(requests([{ actualModel: "m" }])).toBe(3);
+    expect(requests([{ actualModel: "m" }, { actualModel: "n", native: { facts: 1 } }])).toBeNull();
+    expect(requests([{ actualModel: "m", nativeFacts: "recorded" }])).toBeNull();
   });
 
   it("extra_report_fields_are_ignored", async () => {
@@ -473,6 +530,9 @@ describe("reviewer report converter", () => {
         };
       },
       no_check_at_all: (report) => (report.checks = []),
+      empty_phases: (report) => (report.checks[0].phases = []),
+      check_result_null: (report) => (report.checks[0].phases[1].result = null),
+      only_preparation_phase: (report) => (report.checks[0].phases = [report.checks[0].phases[0]]),
     };
     for (const [name, mutate] of Object.entries(cases)) {
       const converted = convert(derive(json, mutate));
