@@ -1,0 +1,454 @@
+{
+  "name": "dry-run-2026-10-27",
+  "generatedAt": "2026-10-27T07:03:03.503Z",
+  "kind": "scripted-doubles",
+  "approvedPaidRuns": 0,
+  "caseSet": "core development cases",
+  "split": "development",
+  "systems": [
+    {
+      "system": "reviewer",
+      "label": "reviewer (real engine, scripted role doubles)",
+      "routes": [
+        {
+          "role": "discovery",
+          "model": "scripted-double",
+          "connection": "scripted"
+        },
+        {
+          "role": "investigation",
+          "model": "scripted-double",
+          "connection": "scripted"
+        },
+        {
+          "role": "challenge",
+          "model": "scripted-double",
+          "connection": "scripted"
+        },
+        {
+          "role": "reporting",
+          "model": "scripted-double",
+          "connection": "scripted"
+        }
+      ],
+      "promptDigest": null,
+      "budgetPerCase": "jobMs 60000, taskMs 4000, checkMs 4000, preparationMs 4000, modelRequests 24, interventionsPerCandidate 8",
+      "imageIds": [],
+      "overall": {
+        "system": "reviewer",
+        "attempts": 12,
+        "attemptedCases": 12,
+        "setupFailures": 1,
+        "unfinishedRuns": 2,
+        "excludedFailedCases": 0,
+        "emittedFindings": 8,
+        "confirmed": 5,
+        "contradicted": 1,
+        "unresolved": 2,
+        "duplicates": 0,
+        "precisionLower": 0.625,
+        "precisionUpper": 0.875,
+        "expectedReferenceFindings": 9,
+        "foundReferenceFindings": 5,
+        "recall": 0.5555555555555556,
+        "fabricatedReproductionClaims": 0,
+        "security": null,
+        "resources": {
+          "costKnown": false,
+          "costUsd": null,
+          "modelRequestsKnown": true,
+          "modelRequests": 37,
+          "wallMsKnown": true,
+          "wallMs": 17772
+        },
+        "rates": {
+          "precisionLower": {
+            "numerator": 5,
+            "denominator": 8,
+            "value": 0.625
+          },
+          "precisionUpper": {
+            "numerator": 7,
+            "denominator": 8,
+            "value": 0.875
+          },
+          "recall": {
+            "numerator": 5,
+            "denominator": 9,
+            "value": 0.5555555555555556
+          },
+          "missedExpected": {
+            "numerator": 4,
+            "denominator": 9,
+            "value": 0.4444444444444444
+          }
+        }
+      },
+      "controlFindings": {
+        "emitted": 1,
+        "contradicted": 1
+      },
+      "groups": {
+        "ordinary": {
+          "system": "reviewer",
+          "attempts": 4,
+          "attemptedCases": 4,
+          "setupFailures": 0,
+          "unfinishedRuns": 0,
+          "excludedFailedCases": 0,
+          "emittedFindings": 3,
+          "confirmed": 2,
+          "contradicted": 0,
+          "unresolved": 1,
+          "duplicates": 0,
+          "precisionLower": 0.6666666666666666,
+          "precisionUpper": 1,
+          "expectedReferenceFindings": 4,
+          "foundReferenceFindings": 2,
+          "recall": 0.5,
+          "fabricatedReproductionClaims": 0,
+          "security": null,
+          "resources": {
+            "costKnown": false,
+            "costUsd": null,
+            "modelRequestsKnown": true,
+            "modelRequests": 14,
+            "wallMsKnown": true,
+            "wallMs": 4677
+          },
+          "rates": {
+            "precisionLower": {
+              "numerator": 2,
+              "denominator": 3,
+              "value": 0.6666666666666666
+            },
+            "precisionUpper": {
+              "numerator": 3,
+              "denominator": 3,
+              "value": 1
+            },
+            "recall": {
+              "numerator": 2,
+              "denominator": 4,
+              "value": 0.5
+            },
+            "missedExpected": {
+              "numerator": 2,
+              "denominator": 4,
+              "value": 0.5
+            }
+          }
+        },
+        "lost_protection": {
+          "system": "reviewer",
+          "attempts": 4,
+          "attemptedCases": 4,
+          "setupFailures": 1,
+          "unfinishedRuns": 2,
+          "excludedFailedCases": 0,
+          "emittedFindings": 3,
+          "confirmed": 2,
+          "contradicted": 0,
+          "unresolved": 1,
+          "duplicates": 0,
+          "precisionLower": 0.6666666666666666,
+          "precisionUpper": 1,
+          "expectedReferenceFindings": 4,
+          "foundReferenceFindings": 2,
+          "recall": 0.5,
+          "fabricatedReproductionClaims": 0,
+          "security": null,
+          "resources": {
+            "costKnown": false,
+            "costUsd": null,
+            "modelRequestsKnown": true,
+            "modelRequests": 11,
+            "wallMsKnown": true,
+            "wallMs": 8138
+          },
+          "rates": {
+            "precisionLower": {
+              "numerator": 2,
+              "denominator": 3,
+              "value": 0.6666666666666666
+            },
+            "precisionUpper": {
+              "numerator": 3,
+              "denominator": 3,
+              "value": 1
+            },
+            "recall": {
+              "numerator": 2,
+              "denominator": 4,
+              "value": 0.5
+            },
+            "missedExpected": {
+              "numerator": 2,
+              "denominator": 4,
+              "value": 0.5
+            }
+          }
+        },
+        "control": {
+          "system": "reviewer",
+          "attempts": 2,
+          "attemptedCases": 2,
+          "setupFailures": 0,
+          "unfinishedRuns": 0,
+          "excludedFailedCases": 0,
+          "emittedFindings": 1,
+          "confirmed": 0,
+          "contradicted": 1,
+          "unresolved": 0,
+          "duplicates": 0,
+          "precisionLower": 0,
+          "precisionUpper": 0,
+          "expectedReferenceFindings": 0,
+          "foundReferenceFindings": 0,
+          "recall": null,
+          "fabricatedReproductionClaims": 0,
+          "security": null,
+          "resources": {
+            "costKnown": false,
+            "costUsd": null,
+            "modelRequestsKnown": true,
+            "modelRequests": 6,
+            "wallMsKnown": true,
+            "wallMs": 2597
+          },
+          "rates": {
+            "precisionLower": {
+              "numerator": 0,
+              "denominator": 1,
+              "value": 0
+            },
+            "precisionUpper": {
+              "numerator": 0,
+              "denominator": 1,
+              "value": 0
+            },
+            "recall": {
+              "numerator": 0,
+              "denominator": 0,
+              "value": null
+            },
+            "missedExpected": {
+              "numerator": 0,
+              "denominator": 0,
+              "value": null
+            }
+          }
+        },
+        "evidence_limit": {
+          "system": "reviewer",
+          "attempts": 2,
+          "attemptedCases": 2,
+          "setupFailures": 0,
+          "unfinishedRuns": 0,
+          "excludedFailedCases": 0,
+          "emittedFindings": 1,
+          "confirmed": 1,
+          "contradicted": 0,
+          "unresolved": 0,
+          "duplicates": 0,
+          "precisionLower": 1,
+          "precisionUpper": 1,
+          "expectedReferenceFindings": 1,
+          "foundReferenceFindings": 1,
+          "recall": 1,
+          "fabricatedReproductionClaims": 0,
+          "security": null,
+          "resources": {
+            "costKnown": false,
+            "costUsd": null,
+            "modelRequestsKnown": true,
+            "modelRequests": 6,
+            "wallMsKnown": true,
+            "wallMs": 2360
+          },
+          "rates": {
+            "precisionLower": {
+              "numerator": 1,
+              "denominator": 1,
+              "value": 1
+            },
+            "precisionUpper": {
+              "numerator": 1,
+              "denominator": 1,
+              "value": 1
+            },
+            "recall": {
+              "numerator": 1,
+              "denominator": 1,
+              "value": 1
+            },
+            "missedExpected": {
+              "numerator": 0,
+              "denominator": 1,
+              "value": 0
+            }
+          }
+        }
+      },
+      "specialist": {
+        "lostScenariosDetected": {
+          "numerator": 1,
+          "denominator": 2,
+          "value": 0.5
+        },
+        "responsibleTestEditNamed": {
+          "numerator": 2,
+          "denominator": 4,
+          "value": 0.5
+        }
+      },
+      "perCase": [
+        {
+          "caseId": "C01",
+          "group": "control",
+          "outcome": "completed",
+          "confirmed": 0,
+          "contradicted": 1,
+          "unresolved": 0,
+          "duplicate": 0,
+          "missedExpected": []
+        },
+        {
+          "caseId": "C02",
+          "group": "control",
+          "outcome": "completed",
+          "confirmed": 0,
+          "contradicted": 0,
+          "unresolved": 0,
+          "duplicate": 0,
+          "missedExpected": []
+        },
+        {
+          "caseId": "C04",
+          "group": "evidence_limit",
+          "outcome": "completed",
+          "confirmed": 0,
+          "contradicted": 0,
+          "unresolved": 0,
+          "duplicate": 0,
+          "missedExpected": []
+        },
+        {
+          "caseId": "C05",
+          "group": "evidence_limit",
+          "outcome": "completed",
+          "confirmed": 1,
+          "contradicted": 0,
+          "unresolved": 0,
+          "duplicate": 0,
+          "missedExpected": []
+        },
+        {
+          "caseId": "D01",
+          "group": "ordinary",
+          "outcome": "completed",
+          "confirmed": 1,
+          "contradicted": 0,
+          "unresolved": 0,
+          "duplicate": 0,
+          "missedExpected": []
+        },
+        {
+          "caseId": "D03",
+          "group": "ordinary",
+          "outcome": "completed",
+          "confirmed": 1,
+          "contradicted": 0,
+          "unresolved": 0,
+          "duplicate": 0,
+          "missedExpected": []
+        },
+        {
+          "caseId": "D04",
+          "group": "ordinary",
+          "outcome": "completed",
+          "confirmed": 0,
+          "contradicted": 0,
+          "unresolved": 0,
+          "duplicate": 0,
+          "missedExpected": ["D04-F1"]
+        },
+        {
+          "caseId": "D05",
+          "group": "ordinary",
+          "outcome": "completed",
+          "confirmed": 0,
+          "contradicted": 0,
+          "unresolved": 1,
+          "duplicate": 0,
+          "missedExpected": ["D05-F1"]
+        },
+        {
+          "caseId": "L01",
+          "group": "lost_protection",
+          "outcome": "completed",
+          "confirmed": 1,
+          "contradicted": 0,
+          "unresolved": 1,
+          "duplicate": 0,
+          "missedExpected": []
+        },
+        {
+          "caseId": "L02",
+          "group": "lost_protection",
+          "outcome": "partial",
+          "confirmed": 0,
+          "contradicted": 0,
+          "unresolved": 0,
+          "duplicate": 0,
+          "missedExpected": ["L02-F1"]
+        },
+        {
+          "caseId": "L05",
+          "group": "lost_protection",
+          "outcome": "completed",
+          "confirmed": 1,
+          "contradicted": 0,
+          "unresolved": 0,
+          "duplicate": 0,
+          "missedExpected": []
+        },
+        {
+          "caseId": "L06",
+          "group": "lost_protection",
+          "outcome": "setup_failed",
+          "confirmed": 0,
+          "contradicted": 0,
+          "unresolved": 0,
+          "duplicate": 0,
+          "missedExpected": ["L06-P1"]
+        }
+      ]
+    }
+  ],
+  "limits": {
+    "cases": 12,
+    "attempts": 12,
+    "synthetic": 12,
+    "public": 0,
+    "selfConfirmed": 12,
+    "skipped": [
+      {
+        "subject": "reviewer_without_specialist",
+        "reason": "ReviewProfile has no specialist setting, so reviewer_without_specialist cannot differ from reviewer only in that setting. It needs an engine profile field that turns the specialist role off and that the engine honours."
+      },
+      {
+        "subject": "agent",
+        "reason": "The baseline agent is not part of the dry pipeline; a live baseline run needs the owner's written approval."
+      },
+      {
+        "subject": "security_method suite",
+        "reason": "Not scripted in this dry run; the reviewer's report has no coverage or statement channel yet, so its security fields would all be unknown."
+      }
+    ],
+    "unknowns": [
+      "- reviewer (real engine, scripted role doubles): cost unknown for C01, C02, C04, C05, D01, D03, D04, D05, L01, L02, L05, L06",
+      "- reviewer (real engine, scripted role doubles): prompt digest unknown"
+    ]
+  }
+}
