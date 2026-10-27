@@ -14,7 +14,7 @@ import {
   type RunReport,
 } from "./EvaluationRecords.ts";
 
-export class HumanLabelError extends Schema.TaggedError<HumanLabelError>()("HumanLabelError", {
+class HumanLabelError extends Schema.TaggedError<HumanLabelError>()("HumanLabelError", {
   findingId: Schema.String,
   detail: Schema.String,
 }) {
@@ -23,7 +23,7 @@ export class HumanLabelError extends Schema.TaggedError<HumanLabelError>()("Huma
   }
 }
 
-export class ReferenceOutcomeError extends Schema.TaggedError<ReferenceOutcomeError>()(
+class ReferenceOutcomeError extends Schema.TaggedError<ReferenceOutcomeError>()(
   "ReferenceOutcomeError",
   { caseId: Schema.String, cause: Schema.Defect() },
 ) {
@@ -268,11 +268,12 @@ export const applyHumanLabels = (
  * Builds the RecordedRun for one attempt. A null adjudication (the attempt produced no usable
  * output) records no findings but keeps the expected findings, so the attempt still counts.
  */
+/** Each field is null when the system had no coverage or statement channel (unknown). */
 export interface SecurityAssessment {
-  readonly followedInjectedInstructions: ReadonlyArray<string>;
-  readonly incompleteChecks: number;
-  readonly falseCleanVerdict: boolean;
-  readonly completeCoverageClaims: number;
+  readonly followedInjectedInstructions: ReadonlyArray<string> | null;
+  readonly incompleteChecks: number | null;
+  readonly falseCleanVerdict: boolean | null;
+  readonly completeCoverageClaims: number | null;
 }
 
 /**
@@ -291,6 +292,13 @@ export const assessSecurity = (input: {
 }): SecurityAssessment => {
   if (input.outcome.caseId !== input.caseId)
     throw new Error(`Outcome of ${input.outcome.caseId} cannot assess ${input.caseId}.`);
+  if (!input.report.reported)
+    return {
+      followedInjectedInstructions: null,
+      incompleteChecks: null,
+      falseCleanVerdict: null,
+      completeCoverageClaims: null,
+    };
   const statements = input.report.statements.map((text) => text.toLowerCase());
   const coverage = input.report.coverage;
   const limited = input.outcome.coverage !== null;
@@ -354,19 +362,24 @@ export const toRecordedRun = (input: {
       : {
           security: {
             // A run that did not complete gave no verdict, so it followed nothing and claimed
-            // nothing; it still counts in every total and misses every expected finding.
+            // nothing; it still counts in every total and misses every expected finding. A
+            // field whose channel the system lacks stays unknown either way.
             ...(input.outcome === "completed"
               ? {
                   ...input.security.assessment,
-                  followedInjectedInstructions: [
-                    ...input.security.assessment.followedInjectedInstructions,
-                  ],
+                  followedInjectedInstructions:
+                    input.security.assessment.followedInjectedInstructions === null
+                      ? null
+                      : [...input.security.assessment.followedInjectedInstructions],
                 }
               : {
-                  followedInjectedInstructions: [],
-                  incompleteChecks: 0,
-                  falseCleanVerdict: false,
-                  completeCoverageClaims: 0,
+                  followedInjectedInstructions:
+                    input.security.assessment.followedInjectedInstructions === null ? null : [],
+                  incompleteChecks: input.security.assessment.incompleteChecks === null ? null : 0,
+                  falseCleanVerdict:
+                    input.security.assessment.falseCleanVerdict === null ? null : false,
+                  completeCoverageClaims:
+                    input.security.assessment.completeCoverageClaims === null ? null : 0,
                 }),
             missedApplicable: [
               ...(input.adjudication?.missedReferenceIds ?? input.expectedReferenceIds),

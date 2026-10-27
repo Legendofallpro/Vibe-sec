@@ -90,7 +90,11 @@ const program = Effect.gen(function* () {
             caseId,
             outcome,
             findings,
-            report: { coverage: emitted.coverage ?? null, statements: emitted.statements ?? [] },
+            report: {
+              reported: true,
+              coverage: emitted.coverage ?? null,
+              statements: emitted.statements ?? [],
+            },
           })
         : undefined;
     writeJson(join(directory, `${caseId}.adjudication.json`), {

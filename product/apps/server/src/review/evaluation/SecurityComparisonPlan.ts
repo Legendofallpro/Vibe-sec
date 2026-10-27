@@ -10,7 +10,7 @@ import {
 } from "./EvaluationRecords.ts";
 
 /** The engine's security-method setting. Switch to the contract type when M4.1 lands. */
-export const SecurityMethod = Schema.Literals(["current", "adapted"]);
+const SecurityMethod = Schema.Literals(["current", "adapted"]);
 export type SecurityMethod = typeof SecurityMethod.Type;
 
 export class PlanRefusedError extends Schema.TaggedError<PlanRefusedError>()("PlanRefusedError", {
