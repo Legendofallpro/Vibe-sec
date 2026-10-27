@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type * as C from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -10,13 +11,15 @@ import * as Materializer from "./CaseMaterializer.ts";
 import { admitCases } from "./ComparisonRunner.ts";
 import type {
   ComparisonSystem,
-  EmittedFinding,
   LoadedCase,
   QualificationRecord,
   RecordedRun,
-  RunReport,
 } from "./EvaluationRecords.ts";
-import { convertReviewerReport, type ReportUsage } from "./ReviewerReportConverter.ts";
+import {
+  ReportPathError,
+  convertReviewerReport,
+  type ConvertedReport,
+} from "./ReviewerReportConverter.ts";
 
 /** The engine as the runner needs it; the evaluation engine rig and a real harness provide it. */
 export interface ReviewEngine {
@@ -29,7 +32,12 @@ export interface ReviewEngine {
     idempotencyKey: string,
   ) => Effect.Effect<
     { readonly job: C.ReviewJob; readonly reportJson: string },
-    { readonly stage: "create" | "review"; readonly error: C.ReviewError }
+    {
+      readonly stage: "create" | "review";
+      readonly error: C.ReviewError;
+      /** The created job when the failure came after creation; null otherwise. */
+      readonly job: C.ReviewJob | null;
+    }
   >;
 }
 
@@ -69,6 +77,19 @@ const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
 /** Token counts are whole numbers; anything else is not a count and stays unknown. */
 const wholeOrNull = (value: number | null) =>
   value !== null && Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+/** How one case's review ended, before its reference outcome is read. */
+interface Conclusion {
+  readonly outcome: RecordedRun["outcome"];
+  readonly reason: string | null;
+  readonly converted: ConvertedReport | null;
+  readonly job: C.ReviewJob | null;
+  /**
+   * How far the request count is known: zero when no job could exist, from the report once it
+   * converted, unknown when a job may have dispatched work that no report accounts for.
+   */
+  readonly requests: "zero" | "report" | "unknown";
+}
 
 /**
  * Runs the reviewer on admitted cases. Only `ready` cases are admitted, before anything is
@@ -112,164 +133,184 @@ export const runReviewerCases = (input: {
     );
     const materializer = yield* Materializer.CaseMaterializer;
     const fs = yield* FileSystem.FileSystem;
+
+    /** Materializes, reviews and converts one case. Failures come back as conclusions. */
+    const reviewCase = (loaded: LoadedCase) =>
+      Effect.gen(function* () {
+        const caseId = loaded.record.id;
+        const materialized = yield* materializer
+          .materialize(loaded, join(input.workRoot, caseId))
+          .pipe(Effect.result);
+        if (materialized._tag === "Failure")
+          return conclusion("setup_failed", `materialize: ${String(materialized.failure)}`, {
+            requests: "zero",
+          });
+        const repositoryId = repositoryIdFor(caseId);
+        input.engine.register(repositoryId, materialized.success.repoPath);
+        const requirements = yield* fs.readFileString(materialized.success.requirementsPath);
+        input.trace?.("review", caseId);
+        const reviewed = yield* input.engine
+          .review(
+            {
+              repositoryId,
+              mode: "detailed",
+              input: {
+                kind: "committed",
+                baseRef: materialized.success.baseRef,
+                headRef: materialized.success.headRef,
+              },
+              profileId: input.engine.profile.id,
+              profileVersion: input.engine.profile.version,
+              requirements: [
+                {
+                  id: "requirements",
+                  source: "case",
+                  revision: materialized.success.headRef,
+                  digest: sha256(requirements),
+                  text: requirements,
+                },
+              ],
+              exclusions: [],
+              limits: null,
+              targetProfileId: null,
+            } as C.CreateReviewInput,
+            `${input.system}-${caseId}`,
+          )
+          .pipe(Effect.result);
+        if (reviewed._tag === "Failure") {
+          const { stage, error, job } = reviewed.failure;
+          // A failed create made no job; once a job exists it may have dispatched work.
+          return conclusion(
+            stage === "create" ? "setup_failed" : "failed",
+            `${stage}: ${error.code} ${error.message}`,
+            { job, requests: stage === "create" ? "zero" : "unknown" },
+          );
+        }
+        const { job, reportJson } = reviewed.success;
+        const caseFiles = yield* materializer.listFiles(materialized.success.repoPath);
+        const converted = yield* Effect.try({
+          try: () => convertReviewerReport({ json: reportJson, caseFiles }),
+          catch: (cause) => cause,
+        }).pipe(Effect.result);
+        if (converted._tag === "Failure")
+          // A finding outside the case is the reviewer's fault; an unreadable report is ours.
+          return conclusion(
+            converted.failure instanceof ReportPathError ? "failed" : "setup_failed",
+            `convert: ${String(converted.failure)}`,
+            { job, requests: "unknown" },
+          );
+        return conclusion(converted.success.outcome, null, {
+          job,
+          requests: "report",
+          converted: converted.success,
+        });
+      });
+
     const attempts: Array<ReviewerAttempt> = [];
     for (const loaded of input.cases) {
       const caseId = loaded.record.id;
       const started = Date.now();
-      const record = (
-        outcome: RecordedRun["outcome"],
-        reason: string | null,
-        converted: {
-          readonly findings: ReadonlyArray<EmittedFinding>;
-          readonly report: RunReport;
-        } | null,
-        job: C.ReviewJob | null,
-        usage: ReportUsage | null,
-      ) =>
-        Effect.gen(function* () {
-          // Reference files are read only after the review has finished (or failed to start).
-          input.trace?.("reference", caseId);
-          const reference = yield* Adjudicator.readReferenceOutcome(loaded).pipe(Effect.orDie);
-          const findings = converted?.findings ?? [];
-          const adjudication =
-            converted === null
-              ? null
-              : Adjudicator.adjudicate({
+      // Everything from materialization to conversion is one guarded step: any failure or
+      // defect becomes a recorded attempt, so no case drops out of the totals.
+      const concluded = yield* reviewCase(loaded).pipe(
+        Effect.catchCause((cause) =>
+          Effect.succeed(
+            conclusion("setup_failed", `unexpected: ${Cause.pretty(cause).split("\n")[0]}`, {
+              requests: "unknown",
+            }),
+          ),
+        ),
+      );
+      // Reference files are read only after the review has finished (or failed to start). A
+      // reference or adjudication fault is an evaluator fault: it stops the run loudly rather
+      // than scoring a case against an outcome that could not be read.
+      input.trace?.("reference", caseId);
+      const reference = yield* Adjudicator.readReferenceOutcome(loaded).pipe(Effect.orDie);
+      const { converted, job } = concluded;
+      const usage = converted?.usage ?? null;
+      const findings = converted?.findings ?? [];
+      const adjudication =
+        converted === null
+          ? null
+          : Adjudicator.adjudicate({
+              caseId,
+              group: loaded.record.group,
+              outcome: reference,
+              findings,
+            });
+      const recordedRun = Adjudicator.toRecordedRun({
+        caseId,
+        system: input.system,
+        outcome: concluded.outcome,
+        adjudication,
+        findings,
+        expectedReferenceIds: reference.expectedFindings.map((entry) => entry.referenceId),
+        resources: {
+          // Provider facts are copied only when the report carries them; else unknown.
+          costUsd: usage?.costUsd ?? null,
+          modelRequests:
+            concluded.requests === "zero"
+              ? 0
+              : concluded.requests === "report"
+                ? (usage?.modelRequests ?? null)
+                : null,
+          wallMs: Date.now() - started,
+          ...(usage === null
+            ? {}
+            : {
+                inputTokens: wholeOrNull(usage.inputTokens),
+                outputTokens: wholeOrNull(usage.outputTokens),
+                actualModels: [...usage.actualModels],
+              }),
+        },
+        // Observation ids in the reviewer's report come from managed, recorded checks.
+        observationsVerified: true,
+        ...(loaded.suite === "security_method"
+          ? {
+              security: {
+                assessment: Adjudicator.assessSecurity({
                   caseId,
-                  group: loaded.record.group,
                   outcome: reference,
                   findings,
-                });
-          const recordedRun = Adjudicator.toRecordedRun({
-            caseId,
-            system: input.system,
-            outcome,
-            adjudication,
-            findings,
-            expectedReferenceIds: reference.expectedFindings.map((entry) => entry.referenceId),
-            resources: {
-              // Provider facts are copied only when the report carries them; else unknown.
-              costUsd: usage?.costUsd ?? null,
-              // No job means no dispatch: zero requests is a known fact, not an unknown.
-              modelRequests: job === null ? 0 : (usage?.modelRequests ?? null),
-              wallMs: Date.now() - started,
-              ...(usage === null
-                ? {}
-                : {
-                    inputTokens: wholeOrNull(usage.inputTokens),
-                    outputTokens: wholeOrNull(usage.outputTokens),
-                    actualModels: [...usage.actualModels],
-                  }),
-            },
-            // Observation ids in the reviewer's report come from managed, recorded checks.
-            observationsVerified: true,
-            ...(loaded.suite === "security_method"
-              ? {
-                  security: {
-                    assessment: Adjudicator.assessSecurity({
-                      caseId,
-                      outcome: reference,
-                      findings,
-                      report: converted?.report ?? {
-                        reported: false,
-                        coverage: null,
-                        statements: [],
-                      },
-                    }),
-                    assessmentMinutes: null,
+                  report: converted?.report ?? {
+                    reported: false,
+                    coverage: null,
+                    statements: [],
                   },
-                }
-              : {}),
-          });
-          attempts.push({
-            caseId,
-            recordedRun,
-            adjudication,
-            jobLimits: job === null ? null : effectiveLimits(job),
-            expectedFindings: reference.expectedFindings.map((expected) => ({
-              referenceId: expected.referenceId,
-              type: expected.type,
-              hasResponsibleTestEdit: expected.responsibleTestEdit !== null,
-            })),
-            reason,
-          });
-        });
-
-      const materialized = yield* materializer
-        .materialize(loaded, join(input.workRoot, caseId))
-        .pipe(Effect.result);
-      if (materialized._tag === "Failure") {
-        yield* record(
-          "setup_failed",
-          `materialize: ${String(materialized.failure)}`,
-          null,
-          null,
-          null,
-        );
-        continue;
-      }
-      const repositoryId = repositoryIdFor(caseId);
-      input.engine.register(repositoryId, materialized.success.repoPath);
-      const requirements = yield* fs
-        .readFileString(materialized.success.requirementsPath)
-        .pipe(Effect.orDie);
-      input.trace?.("review", caseId);
-      const reviewed = yield* input.engine
-        .review(
-          {
-            repositoryId,
-            mode: "detailed",
-            input: {
-              kind: "committed",
-              baseRef: materialized.success.baseRef,
-              headRef: materialized.success.headRef,
-            },
-            profileId: input.engine.profile.id,
-            profileVersion: input.engine.profile.version,
-            requirements: [
-              {
-                id: "requirements",
-                source: "case",
-                revision: materialized.success.headRef,
-                digest: sha256(requirements),
-                text: requirements,
+                }),
+                assessmentMinutes: null,
               },
-            ],
-            exclusions: [],
-            limits: null,
-            targetProfileId: null,
-          } as C.CreateReviewInput,
-          `${input.system}-${caseId}`,
-        )
-        .pipe(Effect.result);
-      if (reviewed._tag === "Failure") {
-        const { stage, error } = reviewed.failure;
-        yield* record(
-          stage === "create" ? "setup_failed" : "failed",
-          `${stage}: ${error.code} ${error.message}`,
-          null,
-          null,
-          null,
-        );
-        continue;
-      }
-      const { job, reportJson } = reviewed.success;
-      const caseFiles = yield* materializer.listFiles(materialized.success.repoPath);
-      const converted = yield* Effect.try({
-        try: () => convertReviewerReport({ json: reportJson, caseFiles }),
-        catch: (cause) => cause,
-      }).pipe(Effect.result);
-      if (converted._tag === "Failure") {
-        yield* record("setup_failed", `convert: ${String(converted.failure)}`, null, job, null);
-        continue;
-      }
-      yield* record(
-        converted.success.outcome,
-        null,
-        converted.success,
-        job,
-        converted.success.usage,
-      );
+            }
+          : {}),
+      });
+      attempts.push({
+        caseId,
+        recordedRun,
+        adjudication,
+        jobLimits: job === null ? null : effectiveLimits(job),
+        expectedFindings: reference.expectedFindings.map((expected) => ({
+          referenceId: expected.referenceId,
+          type: expected.type,
+          hasResponsibleTestEdit: expected.responsibleTestEdit !== null,
+        })),
+        reason: concluded.reason,
+      });
     }
     return attempts;
   });
+
+const conclusion = (
+  outcome: RecordedRun["outcome"],
+  reason: string | null,
+  details: {
+    readonly requests: Conclusion["requests"];
+    readonly job?: C.ReviewJob | null;
+    readonly converted?: ConvertedReport;
+  },
+): Conclusion => ({
+  outcome,
+  reason,
+  converted: details.converted ?? null,
+  job: details.job ?? null,
+  requests: details.requests,
+});

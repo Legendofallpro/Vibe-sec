@@ -355,7 +355,9 @@ export const renderResults = (input: ResultsInput): { markdown: string; json: un
   if (hasSecurity) {
     const cell = (print: (security: NonNullable<Metrics.MetricsSummary["security"]>) => string) =>
       securityRows.map((security) => (security === null ? "n/a" : print(security)));
-    const ofKnown = (count: number, known: number) => `${count} of ${known} known`;
+    // With no run of known value, the total is unknown rather than a zero.
+    const ofKnown = (count: number, known: number) =>
+      known === 0 ? "unknown" : `${count} of ${known} known`;
     lines.push(
       "",
       "## Security view",

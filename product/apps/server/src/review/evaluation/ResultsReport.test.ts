@@ -324,7 +324,7 @@ describe("renderResults", () => {
     const view = section(markdown, "## Security view");
     expect(cells(view, "Runs with unknown coverage")[0]).toBe("1");
     expect(cells(view, "Runs with unknown statements")[0]).toBe("1");
-    expect(cells(view, "False clean verdicts")[0]).toBe("0 of 0 known");
+    expect(cells(view, "False clean verdicts")[0]).toBe("unknown");
     expect(renderResults(baseInput).markdown).not.toContain("## Security view");
   });
 });

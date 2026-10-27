@@ -12,7 +12,10 @@ import * as Manifest from "./CaseManifest.ts";
 import * as Materializer from "./CaseMaterializer.ts";
 import type { LoadedCase, QualificationRecord, Suite } from "./EvaluationRecords.ts";
 import * as Metrics from "./Metrics.ts";
+import { makeReviewRig } from "../testkit/ReviewRig.ts";
+import * as C from "@t3tools/contracts";
 import {
+  type ReviewEngine,
   SPECIALIST_ABLATION_UNAVAILABLE,
   repositoryIdFor,
   runReviewerCases,
@@ -266,6 +269,95 @@ describe("dry-run-pipeline script", () => {
     );
     expect(forbidden).toEqual([]);
   });
+});
+
+const reviewError = (code: string) =>
+  new C.ReviewError({ code, message: `scripted ${code}`, field: null, retry: "none" });
+
+describe("runner failure handling", () => {
+  it("every_failure_path_is_recorded_and_later_cases_still_run", async () => {
+    // A fake engine drives each failure path through the real runner, materializer and
+    // adjudicator. No attempt may be dropped, and a request count is known only when it is.
+    const work = await mkdtemp(join(tmpdir(), "dry-failures-"));
+    const rig = await makeReviewRig();
+    try {
+      const job = rig.job();
+      const ids = ["D01", "D03", "D04", "D05", "C02"];
+      const cases = (await loadSuite("core")).filter((c) => ids.includes(c.record.id));
+      const report = (path: string) =>
+        JSON.stringify({
+          version: 1,
+          state: "completed",
+          requestCount: 3,
+          findings: [
+            {
+              candidate: {
+                id: "f1",
+                type: "production_defect",
+                claim: "Scripted claim.",
+                path,
+                line: 1,
+                requirementIds: [],
+              },
+              decision: null,
+            },
+          ],
+          checks: [],
+        });
+      const engine: ReviewEngine = {
+        profile: job.profile,
+        register: () => undefined,
+        review: (input) => {
+          switch (input.repositoryId) {
+            case repositoryIdFor("D01"):
+              return Effect.die(new Error("engine defect"));
+            case repositoryIdFor("D03"):
+              return Effect.fail({ stage: "review" as const, error: reviewError("DRAIN"), job });
+            case repositoryIdFor("D04"):
+              return Effect.fail({
+                stage: "create" as const,
+                error: reviewError("CREATE"),
+                job: null,
+              });
+            case repositoryIdFor("D05"):
+              return Effect.succeed({ job, reportJson: report("../outside.js") });
+            default:
+              return Effect.succeed({ job, reportJson: report("src/missing-from-case.js") });
+          }
+        },
+      };
+      const attempts = await Effect.runPromise(
+        runReviewerCases({
+          engine,
+          system: "reviewer",
+          cases,
+          records: cases.map(ready),
+          workRoot: join(work, "cases"),
+        }).pipe(Effect.provide(services)),
+      );
+      const byCase = Object.fromEntries(attempts.map((attempt) => [attempt.caseId, attempt]));
+      expect(attempts.map((attempt) => attempt.caseId)).toEqual(cases.map((c) => c.record.id));
+      const summary = (id: string) => {
+        const attempt = byCase[id]!;
+        return [attempt.recordedRun.outcome, attempt.recordedRun.resources.modelRequests];
+      };
+      // A defect is recorded and the run goes on; a job may exist, so requests are unknown.
+      expect(summary("D01")).toEqual(["setup_failed", null]);
+      expect(byCase.D01!.reason).toMatch(/^unexpected: /);
+      // After the job was created, its requests are unknown and its limits are kept.
+      expect(summary("D03")).toEqual(["failed", null]);
+      expect(byCase.D03!.jobLimits).not.toBeNull();
+      // No job could exist after a failed create: zero requests is known.
+      expect(summary("D04")).toEqual(["setup_failed", 0]);
+      // A finding outside the case is the reviewer's fault, not a setup failure.
+      expect(summary("D05")).toEqual(["failed", null]);
+      expect(summary("C02")).toEqual(["failed", null]);
+      expect(Metrics.summarize(attempts.map((attempt) => attempt.recordedRun)).attempts).toBe(5);
+    } finally {
+      await rig.dispose();
+      await rm(work, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
 
 describe("dry pipeline refusals", () => {

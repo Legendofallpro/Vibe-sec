@@ -57,6 +57,8 @@ export interface DispatchRecord {
 export interface ReviewFailure {
   readonly stage: "create" | "review";
   readonly error: C.ReviewError;
+  /** The created job when the failure came after creation; null otherwise. */
+  readonly job: C.ReviewJob | null;
 }
 
 export interface EvaluationEngine {
@@ -370,8 +372,8 @@ export const makeEvaluationEngine = async (options: {
     ),
   );
   const service = Context.get(context, Engine.AutomatedReviewService);
-  const failed = (stage: ReviewFailure["stage"]) =>
-    Effect.mapError((error: C.ReviewError): ReviewFailure => ({ stage, error }));
+  const failed = (stage: ReviewFailure["stage"], job: C.ReviewJob | null = null) =>
+    Effect.mapError((error: C.ReviewError): ReviewFailure => ({ stage, error, job }));
   return {
     principal,
     profile,
@@ -384,9 +386,11 @@ export const makeEvaluationEngine = async (options: {
       Effect.gen(function* () {
         const job = yield* service.create(input, principal, idempotencyKey).pipe(failed("create"));
         jobIds.push(job.id);
-        yield* service.drain().pipe(failed("review"));
-        const final = yield* service.inspect(job.id, principal).pipe(failed("review"));
-        const exported = yield* service.export(job.id, principal, "json").pipe(failed("review"));
+        yield* service.drain().pipe(failed("review", job));
+        const final = yield* service.inspect(job.id, principal).pipe(failed("review", job));
+        const exported = yield* service
+          .export(job.id, principal, "json")
+          .pipe(failed("review", final));
         return { job: final, reportJson: exported.content };
       }).pipe(
         Effect.provide(context),
