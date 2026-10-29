@@ -536,6 +536,7 @@ it.layer(NodeServices.layer)("model-control native tool trace", (it) => {
       read: Effect.Effect<unknown[], PlatformError.PlatformError>,
       stat: Effect.Effect<FileSystem.File.Info, PlatformError.PlatformError>,
     ) => Effect.Effect<void, E>,
+    registry: () => Promise<readonly Record<string, unknown>[]> = async () => [],
   ) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -558,6 +559,7 @@ it.layer(NodeServices.layer)("model-control native tool trace", (it) => {
       const hooks: Hooks = new Map();
       yield* Effect.promise(() =>
         plugin.setup({
+          tool: { list: registry },
           session: {
             hook: async (
               name: string,
@@ -589,79 +591,135 @@ it.layer(NodeServices.layer)("model-control native tool trace", (it) => {
   it.effect(
     "projects actual hook tool sets without retaining payloads or consuming the request",
     () =>
-      withTrace((hooks, read, stat) =>
-        Effect.gen(function* () {
-          const tools = Object.fromEntries(
-            names.map((name) => [
-              name,
+      withTrace(
+        (hooks, read, stat) =>
+          Effect.gen(function* () {
+            const tools = Object.fromEntries(
+              names.map((name) => [
+                name,
+                {
+                  description: "secret-description",
+                  input: { secret: "schema-secret" },
+                },
+              ]),
+            );
+            const context = Object.freeze({ sessionID, model, tools: Object.freeze(tools) });
+            const body = encodeJson({
+              tools: names.map((name) => ({
+                type: "function",
+                function: { name, parameters: { secret: "schema-secret" } },
+              })),
+              messages: [{ role: "user", content: "secret-message" }],
+            });
+            const request = new Request("https://provider.invalid/secret-url", {
+              method: "POST",
+              headers: { authorization: "Bearer secret-credential" },
+              body,
+            });
+            const http = Object.freeze({ sessionID, model, kind: "primary", request });
+            yield* invoke(hooks, "context", context);
+            yield* invoke(hooks, "http.request", http);
+            expect(yield* read).toEqual([
+              { stage: "ready" },
               {
-                description: "secret-description",
-                input: { secret: "schema-secret" },
+                stage: "registry",
+                registryTotal: 6,
+                ownedReviewCount: 4,
+                expectedToolsExact: true,
+                directToolsExact: true,
               },
-            ]),
-          );
-          const context = Object.freeze({ sessionID, model, tools: Object.freeze(tools) });
-          const body = encodeJson({
-            tools: names.map((name) => ({
-              type: "function",
-              function: { name, parameters: { secret: "schema-secret" } },
-            })),
-            messages: [{ role: "user", content: "secret-message" }],
-          });
-          const request = new Request("https://provider.invalid/secret-url", {
-            method: "POST",
-            headers: { authorization: "Bearer secret-credential" },
-            body,
-          });
-          const http = Object.freeze({ sessionID, model, kind: "primary", request });
-          yield* invoke(hooks, "context", context);
-          yield* invoke(hooks, "http.request", http);
-          expect(yield* read).toEqual([
-            { stage: "ready" },
-            { stage: "context", toolCount: 4, expectedToolsExact: true },
-            { stage: "http", toolCount: 4, expectedToolsExact: true },
-          ]);
-          expect(request.bodyUsed).toBe(false);
-          expect(yield* Effect.promise(() => request.text())).toBe(body);
-          expect(http.request).toBe(request);
-          expect(Object.keys(context.tools)).toEqual(names);
-          expect((yield* stat).mode & 0o777).toBe(0o600);
-        }),
+              { stage: "context", toolCount: 4, expectedToolsExact: true },
+              { stage: "http", toolCount: 4, expectedToolsExact: true },
+            ]);
+            expect(request.bodyUsed).toBe(false);
+            expect(yield* Effect.promise(() => request.text())).toBe(body);
+            expect(http.request).toBe(request);
+            expect(Object.keys(context.tools)).toEqual(names);
+            expect((yield* stat).mode & 0o777).toBe(0o600);
+          }),
+        async () => [
+          ...names.map((id) => ({
+            id,
+            options: { namespace: "t3_review_ses_trace123", codemode: false },
+            description: "secret-description",
+            input: { secret: "schema-secret" },
+            execute: () => {
+              throw new Error("secret-execute-must-not-run");
+            },
+          })),
+          { id: "builtin-secret", options: { codemode: true } },
+          {
+            id: "wrong-namespace-secret",
+            options: { namespace: "another-secret", codemode: false },
+          },
+        ],
       ),
   );
 
   it.effect(
     "distinguishes missing or unexpected definitions and skips auxiliary or other-model HTTP",
     () =>
-      withTrace((hooks, read) =>
-        Effect.gen(function* () {
-          const request = new Request("https://provider.invalid", { method: "POST", body: "{}" });
-          yield* invoke(hooks, "context", { sessionID, model, tools: {} });
-          yield* invoke(hooks, "http.request", { sessionID, model, kind: "title", request });
-          yield* invoke(hooks, "http.request", {
-            sessionID,
-            model: { ...model, id: "other" },
-            kind: "primary",
-            request,
-          });
-          yield* invoke(hooks, "http.request", {
-            sessionID,
-            model,
-            kind: "primary",
-            request: new Request("https://provider.invalid", {
-              method: "POST",
-              body: encodeJson({
-                tools: [{ type: "function", function: { name: "secret-unexpected" } }],
+      withTrace(
+        (hooks, read) =>
+          Effect.gen(function* () {
+            const request = new Request("https://provider.invalid", { method: "POST", body: "{}" });
+            yield* invoke(hooks, "context", { sessionID, model, tools: {} });
+            yield* invoke(hooks, "http.request", { sessionID, model, kind: "title", request });
+            yield* invoke(hooks, "http.request", {
+              sessionID,
+              model: { ...model, id: "other" },
+              kind: "primary",
+              request,
+            });
+            yield* invoke(hooks, "http.request", {
+              sessionID,
+              model,
+              kind: "primary",
+              request: new Request("https://provider.invalid", {
+                method: "POST",
+                body: encodeJson({
+                  tools: [{ type: "function", function: { name: "secret-unexpected" } }],
+                }),
               }),
-            }),
-          });
-          expect(yield* read).toEqual([
-            { stage: "ready" },
-            { stage: "context", toolCount: 0, expectedToolsExact: false },
-            { stage: "http", toolCount: 1, expectedToolsExact: false },
-          ]);
-          expect(request.bodyUsed).toBe(false);
-        }),
+            });
+            expect(yield* read).toEqual([
+              { stage: "ready" },
+              {
+                stage: "registry",
+                registryTotal: 4,
+                ownedReviewCount: 4,
+                expectedToolsExact: true,
+                directToolsExact: false,
+              },
+              { stage: "context", toolCount: 0, expectedToolsExact: false },
+              { stage: "http", toolCount: 1, expectedToolsExact: false },
+            ]);
+            expect(request.bodyUsed).toBe(false);
+          }),
+        async () =>
+          names.map((id) => ({
+            id,
+            options: { namespace: "t3_review_ses_trace123", codemode: true },
+          })),
+      ),
+  );
+
+  it.effect(
+    "reports a registry read failure without retaining its cause or losing context evidence",
+    () =>
+      withTrace(
+        (hooks, read) =>
+          Effect.gen(function* () {
+            yield* invoke(hooks, "context", { sessionID, model, tools: {} });
+            expect(yield* read).toEqual([
+              { stage: "ready" },
+              { stage: "registry", code: "REGISTRY_UNAVAILABLE" },
+              { stage: "context", toolCount: 0, expectedToolsExact: false },
+            ]);
+          }),
+        async () => {
+          throw new Error("secret-registry-error");
+        },
       ),
   );
 

@@ -85,8 +85,33 @@ export default {
           names.length === expected.length && expected.every((name) => names.includes(name)),
       });
     };
-    await ctx.session.hook("context", (event) => {
+    await ctx.session.hook("context", async (event) => {
       if (records >= 8 || !selected(event)) return;
+      if (!/^ses_[A-Za-z0-9_]+$/.test(event.sessionID)) {
+        record({ stage: "context", code: "SESSION_INVALID" });
+        return;
+      }
+      let registry;
+      try {
+        registry = await ctx.tool.list();
+      } catch {
+        record({ stage: "registry", code: "REGISTRY_UNAVAILABLE" });
+      }
+      if (registry) {
+        const namespace = `t3_review_${event.sessionID}`;
+        const owned = registry.filter((tool) => tool.options?.namespace === namespace);
+        const expected = suffixes.map((suffix) => `${namespace}_${suffix}`);
+        const exact =
+          owned.length === expected.length &&
+          expected.every((name) => owned.some((tool) => tool.id === name));
+        record({
+          stage: "registry",
+          registryTotal: registry.length,
+          ownedReviewCount: owned.length,
+          expectedToolsExact: exact,
+          directToolsExact: exact && owned.every((tool) => tool.options?.codemode === false),
+        });
+      }
       if (!event.tools || typeof event.tools !== "object" || Array.isArray(event.tools)) {
         record({ stage: "context", code: "TOOLS_INVALID" });
         return;
