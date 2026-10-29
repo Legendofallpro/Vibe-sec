@@ -104,12 +104,12 @@ const CONTROL_MS = 115_000;
 const CLEANUP_MS = 60_000;
 const EVIDENCE_MS = 5_000;
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const SAFE_CONFIG = encodeJson({
+const SAFE_CONFIG = {
   warming: false,
   update: "disable",
   share: "disabled",
   instructions: [],
-});
+} as const;
 const INSTRUCTIONS_SHA256 = "22d6b69f8d093388aa8bfb74fa36839615304be512c1be2fa4577aea651c9c4e";
 const sha256 = (value: NodeCrypto.BinaryLike) =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -517,6 +517,193 @@ const guardNativeHttp = (
         }),
     }).pipe(Effect.andThen(response)),
   );
+
+it.layer(NodeServices.layer)("model-control native tool trace", (it) => {
+  const model = { providerID: "openrouter", id: "recursive/flint-v1.0:free" };
+  const sessionID = "ses_trace123";
+  const names = [
+    "t3_review_ses_trace123_snapshot_read",
+    "t3_review_ses_trace123_snapshot_search",
+    "t3_review_ses_trace123_check_request",
+    "t3_review_ses_trace123_finding_submit",
+  ];
+  type Hooks = Map<string, (event: Record<string, unknown>) => void | Promise<void>>;
+  const invoke = (hooks: Hooks, name: string, event: Record<string, unknown>) =>
+    Effect.promise(() => Promise.resolve(hooks.get(name)?.(event)));
+  const withTrace = <E>(
+    run: (
+      hooks: Hooks,
+      read: Effect.Effect<unknown[], PlatformError.PlatformError>,
+      stat: Effect.Effect<FileSystem.File.Info, PlatformError.PlatformError>,
+    ) => Effect.Effect<void, E>,
+  ) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-tool-trace-" });
+      const helperPath = path.join(root, "server.js");
+      const tracePath = path.join(root, "tool-trace.jsonl");
+      yield* fs.copyFile(
+        yield* path.fromFileUrl(new URL("./OpenCodeToolTrace.test-helper.mjs", import.meta.url)),
+        helperPath,
+      );
+      yield* fs.writeFileString(path.join(root, "package.json"), encodeJson({ type: "module" }));
+      yield* fs.writeFileString(path.join(root, "tool-trace-config.json"), encodeJson(model), {
+        mode: 0o600,
+        flag: "wx",
+      });
+      const { default: plugin } = yield* Effect.promise(
+        () => import(NodeURL.pathToFileURL(helperPath).href),
+      );
+      const hooks: Hooks = new Map();
+      yield* Effect.promise(() =>
+        plugin.setup({
+          session: {
+            hook: async (
+              name: string,
+              callback: (event: Record<string, unknown>) => void | Promise<void>,
+            ) => {
+              hooks.set(name, callback);
+            },
+          },
+        }),
+      );
+      yield* run(
+        hooks,
+        fs.readFileString(tracePath).pipe(
+          Effect.map((content) =>
+            content
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+              .map((line) => JSON.parse(line)),
+          ),
+          Effect.catchTag("PlatformError", (error) =>
+            error.reason._tag === "NotFound" ? Effect.succeed([]) : Effect.fail(error),
+          ),
+        ),
+        fs.stat(tracePath),
+      );
+    });
+
+  it.effect(
+    "projects actual hook tool sets without retaining payloads or consuming the request",
+    () =>
+      withTrace((hooks, read, stat) =>
+        Effect.gen(function* () {
+          const tools = Object.fromEntries(
+            names.map((name) => [
+              name,
+              {
+                description: "secret-description",
+                input: { secret: "schema-secret" },
+              },
+            ]),
+          );
+          const context = Object.freeze({ sessionID, model, tools: Object.freeze(tools) });
+          const body = encodeJson({
+            tools: names.map((name) => ({
+              type: "function",
+              function: { name, parameters: { secret: "schema-secret" } },
+            })),
+            messages: [{ role: "user", content: "secret-message" }],
+          });
+          const request = new Request("https://provider.invalid/secret-url", {
+            method: "POST",
+            headers: { authorization: "Bearer secret-credential" },
+            body,
+          });
+          const http = Object.freeze({ sessionID, model, kind: "primary", request });
+          yield* invoke(hooks, "context", context);
+          yield* invoke(hooks, "http.request", http);
+          expect(yield* read).toEqual([
+            { stage: "ready" },
+            { stage: "context", toolCount: 4, expectedToolsExact: true },
+            { stage: "http", toolCount: 4, expectedToolsExact: true },
+          ]);
+          expect(request.bodyUsed).toBe(false);
+          expect(yield* Effect.promise(() => request.text())).toBe(body);
+          expect(http.request).toBe(request);
+          expect(Object.keys(context.tools)).toEqual(names);
+          expect((yield* stat).mode & 0o777).toBe(0o600);
+        }),
+      ),
+  );
+
+  it.effect(
+    "distinguishes missing or unexpected definitions and skips auxiliary or other-model HTTP",
+    () =>
+      withTrace((hooks, read) =>
+        Effect.gen(function* () {
+          const request = new Request("https://provider.invalid", { method: "POST", body: "{}" });
+          yield* invoke(hooks, "context", { sessionID, model, tools: {} });
+          yield* invoke(hooks, "http.request", { sessionID, model, kind: "title", request });
+          yield* invoke(hooks, "http.request", {
+            sessionID,
+            model: { ...model, id: "other" },
+            kind: "primary",
+            request,
+          });
+          yield* invoke(hooks, "http.request", {
+            sessionID,
+            model,
+            kind: "primary",
+            request: new Request("https://provider.invalid", {
+              method: "POST",
+              body: encodeJson({
+                tools: [{ type: "function", function: { name: "secret-unexpected" } }],
+              }),
+            }),
+          });
+          expect(yield* read).toEqual([
+            { stage: "ready" },
+            { stage: "context", toolCount: 0, expectedToolsExact: false },
+            { stage: "http", toolCount: 1, expectedToolsExact: false },
+          ]);
+          expect(request.bodyUsed).toBe(false);
+        }),
+      ),
+  );
+
+  it.effect("bounds request inspection and records only fixed failure codes", () =>
+    withTrace((hooks, read) =>
+      Effect.gen(function* () {
+        const request = new Request("https://provider.invalid", {
+          method: "POST",
+          body: "secret".repeat(50_000),
+        });
+        yield* invoke(hooks, "http.request", { sessionID, model, kind: "primary", request });
+        yield* invoke(hooks, "http.request", {
+          sessionID,
+          model,
+          kind: "primary",
+          request: new Request("https://provider.invalid", {
+            method: "POST",
+            body: "invalid-secret-json",
+          }),
+        });
+        expect(yield* read).toEqual([
+          { stage: "ready" },
+          { stage: "http", code: "BODY_LIMIT" },
+          { stage: "http", code: "BODY_INVALID" },
+        ]);
+        expect(request.bodyUsed).toBe(false);
+      }),
+    ),
+  );
+
+  it.effect("limits trace records while leaving later hook events unchanged", () =>
+    withTrace((hooks, read, stat) =>
+      Effect.gen(function* () {
+        const context = Object.freeze({ sessionID, model, tools: Object.freeze({}) });
+        for (let index = 0; index < 20; index++) yield* invoke(hooks, "context", context);
+        expect(yield* read).toHaveLength(8);
+        expect(Number((yield* stat).size)).toBeLessThan(2048);
+        expect(context.tools).toEqual({});
+      }),
+    ),
+  );
+});
 
 describe("zero-model preflight pure launch guards", () => {
   const valid = { [FLAG]: "1", [ROOT]: `${SCRATCH_PARENT}/run-approval`, [BINARY]: BINARY_PATH };
@@ -1446,6 +1633,28 @@ const runPreflight = (bootstrap: Bootstrap) =>
         "t3-ledger",
       ])
         yield* fs.makeDirectory(path.join(root, name), { mode: 0o700 });
+      let nativeConfig = encodeJson(SAFE_CONFIG);
+      if (bootstrap.mode === "model-control") {
+        const helper = yield* fs.readFile(
+          yield* path.fromFileUrl(new URL("./OpenCodeToolTrace.test-helper.mjs", import.meta.url)),
+        );
+        const pluginRoot = path.join(root, "native-tool-trace");
+        yield* fs.makeDirectory(pluginRoot, { mode: 0o700 });
+        const helperPath = path.join(pluginRoot, "server.js");
+        yield* fs.writeFile(helperPath, helper, { mode: 0o600, flag: "wx" });
+        yield* fs.writeFileString(
+          path.join(pluginRoot, "package.json"),
+          encodeJson({ type: "module" }),
+          { mode: 0o600, flag: "wx" },
+        );
+        yield* fs.writeFileString(
+          path.join(pluginRoot, "tool-trace-config.json"),
+          encodeJson({ providerID: bootstrap.fixture.providerID, id: bootstrap.fixture.id }),
+          { mode: 0o600, flag: "wx" },
+        );
+        nativeConfig = encodeJson({ ...SAFE_CONFIG, plugins: [pluginRoot] });
+        observations.toolTraceHelperSha256 = sha256(helper);
+      }
       const environment = {
         PATH: process.env.PATH,
         LANG: "C.UTF-8",
@@ -1458,7 +1667,7 @@ const runPreflight = (bootstrap: Bootstrap) =>
         OPENCODE_CONFIG_DIR: path.join(root, "native-config"),
         OPENCODE_DB: database,
         TMPDIR: path.join(root, "tmp"),
-        OPENCODE_CONFIG_CONTENT: SAFE_CONFIG,
+        OPENCODE_CONFIG_CONTENT: nativeConfig,
         OPENCODE_DISABLE_PROJECT_CONFIG: "1",
         OPENCODE_DISABLE_CLAUDE_CODE: "1",
       };
