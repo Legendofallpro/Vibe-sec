@@ -1,0 +1,13 @@
+# TLS certificate checks turned off. rejectUnauthorized: true is not a match.
+rules:
+  - id: vibe-sec.node-tls-reject-unauthorized
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: TLS certificate verification is disabled.
+    metadata:
+      category: security
+      license: LicenseRef-vibe-sec-rules
+      source: vibe-sec
+    pattern-either:
+      - pattern: "{ rejectUnauthorized: false }"
+      - pattern: "$OBJ.rejectUnauthorized = false"

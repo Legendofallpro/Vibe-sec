@@ -1,0 +1,23 @@
+# child_process started with shell: true. An argument array without a shell is allowed.
+rules:
+  - id: vibe-sec.node-child-process-shell
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: A Node.js child process is started with shell execution enabled.
+    metadata:
+      category: security
+      license: LicenseRef-vibe-sec-rules
+      source: vibe-sec
+    pattern-either:
+      - pattern: "spawn($CMD, $ARGS, { shell: true })"
+      - pattern: "spawn($CMD, { shell: true })"
+      - pattern: "execFile($CMD, $ARGS, { shell: true })"
+      - pattern: "execFile($CMD, { shell: true })"
+      - pattern: "fork($CMD, $ARGS, { shell: true })"
+      - pattern: "fork($CMD, { shell: true })"
+      - pattern: "$PROC.spawn($CMD, $ARGS, { shell: true })"
+      - pattern: "$PROC.spawn($CMD, { shell: true })"
+      - pattern: "$PROC.execFile($CMD, $ARGS, { shell: true })"
+      - pattern: "$PROC.execFile($CMD, { shell: true })"
+      - pattern: "$PROC.fork($CMD, $ARGS, { shell: true })"
+      - pattern: "$PROC.fork($CMD, { shell: true })"
