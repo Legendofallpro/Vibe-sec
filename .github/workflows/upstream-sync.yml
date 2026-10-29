@@ -1,0 +1,112 @@
+# Daily: when T3 Code publishes a new stable release, propose it as one draft pull request.
+# The merge keeps Vibe-sec changes; overlapping edits stay as conflict markers listed in the PR.
+# Pull requests opened with GITHUB_TOKEN do not start other workflows, so this job runs the
+# review tests itself and reports the result in the PR. A maintainer reviews before merging.
+name: Upstream T3 Code sync
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release tag (default is the latest stable release)
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Propose upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.13.1
+
+      - name: Merge the upstream release
+        id: merge
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          node .github/scripts/upstream-sync.mjs ${TAG:+--tag "$TAG"} --summary "$RUNNER_TEMP/summary.json"
+          summary="$RUNNER_TEMP/summary.json"
+          if [ "$(jq -r .changed "$summary")" != "true" ]; then
+            echo "Already on the latest upstream release."
+            exit 0
+          fi
+          name="$(jq -r '.tag // .target[0:12]' "$summary")"
+          branch="upstream/t3code-$name"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            echo "$branch is already proposed."
+            exit 0
+          fi
+          git push origin "$(jq -r .commit "$summary"):refs/heads/$branch"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the proposal
+        if: steps.merge.outputs.branch
+        run: git fetch --depth=1 origin "${{ steps.merge.outputs.branch }}" && git checkout FETCH_HEAD
+
+      - name: Run review tests on the proposal
+        id: tests
+        if: steps.merge.outputs.branch
+        working-directory: product
+        continue-on-error: true
+        run: |
+          corepack enable && corepack prepare pnpm@11.10.0 --activate
+          pnpm install --frozen-lockfile
+          pnpm exec vp test run apps/server/src/review packages/contracts/src/review apps/web/src/review 2>&1 | tee "$RUNNER_TEMP/tests.log"
+
+      - name: Open the draft pull request
+        if: steps.merge.outputs.branch
+        run: |
+          summary="$RUNNER_TEMP/summary.json"
+          tests="${{ steps.tests.outcome }}"
+          {
+            echo "Automated proposal: T3 Code \`${{ steps.merge.outputs.name }}\` merged into \`product/\`."
+            echo
+            echo "- Upstream: https://github.com/pingdotgg/t3code/commit/$(jq -r .target "$summary")"
+            echo "- Previous pin: \`$(jq -r .base "$summary")\`"
+            echo "- Files changed: $(jq -r .filesChanged "$summary")"
+            echo "- Review tests: **$tests**"
+            echo
+            if [ "$(jq '.conflicts | length' "$summary")" -gt 0 ]; then
+              echo "### Conflicts to resolve"
+              echo "These files keep conflict markers where Vibe-sec and upstream edited the same lines:"
+              jq -r '.conflicts[] | "- [ ] `" + . + "`"' "$summary"
+            else
+              echo "No conflicts."
+            fi
+            if [ -f "$RUNNER_TEMP/tests.log" ]; then
+              echo
+              echo "<details><summary>Test summary</summary>"
+              echo
+              echo '```'
+              grep -E "Test Files|Tests |FAIL" "$RUNNER_TEMP/tests.log" | tail -40
+              echo '```'
+              echo "</details>"
+            fi
+          } > "$RUNNER_TEMP/body.md"
+          gh pr create --draft --base main --head "${{ steps.merge.outputs.branch }}" \
+            --title "chore(upstream): sync T3 Code ${{ steps.merge.outputs.name }}" \
+            --body-file "$RUNNER_TEMP/body.md"
