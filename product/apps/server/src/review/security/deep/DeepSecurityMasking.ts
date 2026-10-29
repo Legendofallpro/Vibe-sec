@@ -15,7 +15,7 @@ const shapes: ReadonlyArray<RegExp> = [
 
 /** Keeps the key and masks the value, so the output still reads as what the service printed. */
 const assignment =
-  /\b((?:password|passwd|secret|token|api[_-]?key|authorization)["']?\s*[:=]\s*["']?)([^\s"',;]{6,})/gi;
+  /(?<![A-Za-z0-9])((?:password|passwd|secret|token|api[_-]?key|authorization)["']?\s*[:=]\s*["']?)([^\s"',;]{6,})/gi;
 
 /** Masks learned secrets and common credential shapes before anything is stored. */
 export const maskSecrets = (

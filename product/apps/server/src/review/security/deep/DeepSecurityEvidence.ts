@@ -13,6 +13,8 @@ export interface CollectedItem {
   readonly kind: typeof C.DeepSecurityObservationKind.Type;
   readonly text: string;
   readonly truncated: boolean;
+  /** True when a secret or credential shape was masked out of the text. */
+  readonly masked?: boolean;
 }
 
 /** Facts Vibe-sec established about the run itself, never taken from the worker's output. */
@@ -132,7 +134,6 @@ export const sealObservations = (input: {
   readonly snapshotId: string;
   readonly targetId: string;
   readonly items: ReadonlyArray<CollectedItem>;
-  readonly masked: boolean;
 }): ReadonlyArray<C.DeepSecurityObservation> =>
   input.items.map((item, index) => ({
     id: `${input.attemptId}-${item.kind}-${index}` as C.ObservationId,
@@ -148,6 +149,6 @@ export const sealObservations = (input: {
     limitations: [
       "AGENT_AUTHORED",
       ...(item.truncated ? (["TRUNCATED"] as const) : []),
-      ...(input.masked ? (["SECRET_MASKED"] as const) : []),
+      ...(item.masked ? (["SECRET_MASKED"] as const) : []),
     ],
   }));

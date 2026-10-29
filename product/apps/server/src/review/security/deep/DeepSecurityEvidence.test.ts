@@ -124,8 +124,7 @@ describe("sealObservations", () => {
       attemptId: "attempt-1",
       snapshotId: "snapshot-1",
       targetId: "target-1",
-      items: [item("GET /notes/1", "tool-trace", true)],
-      masked: true,
+      items: [{ ...item("GET /notes/1", "tool-trace", true), masked: true }],
     });
     expect(sealed).toHaveLength(1);
     expect(sealed[0]).toMatchObject({

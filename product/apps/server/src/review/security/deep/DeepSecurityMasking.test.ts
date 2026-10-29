@@ -19,6 +19,7 @@ describe("maskSecrets", () => {
       "aws AKIAABCDEFGHIJKLMNOP",
       "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456",
       "password=hunter2hunter2",
+      "DB_PASSWORD=hunter2hunter2",
       '{"api_key": "abcd1234efgh5678"}',
       "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu\n-----END RSA PRIVATE KEY-----",
     ];
