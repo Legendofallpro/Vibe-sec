@@ -36,7 +36,7 @@ export class DeepSecurityUnknownAttemptError extends Schema.TaggedError<DeepSecu
 export class DeepSecurityServiceError extends Schema.TaggedError<DeepSecurityServiceError>()(
   "DeepSecurityServiceError",
   {
-    reason: Schema.Literals(["transport", "status", "malformed"]),
+    reason: Schema.Literals(["transport", "status", "malformed", "storage", "capacity"]),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
@@ -57,6 +57,12 @@ export interface DeepSecurityCollectContext {
   readonly reset: "ok" | "failed" | "unknown";
   readonly build: "match" | "mismatch" | "unknown";
   readonly learnedSecrets: ReadonlyArray<string>;
+}
+
+/** What a restart found. Unreadable rows are kept holding capacity and need an operator. */
+export interface DeepSecurityRecovery {
+  readonly statuses: ReadonlyArray<C.DeepSecurityAttemptStatus>;
+  readonly unreadable: ReadonlyArray<string>;
 }
 
 export interface DeepSecurityCollection {
@@ -92,6 +98,11 @@ export class DeepSecurityWorker extends Context.Service<
       attemptId: C.DeepSecurityAttemptId,
       context: DeepSecurityCollectContext,
     ) => Effect.Effect<DeepSecurityCollection, DeepSecurityError>;
+    /**
+     * Run once at startup. Drives every non-terminal attempt through stop and read-back.
+     * Only a confirmed terminal state closes an attempt; the rest keep holding capacity.
+     */
+    readonly recover: () => Effect.Effect<DeepSecurityRecovery, DeepSecurityError>;
   }
 >()("t3/review/security/deep/DeepSecurityWorker") {}
 
@@ -102,6 +113,7 @@ export const disabledWorker = DeepSecurityWorker.of({
   progress: () => Stream.fail(new DeepSecurityDisabledError()),
   stop: () => disabled,
   collect: () => disabled,
+  recover: () => Effect.succeed({ statuses: [], unreadable: [] }),
 });
 
 /** The default wiring: every method refuses, and nothing touches the network. */

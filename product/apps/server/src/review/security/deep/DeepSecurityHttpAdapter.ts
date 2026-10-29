@@ -1,8 +1,41 @@
+/*
+ * Wire contract with the external service (pinned revision cffed94), from a read-only source
+ * analysis. Nothing here was run against a live service.
+ *
+ * Confirmed by that analysis
+ * - The API prefix is /api/v1 and the private routes need a token.
+ * - Create is POST /flows/ with `input` (plus optional `provider`) and returns a created flow.
+ *   Creation is asynchronous: an id is not proof the service finished preparing, and a failed
+ *   preparation later shows as a failed flow. There is no client idempotency key, so a lost
+ *   answer is reconciled by finding the marker, never by posting again.
+ * - Control is PUT /flows/{id} with an `action` of stop, finish, input, rename or report.
+ *   Stop keeps the flow and its sandbox for later input; finish cancels, closes tasks and
+ *   releases the container, but can report success when a container removal failed. So a
+ *   success answer is only an acknowledgement and closure needs a read-back. This adapter
+ *   never sends `report`, because that starts new work.
+ * - Flows left running or waiting are resumed by the service itself on its restart, so an
+ *   attempt that was not confirmed closed must be stopped again, not assumed gone.
+ * - Task results are prose (success, result, message), not structured findings. Terminal logs
+ *   carry a stream type and text. Event subscriptions are lossy, so this adapter only polls.
+ *
+ * Not confirmed, so the safest reading is used
+ * - The response envelope (`{ data: ... }`), the full status vocabulary, the exact list, task
+ *   and log read paths, list paging and the flow field that keeps the first input. Only
+ *   "finished" and "failed" count as terminal; every other word, including "waiting", is alive.
+ *   A malformed or truncated read is never a terminal state.
+ * - The token header. A standard bearer header is assumed.
+ * - Whether a flow list is complete. A list with no match is `uncertain`, not "nothing exists".
+ * - Whether `provider` is required. It is only sent when configured; a refusal is definite.
+ * - Container read-back: the service has a container listing, but its path and shape were not
+ *   confirmed, so closure rests on the flow reaching a terminal status after stop and finish.
+ */
 import * as C from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -17,13 +50,17 @@ import {
   sealObservations,
   type CollectedItem,
 } from "./DeepSecurityEvidence.ts";
+import * as Store from "./DeepSecurityAttemptStore.ts";
 import { maskSecrets } from "./DeepSecurityMasking.ts";
+import * as Containers from "../../worker/ContainerController.ts";
 import * as Worker from "./DeepSecurityWorker.ts";
 
 export interface DeepSecuritySettings {
   readonly baseUrl: string;
   /** Authenticates Vibe-sec to the service. It is never part of anything sent as input. */
   readonly apiToken: Redacted.Redacted<string> | undefined;
+  /** Optional model provider name for the service. Omitted from the create call when unset. */
+  readonly provider?: string | undefined;
   readonly requestTimeoutMs: number;
   readonly pollIntervalMs: number;
   readonly maxPollFailures: number;
@@ -156,7 +193,16 @@ const make = Effect.gen(function* () {
   if (Option.isNone(config)) return Worker.disabledWorker;
   const settings = config.value;
   const client = yield* HttpClient.HttpClient;
+  // Without durable records and shared capacity nothing may start, so the worker stays disabled.
+  const durable = yield* Effect.serviceOption(Store.DeepSecurityAttemptStore);
+  const shared = yield* Effect.serviceOption(Containers.ExecutionCapacity);
+  if (Option.isNone(durable) || Option.isNone(shared)) return Worker.disabledWorker;
+  const store = durable.value;
+  const capacity = shared.value;
   const attempts = new Map<string, AttemptRecord>();
+  const registry = Semaphore.makeUnsafe(1);
+  const storage = (cause: Store.DeepSecurityStoreError) =>
+    new Worker.DeepSecurityServiceError({ reason: "storage", cause });
 
   const send = (method: "GET" | "POST" | "PUT", path: string, body: unknown, limit: number) => {
     const url = `${settings.baseUrl}${path}`;
@@ -186,28 +232,101 @@ const make = Effect.gen(function* () {
   };
 
   const sleep = (ms: number) => Effect.sleep(Duration.millis(ms));
+
+  // One execution slot per attempt, from before the create call until a terminal read-back.
+  // An acknowledgement alone never releases it. A slot that has to wait is still queued, so
+  // a restart cannot let new work take the place of an unresolved attempt.
+  interface Hold {
+    readonly lease: Deferred.Deferred<string, C.ReviewError>;
+    readonly fiber: Fiber.Fiber<void>;
+  }
+  const holds = new Map<string, Hold>();
+  const holdSlot = (key: string) =>
+    Effect.gen(function* () {
+      const existing = holds.get(key);
+      if (existing !== undefined) return existing;
+      const lease = yield* Deferred.make<string, C.ReviewError>();
+      const acquire = Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const id = yield* restore(capacity.acquireContainer());
+          yield* capacity
+            .bindContainer(id, `deep-security:${key}`)
+            .pipe(Effect.tapError(() => Effect.ignore(capacity.releaseContainer(id))));
+          yield* Deferred.succeed(lease, id);
+        }).pipe(
+          Effect.catch((error) => Deferred.fail(lease, error)),
+          Effect.asVoid,
+        ),
+      );
+      const fiber = yield* Effect.forkDetach(acquire);
+      const hold = { lease, fiber };
+      holds.set(key, hold);
+      return hold;
+    });
+  const awaitSlot = (key: string) =>
+    holdSlot(key).pipe(
+      Effect.flatMap((hold) => Deferred.await(hold.lease)),
+      Effect.mapError(() => new Worker.DeepSecurityServiceError({ reason: "capacity" })),
+    );
+  const releaseSlot = (key: string) =>
+    Effect.gen(function* () {
+      const hold = holds.get(key);
+      if (hold === undefined) return;
+      holds.delete(key);
+      yield* Fiber.interrupt(hold.fiber);
+      const lease = yield* Deferred.isDone(hold.lease).pipe(
+        Effect.flatMap((done) =>
+          done ? Effect.option(Deferred.await(hold.lease)) : Effect.succeed(Option.none<string>()),
+        ),
+      );
+      if (Option.isSome(lease)) yield* Effect.ignore(capacity.releaseContainer(lease.value));
+    });
+
+  /** The record is written before the in-memory status moves, so a failed write moves nothing. */
   const setStatus = (
     record: AttemptRecord,
     phase: C.DeepSecurityAttemptPhase,
     patch: { readonly flowRef?: string | null; readonly capacityReleased?: boolean } = {},
   ) =>
-    Effect.sync(() => {
-      record.status = {
+    Effect.gen(function* () {
+      const next: C.DeepSecurityAttemptStatus = {
         attemptId: record.status.attemptId,
         phase,
         flowRef: patch.flowRef === undefined ? record.status.flowRef : patch.flowRef,
         capacityReleased: patch.capacityReleased ?? false,
       };
-      return record.status;
+      yield* store.append(next).pipe(Effect.mapError(storage));
+      record.status = next;
+      if (next.capacityReleased) yield* releaseSlot(next.attemptId);
+      return next;
+    });
+
+  /** Rebuilds a record from durable state and makes sure an open attempt holds its slot. */
+  const adopt = (stored: Store.StoredDeepSecurityAttempt) =>
+    Effect.gen(function* () {
+      const record: AttemptRecord = {
+        request: stored.request,
+        lock: Semaphore.makeUnsafe(1),
+        status: stored.status,
+        startedAt: stored.startedAt,
+      };
+      attempts.set(stored.request.attemptId, record);
+      if (!stored.status.capacityReleased) yield* holdSlot(stored.request.attemptId);
+      return record;
     });
 
   const lookup = (attemptId: C.DeepSecurityAttemptId) =>
-    Effect.suspend(() => {
-      const record = attempts.get(attemptId);
-      return record === undefined
-        ? Effect.fail(new Worker.DeepSecurityUnknownAttemptError({ attemptId }))
-        : Effect.succeed(record);
-    });
+    registry.withPermits(1)(
+      Effect.gen(function* () {
+        const known = attempts.get(attemptId);
+        if (known !== undefined) return known;
+        const stored = yield* store.get(attemptId).pipe(Effect.mapError(storage));
+        if (stored === null) {
+          return yield* new Worker.DeepSecurityUnknownAttemptError({ attemptId });
+        }
+        return yield* adopt(stored);
+      }),
+    );
 
   /** Looks for exactly one flow carrying the marker. It never creates anything. */
   const reconcile = (record: AttemptRecord) =>
@@ -245,28 +364,51 @@ const make = Effect.gen(function* () {
 
   const start: Worker.DeepSecurityWorker["Service"]["start"] = (request) =>
     Effect.gen(function* () {
-      const existing = attempts.get(request.attemptId);
-      const record: AttemptRecord = existing ?? {
-        request,
-        lock: Semaphore.makeUnsafe(1),
-        status: {
-          attemptId: request.attemptId,
-          phase: "planned",
-          flowRef: null,
-          capacityReleased: false,
-        },
-        startedAt: 0,
-      };
-      if (existing === undefined) attempts.set(request.attemptId, record);
+      const found = yield* registry.withPermits(1)(
+        Effect.gen(function* () {
+          const known = attempts.get(request.attemptId);
+          if (known !== undefined) return { record: known, created: false };
+          const stored = yield* store.get(request.attemptId).pipe(Effect.mapError(storage));
+          if (stored !== null) return { record: yield* adopt(stored), created: false };
+          const record: AttemptRecord = {
+            request,
+            lock: Semaphore.makeUnsafe(1),
+            status: {
+              attemptId: request.attemptId,
+              phase: "planned",
+              flowRef: null,
+              capacityReleased: false,
+            },
+            startedAt: 0,
+          };
+          attempts.set(request.attemptId, record);
+          return { record, created: true };
+        }),
+      );
+      const record = found.record;
       return yield* record.lock.withPermits(1)(
         Effect.gen(function* () {
-          if (existing !== undefined) return record.status;
-          record.startedAt = yield* Clock.currentTimeMillis;
-          yield* setStatus(record, "creating");
+          // A second start, or one after a restart, never creates again.
+          if (!found.created) return record.status;
+          const abandon = <E>(error: E) =>
+            Effect.suspend(() => {
+              attempts.delete(request.attemptId);
+              return releaseSlot(request.attemptId).pipe(Effect.andThen(Effect.fail(error)));
+            });
+          // Capacity first, then the durable intent, then the marker-bearing create call.
+          yield* awaitSlot(request.attemptId).pipe(Effect.catch(abandon));
+          const stored = yield* store
+            .begin(request)
+            .pipe(Effect.mapError(storage), Effect.catch(abandon));
+          record.startedAt = stored.startedAt;
+          yield* setStatus(record, "creating").pipe(Effect.catch(abandon));
           const outcome = yield* send(
             "POST",
             "/api/v1/flows/",
-            { input: buildInput(request) },
+            {
+              input: buildInput(request),
+              ...(settings.provider === undefined ? {} : { provider: settings.provider }),
+            },
             settings.maxControlBytes,
           );
           const created = parse(Created, outcome);
@@ -287,12 +429,19 @@ const make = Effect.gen(function* () {
     });
 
   /** Stop, finish, then read back. Only a terminal read-back closes the attempt. */
-  const close = (record: AttemptRecord) =>
+  const close = (record: AttemptRecord, afterRestart = false) =>
     record.lock.withPermits(1)(
       Effect.gen(function* () {
         if (record.status.phase === "finished") return record.status;
         if (record.status.flowRef === null) {
-          if (record.status.phase === "planned" || record.status.phase === "creating") {
+          if (record.status.phase === "planned" && afterRestart) {
+            // The intent is written before the create call, so a planned attempt never sent one.
+            return yield* setStatus(record, "finished", { capacityReleased: true });
+          }
+          if (
+            !afterRestart &&
+            (record.status.phase === "planned" || record.status.phase === "creating")
+          ) {
             return record.status;
           }
           const reconciled = yield* reconcile(record);
@@ -322,6 +471,15 @@ const make = Effect.gen(function* () {
               return yield* setStatus(record, "finished", { capacityReleased: true });
             }
             alive = true;
+            // A lost finish answer is asked again; the service answers success either way.
+            if (round < settings.closeReadback.attempts - 1) {
+              yield* send(
+                "PUT",
+                `/api/v1/flows/${flowRef}`,
+                { action: "finish" },
+                settings.maxControlBytes,
+              );
+            }
           } else {
             alive = false;
           }
@@ -456,8 +614,39 @@ const make = Effect.gen(function* () {
       };
     });
 
-  return Worker.DeepSecurityWorker.of({ start, progress, stop, collect });
+  const recover: Worker.DeepSecurityWorker["Service"]["recover"] = () =>
+    Effect.gen(function* () {
+      const found = yield* store.listOpen().pipe(Effect.mapError(storage));
+      // Hold every slot first, in order, so nothing new can take the place of these attempts.
+      for (const id of found.unreadable) yield* holdSlot(`unreadable:${id}`);
+      yield* Effect.yieldNow;
+      const records = yield* registry.withPermits(1)(
+        Effect.forEach(found.open, (stored) =>
+          Effect.suspend(() => {
+            const known = attempts.get(stored.request.attemptId);
+            return known === undefined ? adopt(stored) : Effect.succeed(known);
+          }),
+        ),
+      );
+      const statuses = yield* Effect.forEach(records, (record) => close(record, true), {
+        concurrency: 1,
+      });
+      return { statuses, unreadable: found.unreadable };
+    });
+
+  return Worker.DeepSecurityWorker.of({ start, progress, stop, collect, recover });
 });
 
-/** Needs an `HttpClient` and a `DeepSecurityConfig`. With no settings it behaves as disabled. */
+/** Needs an `HttpClient`, a `DeepSecurityConfig`, the attempt store and the shared capacity. */
 export const layer = Layer.effect(Worker.DeepSecurityWorker, make);
+
+/**
+ * The startup wiring point. Nothing includes it yet; it is how a later slice would run
+ * reconciliation once the feature is switched on. With no settings it does nothing.
+ */
+export const recoveryLayer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const worker = yield* Worker.DeepSecurityWorker;
+    yield* Effect.ignore(worker.recover());
+  }),
+);

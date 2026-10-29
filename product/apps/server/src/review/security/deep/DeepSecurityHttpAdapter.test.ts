@@ -1,4 +1,8 @@
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { assert, describe, it } from "@effect/vitest";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as C from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -8,6 +12,10 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Migrations from "../../../persistence/Migrations.ts";
+import * as Containers from "../../worker/ContainerController.ts";
+import * as Store from "./DeepSecurityAttemptStore.ts";
 import * as Adapter from "./DeepSecurityHttpAdapter.ts";
 import * as Worker from "./DeepSecurityWorker.ts";
 
@@ -28,6 +36,11 @@ const settings: Adapter.DeepSecuritySettings = {
   reconcile: { attempts: 2, intervalMs: 1 },
 };
 
+const memorySql = (filename = ":memory:") =>
+  Layer.effectDiscard(Migrations.runMigrations()).pipe(
+    Layer.provideMerge(NodeSqliteClient.layer({ filename })),
+  );
+
 interface FakeOptions {
   /** What the create call looks like to the caller. The flow is always created upstream. */
   readonly create?: "ok" | "hang" | "server-error" | "oversized" | "reject";
@@ -35,6 +48,9 @@ interface FakeOptions {
   readonly duplicateInList?: boolean;
   readonly listOversized?: boolean;
   readonly closeWorks?: boolean;
+  /** How many finish calls are acknowledged without effect before one works. */
+  readonly ignoreFinishes?: number;
+  readonly provider?: string;
   readonly statusFailsAfterClose?: boolean;
   readonly statusFailsAfterStart?: boolean;
   readonly finishAfterPolls?: number;
@@ -63,6 +79,9 @@ const makeFake = (options: FakeOptions = {}) => {
   });
   let nextId = 1;
   let polls = 0;
+  let finishes = 0;
+  /** Runs when a create call arrives, before any answer. */
+  const probe: { run: Effect.Effect<void> | undefined } = { run: undefined };
   let closeRequested = false;
   const json = (
     request: Parameters<typeof HttpClientResponse.fromWeb>[0],
@@ -93,17 +112,21 @@ const makeFake = (options: FakeOptions = {}) => {
         status: "running",
       };
       flows.set(created.id, created);
-      switch (options.create ?? "ok") {
-        case "hang":
-          return Effect.never;
-        case "server-error":
-          return Effect.succeed(json(request, {}, 502));
-        case "oversized":
-          return Effect.succeed(
-            json(request, { data: { id: created.id, pad: "x".repeat(10_000) } }),
-          );
-        default:
-          return Effect.succeed(json(request, { data: { id: created.id } }));
+      if (probe.run !== undefined) return probe.run.pipe(Effect.andThen(respond()));
+      return respond();
+      function respond() {
+        switch (options.create ?? "ok") {
+          case "hang":
+            return Effect.never;
+          case "server-error":
+            return Effect.succeed(json(request, {}, 502));
+          case "oversized":
+            return Effect.succeed(
+              json(request, { data: { id: created.id, pad: "x".repeat(10_000) } }),
+            );
+          default:
+            return Effect.succeed(json(request, { data: { id: created.id } }));
+        }
       }
     }
     if (request.method === "GET" && segments.length === 3) {
@@ -132,7 +155,12 @@ const makeFake = (options: FakeOptions = {}) => {
     if (request.method === "PUT" && segments.length === 4) {
       const action = (body as { action: string }).action;
       closeRequested = true;
-      if (options.closeWorks !== false && action === "finish") flow.status = "finished";
+      if (action === "finish") {
+        finishes += 1;
+        if (options.closeWorks !== false && finishes > (options.ignoreFinishes ?? 0)) {
+          flow.status = "finished";
+        }
+      }
       return Effect.succeed(json(request, { data: { id: flow.id } }));
     }
     if (request.method === "GET" && segments[4] === "tasks") {
@@ -148,11 +176,23 @@ const makeFake = (options: FakeOptions = {}) => {
     return Effect.succeed(json(request, {}, 404));
   });
 
-  const layer = Adapter.layer.pipe(
-    Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
-    Layer.provide(Layer.succeed(Adapter.DeepSecurityConfig, Option.some(settings))),
-  );
-  return { layer, calls, flows };
+  /** A fresh worker process over the given database; its memory and capacity start empty. */
+  const layerOver = (sql: ReturnType<typeof memorySql>) =>
+    Adapter.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(HttpClient.HttpClient, client),
+          Layer.succeed(
+            Adapter.DeepSecurityConfig,
+            Option.some({ ...settings, provider: options.provider }),
+          ),
+        ),
+      ),
+      Layer.provideMerge(Layer.mergeAll(Containers.capacityLayer)),
+      Layer.provideMerge(Store.layer),
+      Layer.provideMerge(sql),
+    );
+  return { layer: layerOver(memorySql()), layerOver, calls, flows, probe };
 };
 
 const decodeRequest = Schema.decodeSync(C.DeepSecurityRequest);
@@ -501,6 +541,259 @@ describe("DeepSecurityWorker", () => {
       const error = yield* Effect.flip(worker.stop(attempt("never-started")));
       assert.strictEqual(error._tag, "DeepSecurityUnknownAttemptError");
       assert.deepStrictEqual(fake.calls, []);
+    }).pipe(Effect.provide(fake.layer));
+  });
+});
+
+const MARKED_FLOW = 50;
+const history = (attemptId: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{
+      phase: string;
+    }>`SELECT phase FROM review_deep_security_transitions WHERE attempt_id = ${attemptId} ORDER BY seq`;
+    return rows.map((row) => row.phase);
+  });
+/** How many execution slots are still free: acquire until one has to wait. */
+const freeSlots = Effect.gen(function* () {
+  const capacity = yield* Containers.ExecutionCapacity;
+  const leases: Array<string> = [];
+  for (let index = 0; index < 3; index++) {
+    const lease = yield* capacity.acquireContainer().pipe(Effect.timeoutOption("30 millis"));
+    if (Option.isNone(lease)) break;
+    leases.push(lease.value);
+  }
+  for (const lease of leases) yield* capacity.releaseContainer(lease);
+  return leases.length;
+});
+
+describe("DeepSecurityWorker durable attempts", () => {
+  it.live("records intent and creating before the create call, then every transition", () => {
+    const fake = makeFake({ finishAfterPolls: 1 });
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      const store = yield* Store.DeepSecurityAttemptStore;
+      const sql = yield* SqlClient.SqlClient;
+      let seen: ReadonlyArray<string> = [];
+      let intent: unknown = null;
+      fake.probe.run = Effect.gen(function* () {
+        seen = yield* history("attempt-1");
+        intent = (yield* store.get(attempt()))?.request.marker;
+      }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
+      yield* worker.start(request());
+      assert.deepStrictEqual(seen, ["planned", "creating"]);
+      assert.strictEqual(intent, "vibesec-attempt:attempt-1");
+      yield* Stream.runCollect(worker.progress(attempt()));
+      assert.deepStrictEqual(yield* history("attempt-1"), [
+        "planned",
+        "creating",
+        "running",
+        "stopping",
+        "finished",
+      ]);
+      const stored = yield* store.get(attempt());
+      assert.strictEqual(stored?.status.phase, "finished");
+      assert.isTrue(stored?.status.capacityReleased);
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("holds one slot from creating and never releases on an acknowledgement alone", () => {
+    const fake = makeFake({ closeWorks: false });
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      assert.strictEqual(yield* freeSlots, 2);
+      yield* worker.start(request("attempt-1"));
+      assert.strictEqual(yield* freeSlots, 1);
+      // Stop and finish were acknowledged, but the read-back is still not terminal.
+      const stopped = yield* worker.stop(attempt("attempt-1"));
+      assert.strictEqual(stopped.phase, "quarantined");
+      assert.isFalse(stopped.capacityReleased);
+      assert.strictEqual(yield* freeSlots, 1);
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("makes a third attempt wait for a slot before it creates anything", () => {
+    const fake = makeFake();
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      yield* worker.start(request("attempt-1"));
+      yield* worker.start(request("attempt-2"));
+      const waiting = yield* worker
+        .start(request("attempt-3"))
+        .pipe(Effect.timeoutOption("40 millis"));
+      assert.isTrue(Option.isNone(waiting));
+      assert.strictEqual(created(fake.calls), 2);
+      assert.strictEqual(yield* freeSlots, 0);
+      yield* worker.stop(attempt("attempt-1"));
+      assert.strictEqual(yield* freeSlots, 1);
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("keeps an uncertain create holding its slot", () => {
+    const fake = makeFake({ create: "server-error", hideFromList: true });
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      const status = yield* worker.start(request());
+      assert.strictEqual(status.phase, "uncertain");
+      assert.strictEqual(yield* freeSlots, 1);
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("sends a configured provider and asks again when a finish answer had no effect", () => {
+    const fake = makeFake({ provider: "provider-one", ignoreFinishes: 1 });
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      yield* worker.start(request());
+      const closed = yield* worker.stop(attempt());
+      assert.strictEqual(closed.phase, "finished");
+      assert.strictEqual(
+        (fake.calls.find((call) => call.method === "POST")!.body as { provider: string }).provider,
+        "provider-one",
+      );
+      assert.deepStrictEqual(
+        puts(fake.calls).map((call) => (call.body as { action: string }).action),
+        ["stop", "finish", "finish"],
+      );
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("stops and reads back every open attempt after a restart", () =>
+    Effect.gen(function* () {
+      const directory = yield* Effect.promise(() =>
+        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "deep-attempts-")),
+      );
+      const database = memorySql(NodePath.join(directory, "attempts.sqlite"));
+      const fake = makeFake();
+      yield* Effect.gen(function* () {
+        const worker = yield* Worker.DeepSecurityWorker;
+        yield* worker.start(request("attempt-1"));
+        yield* worker.start(request("attempt-2"));
+        assert.strictEqual(yield* freeSlots, 0);
+      }).pipe(Effect.provide(fake.layerOver(database)));
+      // The process is gone: the new worker has no memory and a fresh capacity.
+      yield* Effect.gen(function* () {
+        const worker = yield* Worker.DeepSecurityWorker;
+        const recovery = yield* worker.recover();
+        assert.deepStrictEqual(
+          recovery.statuses.map((status) => [status.attemptId, status.phase]),
+          [
+            ["attempt-1", "finished"],
+            ["attempt-2", "finished"],
+          ],
+        );
+        assert.strictEqual(yield* freeSlots, 2);
+        assert.strictEqual(created(fake.calls), 2);
+        assert.strictEqual(puts(fake.calls).length, 4);
+        // A repeated start after the restart never creates again.
+        const again = yield* worker.start(request("attempt-1"));
+        assert.strictEqual(again.phase, "finished");
+        assert.strictEqual(created(fake.calls), 2);
+        assert.deepStrictEqual(yield* worker.recover(), { statuses: [], unreadable: [] });
+      }).pipe(Effect.provide(fake.layerOver(database)));
+      yield* Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true }));
+    }),
+  );
+
+  it.live("keeps attempts it cannot confirm closed as quarantined and holding capacity", () =>
+    Effect.gen(function* () {
+      const directory = yield* Effect.promise(() =>
+        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "deep-attempts-")),
+      );
+      const database = memorySql(NodePath.join(directory, "attempts.sqlite"));
+      const fake = makeFake({ closeWorks: false });
+      yield* Effect.gen(function* () {
+        const worker = yield* Worker.DeepSecurityWorker;
+        yield* worker.start(request("attempt-1"));
+        yield* worker.start(request("attempt-2"));
+      }).pipe(Effect.provide(fake.layerOver(database)));
+      yield* Effect.gen(function* () {
+        const worker = yield* Worker.DeepSecurityWorker;
+        const recovery = yield* worker.recover();
+        assert.deepStrictEqual(
+          recovery.statuses.map((status) => status.phase),
+          ["quarantined", "quarantined"],
+        );
+        assert.isTrue(recovery.statuses.every((status) => !status.capacityReleased));
+        assert.strictEqual(yield* freeSlots, 0);
+      }).pipe(Effect.provide(fake.layerOver(database)));
+      yield* Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true }));
+    }),
+  );
+
+  it.live("finds a flow by marker after a crash during create, or stays uncertain", () =>
+    Effect.gen(function* () {
+      const directory = yield* Effect.promise(() =>
+        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "deep-attempts-")),
+      );
+      const database = memorySql(NodePath.join(directory, "attempts.sqlite"));
+      const fake = makeFake();
+      fake.flows.set(MARKED_FLOW, {
+        id: MARKED_FLOW,
+        input: "vibesec-attempt:attempt-7 explore",
+        status: "running",
+      });
+      // Attempt 7's create reached the service; attempt 8's never did. Both stopped at creating.
+      yield* Effect.gen(function* () {
+        const store = yield* Store.DeepSecurityAttemptStore;
+        for (const id of ["attempt-7", "attempt-8"]) {
+          yield* store.begin(request(id));
+          yield* store.append({
+            attemptId: attempt(id),
+            phase: "creating",
+            flowRef: null,
+            capacityReleased: false,
+          });
+        }
+      }).pipe(Effect.provide(fake.layerOver(database)));
+      yield* Effect.gen(function* () {
+        const worker = yield* Worker.DeepSecurityWorker;
+        const recovery = yield* worker.recover();
+        assert.deepStrictEqual(
+          recovery.statuses.map((status) => [status.attemptId, status.phase, status.flowRef]),
+          [
+            ["attempt-7", "finished", String(MARKED_FLOW)],
+            ["attempt-8", "uncertain", null],
+          ],
+        );
+        assert.strictEqual(created(fake.calls), 0);
+        assert.strictEqual(yield* freeSlots, 1);
+      }).pipe(Effect.provide(fake.layerOver(database)));
+      yield* Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true }));
+    }),
+  );
+
+  it.live("closes a planned attempt that never sent anything and holds for unreadable rows", () =>
+    Effect.gen(function* () {
+      const fake = makeFake();
+      yield* Effect.gen(function* () {
+        const store = yield* Store.DeepSecurityAttemptStore;
+        const sql = yield* SqlClient.SqlClient;
+        yield* store.begin(request("attempt-1"));
+        yield* sql`INSERT INTO review_deep_security_attempts (attempt_id, review_id, marker, body) VALUES ('broken', 'review-1', 'vibesec-attempt:broken', 'not json')`;
+        const worker = yield* Worker.DeepSecurityWorker;
+        const recovery = yield* worker.recover();
+        assert.deepStrictEqual(
+          recovery.statuses.map((status) => [status.attemptId, status.phase]),
+          [["attempt-1", "finished"]],
+        );
+        assert.deepStrictEqual(recovery.unreadable, ["broken"]);
+        assert.deepStrictEqual(fake.calls, []);
+        assert.strictEqual(yield* freeSlots, 1);
+      }).pipe(Effect.provide(fake.layer));
+    }),
+  );
+
+  it.live("refuses to create when the intent cannot be recorded", () => {
+    const fake = makeFake();
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP TRIGGER review_deep_security_attempts_immutable_update`;
+      yield* sql`DROP TABLE review_deep_security_transitions`;
+      const error = yield* Effect.flip(worker.start(request()));
+      assert.strictEqual(error._tag, "DeepSecurityServiceError");
+      assert.deepStrictEqual(fake.calls, []);
+      assert.strictEqual(yield* freeSlots, 2);
     }).pipe(Effect.provide(fake.layer));
   });
 });
