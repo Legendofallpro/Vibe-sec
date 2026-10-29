@@ -1,0 +1,156 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
+import * as DeepSecurity from "./deepSecurity.ts";
+
+const decodeRequest = Schema.decodeUnknownSync(DeepSecurity.DeepSecurityRequest, {
+  onExcessProperty: "error",
+});
+const decodeStatus = Schema.decodeUnknownSync(DeepSecurity.DeepSecurityAttemptStatus, {
+  onExcessProperty: "error",
+});
+const decodeLead = Schema.decodeUnknownSync(DeepSecurity.DeepSecurityLead, {
+  onExcessProperty: "error",
+});
+const decodeObservation = Schema.decodeUnknownSync(DeepSecurity.DeepSecurityObservation, {
+  onExcessProperty: "error",
+});
+
+const digest = `sha256:${"a".repeat(64)}`;
+const request = {
+  attemptId: "attempt-1",
+  marker: "vibesec-attempt:attempt-1",
+  reviewId: "review-1",
+  snapshotId: "snapshot-1",
+  targetId: "target-1",
+  scope: {
+    kind: "authorization",
+    targetUrl: "http://target:3000",
+    actorIds: ["alice", "bob"],
+    question: "Can a non-owner read another user's note?",
+  },
+  budgets: {
+    deadlineMs: 600_000,
+    outputBytes: 1_048_576,
+    modelRequests: { mode: "unknown-internal" },
+  },
+};
+
+describe("DeepSecurityRequest", () => {
+  it("accepts a bounded authorization scope", () => {
+    expect(decodeRequest(request).scope.actorIds).toEqual(["alice", "bob"]);
+  });
+
+  it("requires the marker to be derived from the attempt id", () => {
+    expect(() => decodeRequest({ ...request, marker: "vibesec-attempt:other" })).toThrow();
+  });
+
+  it("rejects credentials, unknown fields and unusable budgets", () => {
+    expect(() => decodeRequest({ ...request, apiKey: "sk-live" })).toThrow();
+    expect(() =>
+      decodeRequest({ ...request, budgets: { ...request.budgets, deadlineMs: 0 } }),
+    ).toThrow();
+    expect(() =>
+      decodeRequest({ ...request, scope: { ...request.scope, actorIds: ["alice"] } }),
+    ).toThrow();
+  });
+
+  it("rejects a target url that is not plain http(s)", () => {
+    for (const targetUrl of ["file:///etc/passwd", "http://user:pw@target:3000", "target:3000"]) {
+      expect(() => decodeRequest({ ...request, scope: { ...request.scope, targetUrl } })).toThrow();
+    }
+  });
+});
+
+describe("DeepSecurityAttemptStatus", () => {
+  const status = {
+    attemptId: "attempt-1",
+    phase: "running",
+    flowRef: "7",
+    capacityReleased: false,
+  };
+
+  it("covers every phase", () => {
+    for (const phase of [
+      "planned",
+      "creating",
+      "running",
+      "stopping",
+      "finished",
+      "uncertain",
+      "quarantined",
+    ]) {
+      expect(decodeStatus({ ...status, phase }).phase).toBe(phase);
+    }
+  });
+
+  it("releases capacity only after a confirmed finish", () => {
+    expect(decodeStatus({ ...status, phase: "finished", capacityReleased: true }).phase).toBe(
+      "finished",
+    );
+    for (const phase of [
+      "planned",
+      "creating",
+      "running",
+      "stopping",
+      "uncertain",
+      "quarantined",
+    ]) {
+      expect(() => decodeStatus({ ...status, phase, capacityReleased: true })).toThrow();
+    }
+  });
+});
+
+describe("DeepSecurityLead", () => {
+  const lead = {
+    kind: "deep-security-lead",
+    claim: "Bob can read alice's note",
+    endpoint: "/notes/42",
+    method: "GET",
+    actor: "bob",
+    excerptDigest: digest,
+    status: "unverified",
+  };
+
+  it("is a lead and never carries an evidence state", () => {
+    expect(decodeLead(lead).status).toBe("unverified");
+    expect(() => decodeLead({ ...lead, evidenceState: "Reproduced regression" })).toThrow();
+    expect(() => decodeLead({ ...lead, status: "confirmed" })).toThrow();
+  });
+
+  it("only names a path on the target", () => {
+    expect(() => decodeLead({ ...lead, endpoint: "http://evil.example/x" })).toThrow();
+    expect(() => decodeLead({ ...lead, endpoint: "/a/../b" })).toThrow();
+  });
+});
+
+describe("DeepSecurityObservation", () => {
+  const observation = {
+    id: "obs-1",
+    attemptId: "attempt-1",
+    snapshotId: "snapshot-1",
+    targetId: "target-1",
+    origin: "external",
+    kind: "terminal-log",
+    contentDigest: digest,
+    bytes: 120,
+    truncated: false,
+    sealed: true,
+    limitations: ["AGENT_AUTHORED"],
+  };
+
+  it("is external, sealed and digest-addressed", () => {
+    expect(decodeObservation(observation).origin).toBe("external");
+    expect(() => decodeObservation({ ...observation, origin: "managed" })).toThrow();
+    expect(() => decodeObservation({ ...observation, sealed: false })).toThrow();
+    expect(() => decodeObservation({ ...observation, contentDigest: "abc" })).toThrow();
+  });
+
+  it("requires a limitation when output was truncated", () => {
+    expect(() =>
+      decodeObservation({ ...observation, truncated: true, limitations: ["AGENT_AUTHORED"] }),
+    ).toThrow();
+    expect(
+      decodeObservation({ ...observation, truncated: true, limitations: ["TRUNCATED"] }).truncated,
+    ).toBe(true);
+  });
+});
