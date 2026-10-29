@@ -79,3 +79,19 @@ Managed completion is separate from the model's interpretation of assertions, co
 Use a recorded artifact ID to read evidence when this session has both **read** and **evidence** grants for that review's repository. JSON and Markdown exports require **read** and contain the same recorded sanitized report facts shown in the GUI. Source/model Markdown is rendered with raw HTML and unsafe links removed. Exporting or inspecting a report does not rerun models or checks.
 
 The HTTP API uses the same authenticated jobs and reports under `/api/v1/reviews`. Progress uses authenticated Server-Sent Events at `/:reviewId/events`; reconnect with the last accepted event ID in `Last-Event-ID` or the matching `afterSequence` cursor. A finite recorded replay is available at `/:reviewId/events/replay`. Restricted bearer tokens can call review endpoints with their explicit grants. A trusted primary or fallback requires `nativeContractIntent: "native-trusted-host-v1"` with the exact saved profile ID/version in Create. Tokens cannot administer native settings or supply host paths, launch options or runtime descriptors. Cookie mutations require an explicit same-origin or configured trusted development Origin; missing, invalid, null or unrelated origins are rejected, including requests that also carry an Authorization header. Review and one-time token responses are not HTTP cached. A disconnected or missing selected environment cannot fall back to another server.
+
+## Deep security testing (preview)
+
+Deep security testing is an optional extra stage that explores an authorization boundary on a disposable copy of your app. It is off by default. Nothing runs unless an operator turns it on and points it at a deep security worker, and ordinary reviews work the same without it.
+
+What it does and does not do:
+
+- **It finds leads, not findings.** Whatever the worker reports (a written summary, a "success" status, a log of its own commands) is kept as context with its limits. A lead is something to investigate, never a verdict.
+- **A finding needs a replay.** A claim counts as reproduced only after Vibe-sec replays it itself against a fresh copy of the target, with a permitted-actor control. Until that happens the stage can show only "Inconclusive" or "Not reproduced".
+- **A quiet run is not a clean bill of health.** "Not reproduced" means the worker found nothing it could point to, within its limits. It never means the app is secure.
+- **A wrong target, a failed reset or a build mismatch makes the result inconclusive.**
+- **No keys go to the worker.** Your checkout, provider keys and sign-in tokens are never sent. Anything that looks like a secret in the worker's output is masked before it is stored.
+- **Stopping is confirmed, not assumed.** After you cancel, capacity is released only when a read-back shows the attempt has ended. Otherwise the attempt is shown as uncertain or quarantined and keeps its slot until it is cleaned up. A start whose reply was lost is looked up by its marker, never repeated.
+- **Usage is not fully visible.** The worker makes model calls Vibe-sec cannot count, so the stage reports usage and cost as unknown.
+
+This preview ships the worker side only. The disposable target, replay check and review screens are not part of it yet, so there is nothing to turn on from the app today.
