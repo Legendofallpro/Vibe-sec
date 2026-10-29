@@ -1,1 +1,2 @@
-vp staged
+# Vibe-sec keeps the T3 workspace in product/, where vp finds its config and binary.
+cd product && PATH="$PWD/node_modules/.bin:$PATH" vp staged
