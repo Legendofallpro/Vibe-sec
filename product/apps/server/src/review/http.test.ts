@@ -1589,7 +1589,7 @@ const applicationFixture = (
               );
               const assigned = JSON.parse(String(history[0]!.content)) as {
                 role: C.ReviewRole;
-                paths: string[];
+                snapshot: { files: ReadonlyArray<{ path: string }> };
               };
               const outputs = history
                 .filter((item) => item.type === "function_call_output")
@@ -1650,7 +1650,7 @@ const applicationFixture = (
                 artifact = {
                   role: "discovery",
                   candidates,
-                  reviewedPaths: assigned.paths,
+                  reviewedPaths: assigned.snapshot.files.map((file) => file.path),
                   unreviewedPaths: [],
                 };
               else if (assigned.role === "investigation")
@@ -2512,6 +2512,7 @@ it.live.each(["acceptance", "start"] as const)(
           nativeCalls: 0,
           dockerCalls: 0,
           requests: 0,
+          preparationCalls: 0,
         });
         expect(
           (yield* Effect.promise(() =>
@@ -2543,6 +2544,7 @@ it.live(
           nativeCalls: 0,
           dockerCalls: 0,
           requests: 0,
+          preparationCalls: 0,
         });
         const repositories = yield* fixture.asOwner(
           fixture.settings.registerRepository({
@@ -2621,6 +2623,7 @@ it.live(
           nativeCalls: 0,
           dockerCalls: 0,
           requests: 0,
+          preparationCalls: 0,
         });
       } finally {
         yield* Effect.promise(() => fixture.dispose());
@@ -2800,14 +2803,14 @@ it.live.each(messagesMetadataCases)(
               const history = request.body.messages as C.JsonObject[];
               const assigned = JSON.parse(String(history[0]!.content)) as {
                 role: C.ReviewRole;
-                paths: string[];
+                snapshot: { files: ReadonlyArray<{ path: string }> };
               };
               const output =
                 assigned.role === "discovery"
                   ? {
                       role: "discovery",
                       candidates: [],
-                      reviewedPaths: assigned.paths,
+                      reviewedPaths: assigned.snapshot.files.map((file) => file.path),
                       unreviewedPaths: [],
                     }
                   : {
@@ -3102,14 +3105,14 @@ it.live.each(chatMetadataCases)(
               const history = request.body.messages as C.JsonObject[];
               const assigned = JSON.parse(String(history[1]!.content)) as {
                 role: C.ReviewRole;
-                paths: string[];
+                snapshot: { files: ReadonlyArray<{ path: string }> };
               };
               const output =
                 assigned.role === "discovery"
                   ? {
                       role: "discovery",
                       candidates: [],
-                      reviewedPaths: assigned.paths,
+                      reviewedPaths: assigned.snapshot.files.map((file) => file.path),
                       unreviewedPaths: [],
                     }
                   : {
@@ -3870,7 +3873,7 @@ it.live.each([
               const history = request.body.messages as C.JsonObject[];
               const assigned = JSON.parse(String(history[1]!.content)) as {
                 role: C.ReviewRole;
-                paths: string[];
+                snapshot: { files: ReadonlyArray<{ path: string }> };
               };
               const toolTurn =
                 assigned.role === "discovery" && !history.some((entry) => entry.role === "tool");
@@ -3879,7 +3882,7 @@ it.live.each([
                   ? {
                       role: "discovery",
                       candidates: [],
-                      reviewedPaths: assigned.paths,
+                      reviewedPaths: assigned.snapshot.files.map((file) => file.path),
                       unreviewedPaths: [],
                     }
                   : {
@@ -4485,6 +4488,7 @@ it.live(
           nativeCalls: 0,
           dockerCalls: 0,
           requests: 0,
+          preparationCalls: 0,
         });
       } finally {
         yield* Effect.promise(fixture.dispose);

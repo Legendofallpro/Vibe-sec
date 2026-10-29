@@ -286,19 +286,24 @@ const setup = Effect.fnUntraced(function* (
   if (!options.preparedContext)
     yield* Effect.gen(function* () {
       const configuration = yield* Configuration.ReviewConfigurationStore;
+      // A restarted fixture reopens the same database and keeps its saved configuration.
+      if (yield* configuration.getProfile(profile.id, profile.version)) return;
       for (const route of Object.values(profile.routes).flatMap((route) => [
         route,
         ...(route.fallback ? [route.fallback] : []),
       ])) {
         if (!(yield* configuration.getConnection(route.connectionId)))
           yield* configuration.putConnection(
-            decodeResponsesConnection({
-              id: route.connectionId,
-              identity: route.connectionId,
-              label: "Original fixture route",
-              kind: "openai-responses",
-              endpoint: "https://fixture.invalid/responses",
-            }),
+            // The store binds a trusted native route to a matching native connection.
+            route.nativeContract === "native-trusted-host-v1"
+              ? { ...NativeRig.binding, id: route.connectionId, label: "Original fixture host" }
+              : decodeResponsesConnection({
+                  id: route.connectionId,
+                  identity: route.connectionId,
+                  label: "Original fixture route",
+                  kind: "openai-responses",
+                  endpoint: "https://fixture.invalid/responses",
+                }),
           );
       }
       yield* configuration.putExecution({
@@ -2346,7 +2351,7 @@ describe("automated review engine", () => {
           profile: (base) => {
             const route = base.routes.discovery;
             const trusted = {
-              connectionId: route.connectionId,
+              connectionId: NativeRig.binding.id,
               model: route.model,
               options: {},
               nativeContract: "native-trusted-host-v1" as const,
@@ -2424,7 +2429,11 @@ describe("automated review engine", () => {
             ...base,
             routes: {
               ...base.routes,
-              discovery: { ...base.routes.discovery, nativeContract: "native-trusted-host-v1" },
+              discovery: {
+                ...base.routes.discovery,
+                connectionId: NativeRig.binding.id,
+                nativeContract: "native-trusted-host-v1",
+              },
             },
           }),
         });
@@ -3370,7 +3379,9 @@ it.effect("fix1 cancellation write reconciles an owner that finishes while the w
       expect(events.filter((event) => event.type !== "review.cancel-requested")).toEqual(
         originalEvents,
       );
-      expect(test.sessions).toHaveLength(1);
+      // Reporting may be prepared before the owned stop lands, but it never spawns a process.
+      for (const session of test.sessions.slice(1))
+        expect(yield* Deferred.isDone(session.rig.spawned)).toBe(false);
       yield* test.service.drain();
     } finally {
       yield* Deferred.succeed(commit, undefined);
