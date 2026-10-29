@@ -1,5 +1,6 @@
 import {
   ProviderInstanceId,
+  type ProviderSessionId,
   ProviderSetupError,
   type OrchestrationV2ProviderCapabilities,
   type ProviderDriverKind,
@@ -8,10 +9,13 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import * as ProviderInstanceRegistry from "../provider/Services/ProviderInstanceRegistry.ts";
 import {
@@ -87,53 +91,119 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
               return new ProviderAdapterRegistryLookupError({ instanceId });
             const adapter = instance.orchestrationAdapter;
             const auth = instance.auth;
-            if (!auth) return Effect.succeed(adapter);
+            if (!auth && adapter.review === undefined) return Effect.succeed(adapter);
+            // Both purposes use the canonical credential admission gate, including peer changes.
+            const admit = <A>(
+              operation: () => Effect.Effect<
+                A,
+                ProviderAdapter.ProviderAdapterV2Error,
+                Scope.Scope
+              >,
+              providerSessionId: ProviderSessionId,
+            ) =>
+              Effect.gen(function* () {
+                const current = yield* instances.getInstance(instanceId);
+                if (
+                  current === undefined ||
+                  !current.enabled ||
+                  current.orchestrationAdapter !== adapter ||
+                  current.auth !== auth
+                )
+                  return yield* new ProviderSetupError({
+                    instanceId,
+                    operation: "session",
+                    detail: "The selected provider is unavailable.",
+                  });
+                const binding = auth?.credentialBinding;
+                const related = binding
+                  ? (yield* instances.listInstances).filter(
+                      (peer) =>
+                        peer.auth?.credentialBinding?.key === binding.key &&
+                        peer.auth.credentialBinding.owner === binding.owner,
+                    )
+                  : [current];
+                for (const peer of related) {
+                  if (peer.auth?.isChangingCredentials && (yield* peer.auth.isChangingCredentials))
+                    return yield* new ProviderSetupError({
+                      instanceId,
+                      operation: "session",
+                      detail: "This provider's sign-in is changing. Try again after it finishes.",
+                    });
+                }
+                let admitted: Effect.Effect<
+                  A,
+                  ProviderAdapter.ProviderAdapterV2Error | ProviderSetupError,
+                  Scope.Scope
+                > = Effect.suspend(operation);
+                for (const peer of related)
+                  if (peer.auth?.withAccess) admitted = peer.auth.withAccess(admitted);
+                return yield* admitted;
+              }).pipe(
+                Effect.mapError((cause) =>
+                  isProviderSetupError(cause)
+                    ? new ProviderAdapter.ProviderAdapterOpenSessionError({
+                        driver: adapter.driver,
+                        providerSessionId,
+                        cause,
+                      })
+                    : cause,
+                ),
+              );
+            const review = adapter.review;
             return Effect.succeed({
               ...adapter,
-              openSession: (input) => {
-                const open = Effect.gen(function* () {
-                  const binding = auth.credentialBinding;
-                  const related = binding
-                    ? (yield* instances.listInstances).filter(
-                        (instance) =>
-                          instance.auth?.credentialBinding?.key === binding.key &&
-                          instance.auth.credentialBinding.owner === binding.owner,
-                      )
-                    : [instance];
-                  for (const instance of related) {
-                    if (
-                      instance.auth?.isChangingCredentials &&
-                      (yield* instance.auth.isChangingCredentials)
-                    )
-                      return yield* new ProviderSetupError({
-                        instanceId,
-                        operation: "session",
-                        detail: "This provider's sign-in is changing. Try again after it finishes.",
-                      });
-                  }
-                  let admitted: Effect.Effect<
-                    ProviderAdapter.ProviderAdapterV2SessionRuntime,
-                    ProviderAdapter.ProviderAdapterV2Error | ProviderSetupError,
-                    Scope.Scope
-                  > = adapter.openSession(input);
-                  // Shared credential changes must interrupt a peer's startup too.
-                  for (const peer of related) {
-                    if (peer.auth?.withAccess) admitted = peer.auth.withAccess(admitted);
-                  }
-                  return yield* admitted;
-                });
-                return open.pipe(
-                  Effect.mapError((cause) =>
-                    isProviderSetupError(cause)
-                      ? new ProviderAdapter.ProviderAdapterOpenSessionError({
-                          driver: adapter.driver,
-                          providerSessionId: input.providerSessionId,
-                          cause,
-                        })
-                      : cause,
-                  ),
-                );
-              },
+              openSession: (input) =>
+                admit(() => adapter.openSession(input), input.providerSessionId),
+              ...(review === undefined
+                ? {}
+                : {
+                    review: {
+                      open: (input) =>
+                        admit(
+                          () =>
+                            Effect.gen(function* () {
+                              const admissionScope = yield* Scope.Scope;
+                              const closed = yield* Deferred.make<void>();
+                              let active = true;
+                              yield* Effect.addFinalizer(() =>
+                                Effect.sync(() => {
+                                  active = false;
+                                }).pipe(Effect.andThen(Deferred.succeed(closed, undefined))),
+                              );
+                              const runtime = yield* review.open(input);
+                              const admitted = <A>(
+                                operation: () => Effect.Effect<
+                                  A,
+                                  ProviderAdapter.ProviderAdapterV2Error
+                                >,
+                              ) =>
+                                Effect.suspend(() =>
+                                  active
+                                    ? operation().pipe(
+                                        Effect.forkIn(admissionScope),
+                                        Effect.flatMap(Fiber.join),
+                                      )
+                                    : Effect.fail(
+                                        new ProviderAdapter.ProviderAdapterProtocolError({
+                                          driver: adapter.driver,
+                                          detail: "Review credential admission is closed",
+                                        }),
+                                      ),
+                                );
+                              return {
+                                ...runtime,
+                                ready: admitted(() => runtime.ready),
+                                send: (message: Parameters<typeof runtime.send>[0]) =>
+                                  admitted(() => runtime.send(message)),
+                                events: runtime.events.pipe(
+                                  Stream.interruptWhen(Deferred.await(closed)),
+                                ),
+                              };
+                            }),
+                          input.providerSessionId,
+                        ),
+                    },
+                  }),
             } satisfies ProviderAdapter.ProviderAdapterV2Shape);
           }),
         ),

@@ -54,6 +54,39 @@ const sanitize = (value: unknown, roots: ReadonlyArray<string>): unknown => {
     );
   return value;
 };
+type PublicProviderReviewFacts = Omit<
+  C.T3ProviderExecutionFacts,
+  "bindingIdentity" | "connectionIdentity" | "reservationSequence"
+>;
+/** Copy the closed public fact list; private binding and runtime authority stay in backend records. */
+const publicProviderReview = (facts: C.T3ProviderExecutionFacts): PublicProviderReviewFacts => ({
+  schemaVersion: facts.schemaVersion,
+  contract: facts.contract,
+  taskId: facts.taskId,
+  attemptId: facts.attemptId,
+  connectionId: facts.connectionId,
+  providerInstanceId: facts.providerInstanceId,
+  driver: facts.driver,
+  reviewProfileId: facts.reviewProfileId,
+  bridgeVersion: facts.bridgeVersion,
+  actualModel: facts.actualModel,
+  observedRuntimeVersion: facts.observedRuntimeVersion,
+  qualificationEvidenceId: facts.qualificationEvidenceId,
+  dispatchCount: facts.dispatchCount,
+  initialization: facts.initialization,
+  terminal: facts.terminal,
+  internalRequests: facts.internalRequests,
+  cost: facts.cost,
+  inputTokens: facts.inputTokens,
+  outputTokens: facts.outputTokens,
+  ownedSession: facts.ownedSession,
+  pendingOwnedWork: facts.pendingOwnedWork,
+  remoteStop: facts.remoteStop,
+  descendants: facts.descendants,
+  toolAdmission: facts.toolAdmission,
+  toolsDrained: facts.toolsDrained,
+  limitations: facts.limitations,
+});
 /** Closed native facts are copied explicitly; private attempt fields never enter the export tree. */
 const publicNative = (facts: C.NativeExecutionFacts) => ({
   schemaVersion: facts.schemaVersion,
@@ -260,6 +293,11 @@ const make = Effect.gen(function* () {
     const events = yield* store.events(job.id);
     const tasks = yield* store.listTasks(job.id);
     const attempts = yield* store.listAttempts(job.id);
+    const providerConnections = new Set<C.ConnectionId>();
+    for (const connectionId of new Set(tasks.map((task) => task.route.connectionId))) {
+      const saved = yield* configuration.getConnection(connectionId);
+      if (saved?.value.kind === "t3-provider") providerConnections.add(connectionId);
+    }
     const capabilityAttempts = yield* Effect.forEach(attempts, (attempt) =>
       Effect.gen(function* () {
         const task = tasks.find((task) => task.id === attempt.taskId);
@@ -349,7 +387,9 @@ const make = Effect.gen(function* () {
       const decision = decisions.find((decision) => decision.findingId === candidate.id);
       const investigation = completed.find(
         (item) =>
-          item.artifact.role === "investigation" && item.artifact.findingId === candidate.id,
+          item.artifact.role === "investigation" &&
+          !("candidateIds" in item.artifact) &&
+          item.artifact.findingId === candidate.id,
       )?.artifact;
       const challenge = completed.find(
         (item) => item.artifact.role === "challenge" && item.artifact.findingId === candidate.id,
@@ -365,7 +405,9 @@ const make = Effect.gen(function* () {
       )
         missingWork.push(`reporting for ${candidate.id} is missing`);
       const impact =
-        investigation?.role === "investigation" ? (investigation.impactAssessment ?? null) : null;
+        investigation?.role === "investigation" && !("candidateIds" in investigation)
+          ? (investigation.impactAssessment ?? null)
+          : null;
       const group = events.findLast(
         (event) => event.type === "candidate.grouped" && event.payload.findingId === candidate.id,
       );
@@ -552,29 +594,71 @@ const make = Effect.gen(function* () {
           const attempt = attempts.findLast((attempt) => attempt.taskId === task.id);
           const native =
             task.route.nativeContract === "native-trusted-host-v1" ? attempt?.native : undefined;
+          const provider = attempt?.providerReview;
           return {
             taskId: task.id,
             role: task.role,
             requestedConnectionId: task.route.connectionId,
             requestedModel: task.route.model,
-            actualConnectionId: native
-              ? task.route.connectionId
-              : (event?.payload.actualConnectionId ?? null),
-            actualModel: native
-              ? (native.actualModel ?? "unknown")
-              : (event?.payload.actualModel ?? "unknown"),
-            usage: native
-              ? nativeUsage(native, event?.payload.usage)
-              : (event?.payload.usage ?? null),
+            actualConnectionId: provider
+              ? provider.connectionId
+              : native
+                ? task.route.connectionId
+                : (event?.payload.actualConnectionId ?? null),
+            actualModel: provider
+              ? provider.actualModel
+              : native
+                ? (native.actualModel ?? "unknown")
+                : (event?.payload.actualModel ?? "unknown"),
+            usage: provider
+              ? {
+                  controllableDispatches: provider.dispatchCount,
+                  nativeInternalRequests: provider.internalRequests,
+                  nativeCost: provider.cost,
+                  inputTokens: provider.inputTokens,
+                  outputTokens: provider.outputTokens,
+                }
+              : native
+                ? nativeUsage(native, event?.payload.usage)
+                : (event?.payload.usage ?? null),
             remoteStop: event?.payload.remoteStop ?? attempt?.remoteStop ?? "unknown",
             native: native ? publicNative(native) : null,
-            nativeFacts: native ? "recorded" : "original contract / native facts not recorded",
+            nativeFacts: provider
+              ? "provider review facts recorded"
+              : native
+                ? "recorded"
+                : "original contract / native facts not recorded",
+            ...(providerConnections.has(task.route.connectionId)
+              ? { providerReview: provider ? publicProviderReview(provider) : null }
+              : {}),
           };
         }),
         capabilityAttempts,
+        providerAttempts: attempts.flatMap((attempt) => {
+          const task = tasks.find((task) => task.id === attempt.taskId);
+          if (!task || !providerConnections.has(task.route.connectionId)) return [];
+          return [
+            {
+              taskId: task.id,
+              attemptId: attempt.id,
+              state: attempt.state,
+              connectionId: task.route.connectionId,
+              requestedModel: task.route.model,
+              providerReview: attempt.providerReview
+                ? publicProviderReview(attempt.providerReview)
+                : null,
+              facts: attempt.providerReview ? "recorded" : "facts not recorded",
+            },
+          ];
+        }),
         nativeAttempts: attempts.flatMap((attempt) => {
           const task = tasks.find((task) => task.id === attempt.taskId);
-          if (!task || task.route.nativeContract !== "native-trusted-host-v1") return [];
+          if (
+            !task ||
+            task.route.nativeContract !== "native-trusted-host-v1" ||
+            providerConnections.has(task.route.connectionId)
+          )
+            return [];
           return [
             {
               taskId: task.id,
@@ -884,6 +968,30 @@ const make = Effect.gen(function* () {
           "Recorded native attempts and later lifecycle facts (later disposal does not change the original outcome)",
           json.nativeAttempts,
         );
+      }
+      if ((json.providerAttempts as C.JsonObject[]).length) {
+        lines.push(
+          "## T3 provider attempts",
+          "The provider reports token counts. Internal request counts and cost are unknown. The app records closure of its owned session and tools. Remote work and detached processes may continue.",
+          "Scanner leads require investigation and validated evidence before they can support a finding.",
+        );
+        for (const attempt of json.providerAttempts as C.JsonObject[]) {
+          const facts = attempt.providerReview as C.JsonObject | null;
+          lines.push(
+            `Task ${prose(attempt.taskId)}, attempt ${prose(attempt.attemptId)}: ${prose(attempt.state)}; connection ${prose(attempt.connectionId)}; requested model ${prose(attempt.requestedModel)}.`,
+          );
+          if (facts)
+            lines.push(
+              `Instance ${prose(facts.providerInstanceId)}, driver ${prose(facts.driver)}, observed model ${prose(facts.actualModel)}, runtime ${prose(facts.observedRuntimeVersion ?? "unknown")}.`,
+              `Review configuration ${prose(facts.reviewProfileId)}; bridge ${prose(facts.bridgeVersion)}.`,
+              `Native dispatches: ${prose(facts.dispatchCount)}. Reported input tokens: ${prose(facts.inputTokens ?? "unknown")}; reported output tokens: ${prose(facts.outputTokens ?? "unknown")}. Internal requests: ${prose(facts.internalRequests)}; cost: ${prose(facts.cost)}.`,
+              `Owned session: ${prose(facts.ownedSession)}; pending owned work: ${prose(facts.pendingOwnedWork)}; tool admission: ${prose(facts.toolAdmission)}; tools: ${prose(facts.toolsDrained)}. Remote stop: ${prose(facts.remoteStop)}; detached descendants: ${prose(facts.descendants)}.`,
+            );
+          else
+            lines.push(
+              "T3 provider facts were not recorded. Dispatches, reported tokens, internal requests, cost and closure remain unknown.",
+            );
+        }
       }
       lines.push(
         "## Routes and configuration",

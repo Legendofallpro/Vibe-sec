@@ -235,3 +235,17 @@ it("Chat bounds grammar recursion independently of object nesting", () => {
     ]),
   ).toThrow();
 });
+
+it("projects scanner triage as a distinct object while retaining ordinary investigation", () => {
+  const ordinary = Chat.roleSchema("investigation");
+  const triage = Chat.roleSchema("investigation", true);
+  expect(ordinary.required).toContain("findingId");
+  expect(ordinary.required).not.toContain("candidateIds");
+  expect(triage.required).toEqual(["role", "mode", "candidateIds"]);
+  expect(triage.type).toBe("object");
+  expect(triage.anyOf).toBeUndefined();
+  const projected = Chat.project([triage])[0]!;
+  expect(projected.schema.required).toEqual(triage.required);
+  const value = { role: "investigation", mode: "scanner-triage", candidateIds: [] };
+  expect(decode(value)).toEqual(value);
+});

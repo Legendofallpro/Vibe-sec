@@ -1,6 +1,7 @@
 import * as NetAddress from "effect/unstable/net/NetAddress";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import {
   EnvironmentId,
   type ModelSelection,
@@ -13,7 +14,9 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  type ProviderSessionId,
+  ProviderSessionId,
+  ReviewId,
+  TaskId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -54,6 +57,24 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import type * as ProviderReview from "./ProviderReview.ts";
+
+const finalizerRegistrationGate = vi.hoisted(
+  (): { beforeNext: Effect.Effect<void> | undefined } => ({ beforeNext: undefined }),
+);
+// Preserve the installed Effect implementation; this gate controls one registration interleaving.
+vi.mock("effect/Effect", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("effect/Effect")>();
+  const addFinalizer: typeof actual.addFinalizer = (finalizer) =>
+    actual.suspend(() => {
+      const before = finalizerRegistrationGate.beforeNext;
+      finalizerRegistrationGate.beforeNext = undefined;
+      return before === undefined
+        ? actual.addFinalizer(finalizer)
+        : actual.andThen(before, actual.addFinalizer(finalizer));
+    });
+  return { ...actual, addFinalizer };
+});
 
 const TestDatabaseLayer = SqlitePersistenceMemory;
 const TestStoresLayer = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
@@ -364,24 +385,43 @@ function makeTestLayer(input: {
   readonly beforeUnload?: Effect.Effect<void>;
   readonly serverSettingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly projectServiceLayer?: Layer.Layer<ProjectService.ProjectService>;
+  readonly adapter?: ProviderAdapterV2Shape;
+  readonly mcpIssued?: Ref.Ref<number>;
 }) {
+  const mcpRegistryLayer =
+    input.mcpIssued === undefined
+      ? TestMcpRegistryLayer
+      : Layer.effect(
+          McpSessionRegistry.McpSessionRegistry,
+          Effect.gen(function* () {
+            const delegate = yield* McpSessionRegistry.McpSessionRegistry;
+            return {
+              ...delegate,
+              issue: (request: McpSessionRegistry.McpCredentialRequest) =>
+                Ref.update(input.mcpIssued!, (count) => count + 1).pipe(
+                  Effect.andThen(delegate.issue(request)),
+                ),
+            };
+          }),
+        ).pipe(Layer.provide(TestMcpRegistryLayer));
   const configuredEventSinkLayer = input.failReleaseEventWrites
     ? FailingReleaseEventSinkLayer
     : TestEventSinkLayer;
   const registryLayer = ProviderAdapterRegistry.makeSingleLayer(
-    makeProviderAdapter(input.state, {
-      failEventStream: input.failEventStream ?? false,
-      ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
-      ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
-      ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
-      ...(input.hasPendingBackgroundWork === undefined
-        ? {}
-        : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
-      ...(input.hangSessionScopeClose === undefined
-        ? {}
-        : { hangSessionScopeClose: input.hangSessionScopeClose }),
-      ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
-    }),
+    input.adapter ??
+      makeProviderAdapter(input.state, {
+        failEventStream: input.failEventStream ?? false,
+        ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
+        ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
+        ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
+        ...(input.hasPendingBackgroundWork === undefined
+          ? {}
+          : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
+        ...(input.hangSessionScopeClose === undefined
+          ? {}
+          : { hangSessionScopeClose: input.hangSessionScopeClose }),
+        ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
+      }),
   );
   const providerEventIngestorTestLayer = ProviderEventIngestor.layer.pipe(
     Layer.provide(
@@ -397,7 +437,7 @@ function makeTestLayer(input: {
     TestStoresLayer,
     configuredEventSinkLayer,
     IdAllocator.layer,
-    TestMcpRegistryLayer,
+    mcpRegistryLayer,
     ProviderSessionManager.layerWithOptions({
       idleTimeoutMs: input.idleTimeoutMs,
       ...(input.maxIdlePinMs === undefined ? {} : { maxIdlePinMs: input.maxIdlePinMs }),
@@ -408,7 +448,7 @@ function makeTestLayer(input: {
           configuredEventSinkLayer,
           IdAllocator.layer,
           providerEventIngestorTestLayer,
-          TestMcpRegistryLayer,
+          mcpRegistryLayer,
           TestStoresLayer,
           ...(input.serverSettingsLayer === undefined ? [] : [input.serverSettingsLayer]),
           ...(input.projectServiceLayer === undefined ? [] : [input.projectServiceLayer]),
@@ -3133,4 +3173,833 @@ it.effect(
       });
       assert.isFalse(denied?.capabilities?.has("device"));
     }),
+);
+
+const reviewInput = (suffix = "one"): ProviderReview.ProviderReviewOpenInput => ({
+  owner: {
+    kind: "review",
+    reviewId: ReviewId.make("review-one"),
+    taskId: TaskId.make(`task-${suffix}`),
+    attemptId: `attempt-${suffix}`,
+  },
+  providerSessionId: ProviderSessionId.make(`review-session-${suffix}`),
+  modelSelection: { ...modelSelection, model: "opencode-go/model-id" },
+  bindingIdentity: "a".repeat(64),
+  profileId: "profile-v1",
+  location: "/prepared/review-location",
+  tools: {
+    endpoint: "http://127.0.0.1:43123/review",
+    authorizationHeader: "Bearer private-canary",
+    inventoryDigest: "b".repeat(64),
+  },
+});
+const stoppedReview = {
+  ownedSession: "stopped",
+  pendingOwnedWork: "none",
+  remoteStop: "unknown",
+  descendants: "unknown",
+} as const;
+
+// Observe only this open's retained record, without adding a production inspection API.
+// The delegate is restored before returning, and snapshots never expose private values.
+const openReviewObservingRetention = (
+  manager: ProviderSessionManager.ProviderSessionManagerV2Shape,
+  input: ProviderReview.ProviderReviewOpenInput,
+) =>
+  Effect.gen(function* () {
+    const observation: { readEntry?: () => unknown; originalEntry?: unknown } = {};
+    const set = Map.prototype.set;
+    const observer = vi.spyOn(Map.prototype, "set").mockImplementation(function (
+      this: Map<unknown, unknown>,
+      key: unknown,
+      value: unknown,
+    ) {
+      const result = set.call(this, key, value);
+      if (
+        key === input.providerSessionId &&
+        typeof value === "object" &&
+        value !== null &&
+        "input" in value &&
+        value.input === input
+      ) {
+        observation.readEntry = () => this.get(input.providerSessionId);
+        observation.originalEntry = value;
+      }
+      return result;
+    });
+    const result = yield* manager
+      .openReview(input)
+      .pipe(Effect.exit, Effect.ensuring(Effect.sync(() => observer.mockRestore())));
+    const readEntry = observation.readEntry;
+    if (readEntry === undefined) return yield* Effect.die("Review retention observation failed");
+    return {
+      result,
+      snapshot: () => {
+        const entry = readEntry();
+        if (typeof entry !== "object" || entry === null)
+          throw new Error("Review identifier lost its retained record");
+        return {
+          state: "state" in entry && entry.state === "closed" ? "closed" : "live",
+          retainedKeys: Object.keys(entry).sort(),
+          sameEntry: entry === observation.originalEntry,
+        };
+      },
+    };
+  });
+
+it.effect.each(["runtime", "instance", "shutdown"] as const)(
+  "%s confirmed review closure forgets private authority and runtime graphs",
+  (reason) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const sending = yield* Deferred.make<void>();
+      const providerClosing = yield* Deferred.make<void>();
+      const releaseProvider = yield* Deferred.make<void>();
+      const operationFinalizing = yield* Deferred.make<void>();
+      const releaseOperation = yield* Deferred.make<void>();
+      const sessionFinalizing = yield* Deferred.make<void>();
+      const releaseSession = yield* Deferred.make<void>();
+      yield* Effect.addFinalizer(() =>
+        Deferred.succeed(releaseProvider, undefined).pipe(
+          Effect.andThen(Deferred.succeed(releaseOperation, undefined)),
+          Effect.andThen(Deferred.succeed(releaseSession, undefined)),
+        ),
+      );
+      let opens = 0;
+      let closes = 0;
+      const adapter: ProviderAdapterV2Shape = {
+        ...makeProviderAdapter(state),
+        review: {
+          open: (input) =>
+            Effect.gen(function* () {
+              opens++;
+              yield* Effect.addFinalizer(() =>
+                Deferred.succeed(sessionFinalizing, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseSession)),
+                ),
+              );
+              return {
+                ready: Effect.succeed({
+                  runtimeVersion: "2.0.1",
+                  actualModel: input.modelSelection.model,
+                  profileId: input.profileId,
+                  inventoryDigest: input.tools.inventoryDigest,
+                  policy: "accepted",
+                }),
+                send: () =>
+                  Deferred.succeed(sending, undefined).pipe(
+                    Effect.andThen(Effect.never),
+                    Effect.ensuring(
+                      Deferred.succeed(operationFinalizing, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseOperation)),
+                      ),
+                    ),
+                  ),
+                events: Stream.empty,
+                stop: Effect.succeed(stoppedReview),
+                close: Effect.sync(() => {
+                  closes++;
+                }).pipe(
+                  Effect.andThen(Deferred.succeed(providerClosing, undefined)),
+                  Effect.andThen(Deferred.await(releaseProvider)),
+                  Effect.as(stoppedReview),
+                ),
+              };
+            }),
+        },
+      };
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const input = reviewInput(`retention-${reason}`);
+        const observed = yield* openReviewObservingRetention(manager, input);
+        if (observed.result._tag === "Failure")
+          return yield* Effect.failCause(observed.result.cause);
+        const runtime = observed.result.value;
+        assert.strictEqual(yield* manager.openReview(input), runtime);
+        assert.equal(
+          (yield* manager
+            .openReview({
+              ...input,
+              tools: { ...input.tools, authorizationHeader: "Bearer changed-private-authority" },
+            })
+            .pipe(Effect.exit))._tag,
+          "Failure",
+        );
+        const sendingFiber = yield* runtime
+          .send({ text: "prepared role", outputSchema: {} })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(sending);
+        const closing = yield* (
+          reason === "runtime"
+            ? runtime.close
+            : reason === "instance"
+              ? manager.closeInstance(input.modelSelection.instanceId)
+              : manager.shutdown
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(providerClosing);
+        const waitingForProvider = observed.snapshot();
+        yield* Deferred.succeed(releaseProvider, undefined);
+        yield* Deferred.await(operationFinalizing);
+        const waitingForOperation = observed.snapshot();
+        yield* Deferred.succeed(releaseOperation, undefined);
+        yield* Deferred.await(sessionFinalizing);
+        const waitingForScope = observed.snapshot();
+        yield* Deferred.succeed(releaseSession, undefined);
+        yield* Fiber.join(closing);
+        yield* Fiber.await(sendingFiber);
+        // Each acknowledgement is necessary; inspecting keys keeps authority out of failures.
+        for (const snapshot of [waitingForProvider, waitingForOperation, waitingForScope]) {
+          assert.equal(snapshot.state, "live");
+          assert.isTrue(snapshot.sameEntry);
+          assert.includeMembers(snapshot.retainedKeys, ["input", "close", "runtime"]);
+        }
+        assert.deepEqual(observed.snapshot(), {
+          state: "closed",
+          retainedKeys: ["state"],
+          sameEntry: false,
+        });
+        assert.deepEqual(yield* runtime.close, stoppedReview);
+        assert.deepEqual(yield* runtime.stop, stoppedReview);
+        assert.deepEqual(yield* runtime.close, stoppedReview);
+        for (const duplicate of [
+          input,
+          { ...input, owner: reviewInput("foreign").owner },
+          { ...input, providerSessionId: reviewInput("duplicate").providerSessionId },
+        ])
+          assert.equal((yield* manager.openReview(duplicate).pipe(Effect.exit))._tag, "Failure");
+        assert.equal(
+          (yield* manager
+            .open({
+              threadId: ThreadId.make("closed-review-chat"),
+              providerSessionId: input.providerSessionId,
+              modelSelection,
+              runtimePolicy,
+            })
+            .pipe(Effect.exit))._tag,
+          "Failure",
+        );
+        yield* manager.closeInstance(input.modelSelection.instanceId);
+        yield* manager.shutdown;
+        assert.equal(opens, 1);
+        assert.equal(closes, 1);
+        assert.equal((yield* Ref.get(state)).openCount, 0);
+      }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+    }),
+);
+
+it.effect.each(["codex", "opencode"])(
+  "%s review purpose uses the real manager without chat events or MCP grants",
+  (driverName) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const chatMcpIssued = yield* Ref.make(0);
+      const opened: ProviderReview.ProviderReviewOpenInput[] = [];
+      const sent: string[] = [];
+      let closed = 0;
+      let scopeClosed = 0;
+      const adapter: ProviderAdapterV2Shape = {
+        ...makeProviderAdapter(state),
+        driver: ProviderDriverKind.make(driverName),
+        review: {
+          open: (input) =>
+            Effect.gen(function* () {
+              opened.push(input);
+              yield* Effect.addFinalizer(() =>
+                Effect.sync(() => {
+                  scopeClosed++;
+                }),
+              );
+              return {
+                ready: Effect.succeed({
+                  runtimeVersion: "2.0.1",
+                  actualModel: input.modelSelection.model,
+                  profileId: input.profileId,
+                  inventoryDigest: input.tools.inventoryDigest,
+                  policy: "accepted",
+                }),
+                send: ({ text }) =>
+                  Effect.sync(() => {
+                    sent.push(text);
+                  }),
+                events: Stream.make(
+                  { type: "output", text: "bounded output" },
+                  { type: "usage", inputTokens: 10, outputTokens: null },
+                  { type: "terminal", reason: "completed" },
+                ),
+                stop: Effect.succeed(stoppedReview),
+                close: Effect.sync(() => {
+                  closed++;
+                  return stoppedReview;
+                }),
+              } satisfies ProviderReview.ProviderReviewRuntime;
+            }),
+        },
+      };
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const events = yield* EventStore.EventStoreV2;
+        const input = reviewInput();
+        assert.isFunction(manager.openReview);
+        const runtime = yield* manager.openReview(input);
+        assert.strictEqual(yield* manager.openReview(input), runtime);
+        assert.equal(opened.length, 1);
+        assert.equal((yield* runtime.ready).actualModel, input.modelSelection.model);
+        yield* runtime.send({ text: "prepared role", outputSchema: {} });
+        assert.deepEqual(sent, ["prepared role"]);
+        assert.lengthOf(yield* Stream.runCollect(runtime.events), 3);
+        assert.deepEqual(yield* Stream.runCollect(events.read()), []);
+        assert.equal(yield* Ref.get(chatMcpIssued), 0);
+        assert.equal((yield* Ref.get(state)).openCount, 0);
+        assert.isTrue(Option.isNone(yield* manager.get(input.providerSessionId)));
+        const foreign = yield* manager
+          .openReview({ ...input, owner: reviewInput("other").owner })
+          .pipe(Effect.exit);
+        assert.equal(foreign._tag, "Failure");
+        const duplicateOwner = yield* manager
+          .openReview({ ...input, providerSessionId: reviewInput("other").providerSessionId })
+          .pipe(Effect.exit);
+        assert.equal(duplicateOwner._tag, "Failure");
+        const chat = yield* manager
+          .open({
+            threadId: ThreadId.make("foreign-chat"),
+            providerSessionId: input.providerSessionId,
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(Effect.exit);
+        assert.equal(chat._tag, "Failure");
+        assert.deepEqual(yield* runtime.close, stoppedReview);
+        assert.deepEqual(yield* runtime.close, stoppedReview);
+        assert.equal(closed, 1);
+        assert.equal(scopeClosed, 1);
+        assert.equal(
+          (yield* runtime.send({ text: "late", outputSchema: {} }).pipe(Effect.exit))._tag,
+          "Failure",
+        );
+        yield* manager.shutdown;
+        assert.equal(closed, 1);
+      }).pipe(
+        Effect.provide(
+          makeTestLayer({ state, idleTimeoutMs: 60000, adapter, mcpIssued: chatMcpIssued }),
+        ),
+      );
+    }),
+);
+
+it.effect.each([
+  { stage: "provider session", closure: { ...stoppedReview, ownedSession: "unknown" } as const },
+  { stage: "pending work", closure: { ...stoppedReview, pendingOwnedWork: "unknown" } as const },
+])("review closure with unknown $stage keeps its original cleanup owner", ({ closure }) =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    let opens = 0;
+    let closes = 0;
+    let scopeCloses = 0;
+    const adapter: ProviderAdapterV2Shape = {
+      ...makeProviderAdapter(state),
+      review: {
+        open: (input) =>
+          Effect.gen(function* () {
+            opens++;
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                scopeCloses++;
+              }),
+            );
+            return {
+              ready: Effect.succeed({
+                runtimeVersion: "2.0.1",
+                actualModel: input.modelSelection.model,
+                profileId: input.profileId,
+                inventoryDigest: input.tools.inventoryDigest,
+                policy: "accepted",
+              }),
+              send: () => Effect.void,
+              events: Stream.empty,
+              stop: Effect.succeed(stoppedReview),
+              close: Effect.sync(() => {
+                closes++;
+                return closure;
+              }),
+            };
+          }),
+      },
+    };
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const input = reviewInput();
+      const observed = yield* openReviewObservingRetention(manager, input);
+      if (observed.result._tag === "Failure") return yield* Effect.failCause(observed.result.cause);
+      const runtime = observed.result.value;
+      assert.deepEqual(yield* runtime.close, closure);
+      assert.equal(observed.snapshot().state, "live");
+      assert.isTrue(observed.snapshot().sameEntry);
+      assert.includeMembers(observed.snapshot().retainedKeys, ["input", "close", "runtime"]);
+      assert.deepEqual(yield* runtime.stop, closure);
+      assert.deepEqual(yield* runtime.close, closure);
+      assert.equal((yield* manager.openReview(input).pipe(Effect.exit))._tag, "Failure");
+      assert.equal(
+        (yield* manager
+          .openReview({ ...input, providerSessionId: reviewInput("duplicate").providerSessionId })
+          .pipe(Effect.exit))._tag,
+        "Failure",
+      );
+      yield* manager.closeInstance(input.modelSelection.instanceId);
+      yield* manager.shutdown;
+      assert.isTrue(observed.snapshot().sameEntry);
+      assert.equal(opens, 1);
+      assert.equal(closes, 1);
+      assert.equal(scopeCloses, 1);
+    }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+  }),
+);
+
+it.effect("failed review open keeps unresolved cleanup and identifier ownership", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    let opens = 0;
+    let scopeCloses = 0;
+    const adapter: ProviderAdapterV2Shape = {
+      ...makeProviderAdapter(state),
+      review: {
+        open: () =>
+          Effect.gen(function* () {
+            opens++;
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                scopeCloses++;
+              }),
+            );
+            return yield* new ProviderAdapterProtocolError({
+              driver: ProviderDriverKind.make("codex"),
+              detail: "Synthetic review open failure",
+            });
+          }),
+      },
+    };
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const input = reviewInput();
+      const observed = yield* openReviewObservingRetention(manager, input);
+      assert.equal(observed.result._tag, "Failure");
+      assert.equal(observed.snapshot().state, "live");
+      assert.isTrue(observed.snapshot().sameEntry);
+      assert.includeMembers(observed.snapshot().retainedKeys, ["input", "close"]);
+      for (const duplicate of [
+        input,
+        { ...input, owner: reviewInput("foreign").owner },
+        { ...input, providerSessionId: reviewInput("duplicate").providerSessionId },
+      ])
+        assert.equal((yield* manager.openReview(duplicate).pipe(Effect.exit))._tag, "Failure");
+      assert.equal(
+        (yield* manager
+          .open({
+            threadId: ThreadId.make("failed-review-chat"),
+            providerSessionId: input.providerSessionId,
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(Effect.exit))._tag,
+        "Failure",
+      );
+      yield* manager.closeInstance(input.modelSelection.instanceId);
+      yield* manager.shutdown;
+      assert.isTrue(observed.snapshot().sameEntry);
+      assert.equal(opens, 1);
+      assert.equal(scopeCloses, 1);
+      assert.equal((yield* Ref.get(state)).openCount, 0);
+    }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+  }),
+);
+
+it.effect(
+  "unsupported review adapters reject admission before dispatching or issuing chat credentials",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        assert.isFunction(manager.openReview);
+        assert.equal((yield* manager.openReview(reviewInput()).pipe(Effect.exit))._tag, "Failure");
+        assert.equal((yield* Ref.get(state)).openCount, 0);
+      }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000 })));
+    }),
+);
+
+it.effect("review policy must be accepted before role text reaches the transport", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    let sent = 0;
+    const adapter: ProviderAdapterV2Shape = {
+      ...makeProviderAdapter(state),
+      review: {
+        open: (input) =>
+          Effect.succeed({
+            ready: Effect.succeed({
+              runtimeVersion: "2.0.1",
+              actualModel: input.modelSelection.model,
+              profileId: input.profileId,
+              inventoryDigest: input.tools.inventoryDigest,
+              policy: "unsupported",
+            }),
+            send: () => {
+              sent++;
+              return Effect.void;
+            },
+            events: Stream.empty,
+            stop: Effect.succeed(stoppedReview),
+            close: Effect.succeed(stoppedReview),
+          }),
+      },
+    };
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const runtime = yield* manager.openReview(reviewInput());
+      assert.equal(
+        (yield* runtime.send({ text: "prepared private role", outputSchema: {} }).pipe(Effect.exit))
+          ._tag,
+        "Failure",
+      );
+      assert.equal(sent, 0);
+    }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+  }),
+);
+
+it.effect.each(["instance", "shutdown"] as const)(
+  "%s cleanup seals review operations and interrupts pending owned work",
+  (reason) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const sendStarted = yield* Deferred.make<void>();
+      const sendStopped = yield* Deferred.make<void>();
+      let closes = 0;
+      const adapter: ProviderAdapterV2Shape = {
+        ...makeProviderAdapter(state),
+        review: {
+          open: (input) =>
+            Effect.succeed({
+              ready: Effect.succeed({
+                runtimeVersion: "2.0.1",
+                actualModel: input.modelSelection.model,
+                profileId: input.profileId,
+                inventoryDigest: input.tools.inventoryDigest,
+                policy: "accepted",
+              }),
+              send: () =>
+                Deferred.succeed(sendStarted, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.ensuring(Deferred.succeed(sendStopped, undefined)),
+                ),
+              events: Stream.never,
+              stop: Effect.succeed(stoppedReview),
+              close: Effect.sync(() => {
+                closes++;
+                return stoppedReview;
+              }),
+            }),
+        },
+      };
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const runtime = yield* manager.openReview(reviewInput());
+        const pending = yield* runtime
+          .send({ text: "prepared role", outputSchema: {} })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(sendStarted);
+        const events = yield* Stream.runCollect(runtime.events).pipe(Effect.forkScoped);
+        if (reason === "instance") yield* manager.closeInstance(modelSelection.instanceId);
+        else yield* manager.shutdown;
+        yield* Deferred.await(sendStopped);
+        assert.equal((yield* Fiber.await(pending))._tag, "Failure");
+        assert.deepEqual(yield* Fiber.join(events), []);
+        assert.equal(
+          (yield* runtime.send({ text: "late", outputSchema: {} }).pipe(Effect.exit))._tag,
+          "Failure",
+        );
+        assert.equal(closes, 1);
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+      }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+    }),
+);
+
+it.effect("review closure stays unknown when an owned operation misses its drain deadline", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const started = yield* Deferred.make<void>();
+    const finish = yield* Deferred.make<void>();
+    const finished = yield* Deferred.make<void>();
+    yield* Effect.addFinalizer(() => Deferred.succeed(finish, undefined));
+    let closes = 0;
+    const adapter: ProviderAdapterV2Shape = {
+      ...makeProviderAdapter(state),
+      review: {
+        open: (input) =>
+          Effect.succeed({
+            ready: Effect.succeed({
+              runtimeVersion: "2.0.1",
+              actualModel: input.modelSelection.model,
+              profileId: input.profileId,
+              inventoryDigest: input.tools.inventoryDigest,
+              policy: "accepted",
+            }),
+            send: () =>
+              Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(finish)),
+                Effect.uninterruptible,
+                Effect.ensuring(Deferred.succeed(finished, undefined)),
+              ),
+            events: Stream.empty,
+            stop: Effect.succeed(stoppedReview),
+            close: Effect.sync(() => {
+              closes++;
+              return stoppedReview;
+            }),
+          }),
+      },
+    };
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const observed = yield* openReviewObservingRetention(manager, reviewInput());
+      if (observed.result._tag === "Failure") return yield* Effect.failCause(observed.result.cause);
+      const runtime = observed.result.value;
+      yield* runtime.send({ text: "prepared", outputSchema: {} }).pipe(Effect.forkScoped);
+      yield* Deferred.await(started);
+      const closing = yield* runtime.close.pipe(Effect.forkScoped);
+      yield* TestClock.adjust("30 seconds");
+      const result = closing.pollUnsafe();
+      const timedOut = observed.snapshot();
+      // Always release the synthetic operation before asserting, including a RED run.
+      yield* Deferred.succeed(finish, undefined);
+      yield* Deferred.await(finished);
+      assert.isDefined(result);
+      if (result === undefined || result._tag !== "Success") return;
+      assert.equal(result.value.ownedSession, "unknown");
+      assert.equal(result.value.pendingOwnedWork, "unknown");
+      assert.equal(result.value.remoteStop, "unknown");
+      assert.equal(timedOut.state, "live");
+      assert.isTrue(timedOut.sameEntry);
+      assert.equal(observed.snapshot().state, "live");
+      assert.isTrue(observed.snapshot().sameEntry);
+      assert.deepEqual(yield* runtime.close, result.value);
+      yield* manager.closeInstance(modelSelection.instanceId);
+      yield* manager.shutdown;
+      assert.equal(closes, 1);
+    }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+  }),
+);
+
+it.effect.each(["release", "deadline"] as const)(
+  "review event finalizers participate in the owned closure drain (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const consuming = yield* Deferred.make<void>();
+      const finalizerStarted = yield* Deferred.make<void>();
+      const releaseFinalizer = yield* Deferred.make<void>();
+      const finalizerFinished = yield* Deferred.make<void>();
+      yield* Effect.addFinalizer(() => Deferred.succeed(releaseFinalizer, undefined));
+      const adapter: ProviderAdapterV2Shape = {
+        ...makeProviderAdapter(state),
+        review: {
+          open: (input) =>
+            Effect.succeed({
+              ready: Effect.succeed({
+                runtimeVersion: "2.0.1",
+                actualModel: input.modelSelection.model,
+                profileId: input.profileId,
+                inventoryDigest: input.tools.inventoryDigest,
+                policy: "accepted",
+              }),
+              send: () => Effect.void,
+              events: Stream.never.pipe(
+                Stream.onStart(Deferred.succeed(consuming, undefined)),
+                Stream.ensuring(
+                  Deferred.succeed(finalizerStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseFinalizer)),
+                    Effect.andThen(Deferred.succeed(finalizerFinished, undefined)),
+                  ),
+                ),
+              ),
+              stop: Effect.succeed(stoppedReview),
+              close: Effect.succeed(stoppedReview),
+            }),
+        },
+      };
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const observed = yield* openReviewObservingRetention(manager, reviewInput());
+        if (observed.result._tag === "Failure")
+          return yield* Effect.failCause(observed.result.cause);
+        const runtime = observed.result.value;
+        const subscriber = yield* Stream.runCollect(runtime.events).pipe(Effect.forkScoped);
+        yield* Deferred.await(consuming);
+        const closing = yield* runtime.close.pipe(Effect.forkScoped);
+        yield* Deferred.await(finalizerStarted);
+        yield* TestClock.adjust(outcome === "release" ? "29 seconds" : "30 seconds");
+        const beforeRelease = closing.pollUnsafe();
+        const retainedBeforeRelease = observed.snapshot();
+        // Release even on RED so a failed assertion never strands the synthetic subscriber.
+        yield* Deferred.succeed(releaseFinalizer, undefined);
+        yield* Deferred.await(finalizerFinished);
+        const closure = yield* Fiber.join(closing);
+        yield* Fiber.join(subscriber);
+        assert.equal(retainedBeforeRelease.state, "live");
+        assert.isTrue(retainedBeforeRelease.sameEntry);
+        if (outcome === "release") {
+          assert.isUndefined(beforeRelease);
+          assert.equal(closure.pendingOwnedWork, "none");
+          assert.equal(observed.snapshot().state, "closed");
+        } else {
+          assert.isDefined(beforeRelease);
+          assert.equal(closure.pendingOwnedWork, "unknown");
+          assert.equal(closure.ownedSession, "unknown");
+          assert.equal(observed.snapshot().state, "live");
+          assert.isTrue(observed.snapshot().sameEntry);
+        }
+      }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+    }),
+);
+
+it.effect.each(["close", "stop"] as const)(
+  "interrupting a review %s caller does not abandon or duplicate admitted cleanup",
+  (operation) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const sending = yield* Deferred.make<void>();
+      const operationFinalized = yield* Deferred.make<void>();
+      const sessionFinalized = yield* Deferred.make<void>();
+      const providerCleanupEntered = yield* Deferred.make<void>();
+      const releaseProviderCleanup = yield* Deferred.make<void>();
+      yield* Effect.addFinalizer(() => Deferred.succeed(releaseProviderCleanup, undefined));
+      let closes = 0;
+      let stops = 0;
+      const adapter: ProviderAdapterV2Shape = {
+        ...makeProviderAdapter(state),
+        review: {
+          open: (input) =>
+            Effect.gen(function* () {
+              yield* Effect.addFinalizer(() => Deferred.succeed(sessionFinalized, undefined));
+              const providerCleanup = Deferred.succeed(providerCleanupEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseProviderCleanup)),
+                Effect.as(stoppedReview),
+              );
+              return {
+                ready: Effect.succeed({
+                  runtimeVersion: "2.0.1",
+                  actualModel: input.modelSelection.model,
+                  profileId: input.profileId,
+                  inventoryDigest: input.tools.inventoryDigest,
+                  policy: "accepted",
+                }),
+                send: () =>
+                  Deferred.succeed(sending, undefined).pipe(
+                    Effect.andThen(Effect.never),
+                    Effect.ensuring(Deferred.succeed(operationFinalized, undefined)),
+                  ),
+                events: Stream.empty,
+                close: Effect.sync(() => {
+                  closes++;
+                }).pipe(Effect.andThen(providerCleanup)),
+                stop: Effect.sync(() => {
+                  stops++;
+                }).pipe(Effect.andThen(providerCleanup)),
+              };
+            }),
+        },
+      };
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const observed = yield* openReviewObservingRetention(manager, reviewInput());
+        if (observed.result._tag === "Failure")
+          return yield* Effect.failCause(observed.result.cause);
+        const runtime = observed.result.value;
+        yield* runtime.send({ text: "prepared role", outputSchema: {} }).pipe(Effect.forkScoped);
+        yield* Deferred.await(sending);
+        const caller = yield* runtime[operation].pipe(Effect.forkScoped);
+        yield* Deferred.await(providerCleanupEntered);
+        yield* Fiber.interrupt(caller);
+        const retainedWhileInterrupted = observed.snapshot();
+        yield* Deferred.succeed(releaseProviderCleanup, undefined);
+        yield* TestClock.adjust("30 seconds");
+        const drained = yield* Deferred.isDone(operationFinalized);
+        const sessionClosed = yield* Deferred.isDone(sessionFinalized);
+        assert.isTrue(drained);
+        assert.equal(sessionClosed, operation === "close");
+        assert.deepEqual(yield* runtime[operation], stoppedReview);
+        assert.equal(operation === "close" ? closes : stops, 1);
+        assert.equal(retainedWhileInterrupted.state, "live");
+        assert.isTrue(retainedWhileInterrupted.sameEntry);
+        assert.equal(observed.snapshot().state, operation === "close" ? "closed" : "live");
+        assert.equal(observed.snapshot().sameEntry, operation === "stop");
+        yield* runtime.close;
+        assert.equal(observed.snapshot().state, "closed");
+        assert.isTrue(yield* Deferred.isDone(sessionFinalized));
+        assert.equal(closes, 1);
+        assert.equal(stops, operation === "stop" ? 1 : 0);
+      }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+    }),
+);
+
+it.effect("review event setup racing completed closure finishes without starting source work", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const setupCheckedStop = yield* Deferred.make<void>();
+    const resumeSetup = yield* Deferred.make<void>();
+    yield* Effect.addFinalizer(() => Deferred.succeed(resumeSetup, undefined));
+    let sourceStarts = 0;
+    const adapter: ProviderAdapterV2Shape = {
+      ...makeProviderAdapter(state),
+      review: {
+        open: (input) =>
+          Effect.succeed({
+            ready: Effect.succeed({
+              runtimeVersion: "2.0.1",
+              actualModel: input.modelSelection.model,
+              profileId: input.profileId,
+              inventoryDigest: input.tools.inventoryDigest,
+              policy: "accepted",
+            }),
+            send: () => Effect.void,
+            events: Stream.never.pipe(
+              Stream.onStart(
+                Effect.sync(() => {
+                  sourceStarts++;
+                }),
+              ),
+            ),
+            stop: Effect.succeed(stoppedReview),
+            close: Effect.succeed(stoppedReview),
+          }),
+      },
+    };
+    yield* Effect.gen(function* () {
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const runtime = yield* manager.openReview(reviewInput());
+      finalizerRegistrationGate.beforeNext = Deferred.succeed(setupCheckedStop, undefined).pipe(
+        Effect.andThen(Deferred.await(resumeSetup)),
+        Effect.asVoid,
+      );
+      yield* Effect.gen(function* () {
+        const subscriber = yield* Stream.runCollect(runtime.events).pipe(Effect.forkScoped);
+        yield* Deferred.await(setupCheckedStop);
+        assert.deepEqual(yield* runtime.close, stoppedReview);
+        yield* Deferred.succeed(resumeSetup, undefined);
+        yield* TestClock.adjust("30 seconds");
+        const collected = subscriber.pollUnsafe();
+        // Only RED cleanup needs interruption; capture the missing completion before releasing it.
+        if (collected === undefined) yield* Fiber.interrupt(subscriber);
+        assert.isDefined(collected);
+        assert.equal(collected?._tag, "Success");
+        if (collected === undefined || collected._tag !== "Success") return;
+        assert.deepEqual(collected.value, []);
+        assert.equal(sourceStarts, 0);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            finalizerRegistrationGate.beforeNext = undefined;
+          }).pipe(Effect.andThen(Deferred.succeed(resumeSetup, undefined))),
+        ),
+      );
+    }).pipe(Effect.provide(makeTestLayer({ state, idleTimeoutMs: 60000, adapter })));
+  }),
 );

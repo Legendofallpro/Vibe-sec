@@ -1,6 +1,6 @@
 import * as NodeUtil from "node:util";
 import * as C from "@t3tools/contracts";
-import { Context, Effect, Layer, Option, Semaphore } from "effect";
+import { Context, Effect, FileSystem, Layer, Option, Semaphore } from "effect";
 import * as Engine from "./AutomatedReviewService.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Reviews from "./ReviewStore.ts";
@@ -13,6 +13,11 @@ import * as Responses from "./runners/OpenAIResponsesRunner.ts";
 import * as Messages from "./runners/AnthropicMessagesRunner.ts";
 import * as Chat from "./runners/ChatCompletionsRunner.ts";
 import * as Native from "./runners/ClaudeReviewRunner.ts";
+import * as T3 from "./runners/T3ProviderReviewRunner.ts";
+import * as Host from "./runners/ReviewMcpHost.ts";
+import * as Manager from "../orchestration-v2/ProviderSessionManager.ts";
+import * as Registry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderReview from "../orchestration-v2/ProviderReview.ts";
 import type * as Worker from "./worker/ManagedWorker.ts";
 import * as Input from "./input/ModelInput.ts";
 import * as Preparation from "./input/SecretPreparation.ts";
@@ -43,6 +48,7 @@ export class ReviewRunnerResolver extends Context.Service<
       id: C.ConnectionId,
     ) => Effect.Effect<
       | Runner.NativeConnection
+      | Runner.T3ProviderConnection
       | Runner.NativeTrustedHostConnection
       | Runner.ResponsesConnection
       | Runner.MessagesConnection
@@ -87,6 +93,12 @@ const make = Effect.gen(function* () {
   const chatHttp = yield* Chat.ChatHttp;
   const nativePolicy = yield* Native.NativePolicy;
   const nativeProcess = yield* Native.NativeProcess;
+  // Direct-only graphs remain usable without acquiring a native host or provider manager.
+  const providerManager = yield* Effect.serviceOption(Manager.ProviderSessionManagerV2);
+  const providerRegistry = yield* Effect.serviceOption(Registry.ProviderAdapterRegistryV2);
+  const reviewHost = yield* Effect.serviceOption(Host.ReviewMcpHost);
+  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const qualifications = yield* ProviderReview.ReviewQualifications;
   const factory = yield* ExecutionFactory;
   const capacity = yield* Containers.ExecutionCapacity;
   const scope = yield* Effect.scope;
@@ -124,6 +136,7 @@ const make = Effect.gen(function* () {
     id: C.ConnectionId,
   ): Effect.fn.Return<
     | Runner.NativeConnection
+    | Runner.T3ProviderConnection
     | Runner.NativeTrustedHostConnection
     | Runner.ResponsesConnection
     | Runner.MessagesConnection
@@ -137,6 +150,7 @@ const make = Effect.gen(function* () {
         "The original saved connection is unavailable.",
       );
     const value = record.value;
+    if (value.kind === "t3-provider") return value;
     // Historical resolution deliberately ignores retirement; identities and producing values never change.
     if (value.kind === "chat-completions" && value.dialect === "openrouter-strict-v1")
       return {
@@ -243,6 +257,36 @@ const make = Effect.gen(function* () {
       Layer.succeed(Reviews.ReviewStore, reviews),
       Layer.succeed(Input.ModelInput, modelInput),
     );
+    if (connection.kind === "t3-provider") {
+      if (
+        Option.isNone(settings) ||
+        Option.isNone(providerManager) ||
+        Option.isNone(providerRegistry) ||
+        Option.isNone(reviewHost) ||
+        Option.isNone(fileSystem)
+      )
+        return yield* Runner.error(
+          "T3_PROVIDER_UNAVAILABLE",
+          "The selected provider review binding is unavailable.",
+        );
+      yield* settings.value.resolveT3Binding(connection.id);
+      // Reuse the chat application's manager and registry; the common runner owns review lifecycle.
+      const t3Layer = Layer.fresh(T3.layer).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            common,
+            Layer.succeed(Manager.ProviderSessionManagerV2, providerManager.value),
+            Layer.succeed(Registry.ProviderAdapterRegistryV2, providerRegistry.value),
+            Layer.succeed(Host.ReviewMcpHost, reviewHost.value),
+            Layer.succeed(FileSystem.FileSystem, fileSystem.value),
+            Layer.succeed(ProviderReview.ReviewQualifications, qualifications),
+          ),
+        ),
+      );
+      return yield* Effect.gen(function* () {
+        return yield* (yield* Runner.ReviewRunner).run(task, tools, signal, owned);
+      }).pipe(Effect.provide(t3Layer));
+    }
     if (connection.kind === "claude-native" && "nativeContract" in connection) {
       if (Option.isNone(settings))
         return yield* Runner.error(

@@ -1,9 +1,12 @@
+import * as NodeUtil from "node:util";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  ReviewId,
+  TaskId,
   ThreadId,
   ProviderSetupError,
   type ProviderInstanceConfigMap,
@@ -326,5 +329,174 @@ it.effect("interrupts admitted session startup when a shared peer signs out", ()
     yield* auth.logout(Effect.void);
     yield* Deferred.await(stopped);
     assert.isTrue(Exit.isFailure(yield* Fiber.await(startup)));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["removed", "disabled", "credentials-changing"] as const)(
+  "review admission rejects %s after lookup without exposing private input",
+  (change) =>
+    Effect.gen(function* () {
+      const opens = yield* Ref.make(0);
+      const auth = yield* ProviderAuthFlow.make({
+        instanceId: workId,
+        credentialBinding: { owner: "provider", key: "review-test" },
+        methods: Effect.succeed([]),
+        authenticate: () => Effect.void,
+        logout: Effect.void,
+      });
+      const adapter: ProviderAdapterV2Shape = {
+        ...workAdapter,
+        review: {
+          open: () =>
+            Ref.update(opens, (value) => value + 1).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new ProviderAdapterOpenSessionError({
+                    driver,
+                    providerSessionId: ProviderSessionId.make("review-session"),
+                  }),
+                ),
+              ),
+            ),
+        },
+      };
+      const original: ProviderInstance = { ...instances[1], orchestrationAdapter: adapter, auth };
+      const current = yield* Ref.make<ProviderInstance | undefined>(original);
+      const registry = yield* Effect.service(
+        ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+      ).pipe(
+        Effect.provide(
+          ProviderAdapterRegistry.layerFromProviderInstanceRegistry.pipe(
+            Layer.provide(
+              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                getInstance: () => Ref.get(current),
+                listInstances: Ref.get(current).pipe(
+                  Effect.map((value) => (value === undefined ? [] : [value])),
+                ),
+              }),
+            ),
+          ),
+        ),
+      );
+      const guarded = yield* registry.get(workId);
+      yield* Ref.set(
+        current,
+        change === "removed"
+          ? undefined
+          : change === "disabled"
+            ? { ...original, enabled: false }
+            : { ...original, auth: { ...auth, isChangingCredentials: Effect.succeed(true) } },
+      );
+      assert.isDefined(guarded.review);
+      const outcome = yield* Effect.scoped(
+        guarded
+          .review!.open({
+            owner: {
+              kind: "review",
+              reviewId: ReviewId.make("review"),
+              taskId: TaskId.make("task"),
+              attemptId: "attempt",
+            },
+            providerSessionId: ProviderSessionId.make("review-session"),
+            modelSelection: { instanceId: workId, model: "opencode-go/model" },
+            bindingIdentity: "a".repeat(64),
+            profileId: "profile",
+            location: "/private/canary",
+            tools: {
+              endpoint: "http://private-canary",
+              authorizationHeader: "Bearer private-canary",
+              inventoryDigest: "b".repeat(64),
+            },
+          })
+          .pipe(Effect.exit),
+      );
+      assert.isTrue(Exit.isFailure(outcome));
+      assert.equal(yield* Ref.get(opens), 0);
+      assert.notInclude(NodeUtil.inspect(outcome), "private-canary");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("canonical credential invalidation seals admitted review runtime operations", () =>
+  Effect.gen(function* () {
+    let sends = 0;
+    const auth = yield* ProviderAuthFlow.make({
+      instanceId: workId,
+      credentialBinding: { owner: "provider", key: "review-lifetime" },
+      methods: Effect.succeed([]),
+      authenticate: () => Effect.void,
+      logout: Effect.void,
+    });
+    const adapter: ProviderAdapterV2Shape = {
+      ...workAdapter,
+      review: {
+        open: (input) =>
+          Effect.succeed({
+            ready: Effect.succeed({
+              runtimeVersion: "2.0.1",
+              actualModel: input.modelSelection.model,
+              profileId: input.profileId,
+              inventoryDigest: input.tools.inventoryDigest,
+              policy: "accepted",
+            }),
+            send: () =>
+              Effect.sync(() => {
+                sends++;
+              }),
+            events: Stream.never,
+            stop: Effect.succeed({
+              ownedSession: "unknown",
+              pendingOwnedWork: "unknown",
+              remoteStop: "unknown",
+              descendants: "unknown",
+            }),
+            close: Effect.succeed({
+              ownedSession: "unknown",
+              pendingOwnedWork: "unknown",
+              remoteStop: "unknown",
+              descendants: "unknown",
+            }),
+          }),
+      },
+    };
+    const instance = { ...instances[1], orchestrationAdapter: adapter, auth };
+    yield* Effect.gen(function* () {
+      const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+      const guarded = yield* registry.get(workId);
+      const live = yield* guarded.review!.open({
+        owner: {
+          kind: "review",
+          reviewId: ReviewId.make("review"),
+          taskId: TaskId.make("task"),
+          attemptId: "attempt",
+        },
+        providerSessionId: ProviderSessionId.make("session"),
+        modelSelection: { instanceId: workId, model: "opencode-go/model" },
+        bindingIdentity: "a".repeat(64),
+        profileId: "profile",
+        location: "/prepared",
+        tools: {
+          endpoint: "http://127.0.0.1/review",
+          authorizationHeader: "Bearer private-canary",
+          inventoryDigest: "b".repeat(64),
+        },
+      });
+      yield* auth.logout(Effect.void);
+      assert.equal(
+        (yield* live.send({ text: "late role", outputSchema: {} }).pipe(Effect.exit))._tag,
+        "Failure",
+      );
+      assert.equal(sends, 0);
+    }).pipe(
+      Effect.provide(
+        ProviderAdapterRegistry.layerFromProviderInstanceRegistry.pipe(
+          Layer.provide(
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              getInstance: () => Effect.succeed(instance),
+              listInstances: Effect.succeed([instance]),
+            }),
+          ),
+        ),
+      ),
+    );
   }).pipe(Effect.provide(NodeServices.layer)),
 );

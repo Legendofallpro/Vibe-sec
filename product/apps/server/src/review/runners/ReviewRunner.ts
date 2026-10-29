@@ -39,6 +39,7 @@ export interface NativeConnection {
   readonly runtimeVersion: string;
   readonly executableDigest: string;
 }
+export type T3ProviderConnection = C.T3ProviderConnectionConfiguration;
 export interface NativeTrustedHostConnection {
   readonly kind: "claude-native";
   readonly nativeContract: "native-trusted-host-v1";
@@ -89,6 +90,7 @@ export class Connections extends Context.Service<
       id: C.ConnectionId,
     ) => Effect.Effect<
       | NativeConnection
+      | T3ProviderConnection
       | NativeTrustedHostConnection
       | ResponsesConnection
       | MessagesConnection
@@ -256,6 +258,16 @@ export const validateArtifact = Effect.fnUntraced(function* (
       break;
     }
     case "investigation":
+      if ("candidateIds" in artifact) {
+        yield* store
+          .validateScannerTriage(task, artifact.candidateIds)
+          .pipe(
+            Effect.mapError(() =>
+              error("INVALID_OUTPUT", "The scanner completion is not authorized."),
+            ),
+          );
+        break;
+      }
       if (
         !requireFinding(artifact.findingId) ||
         artifact.requirementIds.some((id) => !job.input.requirements.some((item) => item.id === id))

@@ -95,6 +95,7 @@ import * as ProviderAdapter from "../ProviderAdapter.ts";
 import { turnScopedSelectionTransition } from "../ProviderSelectionTransition.ts";
 import { OPENCODE_PROVIDER, openCodePermissionRequestKind } from "./OpenCodeAdapterV2.ts";
 import { openCodeToolTurnItem } from "./OpenCodeToolItems.ts";
+import * as OpenCode2Review from "./OpenCode2Review.ts";
 
 const OpenCode2ProviderCapabilities = {
   sessions: {
@@ -4244,6 +4245,27 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     driver,
     getCapabilities: () => Effect.succeed(OpenCode2ProviderCapabilities),
     planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
+    review: {
+      open: (input) =>
+        Effect.gen(function* () {
+          if (!OpenCode2Review.accepts(input, instanceId))
+            return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+              driver,
+              detail: "OpenCode 2 review profile is unavailable.",
+            });
+          const connection = yield* borrow;
+          return yield* OpenCode2Review.open(connection, input);
+        }).pipe(
+          Effect.mapError(
+            () =>
+              new ProviderAdapter.ProviderAdapterProtocolError({
+                driver,
+                detail:
+                  "OpenCode 2 review controls are unavailable or did not match the requested profile.",
+              }),
+          ),
+        ),
+    },
     // The session borrows the instance's server for as long as it is open, so a
     // spawned server is not idle-stopped under a long tool call.
     openSession: (input) =>

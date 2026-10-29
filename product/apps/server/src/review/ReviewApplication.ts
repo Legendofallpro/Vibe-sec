@@ -24,6 +24,7 @@ import * as Snapshots from "./SnapshotService.ts";
 import * as Containers from "./worker/ContainerController.ts";
 import * as Preparation from "./worker/DependencyPreparation.ts";
 import * as Worker from "./worker/ManagedWorker.ts";
+import * as ReviewMcpHost from "./runners/ReviewMcpHost.ts";
 
 const unavailable = (code: string) =>
   new C.ReviewError({
@@ -217,7 +218,26 @@ const secretPreparationLayer = SecretPreparation.layer.pipe(
   Layer.provide(Configuration.layer),
   Layer.provide(recoveredStoreLayer),
 );
+// Constructing the host captures transport only; it opens no listener until a qualified dispatch.
+const reviewHostLayer = Layer.effect(
+  ReviewMcpHost.ReviewMcpHost,
+  Effect.gen(function* () {
+    const supplied = yield* Effect.serviceOption(ReviewMcpHost.ReviewMcpTransport);
+    return yield* ReviewMcpHost.ReviewMcpHost.pipe(
+      Effect.provide(
+        ReviewMcpHost.layer.pipe(
+          Layer.provide(
+            Option.isSome(supplied)
+              ? Layer.succeed(ReviewMcpHost.ReviewMcpTransport, supplied.value)
+              : ReviewMcpHost.nodeTransportLayer,
+          ),
+        ),
+      ),
+    );
+  }),
+);
 const resolverLayer = Resolver.layer.pipe(
+  Layer.provide(reviewHostLayer),
   Layer.provide(secretPreparationLayer),
   Layer.provide(preparationConfigurationLayer),
   Layer.provide(capabilityStoreLayer),

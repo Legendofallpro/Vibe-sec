@@ -9,10 +9,39 @@ import { remoteHttpClientLayer } from "@t3tools/client-runtime/rpc";
 import { Effect, Layer, Schema } from "effect";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, vi } from "vite-plus/test";
+import { beforeEach, expect, vi } from "vite-plus/test";
 import { ReviewClient } from "./ReviewClient";
 import { makeReviewTestRunner as promiseRunner } from "./ReviewTestRunner";
 import { ReviewSettings } from "./ReviewSettings";
+
+const catalogState = vi.hoisted(() => ({
+  providers: new Map<string, ReadonlyArray<C.ServerProvider>>(),
+  settings: new Map<string, C.UnifiedSettings>(),
+  reads: [] as string[],
+  navigate: vi.fn(),
+}));
+vi.mock("../state/environments", () => ({
+  useEnvironment: (id: string) => {
+    catalogState.reads.push(id);
+    const providers = catalogState.providers.get(id);
+    return providers ? { environmentId: id, serverConfig: { providers } } : null;
+  },
+}));
+vi.mock("../hooks/useSettings", () => ({
+  useEnvironmentSettings: (id: string) =>
+    catalogState.settings.get(id) ?? C.DEFAULT_UNIFIED_SETTINGS,
+  useClientSettings: (select: (settings: C.ClientSettings) => unknown) =>
+    select(C.DEFAULT_CLIENT_SETTINGS),
+  useUpdateClientSettings: () => () => {},
+}));
+vi.mock("@tanstack/react-router", () => ({ useNavigate: () => catalogState.navigate }));
+vi.mock("@effect/atom-react", () => ({ useAtomValue: () => [] }));
+beforeEach(() => {
+  catalogState.providers.clear();
+  catalogState.settings.clear();
+  catalogState.reads.length = 0;
+  catalogState.navigate.mockClear();
+});
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const environmentId = C.EnvironmentId.make("environment-b");
@@ -167,23 +196,46 @@ const fixture = Effect.fn(function* (
         });
       } else if (url.pathname.endsWith("/connections") || url.pathname.endsWith("/credential")) {
         const revision = url.pathname.endsWith("/credential");
-        const selected = revision
-          ? settings.connections[0]!
+        const command = revision
+          ? null
           : decodeConnection((body as { connection: unknown }).connection);
+        const selected = command ?? settings.connections[0]!;
         response = {
           ...("dialect" in selected ? { dialect: selected.dialect } : {}),
           ...("routing" in selected ? { routing: selected.routing } : {}),
           id: revision ? "connection-revised" : "connection-original",
-          kind: revision
-            ? settings.connections[0]!.kind
-            : decodeConnection((body as { connection: unknown }).connection).kind,
+          kind: selected.kind,
           label: revision ? "Revised provider" : "Initial provider",
           retired: false,
-          availability: {
-            status: "configured",
-            code: "READY",
-            message: "Configured; live support unverified.",
-          },
+          ...(command?.kind === "t3-provider"
+            ? {
+                native: {
+                  contract: "native-trusted-host-v1",
+                  providerInstanceId: command.providerInstanceId,
+                  reviewProfileId: command.reviewProfileId,
+                  configuration: {
+                    status: "configured",
+                    code: "READY",
+                    message: "Saved instance.",
+                  },
+                  credential: { mechanism: "native", status: "unknown" },
+                  compatibility: [],
+                },
+              }
+            : {}),
+          availability:
+            selected.kind === "t3-provider"
+              ? {
+                  status: "limited",
+                  code: "T3_REVIEW_UNQUALIFIED",
+                  message:
+                    "Exact runtime generation, version, model and role support have not been qualified.",
+                }
+              : {
+                  status: "configured",
+                  code: "READY",
+                  message: "Configured; live support unverified.",
+                },
         };
         settings = decodeSettings({
           ...settings,
@@ -1293,4 +1345,620 @@ it.live("prepared_action_unavailable_without_qualified_installation_has_setup_lo
       }
     });
   }).pipe(Effect.scoped),
+);
+
+const reviewProvider = (id: string, driver = "opencode"): C.ServerProvider => ({
+  instanceId: C.ProviderInstanceId.make(id),
+  driver: C.ProviderDriverKind.make(driver),
+  enabled: true,
+  installed: true,
+  status: "ready",
+  auth: { status: "authenticated" },
+  version: "2.0.1",
+  checkedAt: "2026-10-24T00:00:00.000Z",
+  models: [
+    { slug: "opencode-go/first", name: "First model", isCustom: false, capabilities: null },
+    { slug: "opencode-go/exact-model", name: "Exact model", isCustom: false, capabilities: null },
+  ],
+  slashCommands: [],
+  skills: [],
+});
+const selectValue = async (form: HTMLFormElement, name: string, selected: string) => {
+  await act(async () => {
+    fill(form, name, selected);
+    (form.elements.namedItem(name) as HTMLSelectElement).dispatchEvent(
+      new Event("change", { bubbles: true }),
+    );
+  });
+};
+it.live(
+  "T3 setup reuses the selected environment picker and saves an exact model with profile version",
+  () =>
+    Effect.gen(function* () {
+      const transport = yield* fixture();
+      transport.seed({ ...inspectionSetup, connections: [], profiles: [] });
+      catalogState.providers.set(environmentId, [reviewProvider("opencode-work")]);
+      catalogState.settings.set(environmentId, {
+        ...C.DEFAULT_UNIFIED_SETTINGS,
+        providerInstances: {
+          [C.ProviderInstanceId.make("opencode-work")]: {
+            driver: C.ProviderDriverKind.make("opencode"),
+            enabled: true,
+            config: {},
+          },
+        },
+      });
+      catalogState.providers.set("other-environment", [reviewProvider("other-instance")]);
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        // jsdom has no layout engine; the real virtualized picker needs a measured viewport.
+        const geometry = vi
+          .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+          .mockImplementation(function (this: HTMLElement) {
+            return DOMRect.fromRect({
+              width: 360,
+              height: this.getAttribute("role") === "option" ? 52 : 320,
+            });
+          });
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await waitForText(container, "New immutable connection");
+          const connection = form(container, "Save review connection");
+          const kind = connection.querySelector("select")!;
+          await act(async () => {
+            kind.value = "t3-provider";
+            kind.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          expect(kind.value).toBe("t3-provider");
+          expect(connection.elements.namedItem("secret")).toBeNull();
+          expect(connection.textContent).not.toContain("other-instance");
+          fill(connection, "label", "Work T3");
+          await selectValue(connection, "providerInstanceId", "opencode-work");
+          expect(connection.checkValidity()).toBe(false);
+          await act(async () =>
+            connection.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(),
+          );
+          expect(transport.calls.some((call) => call.url.pathname.endsWith("/connections"))).toBe(
+            false,
+          );
+          await act(async () =>
+            (connection.elements.namedItem("nativeTrust") as HTMLInputElement).click(),
+          );
+          expect(connection.checkValidity()).toBe(true);
+          await submit(connection, transport.nextReload);
+          const savedConnection = transport.calls.find((call) =>
+            call.url.pathname.endsWith("/connections"),
+          );
+          expect(savedConnection?.body).toEqual({
+            connection: {
+              kind: "t3-provider",
+              label: "Work T3",
+              providerInstanceId: "opencode-work",
+              nativeContract: "native-trusted-host-v1",
+              reviewProfileId: "opencode-2-review-v1",
+            },
+          });
+          expect(container.textContent).toContain("T3_REVIEW_UNQUALIFIED");
+          expect(button(container, "Remove credential connection-original")).toBeUndefined();
+          const profile = form(container, "Save review profile");
+          fill(profile, "profileId", "exact-profile");
+          fill(profile, "executionId", "source-only-execution");
+          for (const role of ["discovery", "investigation", "challenge", "reporting"]) {
+            await selectValue(profile, `${role}:connection`, "connection-original");
+            await act(async () =>
+              profile
+                .querySelector<HTMLButtonElement>(`button[aria-label="${role} T3 model"]`)!
+                .click(),
+            );
+            await act(async () => {
+              await waitForText(document.body, "Exact model");
+            });
+            const option = Array.from(
+              document.querySelectorAll<HTMLElement>('[role="option"]'),
+            ).find((item) => item.textContent?.includes("Exact model"));
+            expect(option).toBeDefined();
+            await act(async () => option!.click());
+            await act(async () =>
+              (profile.elements.namedItem(`${role}:nativeTrust`) as HTMLInputElement).click(),
+            );
+            expect((profile.elements.namedItem(`${role}:model`) as HTMLInputElement).value).toBe(
+              "opencode-go/exact-model",
+            );
+          }
+          await submit(profile, transport.nextReload);
+          expect(transport.profiles.at(-1)?.version).toBe(1);
+          expect(transport.profiles.at(-1)?.routes.discovery).toEqual({
+            connectionId: "connection-original",
+            model: "opencode-go/exact-model",
+            options: {},
+            nativeContract: "native-trusted-host-v1",
+            fallback: null,
+          });
+          await act(async () => button(container, "Edit profile exact-profile").click());
+          const revision = form(container, "Save review profile");
+          expect((revision.elements.namedItem("discovery:model") as HTMLInputElement).value).toBe(
+            "opencode-go/exact-model",
+          );
+          for (const role of ["discovery", "investigation", "challenge", "reporting"])
+            await act(async () =>
+              (revision.elements.namedItem(`${role}:nativeTrust`) as HTMLInputElement).click(),
+            );
+          await submit(revision, transport.nextReload);
+          const edits = transport.calls.filter((call) => call.url.pathname.endsWith("/profiles"));
+          expect(edits.at(-1)?.body).toMatchObject({ id: "exact-profile", expectedVersion: 1 });
+          expect(transport.profiles.at(-1)?.version).toBe(2);
+          expect(catalogState.reads.every((id) => id === environmentId)).toBe(true);
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+          geometry.mockRestore();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+const t3Setup = (
+  code = "T3_REVIEW_UNQUALIFIED",
+  message = "Exact runtime generation, version, model and role support have not been qualified.",
+  model = "opencode-go/exact-model",
+) => ({
+  ...inspectionSetup,
+  connections: [
+    {
+      id: "saved-t3",
+      kind: "t3-provider",
+      label: "Saved T3",
+      retired: false,
+      availability: { status: "limited", code, message },
+      native: {
+        contract: "native-trusted-host-v1",
+        providerInstanceId: "opencode-work",
+        reviewProfileId: "opencode-2-review-v1",
+        configuration: { status: "configured", code: "READY", message: "Saved instance." },
+        credential: { mechanism: "native", status: "unknown" },
+        compatibility: [],
+      },
+    },
+    ...inspectionSetup.connections,
+  ],
+  profiles: [
+    {
+      ...inspectionSetup.profiles[0]!,
+      profile: {
+        ...inspectionSetup.profiles[0]!.profile,
+        id: "t3-profile",
+        version: 3,
+        routes: Object.fromEntries(
+          ["discovery", "investigation", "challenge", "reporting"].map((role) => [
+            role,
+            {
+              connectionId: "saved-t3",
+              model,
+              options: {},
+              fallback: null,
+              nativeContract: "native-trusted-host-v1",
+            },
+          ]),
+        ),
+      },
+    },
+  ],
+});
+const configureCatalog = (id: C.EnvironmentId, provider: C.ServerProvider) => {
+  catalogState.providers.set(id, [provider]);
+  catalogState.settings.set(id, {
+    ...C.DEFAULT_UNIFIED_SETTINGS,
+    providerInstances: {
+      [provider.instanceId]: { driver: provider.driver, enabled: provider.enabled, config: {} },
+    },
+  });
+};
+it.live.each([
+  { state: "missing instance", reason: "The saved T3 instance is missing", provider: null },
+  {
+    state: "disabled",
+    reason: "The saved T3 instance is disabled",
+    provider: { ...reviewProvider("opencode-work"), enabled: false },
+  },
+  {
+    state: "missing model",
+    reason: "The saved model is unavailable",
+    provider: {
+      ...reviewProvider("opencode-work"),
+      models: [reviewProvider("opencode-work").models[0]!],
+    },
+  },
+  {
+    state: "unsupported driver",
+    reason: "T3_REVIEW_DRIVER_UNSUPPORTED",
+    provider: reviewProvider("opencode-work", "codex"),
+    code: "T3_REVIEW_DRIVER_UNSUPPORTED",
+    message: "This T3 driver has no qualified review binding.",
+  },
+  {
+    state: "changed binding",
+    reason: "T3_BINDING_UNAVAILABLE",
+    provider: reviewProvider("opencode-work"),
+    code: "T3_BINDING_UNAVAILABLE",
+    message:
+      "The selected T3 instance or its saved binding is unavailable. Save a new connection revision.",
+  },
+  {
+    state: "external",
+    reason: "T3_EXTERNAL_UNSUPPORTED",
+    provider: reviewProvider("opencode-work"),
+    code: "T3_EXTERNAL_UNSUPPORTED",
+    message: "External provider servers are unavailable for review.",
+  },
+  {
+    state: "unsupported model",
+    reason: "This exact model identifier is unsupported",
+    provider: reviewProvider("opencode-work"),
+    model: "provider/model with spaces",
+  },
+])("saved T3 selection remains exact and explains $state", (test) =>
+  Effect.gen(function* () {
+    const transport = yield* fixture();
+    const setup = t3Setup(test.code, test.message, test.model);
+    transport.seed(setup);
+    if (test.provider) configureCatalog(environmentId, test.provider);
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+        );
+        await waitForText(container, "Edit profile t3-profile");
+        await act(async () => button(container, "Edit profile t3-profile").click());
+        const profile = form(container, "Save review profile");
+        expect(profile.textContent).toContain(test.reason);
+        expect(
+          (profile.elements.namedItem("discovery:connection") as HTMLSelectElement).value,
+        ).toBe("saved-t3");
+        expect((profile.elements.namedItem("discovery:model") as HTMLInputElement).value).toBe(
+          test.model ?? "opencode-go/exact-model",
+        );
+        expect(profile.querySelector('input[name="discovery:model"]')?.getAttribute("type")).toBe(
+          "hidden",
+        );
+        await act(async () => button(profile, "Open provider setup for discovery").click());
+        expect(catalogState.navigate).toHaveBeenLastCalledWith({
+          to: "/settings/providers",
+          search: { environmentId, instanceId: "opencode-work" },
+        });
+        expect(transport.calls.some((call) => call.url.pathname.endsWith("/profiles"))).toBe(false);
+        await selectValue(profile, "discovery:connection", "connection-one");
+        expect(profile.querySelector('button[aria-label="discovery T3 model"]')).toBeNull();
+        expect(
+          profile.querySelector('input[name="discovery:model"]')?.getAttribute("type"),
+        ).not.toBe("hidden");
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+it.live(
+  "missing saved connection retains its selected ID and exact model without substitution",
+  () =>
+    Effect.gen(function* () {
+      const transport = yield* fixture();
+      const setup = t3Setup();
+      transport.seed({
+        ...setup,
+        connections: setup.connections.filter((item) => item.id !== "saved-t3"),
+      });
+      configureCatalog(environmentId, reviewProvider("opencode-work"));
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await waitForText(container, "Edit profile t3-profile");
+          await act(async () => button(container, "Edit profile t3-profile").click());
+          const profile = form(container, "Save review profile");
+          expect(profile.textContent).toContain("Saved connection saved-t3 is missing or retired");
+          expect(
+            (profile.elements.namedItem("discovery:connection") as HTMLSelectElement).value,
+          ).toBe("saved-t3");
+          expect((profile.elements.namedItem("discovery:model") as HTMLInputElement).value).toBe(
+            "opencode-go/exact-model",
+          );
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+it.live(
+  "environment changes reset T3 editing and read only the new environment catalog and settings",
+  () =>
+    Effect.gen(function* () {
+      const first = yield* fixture();
+      first.seed(t3Setup());
+      const secondId = C.EnvironmentId.make("environment-c");
+      const second = yield* fixture({
+        selected: {
+          ...prepared,
+          environmentId: secondId,
+          httpBaseUrl: "https://environment-c.example.invalid",
+          socketUrl: "wss://environment-c.example.invalid/ws",
+          target: new BearerConnectionTarget({
+            environmentId: secondId,
+            label: "Second environment",
+            connectionId: "connection-c",
+          }),
+        },
+      });
+      second.seed(
+        t3Setup(
+          "T3_REVIEW_UNQUALIFIED",
+          "Second environment is unqualified.",
+          "second/exact-model",
+        ),
+      );
+      configureCatalog(environmentId, reviewProvider("opencode-work"));
+      configureCatalog(secondId, {
+        ...reviewProvider("opencode-work"),
+        models: [
+          {
+            slug: "second/exact-model",
+            name: "Second environment model",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+      });
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        const geometry = vi
+          .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+          .mockImplementation(() => DOMRect.fromRect({ width: 360, height: 320 }));
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={first.client} />),
+          );
+          await waitForText(container, "Edit profile t3-profile");
+          await act(async () => button(container, "Edit profile t3-profile").click());
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={secondId} client={second.client} />),
+          );
+          await waitForText(container, "Second environment is unqualified.");
+          expect(container.textContent).not.toContain("New version after 3");
+          await act(async () => button(container, "Edit profile t3-profile").click());
+          const profile = form(container, "Save review profile");
+          expect((profile.elements.namedItem("discovery:model") as HTMLInputElement).value).toBe(
+            "second/exact-model",
+          );
+          await act(async () =>
+            profile
+              .querySelector<HTMLButtonElement>('button[aria-label="discovery T3 model"]')!
+              .click(),
+          );
+          await act(async () => {
+            await waitForText(document.body, "Second environment model");
+          });
+          const picker = document.querySelector("[data-model-picker-content]")!;
+          expect(picker.textContent).not.toContain("First model");
+          expect(picker.textContent).not.toContain("Exact model");
+          const choice = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')).find(
+            (item) => item.textContent?.includes("Second environment model"),
+          );
+          await act(async () => choice!.click());
+          await act(async () => button(profile, "Open provider setup for discovery").click());
+          expect(catalogState.navigate).toHaveBeenLastCalledWith({
+            to: "/settings/providers",
+            search: { environmentId: secondId, instanceId: "opencode-work" },
+          });
+          expect(first.calls.filter((call) => call.body !== null)).toEqual([]);
+          expect(second.calls.filter((call) => call.body !== null)).toEqual([]);
+          expect(catalogState.reads).toContain(secondId);
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+          geometry.mockRestore();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live("the real T3 picker opens the existing provider setup for its exact instance", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture();
+    transport.seed(t3Setup());
+    configureCatalog(environmentId, {
+      ...reviewProvider("opencode-work"),
+      models: [],
+      setup: { canAuthenticate: true, canInstall: true },
+      status: "warning",
+      auth: { status: "unauthenticated" },
+    });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      const geometry = vi
+        .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+        .mockImplementation(() => DOMRect.fromRect({ width: 360, height: 320 }));
+      try {
+        await act(async () =>
+          root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+        );
+        await waitForText(container, "Edit profile t3-profile");
+        await act(async () => button(container, "Edit profile t3-profile").click());
+        const profile = form(container, "Save review profile");
+        await act(async () =>
+          profile
+            .querySelector<HTMLButtonElement>('button[aria-label="discovery T3 model"]')!
+            .click(),
+        );
+        await act(async () => {
+          await waitForText(
+            document.querySelector<HTMLElement>("[data-model-picker-content]")!,
+            "Open provider setup",
+          );
+        });
+        const setup = Array.from(
+          document.querySelectorAll<HTMLButtonElement>("[data-model-picker-content] button"),
+        ).find((item) => item.textContent === "Open provider setup");
+        expect(setup).toBeDefined();
+        await act(async () => setup!.click());
+        expect(catalogState.navigate).toHaveBeenLastCalledWith({
+          to: "/settings/providers",
+          search: { environmentId, instanceId: "opencode-work" },
+        });
+        expect((profile.elements.namedItem("discovery:model") as HTMLInputElement).value).toBe(
+          "opencode-go/exact-model",
+        );
+        expect(transport.calls.some((call) => call.url.pathname.endsWith("/connections"))).toBe(
+          false,
+        );
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+        geometry.mockRestore();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live.each(["missing", "disabled", "unavailable"] as const)(
+  "new T3 connection retains its explicit instance when the mounted catalog becomes %s",
+  (change) =>
+    Effect.gen(function* () {
+      const transport = yield* fixture();
+      transport.seed({ ...inspectionSetup, connections: [], profiles: [] });
+      const first = reviewProvider("opencode-first");
+      const second = reviewProvider("opencode-second");
+      const setCatalog = (providers: ReadonlyArray<C.ServerProvider>) => {
+        catalogState.providers.set(environmentId, providers);
+        catalogState.settings.set(environmentId, {
+          ...C.DEFAULT_UNIFIED_SETTINGS,
+          providerInstances: {
+            [first.instanceId]: {
+              driver: first.driver,
+              enabled: change !== "disabled" || providers.includes(first),
+              config: {},
+            },
+            [second.instanceId]: { driver: second.driver, enabled: true, config: {} },
+          },
+        });
+      };
+      setCatalog([first, second]);
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        const requests: Array<ReturnType<ReviewClient["saveConnection"]>> = [];
+        const saveConnection = transport.client.saveConnection.bind(transport.client);
+        const observedSave = vi
+          .spyOn(transport.client, "saveConnection")
+          .mockImplementation((...args) => {
+            const response = saveConnection(...args);
+            requests.push(response);
+            return response;
+          });
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await waitForText(container, "New immutable connection");
+          const connection = form(container, "Save review connection");
+          await act(async () => {
+            const route = connection.querySelector("select")!;
+            route.value = "t3-provider";
+            route.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          fill(connection, "label", "Exact instance");
+          await selectValue(connection, "providerInstanceId", first.instanceId);
+          await act(async () =>
+            (connection.elements.namedItem("nativeTrust") as HTMLInputElement).click(),
+          );
+          expect(connection.checkValidity()).toBe(true);
+          setCatalog(
+            change === "missing"
+              ? [second]
+              : [
+                  {
+                    ...first,
+                    enabled: change !== "disabled",
+                    availability: change === "unavailable" ? "unavailable" : "available",
+                  },
+                  second,
+                ],
+          );
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await act(async () => button(connection, "Open selected provider setup").click());
+          expect(catalogState.navigate).toHaveBeenLastCalledWith({
+            to: "/settings/providers",
+            search: { environmentId, instanceId: first.instanceId },
+          });
+          // Submit directly as well as through native validation: authority must check the live exact selection.
+          await act(async () => {
+            connection.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+            await Promise.allSettled(requests);
+            await transport.synchronize();
+          });
+          expect(
+            transport.calls.filter((call) => call.url.pathname.endsWith("/connections")),
+          ).toEqual([]);
+          const selected = connection.elements.namedItem("providerInstanceId") as HTMLSelectElement;
+          expect(selected.value).toBe(first.instanceId);
+          expect(selected.selectedOptions[0]?.textContent).toContain(change);
+          expect(container.querySelector('[role="alert"]')?.textContent).toBeTruthy();
+          expect(connection.elements.namedItem("secret")).toBeNull();
+          await selectValue(connection, "providerInstanceId", second.instanceId);
+          await act(async () => button(connection, "Open selected provider setup").click());
+          expect(catalogState.navigate).toHaveBeenLastCalledWith({
+            to: "/settings/providers",
+            search: { environmentId, instanceId: second.instanceId },
+          });
+          await submit(connection, transport.nextReload);
+          const sent = transport.calls.filter((call) => call.url.pathname.endsWith("/connections"));
+          expect(sent).toHaveLength(1);
+          expect(sent[0]?.authorization).toBe("Bearer disposable-selected-session");
+          expect(sent[0]?.body).toEqual({
+            connection: {
+              kind: "t3-provider",
+              label: "Exact instance",
+              nativeContract: "native-trusted-host-v1",
+              providerInstanceId: second.instanceId,
+              reviewProfileId: "opencode-2-review-v1",
+            },
+          });
+          // A successful immutable save resets the next native connection draft.
+          await act(async () => {
+            const route = connection.querySelector("select")!;
+            route.value = "t3-provider";
+            route.dispatchEvent(new Event("change", { bubbles: true }));
+          });
+          expect(
+            (connection.elements.namedItem("providerInstanceId") as HTMLSelectElement).value,
+          ).toBe("");
+          expect(button(connection, "Open selected provider setup").disabled).toBe(true);
+          expect((connection.elements.namedItem("nativeTrust") as HTMLInputElement).checked).toBe(
+            false,
+          );
+        } finally {
+          observedSave.mockRestore();
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
 );
