@@ -13,7 +13,8 @@ import {
   type ModelSelection,
   type ProviderInstanceId,
 } from "@t3tools/contracts";
-import { Effect, Exit, Fiber, Queue, Schema, Stream } from "effect";
+import { Context, Effect, Exit, Fiber, Queue, Schema, Stream } from "effect";
+import type * as Duration from "effect/Duration";
 import type * as Cause from "effect/Cause";
 import type { OpenCode2Connection } from "../../provider/opencode2/OpenCode2Server.ts";
 import type { OpenCode2StreamEvent } from "../../provider/opencode2/OpenCode2Client.ts";
@@ -53,6 +54,17 @@ export const accepts = (input: Review.ProviderReviewOpenInput, instanceId: Provi
   variantOf(input.modelSelection) !== undefined &&
   input.location.startsWith("/") &&
   !input.location.includes("\0");
+
+/**
+ * OpenCode adds a newly connected MCP server's tools to its registry through a debounced reload it
+ * does not announce on the public event stream. A prompt sent before that reload lands reaches the
+ * model with none of the review tools, so setup waits this long after the server reports connected.
+ * Missing tools still fail closed in the runner; this only avoids a wasted dispatch.
+ */
+export class McpRegistrySettle extends Context.Reference<Duration.Input>(
+  "t3/opencode2/review/mcpRegistrySettle",
+  { defaultValue: () => "1500 millis" },
+) {}
 
 export const open = Effect.fn("OpenCode2Review.open")(function* (
   connection: OpenCode2Connection,
@@ -356,13 +368,9 @@ export const open = Effect.fn("OpenCode2Review.open")(function* (
     }),
     Effect.forkScoped,
   );
-  createAttempted = true;
-  const info = yield* bounded(
-    client.session.create({ id: sessionID, model, location, permissions }),
-  );
-  created = true;
-  yield* require(sameSession(info));
-  yield* require(sameSession(yield* bounded(client.session.get({ sessionID }))));
+  // Connect the owned MCP server before the session exists. A location's tool registry reads
+  // connected MCP tools when it first loads and picks up later additions only after a debounced
+  // reload, so a session created first could send its prompt with none of the review tools.
   mcpAttempted = true;
   yield* bounded(
     client.mcp.add({
@@ -384,6 +392,14 @@ export const open = Effect.fn("OpenCode2Review.open")(function* (
       owned.length === 1 &&
       owned[0]?.status.status === "connected",
   );
+  yield* Effect.sleep(yield* McpRegistrySettle);
+  createAttempted = true;
+  const info = yield* bounded(
+    client.session.create({ id: sessionID, model, location, permissions }),
+  );
+  created = true;
+  yield* require(sameSession(info));
+  yield* require(sameSession(yield* bounded(client.session.get({ sessionID }))));
   yield* bounded(
     client.session.instructions.entry.put({ sessionID, key: "t3-review", value: INSTRUCTIONS }),
   );

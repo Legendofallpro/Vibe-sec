@@ -21,6 +21,7 @@ import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Review from "../ProviderReview.ts";
+import { McpRegistrySettle } from "./OpenCode2Review.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -673,15 +674,20 @@ export const openCode2ReviewFixture = Effect.fnUntraced(function* (
   );
   const sessionScope = yield* Scope.make();
   yield* Effect.addFinalizer((exit) => Scope.close(sessionScope, exit));
-  const open = adapter
-    .review!.open(openCode2ReviewInput)
-    .pipe(Effect.provideService(Scope.Scope, sessionScope));
+  // The fake server registers tools synchronously, so no registry settle is needed.
+  const opened = (input: Review.ProviderReviewOpenInput) =>
+    adapter
+      .review!.open(input)
+      .pipe(
+        Effect.provideService(Scope.Scope, sessionScope),
+        Effect.provideService(McpRegistrySettle, 0),
+      );
+  const open = opened(openCode2ReviewInput);
   return {
     adapter,
     http,
     open,
-    openWith: (input: Review.ProviderReviewOpenInput) =>
-      adapter.review!.open(input).pipe(Effect.provideService(Scope.Scope, sessionScope)),
+    openWith: opened,
     requests,
     emit,
     drainEvents: Effect.suspend(() =>

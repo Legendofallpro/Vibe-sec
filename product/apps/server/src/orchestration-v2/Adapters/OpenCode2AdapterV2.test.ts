@@ -59,6 +59,7 @@ import * as OpenCode2Adapter from "./OpenCode2AdapterV2.ts";
 import * as OpenCode2Server from "../../provider/opencode2/OpenCode2Server.ts";
 import * as ServerConfig from "../../config.ts";
 import * as Review from "../ProviderReview.ts";
+import { McpRegistrySettle } from "./OpenCode2Review.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -398,13 +399,7 @@ it.effect("review requires MCP setup and removes only the attempted owned regist
           request.path === `/api/experimental/mcp/${fixture.mcpName()}`,
       ),
     );
-    assert.isTrue(
-      fixture.requests.some(
-        (request) =>
-          request.method === "DELETE" && request.path === `/api/session/${fixture.sessionId()}`,
-      ),
-    );
-    assert.isFalse(fixture.requests.some((request) => request.path.endsWith("/prompt")));
+    assert.isFalse(fixture.requests.some((request) => request.path.startsWith("/api/session")));
   }).pipe(Effect.scoped),
 );
 
@@ -425,6 +420,64 @@ it.effect.each(["mcp-add", "/instructions/entries/t3-review"] as const)(
         ),
       );
     }).pipe(Effect.scoped),
+);
+
+// OpenCode snapshots a location's MCP tools when its tool registry first loads; later MCP
+// changes reach the registry only after a debounced reload, so a fast first prompt saw none.
+it.effect("review connects its MCP tools before creating the native session", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture();
+    yield* fixture.open;
+    const index = (matches: (request: { method: string; path: string }) => boolean) =>
+      fixture.requests.findIndex(matches);
+    const added = index(
+      (request) => request.method === "PUT" && request.path.startsWith("/api/experimental/mcp/"),
+    );
+    const listed = index((request) => request.path === "/api/mcp");
+    const created = index(
+      (request) => request.method === "POST" && request.path === "/api/session",
+    );
+    assert.isAtLeast(added, 0);
+    assert.isAbove(listed, added);
+    assert.isAbove(created, listed);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("review waits for the native tool registry to settle before creating the session", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture();
+    const opening = yield* fixture.adapter
+      .review!.open(reviewInput)
+      .pipe(
+        Effect.provideService(Scope.Scope, fixture.sessionScope),
+        Effect.provideService(McpRegistrySettle, "1 second"),
+        Effect.forkChild,
+      );
+    const created = () =>
+      fixture.requests.some(
+        (request) => request.method === "POST" && request.path === "/api/session",
+      );
+    yield* TestClock.adjust("999 millis");
+    assert.isFalse(created());
+    yield* TestClock.adjust("1 millis");
+    yield* Fiber.join(opening);
+    assert.isTrue(created());
+  }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect("review creates no native session when MCP registration fails", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture({ failAt: "mcp-add" });
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(fixture.open)));
+    yield* Scope.close(fixture.sessionScope, Exit.void);
+    assert.isFalse(fixture.requests.some((request) => request.path.startsWith("/api/session")));
+    assert.isTrue(
+      fixture.requests.some(
+        (request) =>
+          request.method === "DELETE" && request.path.startsWith("/api/experimental/mcp/"),
+      ),
+    );
+  }).pipe(Effect.scoped),
 );
 
 it.effect("review rechecks controls before dispatch and never substitutes invalid options", () =>
