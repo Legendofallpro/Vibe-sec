@@ -3,6 +3,7 @@ import * as SecretPreparationStore from "./input/SecretPreparationStore.ts";
 import * as CredentialGuard from "./input/CredentialGuard.ts";
 import * as ScannerProcess from "./input/ScannerProcess.ts";
 import * as PreparationConfiguration from "./input/PreparationConfiguration.ts";
+import * as HostPreparationRegistry from "./input/HostPreparationRegistry.ts";
 import * as C from "@t3tools/contracts";
 import { Context, Effect, FileSystem, Layer, Option, Path } from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
@@ -146,7 +147,7 @@ const preparationConfigurationLayer = Layer.effect(
     const supplied = yield* Effect.serviceOption(PreparationConfiguration.PreparationConfiguration);
     if (Option.isSome(supplied)) return supplied.value;
     return yield* PreparationConfiguration.PreparationConfiguration.pipe(
-      Effect.provide(PreparationConfiguration.layer),
+      Effect.provide(HostPreparationRegistry.layer),
     );
   }),
 );
