@@ -924,6 +924,7 @@ describe("durable review acceptance", () => {
         [58, "ReviewConfiguration"],
         [59, "ReviewConnectionCapabilities"],
         [60, "ReviewAttemptCapabilities"],
+        [61, "ReviewDeepSecurityAttempts"],
       ]);
       expect(yield* sql`SELECT * FROM auth_pairing_links WHERE id = 'legacy-link'`).toEqual(before);
       expect(yield* sql`PRAGMA foreign_key_check`).toEqual([]);
