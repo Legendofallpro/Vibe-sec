@@ -30,7 +30,10 @@ import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../../config.ts";
 import * as OpenCodeAdapterV2 from "../../orchestration-v2/Adapters/OpenCodeAdapterV2.ts";
 import * as OpenCode2AdapterV2 from "../../orchestration-v2/Adapters/OpenCode2AdapterV2.ts";
-import type { ProviderAdapterV2Shape } from "../../orchestration-v2/ProviderAdapter.ts";
+import {
+  ProviderAdapterProtocolError,
+  type ProviderAdapterV2Shape,
+} from "../../orchestration-v2/ProviderAdapter.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import type { TextGeneration } from "../../textGeneration/TextGeneration.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -138,6 +141,23 @@ function selectOpenCodeRuntimeAdapter(input: {
       Effect.flatMap(hot, (adapter) => adapter.planSelectionTransition(transition)),
     openSession: (session) =>
       Effect.flatMap(pick(input.probe.get), (adapter) => adapter.openSession(session)),
+    review: {
+      open: (review) =>
+        input.probe.get.pipe(
+          Effect.orElseSucceed(() => undefined),
+          Effect.flatMap((result) =>
+            result?.generation === "v2" && input.v2.review
+              ? input.v2.review.open(review)
+              : Effect.fail(
+                  new ProviderAdapterProtocolError({
+                    driver: DRIVER_KIND,
+                    detail:
+                      "OpenCode review requires a supported generation and effective review policy.",
+                  }),
+                ),
+          ),
+        ),
+    },
   };
 }
 

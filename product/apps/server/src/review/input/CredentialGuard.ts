@@ -232,10 +232,18 @@ const make = Effect.gen(function* () {
       if (closed) return yield* error();
       const next = new Map<C.ConnectionId, string>();
       if (frozen.size > 0) {
-        const credentials = yield* access.get().pipe(Effect.mapError(error));
+        const credentials = [...frozen.values()].some((entry) => entry.kind !== "t3-provider")
+          ? yield* access.get().pipe(Effect.mapError(error))
+          : undefined;
         for (const [id, original] of frozen) {
           const saved = yield* configuration.getConnection(id);
           if (!saved || !same(saved.value, original)) return yield* error();
+          // T3 owns native authentication. Its frozen binding is selection evidence, never a key.
+          if (original.kind === "t3-provider") {
+            if (saved.retired) return yield* error();
+            continue;
+          }
+          if (!credentials) return yield* error();
           const result = yield* credentials.resolveExact(id);
           if (result.state === "unavailable") return yield* error();
           if (result.state === "present") next.set(id, result.value);
@@ -277,7 +285,12 @@ const make = Effect.gen(function* () {
       yield* validateTask(task, selected);
       const previous = values;
       yield* refresh();
-      if (values.get(selected) !== actual) {
+      const connection = frozen.get(selected);
+      const matches =
+        connection?.kind === "t3-provider"
+          ? connection.bindingIdentity === actual
+          : values.get(selected) === actual;
+      if (!matches) {
         values = previous;
         // The failed caller value grants nothing; successfully resolved scoped spellings
         // and their changed generation remain a conservative job-private floor.
@@ -321,13 +334,14 @@ const make = Effect.gen(function* () {
       finalizeProviderBody: (task, selected, body, actual) =>
         mutex.withPermit(
           Effect.gen(function* () {
+            if (frozen.get(selected)?.kind === "t3-provider") return yield* error();
             const snapshot = yield* registerSelected(task, selected, actual);
             yield* assertValue(body);
-            const frozen = freezeBody(body),
-              serializedBody = JSON.stringify(frozen);
+            const frozenBody = freezeBody(body),
+              serializedBody = JSON.stringify(frozenBody);
             if (Buffer.byteLength(serializedBody) > 1024 * 1024) return yield* error();
             return {
-              body: frozen,
+              body: frozenBody,
               serializedBody,
               bodyDigest: NodeCrypto.createHash("sha256").update(serializedBody).digest("hex"),
               observationIds: [],

@@ -140,6 +140,8 @@ export interface RigOptions {
   readonly gateInitialization?: boolean;
   readonly gateTerminal?: boolean;
   readonly gateSpawnIntent?: boolean;
+  readonly gateAllocation?: boolean;
+  readonly gateEndpointClose?: boolean;
   readonly failLaunchPlan?: boolean;
   readonly failRecord?: (fact: Store.NativeProgress) => boolean;
   readonly failAllocate?: boolean;
@@ -176,6 +178,11 @@ export const makeRig = (options: RigOptions = {}) =>
     const stderr = yield* Queue.unbounded<Uint8Array, Cause.Done>();
     const childExit = yield* Deferred.make<{ exitCode: number | null; signal: string | null }>();
     const spawned = yield* Deferred.make<void>();
+    const allocationEntered = yield* Deferred.make<void>();
+    const allowAllocation = yield* Deferred.make<void>();
+    const endpointCloseEntered = yield* Deferred.make<void>();
+    const allowEndpointClose = yield* Deferred.make<void>();
+    const disposalRecorded = yield* Deferred.make<void>();
     const initReceived = yield* Deferred.make<void>();
     const initRecorded = yield* Deferred.make<void>();
     const allowCommit = yield* Deferred.make<void>();
@@ -268,10 +275,14 @@ export const makeRig = (options: RigOptions = {}) =>
                   yield* Deferred.succeed(childExit, { exitCode: null, signal: "SIGKILL" });
               }),
             ),
-            closeEndpoint: breakable(
-              "closeEndpoint",
-              Effect.sync(() => void log.push("closeEndpoint")),
-            ),
+            closeEndpoint: Effect.gen(function* () {
+              yield* Deferred.succeed(endpointCloseEntered, undefined);
+              if (options.gateEndpointClose) yield* Deferred.await(allowEndpointClose);
+              yield* breakable(
+                "closeEndpoint",
+                Effect.sync(() => void log.push("closeEndpoint")),
+              );
+            }),
             closeStreams: breakable(
               "closeStreams",
               Effect.gen(function* () {
@@ -288,6 +299,9 @@ export const makeRig = (options: RigOptions = {}) =>
               );
             }),
           };
+          // The allocation handoff can be held while the caller requests interruption.
+          yield* Deferred.succeed(allocationEntered, undefined);
+          if (options.gateAllocation) yield* Deferred.await(allowAllocation);
           return transport;
         }),
     };
@@ -310,6 +324,7 @@ export const makeRig = (options: RigOptions = {}) =>
           if (options.failRecord?.(fact))
             return yield* Runner.error("persistence", "The fixture refused to persist.");
           recorded.push(fact);
+          if (fact.phase === "disposed") yield* Deferred.succeed(disposalRecorded, undefined);
           if (
             fact.phase === "disposed" &&
             fact.childExited &&
@@ -352,8 +367,9 @@ export const makeRig = (options: RigOptions = {}) =>
             yield* Effect.uninterruptible(Deferred.await(toolRelease));
           }
           if (options.holdTool) {
-            yield* Deferred.succeed(toolEntered, undefined);
-            yield* Deferred.await(toolRelease).pipe(
+            // Install the observer before advertising entry; cancellation may win at that signal.
+            yield* Deferred.succeed(toolEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(toolRelease)),
               Effect.onInterrupt(() => Deferred.succeed(toolInterrupted, undefined)),
             );
           }
@@ -401,6 +417,11 @@ export const makeRig = (options: RigOptions = {}) =>
       plans,
       sinkTasks,
       spawned,
+      allocationEntered,
+      allowAllocation,
+      endpointCloseEntered,
+      allowEndpointClose,
+      disposalRecorded,
       initReceived,
       initRecorded,
       allowCommit,

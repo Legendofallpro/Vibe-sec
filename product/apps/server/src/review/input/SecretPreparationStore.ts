@@ -319,6 +319,16 @@ const make = Effect.gen(function* () {
         if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
         content = yield* decode(C.RoleArtifact, artifact.content);
         break;
+      case "diagnostic-leads":
+        if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
+        content = yield* decode(
+          Schema.Struct({
+            observationId: C.ObservationId,
+            leads: Schema.Array(C.DiagnosticLead),
+          }),
+          artifact.content,
+        );
+        break;
       case "check-result": {
         const stored = (yield* reviews.listObservations(job.id)).find(
           (entry) => entry.resultArtifactId === artifact.id,

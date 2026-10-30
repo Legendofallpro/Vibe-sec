@@ -30,6 +30,25 @@ const decodeConnection = Schema.decodeUnknownSync(Configuration.PublicReviewConn
   onExcessProperty: "error",
 });
 
+it("retains a closed T3 provider selection separately from owner intent", () => {
+  const value = {
+    id: "t3-review",
+    identity: "revision-1",
+    label: "Review provider",
+    kind: "t3-provider",
+    nativeContract: "native-trusted-host-v1",
+    providerInstanceId: "opencode-work",
+    bindingIdentity: "a".repeat(64),
+    reviewProfileId: "review-profile-v1",
+    bridgeVersion: "t3-review-bridge-v1",
+  };
+  expect(Configuration.T3ProviderConnectionConfiguration).toBeDefined();
+  const decode = Schema.decodeUnknownSync(Configuration.T3ProviderConnectionConfiguration);
+  expect(decode(value)).toEqual(value);
+  expect(() => decode({ ...value, location: "/private/canary" })).toThrow();
+  expect(() => decode({ ...value, bindingIdentity: "not-a-digest" })).toThrow();
+});
+
 describe("saved review configuration", () => {
   it("native contract is explicit on primary and fallback routes and absent on legacy routes", () => {
     const trusted = { ...route, nativeContract: "native-trusted-host-v1" };
@@ -169,6 +188,27 @@ describe("saved review configuration", () => {
     ])
       expect(() =>
         decode({ ...profile, routes: { ...profile.routes, investigation: invalid } }),
+      ).toThrow();
+    for (const options of [
+      { variant: "strict" },
+      { providerOptions: [{ id: "variant", value: "strict" }] },
+    ])
+      expect(() =>
+        decode({
+          ...profile,
+          routes: {
+            ...profile.routes,
+            discovery: {
+              ...route,
+              fallback: {
+                connectionId: route.connectionId,
+                model: "opencode-go/exact-model",
+                options,
+                nativeContract: "native-trusted-host-v1",
+              },
+            },
+          },
+        }),
       ).toThrow();
     expect(() => decode({ ...profile, id: " main-profile " })).toThrow();
   });

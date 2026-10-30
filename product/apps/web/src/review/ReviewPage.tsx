@@ -8,12 +8,13 @@ import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { randomUUID } from "../lib/utils";
 import { useEnvironments } from "../state/environments";
-import { ReviewClient } from "./ReviewClient";
+import { ReviewClient, readProviderReviewAttempts } from "./ReviewClient";
 
 type SavedRoute = C.SavedReviewProfile["routes"]["discovery"];
 const terminalStates = new Set(["completed", "partial", "cancelled", "failed", "interrupted"]);
 const text = (form: FormData, field: string) => String(form.get(field) ?? "");
 const decodeCreateInput = Schema.decodeUnknownSync(C.CreateReviewInput);
+const isReportObject = Schema.is(C.JsonObject);
 const markdownComponents: Components = { img: ({ alt }) => <span>{alt}</span> };
 const hashText = async (value: string) =>
   Array.from(
@@ -25,6 +26,74 @@ export function ReviewMarkdown({ children }: { children: string }) {
     <ReactMarkdown skipHtml rehypePlugins={[rehypeSanitize]} components={markdownComponents}>
       {children}
     </ReactMarkdown>
+  );
+}
+
+/** Tokens are provider observations, not an internal request count or a bill. */
+function ProviderAttemptSummary({ report }: { report: C.ReviewExport }) {
+  const attempts = readProviderReviewAttempts(report);
+  const factText = (record: C.JsonObject, key: string) => {
+    const value = record[key];
+    return typeof value === "string" || typeof value === "number" ? String(value) : "unknown";
+  };
+  if (!attempts.length) return null;
+  return (
+    <section aria-label="Recorded T3 provider attempts">
+      <h3>Recorded T3 provider attempts</h3>
+      <p>
+        The provider reports token counts. Internal request counts and cost are unknown. Scanner
+        leads require investigation and validated evidence before they can support a finding.
+      </p>
+      {attempts.map((attempt) => {
+        const facts = attempt.providerReview;
+        const recorded = isReportObject(facts) ? facts : null;
+        return (
+          <div key={`${factText(attempt, "taskId")}:${factText(attempt, "attemptId")}`}>
+            <p>
+              Task {factText(attempt, "taskId")} · attempt {factText(attempt, "attemptId")} ·{" "}
+              {factText(attempt, "state")} · connection {factText(attempt, "connectionId")} ·
+              requested model {factText(attempt, "requestedModel")}
+            </p>
+            {recorded ? (
+              <>
+                <p>
+                  Instance {factText(recorded, "providerInstanceId")} · driver{" "}
+                  {factText(recorded, "driver")} · observed model{" "}
+                  {factText(recorded, "actualModel")} · runtime{" "}
+                  {factText(recorded, "observedRuntimeVersion")}
+                </p>
+                <p>
+                  Review configuration {factText(recorded, "reviewProfileId")} · bridge{" "}
+                  {factText(recorded, "bridgeVersion")}
+                </p>
+                <p>
+                  Native dispatches: {factText(recorded, "dispatchCount")}. Reported input tokens:{" "}
+                  {factText(recorded, "inputTokens")}; reported output tokens:{" "}
+                  {factText(recorded, "outputTokens")}. Internal requests:{" "}
+                  {factText(recorded, "internalRequests")}; cost: {factText(recorded, "cost")}.
+                </p>
+                <p>
+                  Owned session: {factText(recorded, "ownedSession")}; pending owned work:{" "}
+                  {factText(recorded, "pendingOwnedWork")}; tool admission:{" "}
+                  {factText(recorded, "toolAdmission")}; tools: {factText(recorded, "toolsDrained")}
+                  .
+                </p>
+                <p>
+                  Remote stop: {factText(recorded, "remoteStop")}; detached descendants:{" "}
+                  {factText(recorded, "descendants")}. The app records closure of its owned session
+                  and tools. Remote work and detached processes may continue.
+                </p>
+              </>
+            ) : (
+              <p>
+                T3 provider facts were not recorded. Dispatches, reported tokens, internal requests,
+                cost and closure remain unknown.
+              </p>
+            )}
+          </div>
+        );
+      })}
+    </section>
   );
 }
 
@@ -456,7 +525,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
                         (item) => item.role === role && item.requestedModel === assigned.model,
                       )?.state ?? "unverified")
                     : (connection?.availability.code ?? "unavailable");
-                return `${assigned.connectionId} · ${assigned.model} · ${assigned.nativeContract === "native-trusted-host-v1" ? "Trusted host v1" : native?.contract === "fixed-policy-v1" ? "Fixed policy v1 · unavailable" : "original contract"} · ${native?.contract === "native-trusted-host-v1" ? native.providerInstanceId : ""} · compatibility: ${compatibility}`;
+                return `${assigned.connectionId} · ${assigned.model} · ${assigned.nativeContract === "native-trusted-host-v1" ? "Trusted host v1" : native?.contract === "fixed-policy-v1" ? "Fixed policy v1 · unavailable" : "original contract"} · ${native?.contract === "native-trusted-host-v1" ? native.providerInstanceId : ""} · compatibility: ${compatibility}${connection?.kind === "t3-provider" ? ` · instance ${native?.contract === "native-trusted-host-v1" ? native.providerInstanceId : "unavailable"} · ${connection.availability.code}: ${connection.availability.message}` : ""}`;
               };
               return (
                 <p key={role}>
@@ -662,6 +731,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
               Export Markdown
             </Button>
           </div>
+          {report && <ProviderAttemptSummary report={report} />}
           {report && (
             <article aria-label="Recorded report">
               {report.format === "markdown" ? (

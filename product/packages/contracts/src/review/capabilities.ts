@@ -2,6 +2,7 @@ import { DateTime, Effect, Option, Schema, SchemaParser, SchemaTransformation } 
 import * as Review from "./contracts.ts";
 import * as Configuration from "./configuration.ts";
 
+const isT3ProviderReviewModel = Schema.is(Review.T3ProviderReviewModel);
 const sha256 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
 const timestamp = Schema.String.check(
   Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
@@ -30,7 +31,20 @@ const capabilityKeyShape = Schema.Struct({
   mode: Configuration.ReviewConfigurationId,
   model: Configuration.SavedReviewRoute.fields.model,
   role: Review.ReviewRole,
-});
+}).check(
+  Schema.makeFilter(
+    (value) =>
+      (value.dialect !== "t3-provider-v1" && value.adapterVersion !== "t3-review-bridge-v1") ||
+      (value.protocol === "native" &&
+        value.dialect === "t3-provider-v1" &&
+        value.adapterVersion === "t3-review-bridge-v1" &&
+        value.mode === "native-trusted-host-v1" &&
+        value.endpointDigest === null &&
+        value.routingDigest === null &&
+        value.runtimePolicyDigest !== null &&
+        isT3ProviderReviewModel(value.model)),
+  ),
+);
 export const CapabilityKey = Schema.Unknown.pipe(
   Schema.decodeTo(
     capabilityKeyShape,

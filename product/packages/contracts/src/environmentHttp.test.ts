@@ -46,6 +46,28 @@ const legacyNativeCommand = {
 } as const;
 
 describe("review connection HTTP payload", () => {
+  it("roundtrips an exact T3 instance command and rejects private authority under default decoding", () => {
+    const connection = {
+      kind: "t3-provider",
+      providerInstanceId: "opencode-work",
+      reviewProfileId: "opencode-2-review-v1",
+      nativeContract: "native-trusted-host-v1",
+      label: "T3 review",
+    };
+    expect(decodeSaveConnectionPayload({ connection })).toEqual({ connection });
+    for (const extra of [
+      { bindingIdentity: "a".repeat(64) },
+      { continuationKey: "private-continuation" },
+      { endpoint: "https://private.invalid" },
+      { executable: "/private/bin" },
+      { secret: "private-key" },
+      { options: {} },
+      { nativeContract: "future" },
+    ])
+      expect(() =>
+        decodeSaveConnectionPayload({ connection: { ...connection, ...extra } }),
+      ).toThrow();
+  });
   it("roundtrips the valid trusted command through the default nested endpoint decoder", () => {
     const payload = { connection: trustedNativeCommand };
     const decoded = decodeSaveConnectionPayload(JSON.parse(JSON.stringify(payload)));

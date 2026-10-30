@@ -7,6 +7,9 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Migrations from "../persistence/Migrations.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Reviews from "./ReviewStore.ts";
+const decodeT3Connection = Schema.decodeUnknownEffect(
+  Configuration.T3ProviderConnectionConfiguration,
+);
 const decodeConfigurationId = Schema.decodeUnknownSync(C.ReviewConfigurationId);
 const decodeAttempt = Schema.decodeUnknownSync(Reviews.StoredAttempt);
 const decodeOpenRouterConnection = Schema.decodeUnknownSync(
@@ -663,4 +666,87 @@ it.effect(
         filename,
       );
     }),
+);
+
+it.effect("retains immutable T3 selections with the explicit trusted contract", () =>
+  database(
+    Effect.gen(function* () {
+      const store = yield* Configuration.ReviewConfigurationStore;
+      const t3 = yield* decodeT3Connection({
+        id: "t3-review",
+        identity: "t3-revision",
+        label: "T3 provider",
+        kind: "t3-provider",
+        nativeContract: "native-trusted-host-v1",
+        providerInstanceId: "opencode-work",
+        bindingIdentity: "a".repeat(64),
+        reviewProfileId: "profile-v1",
+        bridgeVersion: "t3-review-bridge-v1",
+      });
+      yield* store.putConnection(t3);
+      expect((yield* store.getConnection(t3.id))?.value).toEqual(t3);
+      expect(
+        Configuration.routeContractsMatch(
+          { ...route, connectionId: t3.id, nativeContract: "native-trusted-host-v1" },
+          t3,
+          null,
+        ),
+      ).toBe(true);
+      expect(Configuration.routeContractsMatch({ ...route, connectionId: t3.id }, t3, null)).toBe(
+        false,
+      );
+      expect(
+        yield* Effect.flip(store.putConnection({ ...t3, bindingIdentity: "b".repeat(64) })),
+      ).toMatchObject({ code: "CONFIGURATION_CONFLICT" });
+      yield* store.putExecution(execution);
+      yield* store.putConnection(direct);
+      const fallback = {
+        connectionId: t3.id,
+        model: "opencode-go/exact-fallback",
+        options: {},
+        nativeContract: "native-trusted-host-v1" as const,
+      };
+      const savedRoute = { ...route, fallback };
+      const mixed = {
+        ...profile,
+        profile: {
+          ...profile.profile,
+          routes: { ...profile.profile.routes, discovery: savedRoute },
+        },
+      };
+      yield* store.appendProfile(mixed, 0);
+      expect(
+        (yield* store.getProfile(mixed.profile.id, 1))?.value.profile.routes.discovery,
+      ).toEqual(savedRoute);
+      const next = (discovery: C.SavedReviewProfile["routes"]["discovery"]) => ({
+        ...mixed,
+        profile: { ...mixed.profile, version: 2, routes: { ...mixed.profile.routes, discovery } },
+      });
+      expect(
+        (yield* Effect.flip(
+          store.appendProfile(
+            next({
+              ...savedRoute,
+              fallback: { connectionId: t3.id, model: fallback.model, options: {} },
+            }),
+            1,
+          ),
+        )).code,
+      ).toBe("NATIVE_CONTRACT_MISMATCH");
+      for (const discovery of [
+        { ...savedRoute, options: { variant: "strict" } },
+        { ...savedRoute, fallback: { ...fallback, options: { variant: "strict" } } },
+      ])
+        expect((yield* Effect.flip(store.appendProfile(next(discovery), 1))).code).toBe(
+          "CONFIGURATION_INVALID",
+        );
+      yield* store.retireConnection(t3.id);
+      expect((yield* Effect.flip(store.appendProfile(next(savedRoute), 1))).code).toBe(
+        "CONFIGURATION_UNAVAILABLE",
+      );
+      expect(
+        (yield* store.getProfile(mixed.profile.id, 1))?.value.profile.routes.discovery,
+      ).toEqual(savedRoute);
+    }),
+  ),
 );

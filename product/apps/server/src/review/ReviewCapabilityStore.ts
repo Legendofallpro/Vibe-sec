@@ -146,14 +146,15 @@ const make = Effect.gen(function* () {
       key.model !== task.route.model ||
       key.role !== task.role ||
       key.optionsDigest !== Result.digest(Result.canonicalJson(task.route.options)) ||
-      key.endpointDigest !==
-        (value.kind === "claude-native" ? null : Result.digest(value.endpoint)) ||
+      key.endpointDigest !== ("endpoint" in value ? Result.digest(value.endpoint) : null) ||
       key.routingDigest !==
         (value.kind === "chat-completions" && value.dialect === "openrouter-strict-v1"
           ? Result.digest(Result.canonicalJson(value.routing))
           : null) ||
       key.runtimePolicyDigest !==
-        (value.kind === "claude-native" ? Result.digest(Result.canonicalJson(policy)) : null)
+        (value.kind === "claude-native" || value.kind === "t3-provider"
+          ? Result.digest(Result.canonicalJson(policy))
+          : null)
     )
       return yield* error("CAPABILITY_BINDING_INVALID");
     return { task, attempt, connection: value };

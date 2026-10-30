@@ -795,10 +795,15 @@ describe("trusted native transport", () => {
         expect((yield* rig.request(toolCall(1))).status).toBe(403);
         expect((yield* rig.request("{")).status).toBe(400);
         expect((yield* rig.request({ ...initializeBody, extra: true })).status).toBe(400);
+        // A well-formed but unsupported offer negotiates an implemented version; malformed ones fail.
+        expect(
+          (yield* rig.request({ ...initializeBody, params: { protocolVersion: "not-a-date" } }))
+            .status,
+        ).toBe(400);
         expect(
           (yield* rig.request({ ...initializeBody, params: { protocolVersion: "1999-01-01" } }))
             .status,
-        ).toBe(400);
+        ).toBe(200);
         expect(
           (yield* rig.request({ jsonrpc: "2.0", method: "notifications/initialized" })).status,
         ).toBe(202);
@@ -949,6 +954,69 @@ describe("trusted native transport", () => {
         expect(rig.log).toContain("closeEndpoint");
       }),
     );
+    it.effect("interrupted allocation retains ownership until the listener actually closes", () =>
+      Effect.gen(function* () {
+        const rig = yield* makeRig({ gateAllocation: true, gateEndpointClose: true });
+        return yield* Effect.gen(function* () {
+          const running = yield* Effect.forkChild(rig.invoke());
+          yield* Deferred.await(rig.allocationEntered);
+          // Starting immediately sends the interruption request before allocation is released.
+          const interrupting = yield* Effect.forkChild(Fiber.interrupt(running), {
+            startImmediately: true,
+          });
+          yield* Deferred.succeed(rig.allowAllocation, undefined);
+          yield* Deferred.await(rig.endpointCloseEntered);
+          const removedBeforeClose = rig.log.includes("removeOwnedDirectory");
+          const retainedBeforeClose = [...rig.sinkTasks];
+          const recordedBeforeClose = phases(rig).includes("disposed");
+          yield* Deferred.succeed(rig.allowEndpointClose, undefined);
+          yield* Fiber.join(interrupting);
+          yield* Deferred.await(rig.disposalRecorded);
+          expect(removedBeforeClose).toBe(false);
+          expect(retainedBeforeClose).toEqual([task.id]);
+          expect(recordedBeforeClose).toBe(false);
+          expect(rig.log.filter((entry) => entry === "closeEndpoint")).toHaveLength(1);
+          expect(rig.log.indexOf("closeEndpoint")).toBeLessThan(
+            rig.log.indexOf("removeOwnedDirectory"),
+          );
+          expect(rig.log).not.toContain("spawn");
+          expect(rig.recorded.at(-1)).toMatchObject({
+            phase: "disposed",
+            endpointClosed: true,
+            toolsSettled: true,
+          });
+          yield* Deferred.await(rig.stopped);
+        }).pipe(
+          Effect.ensuring(Deferred.succeed(rig.allowAllocation, undefined)),
+          Effect.ensuring(Deferred.succeed(rig.allowEndpointClose, undefined)),
+        );
+      }),
+    );
+
+    it.effect("failed listener closure after interrupted allocation never releases capacity", () =>
+      Effect.gen(function* () {
+        const rig = yield* makeRig({
+          gateAllocation: true,
+          closeFailure: { effect: "closeEndpoint", mode: "fail" },
+        });
+        return yield* Effect.gen(function* () {
+          const running = yield* Effect.forkChild(rig.invoke());
+          yield* Deferred.await(rig.allocationEntered);
+          const interrupting = yield* Effect.forkChild(Fiber.interrupt(running), {
+            startImmediately: true,
+          });
+          yield* Deferred.succeed(rig.allowAllocation, undefined);
+          yield* Fiber.join(interrupting);
+          yield* Deferred.await(rig.disposalRecorded);
+          expect(rig.recorded.at(-1)).toMatchObject({ phase: "disposed", endpointClosed: false });
+          expect(rig.sinkTasks).toEqual([task.id]);
+          expect(yield* Deferred.isDone(rig.stopped)).toBe(false);
+          expect(rig.log).not.toContain("removeOwnedDirectory");
+          expect(rig.log).not.toContain("spawn");
+        }).pipe(Effect.ensuring(Deferred.succeed(rig.allowAllocation, undefined)));
+      }),
+    );
+
     it.effect("a closeInput defect still signals and observes the captured child", () =>
       Effect.gen(function* () {
         const { rig, fiber } = yield* open({ closeFailure: { effect: "closeInput", mode: "die" } });

@@ -1,0 +1,16 @@
+# exec or execSync of a template string that interpolates a variable.
+# execFile with an argument array is not a match.
+rules:
+  - id: vibe-sec.node-child-process-exec-template
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: child_process.exec interpolates a variable into a shell command.
+    metadata:
+      category: security
+      license: LicenseRef-vibe-sec-rules
+      source: vibe-sec
+    pattern-either:
+      - pattern: "exec(`...${$VAR}...`, ...)"
+      - pattern: "execSync(`...${$VAR}...`, ...)"
+      - pattern: "$CP.exec(`...${$VAR}...`, ...)"
+      - pattern: "$CP.execSync(`...${$VAR}...`, ...)"

@@ -5,7 +5,13 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ProviderInstanceId, type OpenCodeSettings } from "@t3tools/contracts";
+import {
+  ProviderInstanceId,
+  ProviderSessionId,
+  ReviewId,
+  TaskId,
+  type OpenCodeSettings,
+} from "@t3tools/contracts";
 import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -71,6 +77,41 @@ const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient) 
 const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
 
 it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
+  it.effect(
+    "forwards an unsupported review profile to OpenCode 2 without starting either server",
+    () =>
+      Effect.gen(function* () {
+        serverStarts.length = 0;
+        const instance = yield* create({}, noHttp);
+        assert.isDefined(instance.orchestrationAdapter.review);
+        const failure = yield* Effect.flip(
+          instance.orchestrationAdapter.review!.open({
+            owner: {
+              kind: "review",
+              reviewId: ReviewId.make("review"),
+              taskId: TaskId.make("task"),
+              attemptId: "attempt",
+            },
+            providerSessionId: ProviderSessionId.make("review-session"),
+            modelSelection: { instanceId: instance.instanceId, model: "opencode-go/model" },
+            bindingIdentity: "a".repeat(64),
+            profileId: "unsupported-profile",
+            location: "/fixture/review",
+            tools: {
+              endpoint: "http://127.0.0.1:49999/mcp",
+              authorizationHeader: "Bearer private",
+              inventoryDigest: "b".repeat(64),
+            },
+          }),
+        );
+        assert(failure._tag === "ProviderAdapterProtocolError");
+        assert.equal(
+          failure.detail,
+          "OpenCode 2 review controls are unavailable or did not match the requested profile.",
+        );
+        assert.deepStrictEqual(serverStarts, []);
+      }).pipe(Effect.scoped),
+  );
   it.effect("never starts a 1.x server for an OpenCode 2 instance", () =>
     Effect.gen(function* () {
       serverStarts.length = 0;
@@ -224,6 +265,38 @@ const updateLayer = Layer.mergeAll(
 ).pipe(Layer.provideMerge(NodeServices.layer));
 
 it.layer(updateLayer)("OpenCodeDriver updates", (it) => {
+  it.effect.each([undefined, "1.18.32\n"])(
+    "review remains unavailable for unknown and V1 runtime %s without server fallback",
+    (version) =>
+      Effect.gen(function* () {
+        serverStarts.length = 0;
+        versionOutput.current = version;
+        const instance = yield* create({}, noHttp);
+        const failure = yield* Effect.flip(
+          instance.orchestrationAdapter.review!.open({
+            owner: {
+              kind: "review",
+              reviewId: ReviewId.make("review"),
+              taskId: TaskId.make("task"),
+              attemptId: "attempt",
+            },
+            providerSessionId: ProviderSessionId.make("review-session"),
+            modelSelection: { instanceId: instance.instanceId, model: "opencode-go/model" },
+            bindingIdentity: "a".repeat(64),
+            profileId: "opencode-2-review-v1",
+            location: "/fixture/review",
+            tools: {
+              endpoint: "http://127.0.0.1:49999/mcp",
+              authorizationHeader: "Bearer private",
+              inventoryDigest: "b".repeat(64),
+            },
+          }),
+        );
+        assert(failure._tag === "ProviderAdapterProtocolError");
+        assert.include(failure.detail, "supported generation");
+        assert.deepStrictEqual(serverStarts, []);
+      }).pipe(Effect.scoped),
+  );
   it.effect("never runs the binary for a disabled instance's update check", () =>
     Effect.gen(function* () {
       versionProbes.length = 0;

@@ -17,6 +17,8 @@ const decodeReviewId = Schema.decodeUnknownSync(C.ReviewId);
 const decodeConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
 const decodeProfileId = Schema.decodeUnknownSync(C.ProfileId);
 const decodeSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot);
+const decodeConfigurationId = Schema.decodeUnknownSync(C.ReviewConfigurationId);
+const decodeExecution = Schema.decodeUnknownSync(Configuration.ReviewExecutionConfigurationV2);
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 // Independent fixture encoding: expected JSON bytes are sorted here, never by production helpers.
 const canonical = (value: unknown): string =>
@@ -119,6 +121,7 @@ const seedFor = (
   mode: "automatic" | "detailed" = "automatic",
   requirements?: C.ReviewJob["input"]["requirements"],
   producingProfile: C.SavedReviewProfile = profile,
+  producingExecution: Configuration.ReviewExecutionConfigurationV2 = execution,
 ) =>
   Effect.gen(function* () {
     const fixtureProfile =
@@ -153,8 +156,11 @@ const seedFor = (
     const configuration = yield* Configuration.ReviewConfigurationStore;
     const reviews = yield* Reviews.ReviewStore;
     yield* configuration.putConnection(connection);
-    yield* configuration.putExecution(execution);
-    yield* configuration.appendProfile({ profile: fixtureProfile, executionId: execution.id }, 0);
+    yield* configuration.putExecution(producingExecution);
+    yield* configuration.appendProfile(
+      { profile: fixtureProfile, executionId: producingExecution.id },
+      0,
+    );
     yield* reviews.putSnapshot(
       decodeSnapshot({
         id: job.snapshotId,
@@ -217,9 +223,11 @@ import * as Settings from "../ReviewSettingsService.ts";
 import * as Containers from "../worker/ContainerController.ts";
 import * as Session from "./SecretPreparation.ts";
 import * as Process from "./ScannerProcess.ts";
-import type { FrozenPreparationConfiguration } from "./PreparationConfiguration.ts";
+import * as PreparationConfiguration from "./PreparationConfiguration.ts";
+import * as Catalog from "./PreparationCatalog.ts";
+import * as Rules from "./StandaloneSecretRules.ts";
 
-const qualified: FrozenPreparationConfiguration = {
+const qualified: PreparationConfiguration.FrozenPreparationConfiguration = {
   kind: "closed-model-text-v1",
   selection: execution.secretPreparation,
   ...Preparation.preparationDigests(execution),
@@ -514,6 +522,127 @@ it.effect("ordinary_identifier_is_not_a_secret", () =>
     expect(observation.spans).toEqual([]);
     expect(observation.scannerInputDigest).toBe(hash(text));
   }),
+);
+it.effect.each(["exact-catalog", "unrelated-evidence"] as const)(
+  "synthetic_session_projects_catalog_qualification_limits %s",
+  (identity) =>
+    database(
+      Effect.gen(function* () {
+        // Synthetic projection coverage only: the scanner IO never executes the pinned binary.
+        const pair = Catalog.sourceReviewPreparationPair;
+        const producingExecution = decodeExecution({
+          ...execution,
+          id: "catalog-projection-execution",
+          secretPreparation: {
+            mode: "trusted-static-host-v1",
+            installationId: pair.installationId,
+            rulesId: pair.rulesId,
+            modelInputPolicy: "closed-model-text-v1",
+            trustAcknowledgement: {
+              contractId: PreparationConfiguration.trustedHostPreparationDescriptor.contractId,
+              contractDigest: PreparationConfiguration.trustedHostPreparationContractDigest,
+            },
+          },
+        });
+        const evidenceId = decodeConfigurationId(
+          identity === "exact-catalog" ? pair.evidenceId : "synthetic-unrelated-qualification",
+        );
+        const selected: PreparationConfiguration.FrozenPreparationConfiguration = {
+          kind: "closed-model-text-v1",
+          selection: producingExecution.secretPreparation,
+          ...Preparation.preparationDigests(producingExecution),
+          availability: {
+            state: "qualified-host",
+            installation: {
+              id: decodeConfigurationId(pair.installationId),
+              executable: {
+                path: "/synthetic/catalog-scanner",
+                device: "synthetic-device",
+                inode: "synthetic-scanner",
+                sha256: pair.binarySha256,
+                sizeBytes: pair.binarySizeBytes,
+              },
+              actualVersion: pair.actualVersion,
+              platform: pair.platform,
+              architecture: pair.architecture,
+              protocolId: pair.protocolId,
+              toolSourceRef: pair.toolSourceRef,
+              qualificationEvidenceId: evidenceId,
+            },
+            rules: {
+              id: decodeConfigurationId(pair.rulesId),
+              rules: {
+                path: "/synthetic/catalog-rules",
+                device: "synthetic-device",
+                inode: "synthetic-rules",
+                sha256: pair.rulesSha256,
+                sizeBytes: pair.rulesSizeBytes,
+              },
+              emptyIgnore: {
+                path: "/synthetic/catalog-ignore",
+                device: "synthetic-device",
+                inode: "synthetic-ignore",
+                sha256: pair.emptyIgnoreSha256,
+                sizeBytes: pair.emptyIgnoreSizeBytes,
+              },
+              descriptors: Rules.sourceReviewSecretPatterns.descriptors,
+              declaredClasses: Rules.sourceReviewSecretPatterns.declaredClasses,
+              omissions: Rules.sourceReviewSecretPatterns.omissions,
+              qualificationEvidenceId: evidenceId,
+            },
+          },
+        };
+        const text = "ordinary synthetic projection text";
+        const seeded = yield* seedFor(text, "automatic", undefined, profile, producingExecution);
+        let scans = 0;
+        yield* sessionProgram(
+          Effect.gen(function* () {
+            const session = yield* (yield* Session.SecretPreparationFactory).open(
+              seeded.job,
+              selected,
+            );
+            try {
+              const material = yield* Session.materialFromString(
+                seeded.job.id,
+                { kind: "requirement", requirementIndex: 0, field: "text" },
+                text,
+              );
+              const result = yield* session.prepare(
+                material,
+                defaultWindow,
+                yield* Effect.abortSignal,
+                sink,
+              );
+              expect(result.state).toBe("prepared");
+              expect(scans).toBe(1);
+              const { observation } = yield* seeded.preparation.get(
+                seeded.job.id,
+                result.observationId,
+              );
+              expect(observation.limitations).toEqual(result.limitations);
+              expect(observation.limitations.includes("physical-qualification-unverified")).toBe(
+                identity === "unrelated-evidence",
+              );
+              for (const limitation of [
+                "detection-may-miss-secrets",
+                "trusted-host-unconfined",
+                "network-not-enforced",
+              ])
+                expect(observation.limitations).toContain(limitation);
+            } finally {
+              yield* session.close();
+            }
+          }).pipe(Effect.scoped),
+          {
+            acquire: () =>
+              Effect.sync(() => {
+                scans++;
+                return childFor(Buffer.from("[]"), 0);
+              }),
+          },
+        );
+      }),
+    ),
 );
 it.effect("exact_multiline_unicode_crlf_and_repeat_mapping", () =>
   Effect.gen(function* () {

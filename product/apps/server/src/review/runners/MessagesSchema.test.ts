@@ -4,6 +4,7 @@ import { Schema } from "effect";
 import * as Messages from "./MessagesSchema.ts";
 import * as Tools from "./ReviewTools.ts";
 
+const decodeArtifact = Schema.decodeUnknownSync(C.RoleArtifact);
 const decodeFinding = Schema.decodeUnknownSync(Tools.FindingProposal, {
   onExcessProperty: "error",
 });
@@ -145,4 +146,18 @@ it("records every permitted numeric, string and array bound removal without rewr
     required: ["id", "count", "evidenceIds"],
     additionalProperties: false,
   });
+});
+
+it("projects scanner triage as a distinct object while retaining ordinary investigation", () => {
+  const ordinary = Messages.roleSchema("investigation");
+  const triage = Messages.roleSchema("investigation", true);
+  expect(ordinary.required).toContain("findingId");
+  expect(ordinary.required).not.toContain("candidateIds");
+  expect(triage.required).toEqual(["role", "mode", "candidateIds"]);
+  expect(triage.type).toBe("object");
+  expect(triage.anyOf).toBeUndefined();
+  const projected = Messages.project([triage])[0]!;
+  expect(projected.schema.required).toEqual(triage.required);
+  const value = { role: "investigation", mode: "scanner-triage", candidateIds: [] };
+  expect(decodeArtifact(value)).toEqual(value);
 });

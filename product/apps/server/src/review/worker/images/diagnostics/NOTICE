@@ -1,0 +1,17 @@
+Vibe-sec diagnostic images
+
+Semgrep CE 1.181.0
+Image: semgrep/semgrep:1.181.0
+Digest: sha256:81474464c1f07483ba0682a44787fd93c91397419762a04abe2bafaae396304b
+License: LGPL-2.1-only (the Semgrep engine). This image is the upstream Semgrep
+Community Edition image. The rules mounted from rules/ were written for Vibe-sec.
+They are not Semgrep-maintained rule packs, and the engine license does not cover
+those packs. The upstream image carries the engine license and notices.
+
+OSV-Scanner 2.7.0
+Image: ghcr.io/google/osv-scanner:v2.7.0
+Digest: sha256:4f3b7e2c64b9d38a5febc5a7e4a3dfef1d1362f726dea7a2ef4762b46469fcd0
+License: Apache-2.0
+Advisory data, when refreshed, comes from
+https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip
+Scans read only the cached copy and do not contact the network.
