@@ -11,6 +11,7 @@ import * as Capabilities from "./ReviewCapabilityStore.ts";
 import * as Evidence from "./ManagedEvidence.ts";
 import * as Result from "./worker/VitestResult.ts";
 import * as Policy from "./EvidencePolicy.ts";
+import { handoffsFromEvents } from "./security/deep/DeepSecurityHandoff.ts";
 
 export interface ExportArtifact {
   readonly format: "json" | "markdown";
@@ -558,6 +559,27 @@ const make = Effect.gen(function* () {
         )
         .map(({ observation }) => observation.id),
     };
+    // Leads are context for a person to replay. They are never findings and carry no evidence state
+    // above "Inconclusive"; null means no deep security run was handed to this job.
+    const deepHandoffs = handoffsFromEvents(events);
+    const deepSecurity =
+      deepHandoffs.length === 0
+        ? null
+        : {
+            statement:
+              "Unverified leads from an external agent. They are not findings and are not reproduced.",
+            handoffs: deepHandoffs.map((handoff) => ({
+              attemptId: handoff.attemptId,
+              outcome: handoff.outcome,
+              evidenceState: handoff.activeState,
+              summary:
+                handoff.outcome === "leads"
+                  ? `${handoff.leads.length} unverified lead(s). Replay is required before any finding.`
+                  : "No leads. This is not a clean result.",
+              leads: handoff.leads,
+              limitations: handoff.limitations,
+            })),
+          };
     const output = sanitize(
       {
         version: 1,
@@ -742,6 +764,7 @@ const make = Effect.gen(function* () {
           ? preparedScope
           : { reviewedPaths, unreviewedPaths, exclusions: job.input.exclusions },
         findings,
+        deepSecurity,
         checks,
         missingWork,
         cancellationReason: job.cancellationReason,
@@ -909,6 +932,20 @@ const make = Effect.gen(function* () {
             );
           }
           lines.push("");
+        }
+      }
+      const deepReport = json.deepSecurity as C.JsonObject | null;
+      if (deepReport) {
+        lines.push("## Deep security leads (unverified)", prose(deepReport.statement), "");
+        for (const handoff of deepReport.handoffs as C.JsonObject[]) {
+          lines.push(
+            `### Attempt ${prose(handoff.attemptId)}`,
+            `Evidence state: ${prose(handoff.evidenceState)}. ${prose(handoff.summary)}`,
+            `Limitations: ${(handoff.limitations as string[]).map(prose).join(", ")}.`,
+            "",
+          );
+          for (const lead of handoff.leads as C.JsonObject[])
+            writeRecord("Unverified lead (agent-authored text, not a finding)", lead);
         }
       }
       lines.push("## Checks");

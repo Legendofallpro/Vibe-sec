@@ -1,5 +1,6 @@
 import * as InputPreparation from "./review/inputPreparation.ts";
 import * as Capabilities from "./review/capabilities.ts";
+import * as DeepSecurity from "./review/deepSecurity.ts";
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -1147,6 +1148,29 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
   )
   .middleware(EnvironmentAuthenticatedAuth) {}
 
+class EnvironmentDeepSecurityHttpApi extends HttpApiGroup.make("deepSecurity")
+  .add(
+    HttpApiEndpoint.get("deepSecurityStatus", "/api/reviews/settings/deep-security", {
+      ...reviewEndpointOptions,
+      success: DeepSecurity.DeepSecuritySettingsStatus,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("deepSecuritySave", "/api/reviews/settings/deep-security", {
+      ...reviewEndpointOptions,
+      payload: DeepSecurity.DeepSecuritySettingsEdit,
+      success: DeepSecurity.DeepSecuritySettingsStatus,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("deepSecurityJob", "/api/v1/reviews/:reviewId/deep-security", {
+      ...reviewEndpointOptions,
+      params: reviewParams,
+      success: DeepSecurity.DeepSecurityJobView,
+    }),
+  )
+  .middleware(EnvironmentAuthenticatedAuth) {}
+
 export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentMetadataHttpApi)
   .add(EnvironmentAuthHttpApi)
@@ -1154,4 +1178,5 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentPullRequestsHttpApi)
   .add(EnvironmentProjectsHttpApi)
   .add(EnvironmentConnectHttpApi)
-  .add(EnvironmentReviewsHttpApi) {}
+  .add(EnvironmentReviewsHttpApi)
+  .add(EnvironmentDeepSecurityHttpApi) {}

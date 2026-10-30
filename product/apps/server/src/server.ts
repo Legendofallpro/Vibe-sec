@@ -184,7 +184,7 @@ import * as ReviewResponses from "./review/runners/OpenAIResponsesRunner.ts";
 import * as ReviewMessages from "./review/runners/AnthropicMessagesRunner.ts";
 import * as ReviewChat from "./review/runners/ChatCompletionsRunner.ts";
 import * as ReviewNative from "./review/runners/ClaudeReviewRunner.ts";
-import { reviewHttpApiLayer } from "./review/http.ts";
+import { deepSecurityHttpApiLayer, reviewHttpApiLayer } from "./review/http.ts";
 
 // MCP handoff thread IDs include escaped provenance and can exceed find-my-way's
 // 100-character default for one path segment.
@@ -685,6 +685,7 @@ const makeRoutesLayer = Layer.mergeAll(
       Layer.provide(pullRequestHttpApiLayer),
       Layer.provide(projectHttpApiLayer),
       Layer.provide(reviewHttpApiLayer),
+      Layer.provide(deepSecurityHttpApiLayer),
       Layer.provide(serverEnvironmentHttpApiLayer),
       Layer.provide(environmentAuthenticatedAuthLayer),
     ),

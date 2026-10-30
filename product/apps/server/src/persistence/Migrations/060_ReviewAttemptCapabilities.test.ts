@@ -17,7 +17,9 @@ it.effect(
       yield* sql`INSERT INTO review_tasks (id, review_id, snapshot_id, body) VALUES ('task', 'job', 'snapshot', '{"original":true}')`;
       yield* sql`INSERT INTO review_attempts (id, task_id, state, remote_stop, body) VALUES ('attempt', 'task', 'completed', 'confirmed', '{"original":true}')`;
       yield* sql`INSERT INTO review_artifacts (id, review_id, snapshot_id, body) VALUES ('report', 'job', 'snapshot', '{"report":"original bytes"}')`;
-      expect(yield* Migrations.runMigrations()).toEqual([[60, "ReviewAttemptCapabilities"]]);
+      expect(yield* Migrations.runMigrations({ toMigrationInclusive: 60 })).toEqual([
+        [60, "ReviewAttemptCapabilities"],
+      ]);
       expect(
         (yield* sql<{ name: string }>`PRAGMA table_info(review_attempt_capabilities)`).map(
           (row) => row.name,
@@ -47,7 +49,7 @@ it.effect(
         sql`DELETE FROM review_attempt_capabilities`,
       ])
         expect((yield* Effect.result(operation))._tag).toBe("Failure");
-      expect(yield* Migrations.runMigrations()).toEqual([]);
+      expect(yield* Migrations.runMigrations({ toMigrationInclusive: 60 })).toEqual([]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 it.effect("060 is included on a fresh database", () =>

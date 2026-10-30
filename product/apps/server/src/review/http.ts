@@ -8,6 +8,10 @@ import * as Auth from "../auth/EnvironmentAuth.ts";
 import * as Engine from "./AutomatedReviewService.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Settings from "./ReviewSettingsService.ts";
+import * as Store from "./ReviewStore.ts";
+import * as AttemptStore from "./security/deep/DeepSecurityAttemptStore.ts";
+import { handoffsFromEvents } from "./security/deep/DeepSecurityHandoff.ts";
+import * as DeepSettings from "./security/deep/DeepSecuritySettingsService.ts";
 
 const publicField = Schema.is(C.ReviewHttpField);
 const publicFailure = Schema.is(Schema.Union([C.ReviewHttpError, C.ReviewHttpForbiddenError]));
@@ -99,6 +103,24 @@ const cookieOriginGuard = Effect.gen(function* () {
   }
 });
 
+const authenticatedAuthLayer = Layer.effect(
+  EnvironmentAuthenticatedAuth,
+  Effect.map(
+    EnvironmentAuthenticatedAuth,
+    (authenticate) => (operation, options) =>
+      privateResponse.pipe(Effect.andThen(authenticate(operation, options))),
+  ),
+);
+
+const mutation = <A, R>(operation: Effect.Effect<A, C.ReviewError, R>) =>
+  privateResponse.pipe(
+    Effect.andThen(cookieOriginGuard),
+    Effect.andThen(operation),
+    Effect.mapError(failure),
+  );
+const read = <A, R>(operation: Effect.Effect<A, C.ReviewError, R>) =>
+  privateResponse.pipe(Effect.andThen(operation), Effect.mapError(failure));
+
 export const reviewHttpApiLayer = HttpApiBuilder.group(
   C.EnvironmentHttpApi,
   "reviews",
@@ -187,14 +209,6 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
         }),
       );
     });
-    const mutation = <A, R>(operation: Effect.Effect<A, C.ReviewError, R>) =>
-      privateResponse.pipe(
-        Effect.andThen(cookieOriginGuard),
-        Effect.andThen(operation),
-        Effect.mapError(failure),
-      );
-    const read = <A, R>(operation: Effect.Effect<A, C.ReviewError, R>) =>
-      privateResponse.pipe(Effect.andThen(operation), Effect.mapError(failure));
     const ownerWrite = <A, R>(operation: Effect.Effect<A, C.ReviewError, R>) =>
       mutation(authority.owner().pipe(Effect.andThen(operation)));
     const ok = { ok: true as const };
@@ -353,15 +367,55 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
         mutation(authority.revokeToken(payload.sessionId).pipe(Effect.as(ok))),
       );
   }),
-).pipe(
-  Layer.provide(
-    Layer.effect(
-      EnvironmentAuthenticatedAuth,
-      Effect.map(
-        EnvironmentAuthenticatedAuth,
-        (authenticate) => (operation, options) =>
-          privateResponse.pipe(Effect.andThen(authenticate(operation, options))),
-      ),
-    ),
-  ),
-);
+).pipe(Layer.provide(authenticatedAuthLayer));
+
+/**
+ * Deep security settings and per-job results. The setting is owner-only and never returns the
+ * token; a job's attempts and leads need the same read grant as the job itself.
+ */
+export const deepSecurityHttpApiLayer = HttpApiBuilder.group(
+  C.EnvironmentHttpApi,
+  "deepSecurity",
+  Effect.fnUntraced(function* (handlers) {
+    const store = yield* Store.ReviewStore;
+    const authority = yield* Authority.ReviewAuthority;
+    const settings = yield* DeepSettings.DeepSecuritySettingsService;
+    const attempts = yield* AttemptStore.DeepSecurityAttemptStore;
+    return handlers
+      .handle("deepSecurityStatus", () =>
+        read(authority.owner().pipe(Effect.andThen(settings.status()))),
+      )
+      .handle("deepSecuritySave", ({ payload }) =>
+        mutation(authority.owner().pipe(Effect.andThen(settings.save(payload)))),
+      )
+      .handle("deepSecurityJob", ({ params }) =>
+        read(
+          Effect.gen(function* () {
+            yield* authority.forJob(params.reviewId, "read");
+            const events = yield* store.events(params.reviewId);
+            const stored = yield* attempts.listForReview(params.reviewId).pipe(
+              Effect.mapError(
+                () =>
+                  new C.ReviewError({
+                    code: "DEEP_SECURITY_UNAVAILABLE",
+                    message: "Deep security attempt records are unavailable.",
+                    field: null,
+                    retry: "none",
+                  }),
+              ),
+            );
+            return {
+              reviewId: params.reviewId,
+              attempts: stored.map((attempt) => ({
+                attemptId: attempt.request.attemptId,
+                phase: attempt.status.phase,
+                capacityReleased: attempt.status.capacityReleased,
+                startedAt: attempt.startedAt,
+              })),
+              handoffs: handoffsFromEvents(events),
+            };
+          }),
+        ),
+      );
+  }),
+).pipe(Layer.provide(authenticatedAuthLayer));

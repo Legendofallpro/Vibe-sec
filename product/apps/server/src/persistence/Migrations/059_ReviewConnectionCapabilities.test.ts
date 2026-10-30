@@ -16,6 +16,8 @@ it.effect(
       expect(yield* Migrations.runMigrations()).toEqual([
         [59, "ReviewConnectionCapabilities"],
         [60, "ReviewAttemptCapabilities"],
+        [61, "ReviewDeepSecurityAttempts"],
+        [62, "ReviewDeepSecuritySettings"],
       ]);
       expect(
         (yield* sql<{ name: string }>`PRAGMA table_info(review_connection_capabilities)`).map(

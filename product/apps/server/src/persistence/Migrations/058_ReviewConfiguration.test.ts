@@ -39,6 +39,8 @@ it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("058 upgrade", (it) =
         [58, "ReviewConfiguration"],
         [59, "ReviewConnectionCapabilities"],
         [60, "ReviewAttemptCapabilities"],
+        [61, "ReviewDeepSecurityAttempts"],
+        [62, "ReviewDeepSecuritySettings"],
       ]);
       expect(yield* sql`SELECT body FROM review_jobs WHERE id = 'job'`).toEqual([
         { body: '{"accepted":true}' },
