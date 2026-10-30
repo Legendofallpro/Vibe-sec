@@ -24,7 +24,8 @@ concurrency:
 jobs:
   sync:
     name: Propose upstream release
-    runs-on: ubuntu-latest
+    # The review tests it runs use macOS paths such as /private/tmp.
+    runs-on: macos-latest
     timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
