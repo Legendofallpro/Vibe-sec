@@ -23,6 +23,9 @@ import * as Snapshots from "./SnapshotService.ts";
 import * as Containers from "./worker/ContainerController.ts";
 import * as Preparation from "./worker/DependencyPreparation.ts";
 import * as Worker from "./worker/ManagedWorker.ts";
+import * as DeepAttempts from "./security/deep/DeepSecurityAttemptStore.ts";
+import * as DeepHandoff from "./security/deep/DeepSecurityHandoff.ts";
+import * as DeepStartup from "./security/deep/DeepSecurityStartup.ts";
 
 const unavailable = (code: string) =>
   new C.ReviewError({
@@ -265,4 +268,7 @@ export const layer = Layer.mergeAll(
   recoveredStoreLayer,
   resolverLayer,
   Containers.capacityLayer,
+  // Default off: the HTTP worker and its restart recovery are built only for an enabled setting.
+  DeepStartup.layer,
+  DeepHandoff.layer.pipe(Layer.provide(DeepAttempts.layer), Layer.provide(recoveredStoreLayer)),
 ).pipe(Layer.provide(sourceLayer));

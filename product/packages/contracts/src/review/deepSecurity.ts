@@ -128,3 +128,64 @@ export const DeepSecurityObservation = Schema.Struct({
   ),
 );
 export type DeepSecurityObservation = typeof DeepSecurityObservation.Type;
+
+/** Never "reproduced": that needs a managed replay this feature does not perform. */
+export const DeepSecurityLeadState = Schema.Literals(["Not reproduced", "Inconclusive"]);
+export type DeepSecurityLeadState = typeof DeepSecurityLeadState.Type;
+
+/**
+ * What a review job records for one collected attempt. Leads stay unverified and the state can
+ * only be "Not reproduced" or "Inconclusive"; a quiet run says so instead of claiming a clean one.
+ */
+export const DeepSecurityHandoff = Schema.Struct({
+  version: Schema.Literal(1),
+  attemptId: DeepSecurityAttemptId,
+  outcome: Schema.Literals(["leads", "no-leads"]),
+  activeState: DeepSecurityLeadState,
+  leads: Schema.Array(DeepSecurityLead).check(Schema.isMaxLength(16)),
+  limitations: Schema.Array(DeepSecurityLimitation).check(Schema.isMaxLength(16)),
+  observationIds: Schema.Array(ObservationId).check(Schema.isMaxLength(64)),
+  artifactId: bounded(128),
+}).check(
+  Schema.makeFilter(
+    (handoff) =>
+      (handoff.outcome === "leads") === handoff.leads.length > 0 &&
+      (handoff.leads.length === 0 || handoff.activeState === "Inconclusive") &&
+      (handoff.outcome === "leads" || handoff.limitations.includes("QUIET_RUN_NOT_CLEAN")),
+  ),
+);
+export type DeepSecurityHandoff = typeof DeepSecurityHandoff.Type;
+
+/** The only place a deep security token is accepted. It is never returned. */
+export const DeepSecuritySettingsEdit = Schema.Struct({
+  enabled: Schema.Boolean,
+  baseUrl: Schema.NullOr(bounded(512)),
+  /** A string replaces the stored token, null removes it, and leaving it out keeps it. */
+  token: Schema.optionalKey(Schema.NullOr(bounded(16384))),
+});
+export type DeepSecuritySettingsEdit = typeof DeepSecuritySettingsEdit.Type;
+
+export const DeepSecuritySettingsStatus = Schema.Struct({
+  enabled: Schema.Boolean,
+  baseUrl: Schema.NullOr(Schema.String),
+  /** "none" means no token is stored; "unavailable" means the credential store cannot be read. */
+  credential: Schema.Literals(["none", "stored", "unavailable"]),
+  /** True only when the saved settings would start the worker. */
+  ready: Schema.Boolean,
+  appliesOn: Schema.Literal("restart"),
+});
+export type DeepSecuritySettingsStatus = typeof DeepSecuritySettingsStatus.Type;
+
+export const DeepSecurityJobAttempt = Schema.Struct({
+  attemptId: DeepSecurityAttemptId,
+  phase: DeepSecurityAttemptPhase,
+  capacityReleased: Schema.Boolean,
+  startedAt: NonNegativeInt,
+});
+
+export const DeepSecurityJobView = Schema.Struct({
+  reviewId: ReviewId,
+  attempts: Schema.Array(DeepSecurityJobAttempt),
+  handoffs: Schema.Array(DeepSecurityHandoff),
+});
+export type DeepSecurityJobView = typeof DeepSecurityJobView.Type;

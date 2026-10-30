@@ -40,6 +40,7 @@ const status = (
   flowRef,
   capacityReleased,
 });
+const encodeRequest = Schema.encodeSync(C.DeepSecurityRequest);
 const good = Schema.encodeSync(Schema.fromJsonString(C.DeepSecurityRequest));
 const flip = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.flip(effect);
 
@@ -64,6 +65,30 @@ describe("DeepSecurityAttemptStore", () => {
       );
       assert.deepStrictEqual(listed.unreadable, []);
       assert.isNull(yield* store.get(C.DeepSecurityAttemptId.make("missing")));
+    }).pipe(Effect.provide(database)),
+  );
+
+  it.effect("lists every attempt of one review, finished or not", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.DeepSecurityAttemptStore;
+      yield* store.begin(request("a"));
+      yield* store.begin(request("b"));
+      yield* store.append(status("b", "finished", null, true));
+      yield* store.begin(
+        decodeRequest({
+          ...encodeRequest(request("c")),
+          reviewId: "other",
+        }),
+      );
+      const listed = yield* store.listForReview(C.ReviewId.make("review-1"));
+      assert.deepStrictEqual(
+        listed.map((entry) => [entry.request.attemptId, entry.status.phase]),
+        [
+          ["a", "planned"],
+          ["b", "finished"],
+        ],
+      );
+      assert.deepStrictEqual(yield* store.listForReview(C.ReviewId.make("none")), []);
     }).pipe(Effect.provide(database)),
   );
 

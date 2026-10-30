@@ -47,6 +47,10 @@ export class DeepSecurityAttemptStore extends Context.Service<
       attemptId: C.DeepSecurityAttemptId,
     ) => Effect.Effect<StoredDeepSecurityAttempt | null, DeepSecurityStoreError>;
     readonly listOpen: () => Effect.Effect<OpenDeepSecurityAttempts, DeepSecurityStoreError>;
+    /** Every attempt recorded for one review, finished or not, oldest first. */
+    readonly listForReview: (
+      reviewId: C.ReviewId,
+    ) => Effect.Effect<ReadonlyArray<StoredDeepSecurityAttempt>, DeepSecurityStoreError>;
   }
 >()("t3/review/security/deep/DeepSecurityAttemptStore") {}
 
@@ -191,7 +195,21 @@ const make = Effect.gen(function* () {
       return { open, unreadable };
     }).pipe(Effect.mapError(mapError));
 
-  return DeepSecurityAttemptStore.of({ begin, append, get, listOpen });
+  const listForReview: DeepSecurityAttemptStore["Service"]["listForReview"] = (reviewId) =>
+    Effect.gen(function* () {
+      const attempts =
+        yield* sql<AttemptRow>`SELECT attempt_id, review_id, marker, body FROM review_deep_security_attempts WHERE review_id = ${reviewId} ORDER BY rowid`;
+      const found: Array<StoredDeepSecurityAttempt> = [];
+      for (const row of attempts) {
+        // A row that cannot be trusted fails the whole read rather than being skipped.
+        const stored = yield* load(row.attempt_id);
+        if (stored === null) return yield* fail("malformed");
+        found.push(stored);
+      }
+      return found;
+    }).pipe(Effect.mapError(mapError));
+
+  return DeepSecurityAttemptStore.of({ begin, append, get, listOpen, listForReview });
 });
 
 export const layer = Layer.effect(DeepSecurityAttemptStore, make);

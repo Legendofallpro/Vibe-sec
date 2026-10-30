@@ -9,7 +9,9 @@ it.effect("061 upgrades 060 additively and keeps attempt history append-only", (
     const sql = yield* SqlClient.SqlClient;
     yield* Migrations.runMigrations({ toMigrationInclusive: 60 });
     yield* sql`INSERT INTO review_snapshots (id, repository_id, body) VALUES ('snapshot', 'repo', '{"kept":true}')`;
-    expect(yield* Migrations.runMigrations()).toEqual([[61, "ReviewDeepSecurityAttempts"]]);
+    expect(yield* Migrations.runMigrations({ toMigrationInclusive: 61 })).toEqual([
+      [61, "ReviewDeepSecurityAttempts"],
+    ]);
     expect(yield* sql`SELECT body FROM review_snapshots`).toEqual([{ body: '{"kept":true}' }]);
     expect(yield* sql`SELECT * FROM review_deep_security_attempts`).toEqual([]);
     expect(yield* sql`SELECT * FROM review_deep_security_transitions`).toEqual([]);
@@ -22,6 +24,6 @@ it.effect("061 upgrades 060 additively and keeps attempt history append-only", (
       sql`DELETE FROM review_deep_security_transitions`,
     ])
       expect((yield* Effect.result(operation))._tag).toBe("Failure");
-    expect(yield* Migrations.runMigrations()).toEqual([]);
+    expect(yield* Migrations.runMigrations({ toMigrationInclusive: 61 })).toEqual([]);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

@@ -15,6 +15,10 @@ const decodeObservation = Schema.decodeUnknownSync(DeepSecurity.DeepSecurityObse
   onExcessProperty: "error",
 });
 
+const decodeHandoff = Schema.decodeUnknownSync(DeepSecurity.DeepSecurityHandoff, {
+  onExcessProperty: "error",
+});
+
 const digest = `sha256:${"a".repeat(64)}`;
 const request = {
   attemptId: "attempt-1",
@@ -152,5 +156,58 @@ describe("DeepSecurityObservation", () => {
     expect(
       decodeObservation({ ...observation, truncated: true, limitations: ["TRUNCATED"] }).truncated,
     ).toBe(true);
+  });
+});
+
+describe("DeepSecurityHandoff", () => {
+  const lead = {
+    kind: "deep-security-lead",
+    claim: "GET /notes/42 as bob returned alice's note",
+    endpoint: "/notes/42",
+    method: "GET",
+    actor: "bob",
+    excerptDigest: digest,
+    status: "unverified",
+  };
+  const handoff = {
+    version: 1,
+    attemptId: "attempt-1",
+    outcome: "leads",
+    activeState: "Inconclusive",
+    leads: [lead],
+    limitations: ["AGENT_AUTHORED", "REPLAY_REQUIRED"],
+    observationIds: ["obs-1"],
+    artifactId: "deep-security-leads-attempt-1",
+  };
+
+  it("never carries a reproduced or confirmed state", () => {
+    expect(decodeHandoff(handoff).activeState).toBe("Inconclusive");
+    for (const activeState of ["Reproduced", "Confirmed", "confirmed vulnerability"])
+      expect(() => decodeHandoff({ ...handoff, activeState })).toThrow();
+    expect(() => decodeHandoff({ ...handoff, activeState: "Not reproduced" })).toThrow();
+    expect(() =>
+      decodeHandoff({ ...handoff, leads: [{ ...lead, status: "confirmed" }] }),
+    ).toThrow();
+  });
+
+  it("states that a quiet run is not a clean result", () => {
+    const quiet = { ...handoff, outcome: "no-leads", leads: [], activeState: "Not reproduced" };
+    expect(() => decodeHandoff(quiet)).toThrow();
+    expect(decodeHandoff({ ...quiet, limitations: ["QUIET_RUN_NOT_CLEAN"] }).outcome).toBe(
+      "no-leads",
+    );
+    expect(() => decodeHandoff({ ...handoff, outcome: "no-leads" })).toThrow();
+  });
+});
+
+describe("DeepSecuritySettingsStatus", () => {
+  it("has no field that could hold the token", () => {
+    expect(Object.keys(DeepSecurity.DeepSecuritySettingsStatus.fields).sort()).toEqual([
+      "appliesOn",
+      "baseUrl",
+      "credential",
+      "enabled",
+      "ready",
+    ]);
   });
 });
