@@ -532,5 +532,16 @@ describe("the private MCP grammar", () => {
       name: "snapshot_read",
       arguments: {},
     });
+    // MCP clients may attach protocol metadata; OpenCode sends its session ID there.
+    expect(
+      Spec.parseMcpCall({
+        name: "snapshot_read",
+        arguments: { path: "app.ts" },
+        _meta: { "ai.opencode/sessionID": "ses_1" },
+      }),
+    ).toEqual({ name: "snapshot_read", arguments: { path: "app.ts" } });
+    expect(() =>
+      Spec.parseMcpCall({ name: "snapshot_read", arguments: {}, _meta: "not-an-object" }),
+    ).toThrow();
   });
 });

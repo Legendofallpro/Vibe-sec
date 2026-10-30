@@ -513,15 +513,23 @@ const mcpRequestSchema = Schema.Struct({
   params: Schema.optional(C.JsonObject),
 });
 const decodeMcpRequest = Schema.decodeUnknownSync(mcpRequestSchema, { onExcessProperty: "error" });
+// MCP clients may attach protocol metadata (OpenCode sends its session ID); it is accepted and dropped.
 const decodeMcpCall = Schema.decodeUnknownSync(
-  Schema.Struct({ name: Schema.String, arguments: C.JsonObject }),
+  Schema.Struct({
+    name: Schema.String,
+    arguments: C.JsonObject,
+    _meta: Schema.optionalKey(C.JsonObject),
+  }),
   { onExcessProperty: "error" },
 );
 export type McpRequest = typeof mcpRequestSchema.Type;
 /** Count wire bytes before decoding, so a split character cannot change registered code. */
 export const parseMcpRequest = (bytes: Uint8Array): McpRequest =>
   decodeMcpRequest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
-export const parseMcpCall = (params: C.JsonObject | undefined) => decodeMcpCall(params);
+export const parseMcpCall = (params: C.JsonObject | undefined) => {
+  const { name, arguments: args } = decodeMcpCall(params);
+  return { name, arguments: args };
+};
 /** Correlation IDs are echoed back and retained for replay, so they must be plain bounded labels. */
 export const isSafeMcpId = (id: string | number): boolean =>
   typeof id === "number" ? Number.isSafeInteger(id) : /^[\x20-\x7e]{1,256}$/.test(id);
