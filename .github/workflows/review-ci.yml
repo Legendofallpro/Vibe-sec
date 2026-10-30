@@ -18,7 +18,8 @@ concurrency:
 jobs:
   review-tests:
     name: Review tests
-    runs-on: ubuntu-latest
+    # Vibe-sec's review server targets macOS; its tests use macOS paths such as /private/tmp.
+    runs-on: macos-latest
     timeout-minutes: 30
     defaults:
       run:
