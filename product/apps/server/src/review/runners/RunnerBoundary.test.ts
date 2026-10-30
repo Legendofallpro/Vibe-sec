@@ -606,7 +606,12 @@ describe("review engine boundary", () => {
       const { request } = event as { request: NodeHttp.IncomingMessage };
       if (request.socket.localPort === observedPort && firstChunk) {
         const waiting = firstChunk;
-        request.once("data", (chunk: Buffer) => waiting.resolve(chunk));
+        request.once("data", (chunk: Buffer) => {
+          // Observing must not consume bytes the shared review host reads through its iterator.
+          request.pause();
+          request.unshift(chunk);
+          waiting.resolve(chunk);
+        });
       }
     };
     NodeDiagnosticsChannel.subscribe("http.server.request.start", observeRequest);

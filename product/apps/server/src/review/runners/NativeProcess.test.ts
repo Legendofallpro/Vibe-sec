@@ -795,10 +795,15 @@ describe("trusted native transport", () => {
         expect((yield* rig.request(toolCall(1))).status).toBe(403);
         expect((yield* rig.request("{")).status).toBe(400);
         expect((yield* rig.request({ ...initializeBody, extra: true })).status).toBe(400);
+        // A well-formed but unsupported offer negotiates an implemented version; malformed ones fail.
+        expect(
+          (yield* rig.request({ ...initializeBody, params: { protocolVersion: "not-a-date" } }))
+            .status,
+        ).toBe(400);
         expect(
           (yield* rig.request({ ...initializeBody, params: { protocolVersion: "1999-01-01" } }))
             .status,
-        ).toBe(400);
+        ).toBe(200);
         expect(
           (yield* rig.request({ jsonrpc: "2.0", method: "notifications/initialized" })).status,
         ).toBe(202);

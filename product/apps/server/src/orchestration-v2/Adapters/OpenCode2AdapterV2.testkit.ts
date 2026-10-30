@@ -549,6 +549,8 @@ export const openCode2ReviewFixture = Effect.fnUntraced(function* (
         response = { data: nativeInfo() };
       } else if (path.startsWith("/api/experimental/mcp/") && request.method === "PUT") {
         mcpName = path.split("/").at(-1)!;
+        // The owned server is connected before the session exists, so registration names the location.
+        location = new URLSearchParams(url.search).get("location[directory]") ?? location;
         if (options.onMcpRegistration) yield* options.onMcpRegistration(body);
       } else if (path === "/api/mcp")
         response = {
@@ -675,16 +677,22 @@ export const openCode2ReviewFixture = Effect.fnUntraced(function* (
   const sessionScope = yield* Scope.make();
   yield* Effect.addFinalizer((exit) => Scope.close(sessionScope, exit));
   // The fake server registers tools synchronously, so no registry settle is needed.
+  // The fake server registers tools synchronously, so every caller skips the registry settle.
+  const settled: typeof adapter = {
+    ...adapter,
+    review: adapter.review && {
+      ...adapter.review,
+      open: (input) =>
+        adapter.review!.open(input).pipe(Effect.provideService(McpRegistrySettle, 0)),
+    },
+  };
   const opened = (input: Review.ProviderReviewOpenInput) =>
-    adapter
-      .review!.open(input)
-      .pipe(
-        Effect.provideService(Scope.Scope, sessionScope),
-        Effect.provideService(McpRegistrySettle, 0),
-      );
+    settled.review!.open(input).pipe(Effect.provideService(Scope.Scope, sessionScope));
   const open = opened(openCode2ReviewInput);
   return {
-    adapter,
+    adapter: settled,
+    /** The adapter with its production registry settle, for tests of that wait itself. */
+    unsettledAdapter: adapter,
     http,
     open,
     openWith: opened,

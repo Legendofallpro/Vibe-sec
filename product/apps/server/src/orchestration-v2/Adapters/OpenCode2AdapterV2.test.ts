@@ -446,7 +446,7 @@ it.effect("review connects its MCP tools before creating the native session", ()
 it.effect("review waits for the native tool registry to settle before creating the session", () =>
   Effect.gen(function* () {
     const fixture = yield* reviewFixture();
-    const opening = yield* fixture.adapter
+    const opening = yield* fixture.unsettledAdapter
       .review!.open(reviewInput)
       .pipe(
         Effect.provideService(Scope.Scope, fixture.sessionScope),
