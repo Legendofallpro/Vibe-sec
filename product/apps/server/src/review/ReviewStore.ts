@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -7,6 +8,8 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as C from "@t3tools/contracts";
 import * as Result from "./worker/VitestResult.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
+import * as CapabilityKey from "./ReviewCapabilityKey.ts";
 
 export const ReviewReceipt = Schema.Struct({
   principalId: Schema.String,
@@ -25,6 +28,16 @@ export const StoredArtifact = Schema.Struct({
   digest: Schema.String,
 });
 export type StoredArtifact = typeof StoredArtifact.Type;
+const decodeDiagnosticLeads = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    observationId: C.ObservationId,
+    leads: Schema.Array(C.DiagnosticLead).check(Schema.isMinLength(1)),
+  }),
+  { onExcessProperty: "error" },
+);
+const decodeDiagnosticObservation = Schema.decodeUnknownEffect(C.DiagnosticObservation, {
+  onExcessProperty: "error",
+});
 const nativePrivatePath = Schema.String.check(
   Schema.makeFilter(
     (value) => value.startsWith("/") && !/[\r\n\0]/.test(value) && Buffer.byteLength(value) <= 4096,
@@ -64,6 +77,7 @@ export const StoredAttempt = Schema.Struct({
   requestDigest: Schema.String,
   remoteStop: Schema.Literals(["confirmed", "unknown"]),
   native: Schema.optionalKey(C.NativeExecutionFacts),
+  providerReview: Schema.optionalKey(C.T3ProviderExecutionFacts),
   nativePrivate: Schema.optionalKey(NativePrivateFacts),
 });
 export type StoredAttempt = typeof StoredAttempt.Type;
@@ -118,6 +132,61 @@ export const NativeProgress = Schema.Union([
   }),
 ]);
 export type NativeProgress = typeof NativeProgress.Type;
+const t3Qualification = Schema.Struct({
+  runtimeVersion: C.T3ProviderRuntimeVersion,
+  model: C.T3ProviderReviewModel,
+  role: C.ReviewRole,
+  profileId: C.ReviewConfigurationId,
+  evidenceId: C.ReviewConfigurationId,
+});
+/** Server-owned facts only; a provider cannot report a bridge tool listener's admission or drain. */
+export const T3ProviderProgress = Schema.Union([
+  Schema.Struct({
+    phase: Schema.Literal("prepared"),
+    driver: C.ProviderDriverKind,
+    bindingIdentity: nativeDigest,
+    reviewProfileId: C.ReviewConfigurationId,
+    bridgeVersion: Schema.Literal("t3-review-bridge-v1"),
+    inventoryDigest: nativeDigest,
+  }),
+  Schema.Struct({ phase: Schema.Literal("dispatch-reserved"), reservationSequence: C.PositiveInt }),
+  Schema.Struct({
+    phase: Schema.Literal("initialized"),
+    policy: Schema.Literals(["accepted", "unsupported"]),
+    observedRuntimeVersion: Schema.NullOr(C.T3ProviderRuntimeVersion),
+    actualModel: Schema.Union([C.T3ProviderReviewModel, Schema.Literal("unknown")]),
+    profileId: C.ReviewConfigurationId,
+    inventoryDigest: nativeDigest,
+    qualification: Schema.NullOr(t3Qualification),
+  }),
+  Schema.Struct({
+    phase: Schema.Literal("terminal"),
+    reason: Schema.Literals(["completed", "failed", "cancelled", "unknown"]),
+    inputTokens: Schema.NullOr(C.NonNegativeInt.check(Schema.makeFilter(Number.isSafeInteger))),
+    outputTokens: Schema.NullOr(C.NonNegativeInt.check(Schema.makeFilter(Number.isSafeInteger))),
+  }),
+  Schema.Struct({
+    phase: Schema.Literal("closed"),
+    ownedSession: Schema.Literals(["stopped", "unknown"]),
+    pendingOwnedWork: Schema.Literals(["none", "unknown"]),
+    remoteStop: Schema.Literal("unknown"),
+    descendants: Schema.Literal("unknown"),
+    toolAdmission: Schema.Literals(["closed", "unknown"]),
+    toolsDrained: Schema.Literals(["drained", "unknown"]),
+  }),
+]);
+export type T3ProviderProgress = typeof T3ProviderProgress.Type;
+const t3PhaseRank = {
+  prepared: 0,
+  "dispatch-reserved": 1,
+  initialized: 2,
+  terminal: 3,
+  closed: 4,
+} as const;
+const decodeT3Progress = Schema.decodeUnknownEffect(T3ProviderProgress, {
+  onExcessProperty: "error",
+});
+const decodeT3Facts = Schema.decodeUnknownEffect(C.T3ProviderExecutionFacts);
 const decodeNativeProgress = Schema.decodeUnknownEffect(NativeProgress, {
   onExcessProperty: "error",
 });
@@ -367,6 +436,11 @@ export class ReviewStore extends Context.Service<
         | "chat-completions-request"
         | "native-dispatch",
     ) => Effect.Effect<RequestReservation, C.ReviewError>;
+    /** Empty-focus scanner completion cannot confer candidate or evidence authority. */
+    readonly validateScannerTriage: (
+      task: C.RoleTask,
+      candidateIds: ReadonlyArray<C.FindingId>,
+    ) => Effect.Effect<void, C.ReviewError>;
     readonly registerCheckIntent: (
       task: C.RoleTask,
       request: C.CheckRequest,
@@ -398,11 +472,22 @@ export class ReviewStore extends Context.Service<
       attemptId: string,
       output: C.RunnerResult,
     ) => Effect.Effect<"completed" | "cancelled" | "expired", C.ReviewError>;
+    /** Accept T3 completion only from the original monotonic provider facts and retained authority. */
+    readonly completeT3ProviderTask: (
+      task: C.RoleTask,
+      attemptId: string,
+      output: C.RunnerResult,
+    ) => Effect.Effect<"completed" | "cancelled" | "expired", C.ReviewError>;
     /** Backend-only: the trusted native transport reports monotonic observed facts. */
     readonly recordNativeProgress: (
       taskId: C.TaskId,
       attemptId: string,
       fact: NativeProgress,
+    ) => Effect.Effect<void, C.ReviewError>;
+    readonly recordT3ProviderProgress: (
+      taskId: C.TaskId,
+      attemptId: string,
+      fact: T3ProviderProgress,
     ) => Effect.Effect<void, C.ReviewError>;
     readonly listAttempts: (
       id: C.ReviewId,
@@ -652,6 +737,86 @@ const make = Effect.gen(function* () {
     }
     return limits;
   });
+  // Scanner leads can justify investigation dispatch, never a finding or a candidate assessment.
+  const requireScannerLead = Effect.fnUntraced(function* (task: C.RoleTask) {
+    const denied = () =>
+      error("TASK_DENIED", "The scanner investigation has no retained lead authority.");
+    const registered = yield* read("review_tasks", task.id, C.RoleTask);
+    if (!registered || canonical(registered) !== canonical(task)) return yield* denied();
+    const rows = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${task.reviewId} AND json_extract(body, '$.type') IN ('diagnostic.leads', 'diagnostic.retained')`;
+    const events = yield* Effect.forEach(rows, (row) => parse(C.ReviewEvent, row.body));
+    for (const id of task.contextArtifactIds) {
+      const artifact = yield* read("review_artifacts", id, StoredArtifact);
+      if (artifact?.kind !== "diagnostic-leads") continue;
+      if (
+        artifact.reviewId !== task.reviewId ||
+        artifact.snapshotId !== task.snapshotId ||
+        artifact.digest !== Result.digest(Result.canonicalJson(artifact.content))
+      )
+        return yield* denied();
+      const leads = yield* decodeDiagnosticLeads(artifact.content).pipe(Effect.mapError(denied));
+      const retainedId = `diagnostic-observation-${leads.observationId}`;
+      const retained = yield* read("review_artifacts", retainedId, StoredArtifact);
+      if (
+        !retained ||
+        retained.kind !== "diagnostic-observation" ||
+        retained.reviewId !== task.reviewId ||
+        retained.snapshotId !== task.snapshotId ||
+        retained.digest !== Result.digest(Result.canonicalJson(retained.content)) ||
+        id !== `diagnostic-leads-${leads.observationId}`
+      )
+        return yield* denied();
+      const observation = yield* decodeDiagnosticObservation(retained.content).pipe(
+        Effect.mapError(denied),
+      );
+      if (
+        observation.id !== leads.observationId ||
+        observation.request.snapshotId !== task.snapshotId ||
+        !["completed", "partial"].includes(observation.outcome) ||
+        canonical(leads.leads) !==
+          canonical(observation.alerts.map((alert) => ({ kind: "scanner-lead", alert })))
+      )
+        return yield* denied();
+      const leadEvent = events.find(
+        (event) =>
+          event.reviewId === task.reviewId &&
+          event.type === "diagnostic.leads" &&
+          event.payload.artifactId === id &&
+          event.payload.observationId === observation.id &&
+          event.payload.outcome === observation.outcome &&
+          event.payload.handler === "information",
+      );
+      const retainedEvent = events.find(
+        (event) =>
+          event.reviewId === task.reviewId &&
+          event.type === "diagnostic.retained" &&
+          event.payload.artifactId === retainedId &&
+          event.payload.tool === observation.request.tool &&
+          event.payload.snapshotId === observation.request.snapshotId &&
+          event.payload.configurationDigest === observation.request.configurationDigest &&
+          event.payload.advisoryDigest === observation.request.advisoryDigest &&
+          event.payload.handler === "information",
+      );
+      if (!leadEvent || !retainedEvent || leadEvent.sequence >= retainedEvent.sequence)
+        return yield* denied();
+      for (const alert of observation.alerts) {
+        const raw = yield* read("review_artifacts", alert.rawArtifactId, StoredArtifact);
+        if (
+          !observation.artifactIds.includes(alert.rawArtifactId) ||
+          !raw ||
+          raw.kind !== "diagnostic-raw" ||
+          raw.reviewId !== task.reviewId ||
+          raw.snapshotId !== task.snapshotId ||
+          raw.digest !== Result.digest(Result.canonicalJson(raw.content))
+        )
+          return yield* denied();
+      }
+      return;
+    }
+    return yield* denied();
+  });
   const requireRegisteredFocus = Effect.fnUntraced(function* (task: C.RoleTask) {
     const saved = yield* read("review_artifacts", `task-focus-${task.id}`, StoredArtifact);
     if (
@@ -668,9 +833,12 @@ const make = Effect.gen(function* () {
       new Set(focus.findingIds).size !== focus.findingIds.length ||
       saved.digest !== Result.digest(Result.canonicalJson(focus)) ||
       (task.role === "discovery" && focus.findingIds.length !== 0) ||
-      (["investigation", "challenge"].includes(task.role) && focus.findingIds.length !== 1)
+      (task.role === "challenge" && focus.findingIds.length !== 1) ||
+      (task.role === "investigation" && focus.findingIds.length > 1)
     )
       return yield* error("TASK_DENIED", "The role focus is not an exact registered binding.");
+    if (task.role === "investigation" && focus.findingIds.length === 0)
+      yield* requireScannerLead(task);
     for (const id of focus.findingIds) {
       const owners = yield* sql<{
         review_id: string;
@@ -679,6 +847,43 @@ const make = Effect.gen(function* () {
         return yield* error("ownership", "The focused candidate belongs to another review.");
     }
     return focus;
+  });
+  const validateScannerTriage = Effect.fnUntraced(function* (
+    task: C.RoleTask,
+    candidateIds: ReadonlyArray<C.FindingId>,
+  ) {
+    const denied = () => error("TASK_DENIED", "The scanner completion is not bound to this task.");
+    if (task.role !== "investigation") return yield* denied();
+    const focus = yield* requireRegisteredFocus(task);
+    if (
+      focus.findingIds.length !== 0 ||
+      candidateIds.length > 64 ||
+      new Set(candidateIds).size !== candidateIds.length
+    )
+      return yield* denied();
+    const rows = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${task.reviewId} AND json_extract(body, '$.type') = 'candidate.submitted'`;
+    const events = yield* Effect.forEach(rows, (row) => parse(C.ReviewEvent, row.body));
+    for (const id of candidateIds) {
+      const owners = yield* sql<{
+        review_id: string;
+        body: string;
+      }>`SELECT review_id, body FROM review_candidates WHERE id = ${id}`;
+      if (owners[0]?.review_id !== task.reviewId) return yield* denied();
+      const candidate = yield* parse(C.Candidate, owners[0].body);
+      if (
+        !events.some(
+          (event) =>
+            event.payload.handler === "information" &&
+            event.payload.taskId === task.id &&
+            event.payload.snapshotId === task.snapshotId &&
+            event.payload.findingId === id &&
+            event.payload.candidateDigest === Result.digest(Result.canonicalJson(candidate)),
+        )
+      )
+        return yield* denied();
+    }
   });
   const requireAssessmentFocus = Effect.fnUntraced(function* (task: C.RoleTask) {
     const focus = yield* requireRegisteredFocus(task);
@@ -706,12 +911,12 @@ const make = Effect.gen(function* () {
       ].includes(kind)
     )
       return yield* error("TASK_DENIED", "The request is not an active registered task.");
-    yield* requireRegisteredFocus(task);
+    const focus = yield* requireRegisteredFocus(task);
     const limits = yield* requireTaskDeadline(job, task);
     const limit = limits.modelRequests;
     if (task.remaining.modelRequests > limit)
       return yield* error("TASK_DENIED", "The task exceeds the accepted request limit.");
-    if (["investigation", "challenge"].includes(task.role)) {
+    if (["investigation", "challenge"].includes(task.role) && focus.findingIds.length === 1) {
       const findingId = yield* requireAssessmentFocus(task);
       const prior = yield* sql<{
         body: string;
@@ -723,13 +928,12 @@ const make = Effect.gen(function* () {
           typeof event.payload.taskId === "string"
             ? yield* read("review_tasks", event.payload.taskId, C.RoleTask)
             : null;
-        if (
-          producer &&
-          ["investigation", "challenge"].includes(producer.role) &&
-          producer.reviewId === job.id &&
-          (yield* requireAssessmentFocus(producer)) === findingId
-        )
-          candidateRequests++;
+        if (!producer || producer.reviewId !== job.id)
+          return yield* error("TASK_DENIED", "A prior request has no registered review producer.");
+        if (["investigation", "challenge"].includes(producer.role)) {
+          const priorFocus = yield* requireRegisteredFocus(producer);
+          if (priorFocus.findingIds[0] === findingId) candidateRequests++;
+        }
       }
       const interventions = Math.min(
         limits.interventionsPerCandidate,
@@ -941,13 +1145,19 @@ const make = Effect.gen(function* () {
     if (
       (attempt.native !== undefined && canonical(attempt.native) !== canonical(existing?.native)) ||
       (attempt.nativePrivate !== undefined &&
-        canonical(attempt.nativePrivate) !== canonical(existing?.nativePrivate))
+        canonical(attempt.nativePrivate) !== canonical(existing?.nativePrivate)) ||
+      (attempt.providerReview !== undefined &&
+        canonical(attempt.providerReview) !== canonical(existing?.providerReview)) ||
+      (existing?.providerReview !== undefined && attempt.remoteStop !== "unknown")
     )
       return yield* error("conflict", "Observed native facts cannot be replaced.");
     const merged: StoredAttempt = {
       ...attempt,
       ...(existing?.native === undefined ? {} : { native: existing.native }),
       ...(existing?.nativePrivate === undefined ? {} : { nativePrivate: existing.nativePrivate }),
+      ...(existing?.providerReview === undefined
+        ? {}
+        : { providerReview: existing.providerReview }),
     };
     if (
       existing &&
@@ -1072,6 +1282,106 @@ const make = Effect.gen(function* () {
     });
     return admission;
   }, transaction);
+  const settlementEvents = (task: C.RoleTask) =>
+    sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${task.reviewId} AND (sequence = 1 OR json_extract(body, '$.payload.taskId') = ${task.id}) ORDER BY sequence`.pipe(
+      Effect.flatMap((rows) => Effect.forEach(rows, (row) => parse(C.ReviewEvent, row.body))),
+    );
+  // Claude and T3 keep separate fact validation, then share one serialized admission and commit.
+  const settleTrustedTask = Effect.fnUntraced(function* (
+    task: C.RoleTask,
+    saved: C.RoleTask,
+    attempt: StoredAttempt,
+    job: C.ReviewJob,
+    output: C.RunnerResult,
+    facts: { readonly native?: C.NativeExecutionFacts },
+    events: ReadonlyArray<C.ReviewEvent>,
+  ) {
+    const dispatches = events.filter((event) => event.type === "task.dispatch");
+    const dispatch = dispatches.length === 1 ? dispatches[0] : undefined;
+    const accepted = events.find((event) => event.sequence === 1);
+    if (
+      !dispatch ||
+      dispatch.payload.attemptId !== attempt.id ||
+      dispatch.payload.handler !== "dispatch" ||
+      !Number.isFinite(Date.parse(dispatch.at)) ||
+      !accepted ||
+      accepted.type !== "review.accepted" ||
+      !Number.isFinite(Date.parse(accepted.at))
+    )
+      return yield* error(
+        "ownership",
+        "The native completion has no original accepted dispatch deadline.",
+      );
+    // This transaction serializes against updateJob: admission and all accepted output share a commit.
+    let admission: "completed" | "cancelled" | "expired" = "completed";
+    if (job.cancellationReason !== null || job.state === "cancelling" || job.state === "cancelled")
+      admission = "cancelled";
+    else {
+      if (job.state !== "running")
+        return yield* error("TASK_DENIED", "The review no longer admits native completion.");
+      const deadline = yield* requireTaskDeadline(job, saved).pipe(
+        Effect.mapError(mapError),
+        Effect.result,
+      );
+      if (deadline._tag === "Failure") {
+        if (deadline.failure.code !== "TIME_LIMIT") return yield* deadline.failure;
+        admission = "expired";
+      }
+    }
+    if (admission !== "completed") {
+      yield* sql`UPDATE review_attempts SET state = 'cancelled', remote_stop = 'unknown', body = ${canonical({ ...attempt, state: "cancelled", remoteStop: "unknown" })} WHERE id = ${attempt.id}`;
+      yield* appendNextRaw(job.id, {
+        type: "task.limited",
+        handler: "information",
+        at: new Date().toISOString(),
+        payload: {
+          taskId: task.id,
+          role: task.role,
+          code: admission === "cancelled" ? "CANCELLED" : "TIME_LIMIT",
+          ...facts,
+          remoteStop: "unknown",
+        },
+      });
+      return admission;
+    }
+    const artifact = yield* decode(StoredArtifact, {
+      id: `role-output-${task.id}`,
+      reviewId: job.id,
+      snapshotId: task.snapshotId,
+      kind: "role-artifact",
+      content: output.artifact,
+      digest: Result.digest(Result.canonicalJson(output.artifact)),
+    });
+    yield* allowedSnapshot(job, artifact.snapshotId);
+    yield* immutable(
+      "review_artifacts",
+      "id",
+      artifact.id,
+      canonical(artifact),
+      sql`INSERT INTO review_artifacts (id, review_id, snapshot_id, body) VALUES (${artifact.id}, ${artifact.reviewId}, ${artifact.snapshotId}, ${canonical(artifact)})`,
+    );
+    yield* sql`UPDATE review_attempts SET state = 'completed', remote_stop = 'unknown', body = ${canonical({ ...attempt, state: "completed", remoteStop: "unknown" })} WHERE id = ${attempt.id}`;
+    yield* appendNextRaw(job.id, {
+      type: "task.completed",
+      handler: "information",
+      at: new Date().toISOString(),
+      payload: {
+        taskId: task.id,
+        role: task.role,
+        artifactId: artifact.id,
+        ...facts,
+        requestedConnectionId: task.route.connectionId,
+        requestedModel: task.route.model,
+        actualConnectionId: output.actualConnectionId,
+        actualModel: output.actualModel,
+        usage: output.usage,
+        remoteStop: "unknown",
+      },
+    });
+    return admission;
+  }, Effect.mapError(mapError));
   const completeNativeTask = Effect.fn("ReviewStore.completeNativeTask")(function* (
     input: C.RoleTask,
     attemptId: string,
@@ -1147,95 +1457,187 @@ const make = Effect.gen(function* () {
         "ownership",
         "The native completion does not match the owned producing facts.",
       );
-    const dispatches = yield* sql<{
-      body: string;
-    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'task.dispatch' AND json_extract(body, '$.payload.taskId') = ${task.id}`;
-    const dispatch =
-      dispatches.length === 1 ? yield* parse(C.ReviewEvent, dispatches[0]!.body) : null;
-    const acceptedRows = yield* sql<{
-      body: string;
-    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND sequence = 1`;
-    const accepted = acceptedRows[0] ? yield* parse(C.ReviewEvent, acceptedRows[0].body) : null;
+    return yield* settleTrustedTask(
+      task,
+      saved,
+      attempt,
+      job,
+      output,
+      { native },
+      yield* settlementEvents(task),
+    );
+  }, transaction);
+  const completeT3ProviderTask = Effect.fn("ReviewStore.completeT3ProviderTask")(function* (
+    input: C.RoleTask,
+    attemptId: string,
+    result: C.RunnerResult,
+  ) {
+    const task = yield* decode(C.RoleTask, input);
+    const output = yield* decode(C.RunnerResult, result);
+    const saved = yield* read("review_tasks", task.id, C.RoleTask);
+    const attempt = yield* read("review_attempts", attemptId, StoredAttempt);
+    const job = yield* requireJob(task.reviewId);
+    const route = job.profile.routes[task.role];
     if (
-      !dispatch ||
-      dispatch.payload.attemptId !== attempt.id ||
-      dispatch.payload.handler !== "dispatch" ||
-      !Number.isFinite(Date.parse(dispatch.at)) ||
-      !accepted ||
-      accepted.type !== "review.accepted" ||
-      !Number.isFinite(Date.parse(accepted.at))
+      !saved ||
+      canonical(saved) !== canonical(task) ||
+      task.snapshotId !== job.snapshotId ||
+      !attempt ||
+      attempt.state !== "running" ||
+      attempt.taskId !== task.id ||
+      attempt.requestDigest !== Result.digest(Result.canonicalJson(saved)) ||
+      task.route.nativeContract !== "native-trusted-host-v1" ||
+      (canonical(task.route) !== canonical(route) &&
+        canonical(task.route) !==
+          canonical(route.fallback ? { ...route.fallback, fallback: null } : null))
+    )
+      return yield* error("ownership", "The provider completion is not the original running task.");
+    const rows = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_configuration_connections WHERE id = ${task.route.connectionId}`;
+    if (!rows[0])
+      return yield* error("ownership", "The producing provider connection is unavailable.");
+    const connection = yield* parse(C.T3ProviderConnectionConfiguration, rows[0].body);
+    const profiles = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_configuration_profile_versions WHERE id = ${job.input.profileId} AND version = ${job.input.profileVersion}`;
+    const profile = profiles[0]
+      ? yield* parse(Configuration.ProfileConfiguration, profiles[0].body)
+      : null;
+    const key = yield* CapabilityKey.deriveKey(connection, task.route.model, task.role);
+    const bindings = yield* sql<{
+      body: string;
+      key_digest: string;
+      task_id: string;
+      review_id: string;
+    }>`SELECT body, key_digest, task_id, review_id FROM review_attempt_capabilities WHERE attempt_id = ${attempt.id}`;
+    const binding = bindings[0] ? yield* parse(C.AttemptCapabilityBinding, bindings[0].body) : null;
+    if (
+      !profile ||
+      canonical(profile.profile) !== canonical(job.profile) ||
+      !binding ||
+      bindings[0]!.task_id !== task.id ||
+      bindings[0]!.review_id !== job.id ||
+      bindings[0]!.key_digest !== CapabilityKey.keyDigest(key) ||
+      binding.attemptId !== attempt.id ||
+      binding.taskId !== task.id ||
+      binding.reviewId !== job.id ||
+      binding.requestDigest !== attempt.requestDigest ||
+      binding.keyDigest !== CapabilityKey.keyDigest(key) ||
+      canonical(binding.key) !== canonical(key)
     )
       return yield* error(
         "ownership",
-        "The native completion has no original accepted dispatch deadline.",
+        "The provider completion lost its saved profile or capability authority.",
       );
-    // This transaction serializes against updateJob: admission and all accepted output share a commit.
-    let admission: "completed" | "cancelled" | "expired" = "completed";
-    if (job.cancellationReason !== null || job.state === "cancelling" || job.state === "cancelled")
-      admission = "cancelled";
-    else {
-      if (job.state !== "running")
-        return yield* error("TASK_DENIED", "The review no longer admits native completion.");
-      const deadline = yield* requireTaskDeadline(job, saved).pipe(
-        Effect.mapError(mapError),
-        Effect.result,
+    const facts = attempt.providerReview;
+    const usage = facts
+      ? {
+          controllableDispatches: facts.dispatchCount,
+          nativeInternalRequests: facts.internalRequests,
+          nativeCost: facts.cost,
+          inputTokens: facts.inputTokens,
+          outputTokens: facts.outputTokens,
+        }
+      : null;
+    if (
+      !facts ||
+      attempt.native !== undefined ||
+      attempt.nativePrivate !== undefined ||
+      facts.contract !== task.route.nativeContract ||
+      facts.taskId !== task.id ||
+      facts.attemptId !== attempt.id ||
+      facts.connectionId !== connection.id ||
+      facts.connectionIdentity !== connection.identity ||
+      facts.providerInstanceId !== connection.providerInstanceId ||
+      facts.bindingIdentity !== connection.bindingIdentity ||
+      facts.reviewProfileId !== connection.reviewProfileId ||
+      facts.bridgeVersion !== connection.bridgeVersion ||
+      facts.dispatchCount !== 1 ||
+      facts.reservationSequence === null ||
+      facts.initialization !== "accepted" ||
+      facts.observedRuntimeVersion === null ||
+      facts.qualificationEvidenceId === null ||
+      facts.actualModel !== task.route.model ||
+      facts.actualModel === "unknown" ||
+      facts.terminal !== "completed" ||
+      facts.ownedSession !== "stopped" ||
+      facts.pendingOwnedWork !== "none" ||
+      facts.toolAdmission !== "closed" ||
+      facts.toolsDrained !== "drained" ||
+      output.status !== "completed" ||
+      output.artifact === null ||
+      output.artifact.role !== task.role ||
+      output.native !== undefined ||
+      output.actualConnectionId !== connection.id ||
+      output.actualModel !== facts.actualModel ||
+      output.remoteStop !== "unknown" ||
+      canonical(output.providerReview) !== canonical(facts) ||
+      canonical(output.usage) !== canonical(usage)
+    )
+      return yield* error(
+        "ownership",
+        "The provider completion does not match its owned producing facts.",
       );
-      if (deadline._tag === "Failure") {
-        if (deadline.failure.code !== "TIME_LIMIT") return yield* deadline.failure;
-        admission = "expired";
-      }
-    }
-    if (admission !== "completed") {
-      yield* sql`UPDATE review_attempts SET state = 'cancelled', remote_stop = 'unknown', body = ${canonical({ ...attempt, state: "cancelled", remoteStop: "unknown" })} WHERE id = ${attempt.id}`;
-      yield* appendNextRaw(job.id, {
-        type: "task.limited",
-        handler: "information",
-        at: new Date().toISOString(),
-        payload: {
-          taskId: task.id,
-          role: task.role,
-          code: admission === "cancelled" ? "CANCELLED" : "TIME_LIMIT",
-          native,
-          remoteStop: "unknown",
-        },
-      });
-      return admission;
-    }
-    const artifact = yield* decode(StoredArtifact, {
-      id: `role-output-${task.id}`,
-      reviewId: job.id,
-      snapshotId: task.snapshotId,
-      kind: "role-artifact",
-      content: output.artifact,
-      digest: Result.digest(Result.canonicalJson(output.artifact)),
-    });
-    yield* allowedSnapshot(job, artifact.snapshotId);
-    yield* immutable(
-      "review_artifacts",
-      "id",
-      artifact.id,
-      canonical(artifact),
-      sql`INSERT INTO review_artifacts (id, review_id, snapshot_id, body) VALUES (${artifact.id}, ${artifact.reviewId}, ${artifact.snapshotId}, ${canonical(artifact)})`,
-    );
-    yield* sql`UPDATE review_attempts SET state = 'completed', remote_stop = 'unknown', body = ${canonical({ ...attempt, state: "completed", remoteStop: "unknown" })} WHERE id = ${attempt.id}`;
-    yield* appendNextRaw(job.id, {
-      type: "task.completed",
-      handler: "information",
-      at: new Date().toISOString(),
-      payload: {
-        taskId: task.id,
-        role: task.role,
-        artifactId: artifact.id,
-        native,
-        requestedConnectionId: task.route.connectionId,
-        requestedModel: task.route.model,
-        actualConnectionId: output.actualConnectionId,
-        actualModel: output.actualModel,
-        usage: output.usage,
-        remoteStop: "unknown",
-      },
-    });
-    return admission;
+    const events = yield* settlementEvents(task);
+    const reservations = events.filter((event) => event.type === "model.request-reserved");
+    const progress = events.filter((event) => event.type === "provider-review.progress");
+    if (
+      reservations.length !== 1 ||
+      reservations[0]!.sequence !== facts.reservationSequence ||
+      reservations[0]!.payload.kind !== "native-dispatch" ||
+      progress.length !== 5 ||
+      progress.some(
+        (event) => event.payload.attemptId !== attempt.id || event.payload.late === true,
+      ) ||
+      canonical(progress.map((event) => event.payload.phase)) !==
+        canonical(["prepared", "dispatch-reserved", "initialized", "terminal", "closed"]) ||
+      canonical(progress[4]!.payload.providerReview) !== canonical(facts)
+    )
+      return yield* error(
+        "ownership",
+        "The provider completion lacks its original monotonic progress.",
+      );
+    const prepared = yield* decodeT3Progress(progress[0]!.payload.progress);
+    const reserved = yield* decodeT3Progress(progress[1]!.payload.progress);
+    const initialized = yield* decodeT3Progress(progress[2]!.payload.progress);
+    const terminal = yield* decodeT3Progress(progress[3]!.payload.progress);
+    const closed = yield* decodeT3Progress(progress[4]!.payload.progress);
+    if (
+      prepared.phase !== "prepared" ||
+      prepared.driver !== facts.driver ||
+      prepared.bindingIdentity !== connection.bindingIdentity ||
+      prepared.reviewProfileId !== connection.reviewProfileId ||
+      prepared.bridgeVersion !== connection.bridgeVersion ||
+      reserved.phase !== "dispatch-reserved" ||
+      reserved.reservationSequence !== facts.reservationSequence ||
+      initialized.phase !== "initialized" ||
+      initialized.policy !== "accepted" ||
+      initialized.profileId !== connection.reviewProfileId ||
+      initialized.actualModel !== task.route.model ||
+      initialized.observedRuntimeVersion !== facts.observedRuntimeVersion ||
+      initialized.inventoryDigest !== prepared.inventoryDigest ||
+      initialized.qualification === null ||
+      initialized.qualification.runtimeVersion !== facts.observedRuntimeVersion ||
+      initialized.qualification.model !== task.route.model ||
+      initialized.qualification.role !== task.role ||
+      initialized.qualification.profileId !== connection.reviewProfileId ||
+      initialized.qualification.evidenceId !== facts.qualificationEvidenceId ||
+      terminal.phase !== "terminal" ||
+      terminal.reason !== "completed" ||
+      terminal.inputTokens !== facts.inputTokens ||
+      terminal.outputTokens !== facts.outputTokens ||
+      closed.phase !== "closed" ||
+      closed.ownedSession !== "stopped" ||
+      closed.pendingOwnedWork !== "none" ||
+      closed.toolAdmission !== "closed" ||
+      closed.toolsDrained !== "drained"
+    )
+      return yield* error(
+        "ownership",
+        "The provider completion lacks exact qualification or owned closure.",
+      );
+    return yield* settleTrustedTask(task, saved, attempt, job, output, {}, events);
   }, transaction);
   const recordNativeProgress = Effect.fn("ReviewStore.recordNativeProgress")(function* (
     taskId: C.TaskId,
@@ -1359,6 +1761,239 @@ const make = Effect.gen(function* () {
         ...(late ? { late: true } : {}),
         progress: publicNativeProgress(progress),
         native: next,
+      }),
+    });
+  }, transaction);
+  const recordT3ProviderProgress = Effect.fn("ReviewStore.recordT3ProviderProgress")(function* (
+    taskId: C.TaskId,
+    attemptId: string,
+    input: T3ProviderProgress,
+  ) {
+    const progress = yield* decodeT3Progress(input).pipe(
+      Effect.mapError(() => error("invalid", "Invalid provider review progress.")),
+    );
+    const task = yield* read("review_tasks", taskId, C.RoleTask);
+    const attempt = yield* read("review_attempts", attemptId, StoredAttempt);
+    if (
+      !task ||
+      !attempt ||
+      attempt.taskId !== task.id ||
+      attempt.requestDigest !== Result.digest(Result.canonicalJson(task)) ||
+      attempt.native !== undefined
+    )
+      return yield* error(
+        "ownership",
+        "The provider review attempt is not registered for this task.",
+      );
+    const job = yield* requireJob(task.reviewId);
+    const route = job.profile.routes[task.role];
+    if (
+      task.snapshotId !== job.snapshotId ||
+      task.route.nativeContract !== "native-trusted-host-v1" ||
+      (canonical(task.route) !== canonical(route) &&
+        canonical(task.route) !==
+          canonical(route.fallback ? { ...route.fallback, fallback: null } : null))
+    )
+      return yield* error(
+        "ownership",
+        "The task does not use its original saved provider review route.",
+      );
+    const rows = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_configuration_connections WHERE id = ${task.route.connectionId}`;
+    if (!rows[0])
+      return yield* error("ownership", "The producing provider review connection is unavailable.");
+    const connection = yield* parse(C.T3ProviderConnectionConfiguration, rows[0].body);
+    const history = yield* sql<{
+      body: string;
+    }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'provider-review.progress' AND json_extract(body, '$.payload.attemptId') = ${attempt.id} ORDER BY sequence`;
+    const recorded = yield* Effect.forEach(history, (row) => parse(C.ReviewEvent, row.body));
+    const previous = recorded.find(
+      (event) => event.payload.phase === progress.phase && event.payload.late !== true,
+    );
+    if (previous && canonical(previous.payload.progress) === canonical(progress)) return;
+    const late = progress.phase === "closed" && attempt.state !== "running";
+    if (previous && !late)
+      return yield* nativeConflict(
+        "A different provider review fact is already recorded for this phase.",
+      );
+    if (late) {
+      const acknowledgement = recorded.find(
+        (event) => event.payload.phase === "closed" && event.payload.late === true,
+      );
+      if (acknowledgement) {
+        if (canonical(acknowledgement.payload.progress) === canonical(progress)) return;
+        return yield* nativeConflict("A different late provider review closure is recorded.");
+      }
+    } else {
+      if (attempt.state !== "running")
+        return yield* error("TASK_DENIED", "The provider review attempt is not running.");
+      if (
+        recorded.some(
+          (event) =>
+            event.payload.late !== true &&
+            t3PhaseRank[event.payload.phase as keyof typeof t3PhaseRank] >
+              t3PhaseRank[progress.phase],
+        )
+      )
+        return yield* nativeConflict("Provider review progress cannot move backward.");
+      if (
+        (progress.phase === "prepared" || progress.phase === "dispatch-reserved") &&
+        (!["queued", "running"].includes(job.state) || job.cancellationReason !== null)
+      )
+        return yield* error("TASK_DENIED", "The review no longer admits provider dispatch.");
+    }
+    const current = attempt.providerReview;
+    if (
+      current !== undefined &&
+      (current.taskId !== task.id ||
+        current.attemptId !== attempt.id ||
+        current.connectionId !== connection.id ||
+        current.connectionIdentity !== connection.identity ||
+        current.providerInstanceId !== connection.providerInstanceId ||
+        current.bindingIdentity !== connection.bindingIdentity ||
+        current.reviewProfileId !== connection.reviewProfileId ||
+        current.bridgeVersion !== connection.bridgeVersion)
+    )
+      return yield* nativeConflict(
+        "The provider review facts differ from the original connection.",
+      );
+    if (progress.phase !== "prepared" && current === undefined)
+      return yield* nativeConflict("Provider review progress needs a preparation.");
+    let changes: Partial<C.T3ProviderExecutionFacts> = {};
+    switch (progress.phase) {
+      case "prepared":
+        if (
+          current !== undefined ||
+          progress.bindingIdentity !== connection.bindingIdentity ||
+          progress.reviewProfileId !== connection.reviewProfileId ||
+          progress.bridgeVersion !== connection.bridgeVersion
+        )
+          return yield* nativeConflict(
+            "The prepared provider binding differs from the saved connection.",
+          );
+        changes = { driver: progress.driver };
+        break;
+      case "dispatch-reserved": {
+        if (current!.dispatchCount !== 0)
+          return yield* nativeConflict("The provider review already has a dispatch reservation.");
+        const reservations = yield* sql<{
+          body: string;
+        }>`SELECT body FROM review_events WHERE review_id = ${job.id} AND json_extract(body, '$.type') = 'model.request-reserved' AND json_extract(body, '$.payload.taskId') = ${task.id}`;
+        const events = yield* Effect.forEach(reservations, (row) => parse(C.ReviewEvent, row.body));
+        if (
+          events.length !== 1 ||
+          events[0]!.sequence !== progress.reservationSequence ||
+          events[0]!.payload.kind !== "native-dispatch"
+        )
+          return yield* nativeConflict(
+            "The provider dispatch does not bind this task's one native reservation.",
+          );
+        changes = { dispatchCount: 1, reservationSequence: progress.reservationSequence };
+        break;
+      }
+      case "initialized": {
+        if (current!.dispatchCount !== 1 || current!.initialization !== "not-observed")
+          return yield* nativeConflict("Provider initialization needs one reserved dispatch.");
+        const preparation = recorded.find((event) => event.payload.phase === "prepared");
+        const prepared =
+          preparation === undefined
+            ? undefined
+            : yield* decodeT3Progress(preparation.payload.progress).pipe(
+                Effect.mapError(() => nativeConflict("The provider preparation is unavailable.")),
+              );
+        const qualified = progress.qualification;
+        if (
+          progress.profileId !== connection.reviewProfileId ||
+          prepared?.phase !== "prepared" ||
+          progress.inventoryDigest !== prepared.inventoryDigest ||
+          (progress.policy === "accepted" &&
+            (qualified === null ||
+              qualified.runtimeVersion !== progress.observedRuntimeVersion ||
+              qualified.model !== progress.actualModel ||
+              qualified.model !== task.route.model ||
+              qualified.role !== task.role ||
+              qualified.profileId !== connection.reviewProfileId))
+        )
+          return yield* nativeConflict(
+            "Provider initialization lacks its exact qualified model, role, profile and inventory.",
+          );
+        changes = {
+          initialization: progress.policy,
+          observedRuntimeVersion: progress.observedRuntimeVersion,
+          actualModel: progress.actualModel === task.route.model ? progress.actualModel : "unknown",
+          qualificationEvidenceId: progress.policy === "accepted" ? qualified!.evidenceId : null,
+        };
+        break;
+      }
+      case "terminal":
+        if (
+          current!.terminal !== "not-observed" ||
+          (progress.reason === "completed" && current!.initialization !== "accepted")
+        )
+          return yield* nativeConflict("The provider terminal state is not observable here.");
+        changes = {
+          terminal: progress.reason,
+          inputTokens: progress.inputTokens,
+          outputTokens: progress.outputTokens,
+        };
+        break;
+      case "closed": {
+        const { phase: _phase, ...closure } = progress;
+        changes = closure;
+        break;
+      }
+    }
+    const next = yield* decodeT3Facts({
+      schemaVersion: 1,
+      contract: connection.nativeContract,
+      taskId: task.id,
+      attemptId: attempt.id,
+      connectionId: connection.id,
+      connectionIdentity: connection.identity,
+      providerInstanceId: connection.providerInstanceId,
+      bindingIdentity: connection.bindingIdentity,
+      reviewProfileId: connection.reviewProfileId,
+      bridgeVersion: connection.bridgeVersion,
+      actualModel: "unknown",
+      observedRuntimeVersion: null,
+      qualificationEvidenceId: null,
+      dispatchCount: 0,
+      reservationSequence: null,
+      initialization: "not-observed",
+      terminal: "not-observed",
+      internalRequests: "unknown",
+      cost: "unknown",
+      inputTokens: null,
+      outputTokens: null,
+      ownedSession: "unknown",
+      pendingOwnedWork: "unknown",
+      remoteStop: "unknown",
+      descendants: "unknown",
+      toolAdmission: "unknown",
+      toolsDrained: "unknown",
+      limitations: nativeLimitations,
+      ...current,
+      ...changes,
+    }).pipe(
+      Effect.mapError(() =>
+        nativeConflict("Provider review facts are not a valid closed observation."),
+      ),
+    );
+    if (!late)
+      yield* sql`UPDATE review_attempts SET body = ${canonical({ ...attempt, providerReview: next })} WHERE id = ${attempt.id}`;
+    yield* appendNextRaw(job.id, {
+      type: "provider-review.progress",
+      handler: "information",
+      intentId: `provider-review:${attempt.id}:${progress.phase}${late ? ":late" : ""}`,
+      at: DateTime.formatIso(yield* DateTime.now),
+      payload: yield* decode(C.JsonObject, {
+        taskId: task.id,
+        attemptId: attempt.id,
+        phase: progress.phase,
+        ...(late ? { late: true } : {}),
+        progress,
+        providerReview: next,
       }),
     });
   }, transaction);
@@ -1645,8 +2280,10 @@ const make = Effect.gen(function* () {
     putTask,
     putAttempt,
     recordNativeProgress,
+    recordT3ProviderProgress,
     completeDirectTask,
     completeNativeTask,
+    completeT3ProviderTask,
     putCandidate,
     putObservation,
     putDecision,
@@ -1659,6 +2296,8 @@ const make = Effect.gen(function* () {
     append: (event) => transaction(appendRaw(event)),
     appendNext,
     reserveRequest,
+    validateScannerTriage: (task, ids) =>
+      validateScannerTriage(task, ids).pipe(Effect.mapError(mapError)),
     registerCheckIntent,
     getSnapshot: (id) =>
       read("review_snapshots", id, C.SourceSnapshot).pipe(Effect.mapError(mapError)),

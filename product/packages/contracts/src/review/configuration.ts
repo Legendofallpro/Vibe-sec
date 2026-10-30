@@ -1,12 +1,48 @@
-import * as Schema from "effect/Schema";
+import { Effect, Schema, SchemaParser, SchemaTransformation } from "effect";
 import * as Review from "./contracts.ts";
 import { AuthSessionId, NonNegativeInt, PositiveInt, ProjectId } from "../baseSchemas.ts";
-import { ProviderInstanceId } from "../providerInstance.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "../providerInstance.ts";
 
 /** Opaque local identities never select a pathname or a wildcard grant. */
 export const ReviewConfigurationId = Schema.String.check(
   Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$/),
 );
+const t3ProviderConnectionShape = Schema.Struct({
+  id: Review.ConnectionId.check(Schema.makeFilter(Schema.is(ReviewConfigurationId))),
+  identity: ReviewConfigurationId,
+  label: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(128),
+    Schema.isPattern(/^[^\r\n\0/\\]+$/),
+  ),
+  kind: Schema.Literal("t3-provider"),
+  nativeContract: Review.NativeContract,
+  providerInstanceId: ProviderInstanceId,
+  bindingIdentity: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+  reviewProfileId: ReviewConfigurationId,
+  bridgeVersion: Schema.Literal("t3-review-bridge-v1"),
+});
+/** Owner intent selects an existing instance; the server resolves its private binding. */
+export const T3ProviderReviewConnectionCommand = Schema.Struct({
+  kind: t3ProviderConnectionShape.fields.kind,
+  nativeContract: t3ProviderConnectionShape.fields.nativeContract,
+  providerInstanceId: t3ProviderConnectionShape.fields.providerInstanceId,
+  reviewProfileId: t3ProviderConnectionShape.fields.reviewProfileId,
+  label: t3ProviderConnectionShape.fields.label,
+});
+/** Backend immutable selection. Saving it does not qualify a runtime. */
+export const T3ProviderConnectionConfiguration = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    t3ProviderConnectionShape,
+    SchemaTransformation.transformEffect<typeof t3ProviderConnectionShape.Encoded, unknown>({
+      decode: SchemaParser.decodeUnknownEffect(t3ProviderConnectionShape, {
+        onExcessProperty: "error",
+      }),
+      encode: (value) => Effect.succeed(value),
+    }),
+  ),
+);
+export type T3ProviderConnectionConfiguration = typeof T3ProviderConnectionConfiguration.Type;
 export const ReviewDocumentPath = Schema.String.check(
   Schema.isMaxLength(1024),
   Schema.makeFilter(
@@ -131,6 +167,7 @@ const publicNativeConnection = Schema.Union([
   Schema.Struct({
     contract: Review.NativeContract,
     providerInstanceId: ProviderInstanceId,
+    reviewProfileId: Schema.optionalKey(ReviewConfigurationId),
     configuration: ReviewAvailability,
     credential: Schema.Struct({
       mechanism: Schema.Literal("native"),
@@ -142,6 +179,7 @@ const publicNativeConnection = Schema.Union([
 export const PublicReviewConnection = Schema.Struct({
   id: SavedReviewRoute.fields.connectionId,
   kind: Schema.Literals([
+    "t3-provider",
     "claude-native",
     "openai-responses",
     "anthropic-messages",
@@ -205,7 +243,7 @@ export const PublicReviewSettings = Schema.Struct({
     Schema.Array(
       Schema.Struct({
         providerInstanceId: ProviderInstanceId,
-        driver: Schema.Literal("claudeAgent"),
+        driver: ProviderDriverKind,
         availability: ReviewAvailability,
       }),
     ),

@@ -144,11 +144,12 @@ const make = Effect.gen(function* () {
           );
         const connection = Object.freeze({ ...configured });
         const endpoint = yield* validateEndpoint(connection.endpoint);
+        const triage = yield* Tools.scannerTriage(store, task);
         const projections = yield* Effect.try({
           try: () =>
             MessagesSchema.project([
               ...Tools.toolDefinitions.map((tool) => Tools.inputSchema(tool.schema)),
-              MessagesSchema.roleSchema(task.role),
+              MessagesSchema.roleSchema(task.role, triage),
             ]),
           catch: () =>
             Runner.error(

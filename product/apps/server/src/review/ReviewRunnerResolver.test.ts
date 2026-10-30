@@ -28,6 +28,9 @@ import * as Tools from "./runners/ReviewTools.ts";
 import * as Containers from "./worker/ContainerController.ts";
 import * as Spec from "./runners/NativeLaunchSpec.ts";
 import * as Result from "./worker/VitestResult.ts";
+const decodeT3Connection = Schema.decodeUnknownEffect(
+  Configuration.T3ProviderConnectionConfiguration,
+);
 const decodePreparedSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot);
 const decodePreparedExecution = Schema.decodeUnknownSync(
   Configuration.ReviewExecutionConfigurationV2,
@@ -2359,3 +2362,67 @@ it.effect("synthetic_preparation_cannot_promote_capability_or_native_support", (
     expect(rig.requests).toEqual([]);
   }).pipe(Effect.provide(rig.layer));
 });
+
+it.effect(
+  "retained T3 selections remain unavailable before entering a direct or historical native runner",
+  () => {
+    const rig = fixture();
+    return Effect.gen(function* () {
+      yield* seed;
+      const configuration = yield* Configuration.ReviewConfigurationStore;
+      const reviews = yield* Reviews.ReviewStore;
+      const t3 = yield* decodeT3Connection({
+        id: "t3-unqualified",
+        identity: "t3-revision",
+        label: "T3 review",
+        kind: "t3-provider",
+        nativeContract: "native-trusted-host-v1",
+        providerInstanceId: "opencode-work",
+        bindingIdentity: "a".repeat(64),
+        reviewProfileId: "profile-v1",
+        bridgeVersion: "t3-review-bridge-v1",
+      });
+      yield* configuration.putConnection(t3);
+      const t3Profile = {
+        ...profile,
+        version: 2,
+        routes: {
+          ...profile.routes,
+          discovery: {
+            ...route,
+            connectionId: t3.id,
+            model: "opencode-go/model",
+            nativeContract: "native-trusted-host-v1" as const,
+          },
+        },
+      };
+      yield* configuration.appendProfile({ profile: t3Profile, executionId: execution.id }, 1);
+      const t3Job = {
+        ...job,
+        id: C.ReviewId.make("t3-unqualified-job"),
+        input: {
+          ...job.input,
+          profileVersion: 2,
+          nativeContractIntent: "native-trusted-host-v1" as const,
+        },
+        profile: t3Profile,
+      };
+      yield* reviews.accept(t3Job, "owner", "t3-unqualified", "digest");
+      const task = taskFor(t3Job, "t3-unqualified-task");
+      yield* registerTask(reviews, task);
+      const resolver = yield* Resolver.ReviewRunnerResolver;
+      expect(yield* resolver.resolveConnection(t3.id)).toEqual(t3);
+      const signal = yield* Effect.abortSignal;
+      const failure = yield* Effect.flip(
+        resolver
+          .run(task, tools, signal, PreparationRig.legacyInput)
+          .pipe(Effect.provideService(Runner.RequestBudget, budgetFor(reviews))),
+      );
+      expect(failure.code).toBe("T3_PROVIDER_UNAVAILABLE");
+      expect(rig.nativePolicies()).toBe(0);
+      expect(rig.nativeProcesses()).toBe(0);
+      expect(rig.credentialAcquisitions()).toBe(0);
+      expect(rig.requests).toEqual([]);
+    }).pipe(Effect.provide(rig.layer));
+  },
+);

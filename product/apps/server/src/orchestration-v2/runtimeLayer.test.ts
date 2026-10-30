@@ -25,6 +25,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -4356,3 +4357,25 @@ it.layer(TestLayer)("usage-limit recovery", (it) => {
     }),
   );
 });
+
+it.effect(
+  "composed orchestration builds one shared manager for chat and private review admission",
+  () =>
+    Effect.gen(function* () {
+      const memo = yield* Layer.makeMemoMap;
+      let managerBuilds = 0;
+      const observedMemo: Layer.MemoMap = {
+        ...memo,
+        getOrElseMemoize: (layer, scope, build) =>
+          memo.getOrElseMemoize(layer, scope, (_memo, innerScope) => {
+            if (Object.is(layer, ProviderSessionManager.layer)) managerBuilds++;
+            return build(observedMemo, innerScope);
+          }),
+      };
+      const context = yield* Layer.buildWithMemoMap(TestLayer, observedMemo, yield* Effect.scope);
+      const manager = Context.get(context, ProviderSessionManager.ProviderSessionManagerV2);
+      assert.isFunction(manager.open);
+      assert.isFunction(manager.openReview);
+      assert.equal(managerBuilds, 1);
+    }),
+);

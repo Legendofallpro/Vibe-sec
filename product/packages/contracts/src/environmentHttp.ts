@@ -709,6 +709,7 @@ const historicalReviewConnectionCommand = Schema.Union([
   }),
 ]);
 const reviewConnectionCommandShape = Schema.Union([
+  ReviewConfiguration.T3ProviderReviewConnectionCommand,
   trustedNativeReviewConnectionCommand,
   deepSeekReviewConnectionCommand,
   openRouterReviewConnectionCommand,
@@ -716,6 +717,9 @@ const reviewConnectionCommandShape = Schema.Union([
 ]);
 const decodeTrustedNativeReviewConnectionCommand = SchemaParser.decodeUnknownEffect(
   trustedNativeReviewConnectionCommand,
+);
+const decodeT3ProviderReviewConnectionCommand = SchemaParser.decodeUnknownEffect(
+  ReviewConfiguration.T3ProviderReviewConnectionCommand,
 );
 const decodeOpenRouterReviewConnectionCommand = SchemaParser.decodeUnknownEffect(
   openRouterReviewConnectionCommand,
@@ -732,18 +736,16 @@ export const ReviewConnectionCommand = Schema.Unknown.pipe(
     SchemaTransformation.transformEffect<typeof reviewConnectionCommandShape.Encoded, unknown>({
       // Select from raw input before a historical branch can erase an explicit contract.
       decode: (input, options) =>
-        typeof input === "object" && input !== null && "nativeContract" in input
-          ? decodeTrustedNativeReviewConnectionCommand(input, {
+        typeof input === "object" &&
+        input !== null &&
+        "kind" in input &&
+        input.kind === "t3-provider"
+          ? decodeT3ProviderReviewConnectionCommand(input, {
               ...options,
               onExcessProperty: "error",
             })
-          : typeof input === "object" &&
-              input !== null &&
-              "kind" in input &&
-              input.kind === "chat-completions" &&
-              "dialect" in input &&
-              input.dialect === "openrouter-strict-v1"
-            ? decodeOpenRouterReviewConnectionCommand(input, {
+          : typeof input === "object" && input !== null && "nativeContract" in input
+            ? decodeTrustedNativeReviewConnectionCommand(input, {
                 ...options,
                 onExcessProperty: "error",
               })
@@ -752,12 +754,22 @@ export const ReviewConnectionCommand = Schema.Unknown.pipe(
                 "kind" in input &&
                 input.kind === "chat-completions" &&
                 "dialect" in input &&
-                input.dialect === "deepseek-nonthinking-json-v1"
-              ? decodeDeepSeekReviewConnectionCommand(input, {
+                input.dialect === "openrouter-strict-v1"
+              ? decodeOpenRouterReviewConnectionCommand(input, {
                   ...options,
                   onExcessProperty: "error",
                 })
-              : decodeHistoricalReviewConnectionCommand(input, options),
+              : typeof input === "object" &&
+                  input !== null &&
+                  "kind" in input &&
+                  input.kind === "chat-completions" &&
+                  "dialect" in input &&
+                  input.dialect === "deepseek-nonthinking-json-v1"
+                ? decodeDeepSeekReviewConnectionCommand(input, {
+                    ...options,
+                    onExcessProperty: "error",
+                  })
+                : decodeHistoricalReviewConnectionCommand(input, options),
       encode: (value) => Effect.succeed(value),
     }),
   ),

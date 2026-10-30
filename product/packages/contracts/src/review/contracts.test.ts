@@ -3,6 +3,116 @@ import * as Schema from "effect/Schema";
 import * as Contracts from "./contracts.ts";
 const decodeRunnerResult = Schema.decodeUnknownSync(Contracts.RunnerResult);
 const encodeNativeFacts = Schema.encodeSync(Contracts.NativeExecutionFacts);
+const decodeReviewModel = Schema.decodeUnknownSync(Contracts.T3ProviderReviewModel);
+const encodeReviewModel = Schema.encodeSync(Contracts.T3ProviderReviewModel);
+
+describe("exact T3 review model identifiers", () => {
+  it("preserves the literal free suffix for fixed OpenRouter model routes", () => {
+    for (const model of [
+      "openrouter/recursive/flint-v1.0:free",
+      "openrouter/nvidia/nemotron-3-super-120b-a12b:free",
+      "openrouter/Vendor_1/Model.v2-beta:free",
+    ]) {
+      expect(decodeReviewModel(model)).toBe(model);
+      expect(encodeReviewModel(decodeReviewModel(model))).toBe(model);
+    }
+  });
+  it("retains existing unsuffixed identifiers and the 512-byte boundary", () => {
+    for (const model of [
+      "model-id",
+      "opencode/glm-5.3-flash-free",
+      "opencode-go/model-id",
+      "openrouter/vendor/model",
+      "Provider_1/Model.v2-beta",
+      "a".repeat(512),
+      `openrouter/${"a".repeat(496)}:free`,
+    ])
+      expect(decodeReviewModel(model)).toBe(model);
+    expect(() => decodeReviewModel("a".repeat(513))).toThrow();
+    expect(() => decodeReviewModel(`openrouter/${"a".repeat(497)}:free`)).toThrow();
+  });
+  it("refuses other suffixes, providers and unsafe model paths without normalization", () => {
+    for (const model of [
+      "openrouter:free",
+      "openrouter/:free",
+      "openrouter/vendor/:free",
+      "openrouter/vendor//model:free",
+      "openrouter/.model:free",
+      "openrouter/vendor/../model:free",
+      "openrouter/vendor/./model:free",
+      "/openrouter/vendor/model:free",
+      "https://openrouter/vendor/model:free",
+      "openrouter/vendor/model:free?key=value",
+      "openrouter/vendor/model:free#fragment",
+      "openrouter/vendor/model:free/other",
+      "openrouter/vendor:free/model",
+      "openrouter/vendor/model::free",
+      "openrouter/vendor/model:free:free",
+      "openrouter/vendor/model:paid",
+      "openrouter/vendor/model:FREE",
+      "OpenRouter/vendor/model:free",
+      "other/openrouter/vendor/model:free",
+      "opencode/model:free",
+      "opencode/model\n",
+      "openrouter/vendor/model:free ",
+      " openrouter/vendor/model:free",
+      "openrouter/vendor/model:free\n",
+      "openrouter/vendor/model\u0000:free",
+      "openrouter/vendor/modél:free",
+      "openrouter\\vendor\\model:free",
+    ])
+      expect(() => decodeReviewModel(model)).toThrow();
+  });
+});
+
+it("keeps T3 execution facts distinct, closed and conservative", () => {
+  const facts = {
+    schemaVersion: 1,
+    contract: "native-trusted-host-v1",
+    taskId: "task-1",
+    attemptId: "attempt-1",
+    connectionId: "t3-review",
+    connectionIdentity: "revision-1",
+    providerInstanceId: "opencode-work",
+    driver: "opencode",
+    bindingIdentity: "a".repeat(64),
+    reviewProfileId: "profile-v1",
+    bridgeVersion: "t3-review-bridge-v1",
+    actualModel: "opencode-go/model-id",
+    observedRuntimeVersion: null,
+    qualificationEvidenceId: null,
+    dispatchCount: 0,
+    reservationSequence: null,
+    initialization: "not-observed",
+    terminal: "not-observed",
+    internalRequests: "unknown",
+    cost: "unknown",
+    inputTokens: null,
+    outputTokens: null,
+    ownedSession: "unknown",
+    pendingOwnedWork: "unknown",
+    remoteStop: "unknown",
+    descendants: "unknown",
+    toolAdmission: "unknown",
+    toolsDrained: "unknown",
+    limitations: [],
+  };
+  expect(Contracts.T3ProviderExecutionFacts).toBeDefined();
+  const decode = Schema.decodeUnknownSync(Contracts.T3ProviderExecutionFacts);
+  expect(decode(facts)).toEqual(facts);
+  for (const change of [
+    { actualModel: "/private/model" },
+    { actualModel: "https://example/model" },
+    { actualModel: "model\ncontrol" },
+    { inputTokens: -1 },
+    { outputTokens: 0.5 },
+    { outputTokens: Number.MAX_SAFE_INTEGER + 1 },
+    { remoteStop: "confirmed" },
+    { measuredExecutableDigest: "b".repeat(64) },
+    { dispatchCount: 2 },
+  ])
+    expect(() => decode({ ...facts, ...change })).toThrow();
+});
 
 const nativeFacts = {
   schemaVersion: 1,
@@ -45,6 +155,8 @@ const nativeFacts = {
     "REMOTE_STOP_UNKNOWN",
   ],
 };
+
+const decodeTriageArtifact = Schema.decodeUnknownSync(Contracts.RoleArtifact);
 
 describe("review wire boundaries", () => {
   it("native contract facts are closed safe projections and cannot claim remote stop after spawn", () => {
@@ -195,6 +307,21 @@ describe("review wire boundaries", () => {
         }),
       ).toThrow();
     }
+  });
+  it("scanner_triage_has_a_bounded_distinct_honest_completion", () => {
+    const triage = { role: "investigation", mode: "scanner-triage", candidateIds: [] };
+    expect(decodeTriageArtifact(triage)).toEqual(triage);
+    expect(decodeTriageArtifact({ ...triage, candidateIds: ["candidate"] })).toEqual({
+      ...triage,
+      candidateIds: ["candidate"],
+    });
+    for (const invalid of [
+      { ...triage, findingId: "candidate" },
+      { ...triage, evidenceState: "Supported by source evidence" },
+      { ...triage, candidateIds: Array.from({ length: 65 }, (_, i) => `candidate-${i}`) },
+      { ...triage, mode: "unknown" },
+    ])
+      expect(() => decodeTriageArtifact(invalid)).toThrow();
   });
   it("optional_impact_judgment_preserves_legacy_output_and_rejects_evidence_labels", () => {
     const investigation = {

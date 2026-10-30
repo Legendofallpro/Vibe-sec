@@ -662,6 +662,9 @@ const automatedReviewLayerLive = ReviewApplication.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       reviewActiveProjectsLayer,
+      // These same memoized layer values serve chat; review never builds another manager or registry.
+      OrchestrationV2RuntimeLayerLive,
+      ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
       ReviewApplication.sourceReaderLayer,
       ReviewApplication.credentialAccessLayer,
       ReviewResponses.httpLayer,

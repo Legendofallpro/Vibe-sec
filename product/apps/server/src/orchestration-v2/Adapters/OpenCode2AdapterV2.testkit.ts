@@ -12,6 +12,16 @@ import {
   ThreadId,
   type ProviderReplayTranscript,
 } from "@t3tools/contracts";
+import * as C from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+import * as Review from "../ProviderReview.ts";
+import { McpRegistrySettle } from "./OpenCode2Review.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -342,3 +352,380 @@ export const OpenCode2OrchestratorReplayHarness: OrchestratorV2ProviderReplayHar
     ),
   makeProviderAdapterRegistryLayer: makeRegistryLayer,
 };
+
+const encodeReviewJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeReviewBody = Schema.decodeEffect(Schema.fromJsonString(C.JsonObject));
+const decodeReviewLocation = Schema.decodeUnknownEffect(
+  Schema.Struct({ directory: Schema.String }),
+);
+
+export const openCode2ReviewInput: Review.ProviderReviewOpenInput = {
+  owner: {
+    kind: "review",
+    reviewId: C.ReviewId.make("review"),
+    taskId: C.TaskId.make("task"),
+    attemptId: "attempt",
+  },
+  providerSessionId: ProviderSessionId.make("review-session"),
+  modelSelection: {
+    instanceId: ProviderInstanceId.make("opencode"),
+    model: "opencode-go/model",
+    options: [],
+  },
+  bindingIdentity: "a".repeat(64),
+  profileId: "opencode-2-review-v1",
+  location: "/fixture/engine-owned",
+  tools: {
+    endpoint: "http://127.0.0.1:49999/mcp",
+    authorizationHeader: "Bearer task-private",
+    inventoryDigest: "b".repeat(64),
+  },
+};
+export const openCode2ReviewFixture = Effect.fnUntraced(function* (
+  options: {
+    mismatch?:
+      | "model"
+      | "variant"
+      | "location"
+      | "id"
+      | "rules"
+      | "missing-rules"
+      | "instructions"
+      | "mcp";
+    failAt?: string;
+    external?: boolean;
+    version?: string;
+    omitVariant?: boolean;
+    active?: boolean;
+    inbox?: boolean;
+    blockedAt?: string;
+    instanceId?: C.ProviderInstanceId;
+    onMcpRegistration?: (body: C.JsonObject) => Effect.Effect<void>;
+    onPrompt?: (prompt: { sessionId: string; text: string }) => Effect.Effect<void>;
+  } = {},
+) {
+  const version = options.version ?? "2.0.18";
+  const wire = yield* Queue.unbounded<Uint8Array | Deferred.Deferred<void>, Cause.Done>();
+  const wires = new Set([wire]);
+  let firstStream = true;
+  // A real shared server broadcasts to separate event connections. The fence observes
+  // each synthetic transport reader; the real decoder and adapter still decide closure.
+  const framesFor = (queue: typeof wire) =>
+    Stream.fromPull(
+      Effect.succeed(
+        Effect.gen(function* () {
+          while (true) {
+            const frame = yield* Queue.take(queue);
+            if (frame instanceof Uint8Array) {
+              const chunk: [Uint8Array] = [frame];
+              return chunk;
+            }
+            yield* Deferred.succeed(frame, undefined);
+          }
+        }),
+      ),
+    ).pipe(
+      Stream.ensuring(
+        Effect.sync(() => wires.delete(queue)).pipe(Effect.andThen(Queue.end(queue))),
+      ),
+    );
+  yield* Effect.addFinalizer(() => Effect.forEach(wires, Queue.end, { discard: true }));
+  const blocked = yield* Deferred.make<void>();
+  const release = yield* Deferred.make<void>();
+  const requests: Array<{ method: string; path: string; query: string; body: C.JsonObject }> = [];
+  let sessionId = "ses_pending";
+  let location = openCode2ReviewInput.location;
+  let mcpName = "";
+  let selectedModel: unknown = { providerID: "opencode-go", id: "model", variant: "default" };
+  let permissions: unknown = [];
+  let instructionValue: unknown = "";
+  let borrowers = 0;
+  let seq = 0;
+  let promptId = "msg_pending";
+  type SessionState = { location: string; selectedModel: unknown; permissions: unknown };
+  const chatSessions = new Map<string, SessionState>();
+  const nativeInfo = (
+    id = sessionId,
+    state: SessionState = { location, selectedModel, permissions },
+  ) => ({
+    id: options.mismatch === "id" ? "ses_foreign" : id,
+    projectID: "global",
+    model:
+      options.mismatch === "model"
+        ? { providerID: "opencode-go", id: "foreign", variant: "default" }
+        : options.mismatch === "variant"
+          ? { providerID: "opencode-go", id: "model", variant: "other" }
+          : options.omitVariant
+            ? { providerID: "opencode-go", id: "model" }
+            : state.selectedModel,
+    permissions:
+      options.mismatch === "missing-rules"
+        ? undefined
+        : options.mismatch === "rules"
+          ? [{ action: "*", resource: "*", effect: "allow" }]
+          : state.permissions,
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    outcome: "succeeded",
+    time: { created: 1, updated: 2, idle: 2 },
+    location: { directory: options.mismatch === "location" ? "/foreign" : state.location },
+  });
+  const emit = (type: string, data: C.JsonObject) =>
+    Effect.forEach(
+      wires,
+      (queue) =>
+        Queue.offer(
+          queue,
+          Buffer.from(
+            `data: ${encodeReviewJson({ id: `evt_review_${++seq}`, created: 1, type, data, durable: { aggregateID: typeof data.sessionID === "string" ? data.sessionID : sessionId, seq, version: type === "session.tool.success" || type === "session.tool.failed" ? 2 : 1 } })}\n\n`,
+          ),
+        ),
+      { discard: true },
+    );
+  const http = HttpClient.make((request, url) =>
+    Effect.gen(function* () {
+      const body =
+        request.body._tag === "Uint8Array"
+          ? yield* decodeReviewBody(new TextDecoder().decode(request.body.body))
+          : {};
+      const path = decodeURIComponent(url.pathname);
+      requests.push({ method: request.method, path, query: url.search, body });
+      if (options.blockedAt !== undefined && path.endsWith(options.blockedAt)) {
+        yield* Deferred.succeed(blocked, undefined);
+        yield* Deferred.await(release);
+      }
+      if (
+        options.failAt !== undefined &&
+        (path === options.failAt ||
+          path.endsWith(options.failAt) ||
+          (options.failAt === "mcp-add" &&
+            path.startsWith("/api/experimental/mcp/") &&
+            request.method === "PUT"))
+      )
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(
+            encodeReviewJson({ _tag: "UnknownError", message: "private runtime detail" }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      if (path === "/api/event") {
+        const queue = firstStream
+          ? wire
+          : yield* Queue.unbounded<Uint8Array | Deferred.Deferred<void>, Cause.Done>();
+        firstStream = false;
+        wires.add(queue);
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(
+            Stream.toReadableStream(framesFor(queue), { strategy: { highWaterMark: 0 } }),
+            { headers: { "content-type": "text/event-stream" } },
+          ),
+        );
+      }
+      let response: unknown = null;
+      if (path === "/api/info")
+        response = { version, pid: 1, urls: [], paths: { tmp: "/fixture" } };
+      else if (path === "/api/model") response = { data: [] };
+      else if (
+        path === "/api/session" &&
+        request.method === "POST" &&
+        typeof body.id !== "string"
+      ) {
+        const id = `ses_chat_${chatSessions.size + 1}`;
+        const state = {
+          location: (yield* decodeReviewLocation(body.location)).directory,
+          selectedModel: body.model,
+          permissions: body.permissions,
+        };
+        chatSessions.set(id, state);
+        response = { data: nativeInfo(id, state) };
+      } else if (path === "/api/session" && request.method === "POST") {
+        sessionId = typeof body.id === "string" ? body.id : "ses_review";
+        const requestedLocation = yield* decodeReviewLocation(body.location);
+        location = requestedLocation.directory;
+        selectedModel = body.model;
+        permissions = body.permissions;
+        response = { data: nativeInfo() };
+      } else if (path.startsWith("/api/experimental/mcp/") && request.method === "PUT") {
+        mcpName = path.split("/").at(-1)!;
+        // The owned server is connected before the session exists, so registration names the location.
+        location = new URLSearchParams(url.search).get("location[directory]") ?? location;
+        if (options.onMcpRegistration) yield* options.onMcpRegistration(body);
+      } else if (path === "/api/mcp")
+        response = {
+          location: { directory: location },
+          data: [
+            {
+              name: mcpName,
+              status: { status: options.mismatch === "mcp" ? "disabled" : "connected" },
+            },
+            { name: "sibling", status: { status: "connected" } },
+          ],
+        };
+      else if (path.endsWith("/instructions/entries/t3-review") && request.method === "PUT")
+        instructionValue = body.value;
+      else if (path.endsWith("/instructions/entries"))
+        response = {
+          data: [
+            {
+              key: "t3-review",
+              value:
+                options.mismatch === "instructions" ? "foreign instructions" : instructionValue,
+            },
+          ],
+        };
+      else if (path === "/api/session/active")
+        response = {
+          data: options.active
+            ? { [sessionId]: { type: "running" }, ses_sibling: { type: "running" } }
+            : { ses_sibling: { type: "running" } },
+        };
+      else if (path.endsWith("/inbox"))
+        response = {
+          data: options.inbox
+            ? [
+                {
+                  id: promptId,
+                  sessionID: sessionId,
+                  type: "user",
+                  delivery: "steer",
+                  payload: { text: "pending" },
+                  time: { created: 1 },
+                },
+              ]
+            : [],
+        };
+      else if (path.endsWith("/permission") || path.endsWith("/form")) response = { data: [] };
+      else if (path.endsWith("/interrupt")) response = { interrupted: true };
+      else if (path.endsWith("/prompt")) {
+        promptId = typeof body.id === "string" ? body.id : "msg_review";
+        if (options.onPrompt && typeof body.text === "string")
+          yield* options.onPrompt({ sessionId, text: body.text });
+        response = {
+          data: {
+            id: promptId,
+            sessionID: sessionId,
+            time: { created: 1 },
+            type: "user",
+            delivery: "steer",
+            payload: { text: body.text },
+          },
+        };
+      } else if (request.method === "GET" && chatSessions.has(path.split("/").at(-1)!)) {
+        const id = path.split("/").at(-1)!;
+        response = { data: nativeInfo(id, chatSessions.get(id)!) };
+      } else if (request.method === "PUT" && path.endsWith("/permissions")) response = null;
+      else if (path === `/api/session/${sessionId}` && request.method === "GET")
+        response = { data: nativeInfo() };
+      else if (
+        !(path.startsWith("/api/experimental/mcp/") && request.method === "DELETE") &&
+        !(path === `/api/session/${sessionId}` && request.method === "DELETE")
+      )
+        return yield* Effect.die(`Unexpected review fixture operation ${request.method} ${path}`);
+      return HttpClientResponse.fromWeb(
+        request,
+        response === null
+          ? new Response(null, { status: 204 })
+          : new Response(encodeReviewJson(response), {
+              headers: { "content-type": "application/json" },
+            }),
+      );
+    }).pipe(Effect.orDie),
+  );
+  const api = yield* OpenCode2Client.make.pipe(Effect.provideService(HttpClient.HttpClient, http));
+  const connection = {
+    ...(yield* api.connect({ baseUrl: "http://review.fixture", password: "fixture" })),
+    url: "http://review.fixture",
+    version,
+    external: options.external ?? false,
+  };
+  const server = OpenCode2Server.OpenCode2Server.of({
+    withConnection: (use) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          borrowers++;
+        }),
+        () => use(connection),
+        () =>
+          Effect.sync(() => {
+            borrowers--;
+          }),
+      ),
+  });
+  const adapter = yield* OpenCode2AdapterV2.make(
+    options.instanceId ?? ProviderInstanceId.make("opencode"),
+  ).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        IdAllocator.layer,
+        Layer.succeed(OpenCode2Server.OpenCode2Server, server),
+        Layer.effect(ServerConfig.ServerConfig, makeReplayServerConfig("review-binding")).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Path.layer,
+              FileSystem.layerNoop({
+                makeTempDirectory: () => Effect.succeed("/fixture"),
+                makeDirectory: () => Effect.void,
+              }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  const sessionScope = yield* Scope.make();
+  yield* Effect.addFinalizer((exit) => Scope.close(sessionScope, exit));
+  // The fake server registers tools synchronously, so no registry settle is needed.
+  // The fake server registers tools synchronously, so every caller skips the registry settle.
+  const settled: typeof adapter = {
+    ...adapter,
+    review: adapter.review && {
+      ...adapter.review,
+      open: (input) =>
+        adapter.review!.open(input).pipe(Effect.provideService(McpRegistrySettle, 0)),
+    },
+  };
+  const opened = (input: Review.ProviderReviewOpenInput) =>
+    settled.review!.open(input).pipe(Effect.provideService(Scope.Scope, sessionScope));
+  const open = opened(openCode2ReviewInput);
+  return {
+    adapter: settled,
+    /** The adapter with its production registry settle, for tests of that wait itself. */
+    unsettledAdapter: adapter,
+    http,
+    open,
+    openWith: opened,
+    requests,
+    emit,
+    drainEvents: Effect.suspend(() =>
+      Effect.forEach(
+        [...wires],
+        (queue) =>
+          Effect.gen(function* () {
+            const delivered = yield* Deferred.make<void>();
+            yield* Queue.offer(queue, delivered);
+            yield* Deferred.await(delivered);
+          }),
+        { discard: true },
+      ),
+    ),
+    eventReaders: () => wires.size,
+    sessionId: () => sessionId,
+    mcpName: () => mcpName,
+    borrowers: () => borrowers,
+    sessionScope,
+    server,
+    blocked,
+    release,
+    setActive: (active: boolean) => {
+      options.active = active;
+    },
+    setMismatch: (mismatch: NonNullable<typeof options.mismatch>) => {
+      options.mismatch = mismatch;
+    },
+    setBlockedAt: (path: string) => {
+      options.blockedAt = path;
+    },
+  };
+});

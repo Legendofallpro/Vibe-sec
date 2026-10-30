@@ -336,6 +336,20 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                 return yield* denied();
               content = Runner.json(yield* Runner.decode(C.RoleArtifact, artifact.content));
               break;
+            case "diagnostic-leads": {
+              // Leads are granted context, not findings. Unknown extra fields are rejected.
+              if (artifact.digest !== Result.digest(Result.canonicalJson(artifact.content)))
+                return yield* denied();
+              const leads = yield* Runner.decode(
+                Schema.Struct({
+                  observationId: C.ObservationId,
+                  leads: Schema.Array(C.DiagnosticLead),
+                }),
+                artifact.content,
+              );
+              content = Runner.json(leads);
+              break;
+            }
             case "check-result": {
               const observation = observations.find(
                 (item) => item.resultArtifactId === artifact.id,
@@ -355,6 +369,8 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
             content,
           });
         }
+        const scannerTriage = task.role === "investigation" && focus?.findingIds.length === 0;
+        if (scannerTriage) yield* store.validateScannerTriage(task, []);
         // PublicSourceSnapshot deliberately strips the internal canonical storage root.
         const context: TaskContext = {
           role: task.role,
@@ -363,7 +379,9 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
             (focus
               ? ""
               : "This legacy task has no recorded backend focus. Source reads/search and exact-provenance diagnostics remain available; new checks and paid dispatch are unavailable. ") +
-            "Investigation and challenge may request bounded focused checks under the shared candidate intervention limit. Investigation may give a bounded impactAssessment independently of evidence strength. Challenge may give a semanticAssessment bound to the focused claim, conditions, expected behavior, granted sources and exact named check cases. Current-only reproduction requires distinct positive and negative named controls with expected behavior and granted expectation sources. Positive means a known conforming input; negative means a known violating input or test-only synthetic result whose detection assertion passes. Controls may pass in the same suite as a failing claim case. Assertion text is a source locator; inputs, setup, control meaning and explanation are fallible interpretation. Never choose an evidence state or invent observations.",
+            (scannerTriage
+              ? 'This is scanner triage with immutable empty finding focus. Investigate the retained leads using source reads/search and finding.submit. Complete with {"role":"investigation","mode":"scanner-triage","candidateIds":[]} when no candidate is substantiated (candidateIds=[]). Otherwise list only candidate IDs returned by finding.submit for this task. This completion grants no finding focus or evidence authority. Focused investigation and challenge run in separate later tasks. Do not request checks or claim impact/evidence states in triage.'
+              : "Investigation and challenge may request bounded focused checks under the shared candidate intervention limit. Investigation may give a bounded impactAssessment independently of evidence strength. Challenge may give a semanticAssessment bound to the focused claim, conditions, expected behavior, granted sources and exact named check cases. Current-only reproduction requires distinct positive and negative named controls with expected behavior and granted expectation sources. Positive means a known conforming input; negative means a known violating input or test-only synthetic result whose detection assertion passes. Controls may pass in the same suite as a failing claim case. Assertion text is a source locator; inputs, setup, control meaning and explanation are fallible interpretation. Never choose an evidence state or invent observations."),
           snapshot: yield* decodePublicSnapshot(snapshot).pipe(Effect.mapError(denied)),
           baseSnapshot: yield* decodePublicSnapshot(baseSnapshot).pipe(Effect.mapError(denied)),
           requirements: job.input.requirements,
@@ -539,6 +557,16 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
             break;
           case "role-artifact":
             value = yield* Runner.decode(C.RoleArtifact, artifact.content);
+            break;
+          case "diagnostic-leads":
+            // The closed projection masks every string. Leads stay leads.
+            value = yield* Runner.decode(
+              Schema.Struct({
+                observationId: C.ObservationId,
+                leads: Schema.Array(C.DiagnosticLead),
+              }),
+              artifact.content,
+            );
             break;
           case "check-result": {
             const observation = (yield* store.listObservations(job.id)).find(

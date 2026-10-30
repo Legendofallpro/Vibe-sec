@@ -34,6 +34,9 @@ import * as Containers from "./worker/ContainerController.ts";
 import * as NativeRig from "./testkit/NativeProcessRig.ts";
 import * as C from "@t3tools/contracts";
 import * as Engine from "./AutomatedReviewService.ts";
+import { diagnoseReview } from "./diagnostics/DiagnosticRuntime.ts";
+import * as Diagnostics from "./diagnostics/DiagnosticService.ts";
+import * as Guard from "./input/CredentialGuard.ts";
 import * as PreparationRig from "./testkit/PreparationRig.ts";
 import * as SecretPreparation from "./input/SecretPreparation.ts";
 import * as Policy from "./EvidencePolicy.ts";
@@ -67,6 +70,8 @@ const principal = Schema.decodeUnknownSync(C.ReviewPrincipal)({
   repositories: ["repo"],
   scopes: ["create", "read", "cancel", "evidence"],
 });
+const decodeTriageCandidate = Schema.decodeUnknownSync(C.Candidate);
+const decodeTriageCandidates = Schema.decodeUnknownSync(Schema.Array(C.Candidate));
 const candidateProposal = {
   type: "production_defect",
   claim: "The empty-input branch returns null.",
@@ -87,6 +92,7 @@ const setup = Effect.fnUntraced(function* (
       tools: Runner.ReviewToolPorts,
       input: ModelInput.ModelInput["Service"],
       signal: AbortSignal,
+      store: Store.ReviewStore["Service"],
     ) => Effect.Effect<C.RunnerResult, C.ReviewError>;
     onReport?: (artifact: Store.StoredArtifact) => Effect.Effect<void>;
     preparedContext?: {
@@ -114,6 +120,13 @@ const setup = Effect.fnUntraced(function* (
     afterCheckSourcePersistence?: () => Effect.Effect<void>;
     onDiscovery?: (task: C.RoleTask) => Effect.Effect<void, C.ReviewError>;
     worker?: Worker.ManagedWorker["Service"];
+    diagnose?: (
+      job: C.ReviewJob,
+      session: SecretPreparation.SecretPreparation["Service"],
+      signal: AbortSignal,
+      store: Store.ReviewStore["Service"],
+      limits: C.ReviewLimits,
+    ) => Effect.Effect<{ readonly partial: boolean }, C.ReviewError>;
     submitDuring?: C.ReviewRole;
     duplicateSubmission?: boolean;
     profile?: (profile: C.ReviewProfile) => C.ReviewProfile;
@@ -294,9 +307,13 @@ const setup = Effect.fnUntraced(function* (
       ])) {
         if (!(yield* configuration.getConnection(route.connectionId)))
           yield* configuration.putConnection(
-            // The store binds a trusted native route to a matching native connection.
             route.nativeContract === "native-trusted-host-v1"
-              ? { ...NativeRig.binding, id: route.connectionId, label: "Original fixture host" }
+              ? {
+                  ...NativeRig.binding,
+                  id: route.connectionId,
+                  identity: decodeNativeIdentifier(route.connectionId),
+                  label: "Original trusted fixture route",
+                }
               : decodeResponsesConnection({
                   id: route.connectionId,
                   identity: route.connectionId,
@@ -312,10 +329,14 @@ const setup = Effect.fnUntraced(function* (
         preparation: { registry: "https://registry.npmjs.org/", commands: [] },
         scripts: false,
       });
-      yield* configuration.appendProfile(
-        { profile: decodeSavedPreparationProfile(profile), executionId: "legacy-engine-fixture" },
-        0,
-      );
+      const savedProfile = {
+        profile: decodeSavedPreparationProfile(profile),
+        executionId: decodeConfigurationId("legacy-engine-fixture"),
+      };
+      // Reopening a persistent fixture reuses its immutable original version.
+      const existing = yield* configuration.getProfile(profile.id, profile.version);
+      if (existing) expect(existing.value).toEqual(savedProfile);
+      else yield* configuration.appendProfile(savedProfile, 0);
     }).pipe(Effect.provide(preparationContext));
   let captures = 0;
   let calls = 0;
@@ -354,16 +375,28 @@ const setup = Effect.fnUntraced(function* (
                 SecretPreparation.SecretPreparationFactory,
               ).open(job, PreparationRig.qualified(PreparationRig.execution))
             : undefined;
+          const session = secretPreparation
+            ? {
+                ...secretPreparation,
+                prepare: (
+                  material: SecretPreparation.SecretMaterial,
+                  window: SecretPreparation.PreparationWindow,
+                  signal: AbortSignal,
+                  sink: ScannerProcess.InputChildSink,
+                ) => {
+                  options.onInputSink?.(window.taskId, sink);
+                  return secretPreparation.prepare(material, window, signal, sink);
+                },
+              }
+            : PreparationRig.legacySession;
+          const diagnose =
+            options.diagnose && secretPreparation
+              ? (signal: AbortSignal, limits: C.ReviewLimits) =>
+                  options.diagnose!(job, session, signal, store, limits)
+              : undefined;
           return {
-            secretPreparation: secretPreparation
-              ? {
-                  ...secretPreparation,
-                  prepare: (material, window, signal, sink) => {
-                    options.onInputSink?.(window.taskId, sink);
-                    return secretPreparation.prepare(material, window, signal, sink);
-                  },
-                }
-              : PreparationRig.legacySession,
+            secretPreparation: session,
+            ...(diagnose ? { diagnose } : {}),
             identity: "isolated-immutable-v1",
             worker: options.worker ?? {
               run: () => Effect.fail(Runner.error("WORKER_UNAVAILABLE", "No check was requested.")),
@@ -408,7 +441,7 @@ const setup = Effect.fnUntraced(function* (
         Effect.gen(function* () {
           calls++;
           if (options.dispatch) {
-            const result = yield* options.dispatch(task, tools, input, signal);
+            const result = yield* options.dispatch(task, tools, input, signal, store);
             returnedTask = task;
             return result;
           }
@@ -1454,14 +1487,17 @@ describe("automated review engine", () => {
             }).pipe(Effect.andThen(Deferred.succeed(contextReceived, undefined)), Effect.asVoid),
         },
       });
-      const rawRequirement = test.input.requirements[0]!;
-      yield* test.service.create(test.input, principal, "common-context");
-      yield* Deferred.await(contextReceived);
-      expect(JSON.stringify(capturedContext)).not.toContain(fallbackKeyCanary);
-      expect(JSON.stringify(capturedContext)).not.toContain(binaryBase64Canary);
-      expect(rawRequirement.text).toContain(fallbackKeyCanary);
-      yield* test.service.drain();
-      yield* test.dispose();
+      try {
+        const rawRequirement = test.input.requirements[0]!;
+        yield* test.service.create(test.input, principal, "common-context");
+        yield* test.service.drain();
+        expect(yield* Deferred.isDone(contextReceived)).toBe(true);
+        expect(JSON.stringify(capturedContext)).not.toContain(fallbackKeyCanary);
+        expect(JSON.stringify(capturedContext)).not.toContain(binaryBase64Canary);
+        expect(rawRequirement.text).toContain(fallbackKeyCanary);
+      } finally {
+        yield* test.dispose();
+      }
     }),
   );
   it.effect(
@@ -2351,7 +2387,7 @@ describe("automated review engine", () => {
           profile: (base) => {
             const route = base.routes.discovery;
             const trusted = {
-              connectionId: NativeRig.binding.id,
+              connectionId: decodeConnectionId("native-intent"),
               model: route.model,
               options: {},
               nativeContract: "native-trusted-host-v1" as const,
@@ -2431,7 +2467,7 @@ describe("automated review engine", () => {
               ...base.routes,
               discovery: {
                 ...base.routes.discovery,
-                connectionId: NativeRig.binding.id,
+                connectionId: decodeConnectionId("native-intent"),
                 nativeContract: "native-trusted-host-v1",
               },
             },
@@ -4182,4 +4218,425 @@ it.effect(
         yield* test.dispose();
       }
     }),
+);
+
+const semgrepEvalReport = (message: string) =>
+  JSON.stringify({
+    version: "1.181.0",
+    results: [
+      {
+        check_id: "vibe-sec.node-eval",
+        path: "app.ts",
+        start: { line: 1, col: 1 },
+        end: { line: 1, col: 8 },
+        extra: { message, severity: "ERROR", lines: "eval(input)" },
+      },
+    ],
+    errors: [],
+    paths: { scanned: ["app.ts"] },
+  });
+const textOf = (value: unknown): string => {
+  const parts: string[] = [];
+  const visit = (item: unknown): void => {
+    if (typeof item === "string") parts.push(item);
+    else if (Array.isArray(item)) for (const entry of item) visit(entry);
+    else if (item !== null && typeof item === "object") {
+      for (const [key, entry] of Object.entries(item)) {
+        parts.push(key);
+        visit(entry);
+      }
+    }
+  };
+  visit(value);
+  return parts.join("\n");
+};
+const decodeSubmittedCandidate = Schema.decodeUnknownSync(C.Candidate);
+
+it.effect("diagnostic leads reach investigation and do not become findings", () =>
+  Effect.gen(function* () {
+    const key = "engine-diagnostic-key";
+    const report = yield* Deferred.make<void>();
+    const seen: { role: C.ReviewRole; ids: readonly string[]; context: string }[] = [];
+    let findingId: C.FindingId | null = null;
+    const semgrep = semgrepEvalReport(`matched ${key}`);
+    const completed = (artifact: C.RoleArtifact, task: C.RoleTask): C.RunnerResult => ({
+      status: "completed",
+      artifact,
+      actualConnectionId: task.route.connectionId,
+      actualModel: "observed-model",
+      usage: { controllableRequests: 1 },
+      remoteStop: "confirmed",
+    });
+    const timeouts: number[] = [];
+    const test = yield* setup({
+      sourceFilename: "app.ts",
+      preparedContext: { key, binary: "YmluYXJ5", received: () => Effect.void },
+      onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
+      diagnose: (job, session, signal, store, limits) =>
+        diagnoseReview({
+          job,
+          session,
+          signal,
+          store,
+          limits,
+          containers: Diagnostics.DiagnosticContainers.of({
+            run: (request) =>
+              Effect.sync(() => {
+                timeouts.push(request.timeoutMs);
+                return {
+                  tool: request.tool,
+                  exitCode: request.tool === "semgrep-ce" ? 0 : 1,
+                  termination: "exited" as const,
+                  stdout: request.tool === "semgrep-ce" ? semgrep : "",
+                  stderr: "",
+                  truncated: false,
+                  toolVersion: request.toolVersion,
+                  imageDigest: request.imageDigest,
+                };
+              }),
+          }),
+        }),
+      dispatch: (task, tools, input) =>
+        Effect.gen(function* () {
+          const context = yield* input.context(task);
+          seen.push({
+            role: task.role,
+            ids: task.contextArtifactIds,
+            context: textOf(context),
+          });
+          if (task.role === "discovery") {
+            const source = yield* tools.invoke(
+              "snapshot.read",
+              { snapshot: "task", path: "app.ts" },
+              task,
+            );
+            const candidate = decodeSubmittedCandidate(
+              yield* tools.invoke(
+                "finding.submit",
+                {
+                  ...candidateProposal,
+                  path: "app.ts",
+                  sourceArtifactIds: [decodeArtifactId(source.artifactId)],
+                },
+                task,
+              ),
+            );
+            findingId = candidate.id;
+            return completed(
+              {
+                role: "discovery",
+                candidates: [candidate],
+                reviewedPaths: ["app.ts", "binary.dat"],
+                unreviewedPaths: [],
+              },
+              task,
+            );
+          }
+          if (task.role === "investigation")
+            return completed(
+              {
+                role: "investigation",
+                findingId: findingId!,
+                requirementIds: [],
+                sourceArtifactIds: [],
+                checkRequests: [],
+                assumptions: [],
+                conflicts: [],
+              },
+              task,
+            );
+          if (task.role === "challenge")
+            return completed({ role: "challenge", findingId: findingId!, objections: [] }, task);
+          return completed(
+            {
+              role: "reporting",
+              narrative: "The recorded source shows a null return.",
+              findingIds: findingId ? [findingId] : [],
+              observationIds: [],
+            },
+            task,
+          );
+        }),
+    });
+    try {
+      const job = yield* test.service.create(test.input, principal, "diagnostic-leads");
+      yield* Deferred.await(report);
+      const discovery = seen.find((item) => item.role === "discovery");
+      const investigation = seen.find((item) => item.role === "investigation");
+      expect(discovery?.ids.some((id) => id.startsWith("diagnostic-leads-"))).toBe(false);
+      expect(investigation?.ids.some((id) => id.startsWith("diagnostic-leads-"))).toBe(true);
+      expect(investigation?.context).toContain("scanner-lead");
+      expect(investigation?.context).toContain("vibe-sec.node-eval");
+      for (const spelling of Guard.credentialSpellings(key))
+        expect(investigation?.context).not.toContain(spelling);
+      const candidates = yield* test.run(test.rig.store.listCandidates(job.id));
+      expect(candidates).toHaveLength(1);
+      expect(textOf(candidates)).not.toContain("scanner-lead");
+      expect(textOf(candidates)).not.toContain(key);
+      const retained = yield* test.run(
+        Effect.gen(function* () {
+          const artifacts = [];
+          for (const id of investigation?.ids ?? []) {
+            const artifact = yield* test.rig.store.getArtifact(decodeArtifactId(id));
+            if (artifact?.kind === "diagnostic-leads" || artifact?.kind === "diagnostic-raw")
+              artifacts.push(textOf(artifact));
+          }
+          return artifacts.join("\n");
+        }),
+      );
+      for (const spelling of Guard.credentialSpellings(key))
+        expect(retained).not.toContain(spelling);
+      const decisions = yield* test.service.findings(job.id, principal);
+      expect(decisions.every((decision) => decision.findingId === findingId)).toBe(true);
+      expect(timeouts.some((timeout) => timeout > 0 && timeout <= 60_000)).toBe(true);
+      expect(timeouts.some((timeout) => timeout >= 900_000)).toBe(false);
+    } finally {
+      yield* test.dispose();
+    }
+  }),
+);
+
+it.effect("a review without the diagnostic stage keeps its previous result", () =>
+  Effect.gen(function* () {
+    const report = yield* Deferred.make<void>();
+    const test = yield* setup({
+      onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
+    });
+    try {
+      const job = yield* test.service.create(test.input, principal, "legacy-without-diagnostics");
+      yield* Deferred.await(report);
+      const events = yield* test.run(test.rig.store.events(job.id));
+      expect(events.some((event) => event.type === "diagnostic.leads")).toBe(false);
+      expect(events.some((event) => event.type.startsWith("diagnostic."))).toBe(false);
+      const finished = yield* test.service.inspect(job.id, principal);
+      expect(finished.state).toBe("completed");
+    } finally {
+      yield* test.dispose();
+    }
+  }),
+);
+
+it.effect.each([0, 1, 65])(
+  "scanner triage honestly completes and schedules submitted candidates: %s",
+  (count) =>
+    Effect.gen(function* () {
+      const submit = count > 0;
+      const report = yield* Deferred.make<void>();
+      const seen: { role: C.ReviewRole; context: string; taskId: C.TaskId }[] = [];
+      const submitted: C.Candidate[] = [];
+      const semgrep = semgrepEvalReport("matched eval");
+      const test = yield* setup({
+        sourceFilename: "app.ts",
+        ...(count > 64
+          ? {
+              profile: (profile: C.ReviewProfile) =>
+                decodeReviewProfile({
+                  ...profile,
+                  limits: { ...profile.limits, modelRequests: 3 },
+                }),
+            }
+          : {}),
+        preparedContext: {
+          key: "engine-lead-only",
+          binary: "YmluYXJ5",
+          received: () => Effect.void,
+        },
+        onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
+        diagnose: (job, session, signal, store, limits) =>
+          diagnoseReview({
+            job,
+            session,
+            signal,
+            store,
+            limits,
+            containers: Diagnostics.DiagnosticContainers.of({
+              run: (request) =>
+                Effect.succeed({
+                  tool: request.tool,
+                  exitCode: request.tool === "semgrep-ce" ? 0 : 1,
+                  termination: "exited",
+                  stdout: request.tool === "semgrep-ce" ? semgrep : "",
+                  stderr: "",
+                  truncated: false,
+                  toolVersion: request.toolVersion,
+                  imageDigest: request.imageDigest,
+                }),
+            }),
+          }),
+        dispatch: (
+          task,
+          tools,
+          input,
+          _signal,
+          store,
+        ): Effect.Effect<C.RunnerResult, C.ReviewError> =>
+          Effect.gen(function* () {
+            yield* store.reserveRequest(task, "responses-request");
+            const prepared = yield* input.context(task);
+            const context = textOf(prepared);
+            const focused = decodeTriageCandidates(prepared.candidates)[0];
+            seen.push({ role: task.role, context, taskId: task.id });
+            if (task.role === "discovery")
+              return {
+                status: "completed" as const,
+                artifact: {
+                  role: "discovery" as const,
+                  candidates: [],
+                  reviewedPaths: ["app.ts", "binary.dat"],
+                  unreviewedPaths: [],
+                },
+                actualConnectionId: task.route.connectionId,
+                actualModel: "observed-model",
+                usage: { controllableRequests: 1 },
+                remoteStop: "confirmed" as const,
+              };
+            let artifact: C.RoleArtifact;
+            if (task.role === "investigation" && !focused) {
+              if (submit) {
+                const source = yield* tools.invoke(
+                  "snapshot.read",
+                  { snapshot: "task", path: "app.ts" },
+                  task,
+                );
+                const sourceId = yield* Runner.decode(C.ArtifactId, source.artifactId);
+                for (let i = 0; i < count; i++)
+                  submitted.push(
+                    decodeTriageCandidate(
+                      yield* tools.invoke(
+                        "finding.submit",
+                        {
+                          ...candidateProposal,
+                          claim: `${candidateProposal.claim} (${i})`,
+                          sourceArtifactIds: [sourceId],
+                        },
+                        task,
+                      ),
+                    ),
+                  );
+              }
+              artifact = {
+                role: "investigation",
+                mode: "scanner-triage",
+                candidateIds: submitted.slice(0, 64).map((candidate) => candidate.id),
+              };
+            } else if (task.role === "investigation" && focused) {
+              artifact = {
+                role: "investigation",
+                findingId: focused.id,
+                sourceArtifactIds: focused.sourceArtifactIds,
+                requirementIds: [],
+                checkRequests: [],
+                assumptions: [],
+                conflicts: [],
+              };
+            } else if (task.role === "challenge" && focused) {
+              artifact = { role: "challenge", findingId: focused.id, objections: [] };
+            } else
+              artifact = {
+                role: "reporting",
+                narrative: "Review completed.",
+                findingIds: submitted.map((candidate) => candidate.id),
+                observationIds: [],
+              };
+            return {
+              status: "completed" as const,
+              artifact,
+              actualConnectionId: task.route.connectionId,
+              actualModel: "observed-model",
+              usage: { controllableRequests: 1 },
+              remoteStop: "confirmed" as const,
+            };
+          }),
+      });
+      try {
+        const job = yield* test.service.create(test.input, principal, "diagnostic-lead-only");
+        yield* test.service.drain();
+        expect(yield* Deferred.isDone(report)).toBe(true);
+        const discovery = seen.find((item) => item.role === "discovery");
+        const investigation = seen.find((item) => item.role === "investigation");
+        expect(discovery?.context).not.toContain("scanner-lead");
+        expect(investigation?.context).toContain("scanner-lead");
+        expect(investigation?.context).toContain("scanner-triage");
+        expect(investigation?.context).toContain("candidateIds=[]");
+        expect(discovery?.context).not.toContain("scanner-triage");
+        expect(investigation?.context).toContain("vibe-sec.node-eval");
+        if (count > 64) {
+          const tasks = yield* test.run(test.rig.store.listTasks(job.id));
+          const events = yield* test.run(test.rig.store.events(job.id));
+          expect(yield* test.run(test.rig.store.listCandidates(job.id))).toHaveLength(65);
+          expect(events.some((event) => event.payload.code === "CANDIDATE_LIMIT")).toBe(true);
+          const reservations = events.filter((event) => event.type === "model.request-reserved");
+          expect(reservations).toHaveLength(test.profile.limits.modelRequests);
+          expect(reservations.length).toBeLessThanOrEqual(test.profile.limits.modelRequests);
+          expect(events.some((event) => event.payload.code === "REQUEST_LIMIT")).toBe(true);
+          for (const task of tasks) {
+            const focus = yield* test.run(
+              test.rig.store.getArtifact(C.ArtifactId.make(`task-focus-${task.id}`)),
+            );
+            if (task.role === "investigation" || task.role === "challenge")
+              expect(focus?.content.findingIds).not.toContain(submitted[64]!.id);
+          }
+          expect((yield* test.service.inspect(job.id, principal)).state).toBe("partial");
+          return;
+        }
+        expect(seen.map((item) => item.role)).toEqual(
+          submit
+            ? ["discovery", "investigation", "investigation", "challenge", "reporting"]
+            : ["discovery", "investigation", "reporting"],
+        );
+        const tasks = yield* test.run(test.rig.store.listTasks(job.id));
+        const triage = tasks.find((task) => task.id === investigation?.taskId)!;
+        const focus = yield* test.run(
+          test.rig.store.getArtifact(C.ArtifactId.make(`task-focus-${triage.id}`)),
+        );
+        expect(focus?.content.findingIds).toEqual([]);
+        const events = yield* test.run(test.rig.store.events(job.id));
+        expect(events.filter((event) => event.type === "task.completed")).toHaveLength(
+          submit ? 5 : 3,
+        );
+        expect(events.some((event) => event.payload.code === "LATE_CANDIDATE")).toBe(false);
+        const findings = yield* test.service.findings(job.id, principal);
+        expect(findings).toHaveLength(submit ? 1 : 0);
+        if (submit) expect(findings[0]?.evidenceState).toBe("Supported by source evidence");
+        expect((yield* test.service.inspect(job.id, principal)).state).toBe("partial");
+      } finally {
+        yield* test.dispose();
+      }
+    }),
+);
+
+it.effect("diagnostics receive the time still left", () =>
+  Effect.gen(function* () {
+    const report = yield* Deferred.make<void>();
+    const seen: C.ReviewLimits[] = [];
+    const test = yield* setup({
+      sourceFilename: "app.ts",
+      preparedContext: {
+        key: "budget-key",
+        binary: "YmluYXJ5",
+        received: () => Effect.void,
+      },
+      profile: (profile) =>
+        decodeReviewProfile({
+          ...profile,
+          limits: { ...profile.limits, jobMs: 20000, taskMs: 300000, checkMs: 60000 },
+        }),
+      onReport: () => Deferred.succeed(report, undefined).pipe(Effect.asVoid),
+      diagnose: (_job, _session, _signal, _store, limits) =>
+        Effect.sync(() => {
+          seen.push(limits);
+          return { partial: false };
+        }),
+    });
+    try {
+      yield* test.service.create(test.input, principal, "remaining-diagnostic-budget");
+      yield* Deferred.await(report);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.jobMs).toBeGreaterThan(0);
+      expect(seen[0]?.jobMs).toBeLessThanOrEqual(20000);
+      expect(seen[0]?.checkMs).toBeLessThanOrEqual(60000);
+    } finally {
+      yield* test.dispose();
+    }
+  }),
 );

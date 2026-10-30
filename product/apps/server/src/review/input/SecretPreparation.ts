@@ -7,8 +7,11 @@ import * as Evidence from "../ManagedEvidence.ts";
 import * as Result from "../worker/VitestResult.ts";
 import * as Store from "./SecretPreparationStore.ts";
 import * as Guard from "./CredentialGuard.ts";
+import type { SealText, SealedText } from "../diagnostics/SecretMask.ts";
+import { containsKnownSecret, maskKnownText } from "../diagnostics/SecretMask.ts";
 import * as Process from "./ScannerProcess.ts";
 import { validateQualifiedDeclaration } from "./PreparationConfiguration.ts";
+import { isSourceReviewQualifiedDeclaration } from "./PreparationCatalog.ts";
 import type {
   FrozenPreparationConfiguration,
   LegacyPreparationConfiguration,
@@ -56,6 +59,18 @@ export class SecretPreparation extends Context.Service<
       task: C.RoleTask,
       value: C.JsonObject,
     ) => Effect.Effect<void, C.ReviewError>;
+    /**
+     * Mask scanner prose with the secrets known at this moment.
+     * Paths and rule ids that contain a secret are null, not starred.
+     */
+    /**
+     * Seal and publish in one permit. A secret learned by another fiber cannot
+     * land between the mask and the store write.
+     */
+    readonly sealOutput: <A>(
+      text: SealText,
+      admit: (sealed: SealedText) => Effect.Effect<A, C.ReviewError>,
+    ) => Effect.Effect<A, C.ReviewError>;
     readonly finalizeProviderBody: (
       task: C.RoleTask,
       selectedConnectionId: C.ConnectionId,
@@ -401,6 +416,17 @@ const make = Effect.gen(function* () {
         if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
         content = yield* decode(C.RoleArtifact, artifact.content);
         break;
+      case "diagnostic-leads":
+        // Leads are prepared text. A secret in a message is masked; the alert is not a finding.
+        if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
+        content = yield* decode(
+          Schema.Struct({
+            observationId: C.ObservationId,
+            leads: Schema.Array(C.DiagnosticLead),
+          }),
+          artifact.content,
+        );
+        break;
       case "check-result": {
         const stored = (yield* reviews.listObservations(job.id)).find(
           (entry) => entry.resultArtifactId === artifact.id,
@@ -465,6 +491,7 @@ const make = Effect.gen(function* () {
         summary: () => store.summary(job.id),
         registerSelected: () => Effect.fail(error()),
         assertNoKnownValue: () => Effect.void,
+        sealOutput: () => Effect.fail(error()),
         finalizeProviderBody: finalize,
         sealProviderRequest: (task, _selection, id, body) => finalize(task, id, body),
         close: () => Effect.void,
@@ -587,7 +614,10 @@ const make = Effect.gen(function* () {
       };
     });
     const limitations: C.PreparationLimitation[] = [
-      "physical-qualification-unverified",
+      ...(frozen.availability.state === "qualified-host" &&
+      isSourceReviewQualifiedDeclaration(frozen.availability)
+        ? []
+        : ["physical-qualification-unverified" as const]),
       "detection-may-miss-secrets",
       "stdin-fragment-context",
       "all-exact-match-occurrences",
@@ -1277,6 +1307,84 @@ const make = Effect.gen(function* () {
       registerSelected,
       assertNoKnownValue: (task, value) =>
         vocabularyLimited ? Effect.fail(error()) : guard.assertNoKnownValue(task, value),
+      sealOutput: (text, admit) =>
+        mutex.withPermit(
+          Effect.gen(function* () {
+            if (closed || vocabularyLimited) return yield* error();
+            // Read the map now, after the scanner has returned, not when the scan started.
+            const detected = [...vocabulary.keys()];
+            const origin: C.PreparationOriginV1 = {
+              kind: "requirement",
+              requirementIndex: 0,
+              field: "text",
+            };
+            const maskCredentials = (bytes: Uint8Array) =>
+              Effect.gen(function* () {
+                if (bytes.byteLength === 0) return bytes;
+                // The guard refuses more than 65536 bytes. Overlap the windows so a
+                // credential that crosses a boundary is still visible to one of them.
+                const window = 60_000;
+                const overlap = 2048;
+                const output = Buffer.from(bytes);
+                for (let start = 0; start < bytes.byteLength; start += window - overlap) {
+                  const end = Math.min(bytes.byteLength, start + window);
+                  const slice = bytes.subarray(start, end);
+                  const masked = yield* guard.mask({
+                    id: materialIdFor(job.id, origin, hash(slice)),
+                    reviewId: job.id,
+                    origin,
+                    bytes: slice,
+                  });
+                  const piece = Buffer.from(masked.bytes);
+                  for (let index = 0; index < piece.byteLength; index++) {
+                    if (piece[index] !== slice[index]) output[start + index] = piece[index]!;
+                  }
+                }
+                return output;
+              });
+            const maskProse = (value: string) =>
+              Effect.gen(function* () {
+                const secretsMasked = maskKnownText(value, detected);
+                const bytes = yield* maskCredentials(Buffer.from(secretsMasked));
+                return Buffer.from(bytes).toString("utf8");
+              });
+            const refuse = (value: string) =>
+              Effect.gen(function* () {
+                const masked = yield* maskProse(value);
+                // A starred path or rule id would name something else. Drop it.
+                return masked === value ? value : null;
+              });
+            const stdout = yield* maskProse(text.stdout);
+            const stderr = yield* maskProse(text.stderr);
+            const messages: string[] = [];
+            for (const message of text.messages) messages.push(yield* maskProse(message));
+            const errors: string[] = [];
+            for (const item of text.errors) errors.push(yield* maskProse(item));
+            const paths: (string | null)[] = [];
+            for (const path of text.paths) paths.push(yield* refuse(path));
+            const ruleIds: (string | null)[] = [];
+            for (const ruleId of text.ruleIds) ruleIds.push(yield* refuse(ruleId));
+            const visible = [
+              stdout,
+              stderr,
+              ...messages,
+              ...errors,
+              ...paths.filter((path) => path !== null),
+              ...ruleIds.filter((ruleId) => ruleId !== null),
+            ].join("\n");
+            const sealed = {
+              stdout,
+              stderr,
+              messages,
+              errors,
+              paths,
+              ruleIds,
+              clean: !containsKnownSecret(visible, detected),
+            } satisfies SealedText;
+            // Still holding the preparation permit, so this write sees the same secrets.
+            return yield* admit(sealed);
+          }),
+        ),
       finalizeProviderBody,
       sealProviderRequest,
       close: () =>

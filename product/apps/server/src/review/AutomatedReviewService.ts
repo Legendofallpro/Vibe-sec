@@ -57,6 +57,14 @@ export interface FrozenExecution {
   readonly identity: string;
   readonly worker: Worker.ManagedWorker["Service"];
   readonly secretPreparation: Preparation.SecretPreparation["Service"];
+  /**
+   * Present only when this execution has a container runtime.
+   * Uses that runtime's capacity. Omitted means diagnostics are not configured.
+   */
+  readonly diagnose?: (
+    signal: AbortSignal,
+    limits: C.ReviewLimits,
+  ) => Effect.Effect<{ readonly partial: boolean }, C.ReviewError>;
 }
 /** Selection must freeze settings/runtime and resolve an original saved identity on recovery. */
 export class ExecutionSelection extends Context.Service<
@@ -271,6 +279,7 @@ const make = Effect.gen(function* () {
   const contextGrants = Effect.fnUntraced(function* (
     job: C.ReviewJob,
     findingIds: ReadonlyArray<C.FindingId>,
+    role: C.ReviewRole,
   ) {
     const grants: C.ArtifactId[] = [];
     for (const candidate of yield* store.listCandidates(job.id))
@@ -286,6 +295,12 @@ const make = Effect.gen(function* () {
       if (
         event.type === "task.completed" &&
         applicableTasks.includes(event.payload.taskId as C.TaskId) &&
+        typeof event.payload.artifactId === "string"
+      )
+        grants.push(artifactId(event.payload.artifactId));
+      if (
+        role === "investigation" &&
+        event.type === "diagnostic.leads" &&
         typeof event.payload.artifactId === "string"
       )
         grants.push(artifactId(event.payload.artifactId));
@@ -404,7 +419,7 @@ const make = Effect.gen(function* () {
       snapshotId: job.snapshotId,
       route,
       remaining: limits,
-      contextArtifactIds: yield* contextGrants(job, findingIds),
+      contextArtifactIds: yield* contextGrants(job, findingIds, role),
     });
     yield* store.putTask(task);
     yield* Tools.bindTaskFocus(store, task, findingIds);
@@ -625,7 +640,7 @@ const make = Effect.gen(function* () {
         trusted && Option.isSome(configuration)
           ? (yield* configuration.value.getConnection(task.route.connectionId))?.value
           : undefined;
-      const bound =
+      const claudeBound =
         trusted &&
         connection?.kind === "claude-native" &&
         "nativeContract" in connection &&
@@ -641,8 +656,8 @@ const make = Effect.gen(function* () {
         native.measuredExecutableDigest === connection.executableDigest &&
         native.descriptorId !== null &&
         native.compatibilityEvidenceId !== null;
-      const confirmed =
-        bound &&
+      const claudeConfirmed =
+        claudeBound &&
         retained &&
         native.childExited &&
         native.endpointClosed &&
@@ -650,8 +665,8 @@ const make = Effect.gen(function* () {
         native.streamsClosed &&
         native.localStop === "confirmed-owned-resources" &&
         !native.disposalDeadlineExceeded;
-      const normal =
-        confirmed &&
+      const claudeNormal =
+        claudeConfirmed &&
         native.initialization === "accepted" &&
         native.observedRuntimeVersion === native.expectedRuntimeVersion &&
         native.cwdMatched === true &&
@@ -662,6 +677,50 @@ const make = Effect.gen(function* () {
         native.terminal === "normal" &&
         native.spawn === "attempted" &&
         native.reservationSequence !== null;
+      const provider = stored?.providerReview;
+      const t3 = connection?.kind === "t3-provider";
+      const providerBound =
+        trusted &&
+        t3 &&
+        provider !== undefined &&
+        provider.taskId === task.id &&
+        provider.attemptId === attempt.id &&
+        provider.contract === task.route.nativeContract &&
+        provider.connectionId === connection.id &&
+        provider.connectionIdentity === connection.identity &&
+        provider.providerInstanceId === connection.providerInstanceId &&
+        provider.bindingIdentity === connection.bindingIdentity &&
+        provider.reviewProfileId === connection.reviewProfileId &&
+        provider.bridgeVersion === connection.bridgeVersion;
+      const providerConfirmed =
+        providerBound &&
+        retained &&
+        provider.ownedSession === "stopped" &&
+        provider.pendingOwnedWork === "none" &&
+        provider.toolAdmission === "closed" &&
+        provider.toolsDrained === "drained";
+      const providerNormal =
+        providerConfirmed &&
+        provider.initialization === "accepted" &&
+        provider.observedRuntimeVersion !== null &&
+        provider.qualificationEvidenceId !== null &&
+        provider.actualModel === task.route.model &&
+        provider.actualModel !== "unknown" &&
+        provider.terminal === "completed" &&
+        provider.dispatchCount === 1 &&
+        provider.reservationSequence !== null;
+      const bound = claudeBound || providerBound;
+      const confirmed = claudeConfirmed || providerConfirmed;
+      const normal = claudeNormal || providerNormal;
+      const authoritativeUsage = provider
+        ? {
+            controllableDispatches: provider.dispatchCount,
+            nativeInternalRequests: provider.internalRequests,
+            nativeCost: provider.cost,
+            inputTokens: provider.inputTokens,
+            outputTokens: provider.outputTokens,
+          }
+        : null;
       if (result._tag === "Failure") {
         const paid = (yield* store.events(job.id)).some(
           (event) => event.type === "model.request-reserved" && event.payload.taskId === task.id,
@@ -691,7 +750,7 @@ const make = Effect.gen(function* () {
                 )
               ? "cancelled"
               : "failed",
-          remoteStop: paid ? "unknown" : "confirmed",
+          remoteStop: t3 || paid ? "unknown" : "confirmed",
         });
         yield* record(job, "task.limited", {
           taskId: task.id,
@@ -699,7 +758,7 @@ const make = Effect.gen(function* () {
           code: result.failure.code,
           reason: result.failure.message,
           ...(native === undefined ? {} : { native }),
-          remoteStop: paid ? "unknown" : "confirmed",
+          remoteStop: t3 || paid ? "unknown" : "confirmed",
         });
         return {
           artifact: null,
@@ -736,21 +795,30 @@ const make = Effect.gen(function* () {
       if (!trusted && !identityMatches)
         return yield* error("INVALID_OUTPUT", "The runner used an unassigned connection.");
       const nativeMatches =
-        bound &&
+        claudeBound &&
         NodeUtil.isDeepStrictEqual(output.native, native) &&
         output.actualModel === (native.actualModel ?? "unknown") &&
         identityMatches &&
         output.remoteStop === "unknown";
-      if (trusted && confirmed && nativeMatches && output.status !== "uncertain")
+      const providerMatches =
+        providerBound &&
+        output.native === undefined &&
+        NodeUtil.isDeepStrictEqual(output.providerReview, provider) &&
+        output.actualModel === provider.actualModel &&
+        identityMatches &&
+        output.remoteStop === "unknown" &&
+        NodeUtil.isDeepStrictEqual(output.usage, authoritativeUsage);
+      const trustedMatches = nativeMatches || providerMatches;
+      if (trusted && confirmed && trustedMatches && output.status !== "uncertain")
         yield* Deferred.await(ownedAck);
       const nativeCancelled =
         trusted &&
         confirmed &&
-        nativeMatches &&
+        trustedMatches &&
         acknowledged &&
         (output.status === "cancelled" || taskSignal.aborted);
       const nativeCompletion =
-        trusted && nativeMatches && normal && acknowledged && !taskSignal.aborted;
+        trusted && trustedMatches && normal && acknowledged && !taskSignal.aborted;
       if (
         output.status !== "completed" ||
         output.artifact === null ||
@@ -760,11 +828,11 @@ const make = Effect.gen(function* () {
       ) {
         // A rejected trusted envelope cannot supply retained provenance, usage or stop claims.
         const metadata =
-          trusted && !nativeMatches
+          trusted && !trustedMatches
             ? {
                 actualConnectionId: task.route.connectionId,
-                actualModel: native?.actualModel ?? "unknown",
-                usage: null,
+                actualModel: provider?.actualModel ?? native?.actualModel ?? "unknown",
+                usage: t3 ? authoritativeUsage : null,
                 remoteStop: "unknown" as const,
               }
             : {
@@ -860,7 +928,12 @@ const make = Effect.gen(function* () {
             });
       const admission = yield* retain(
         trusted
-          ? store.completeNativeTask(task, attempt.id, { ...output, artifact: validated.success })
+          ? t3
+            ? store.completeT3ProviderTask(task, attempt.id, {
+                ...output,
+                artifact: validated.success,
+              })
+            : store.completeNativeTask(task, attempt.id, { ...output, artifact: validated.success })
           : store.completeDirectTask(task, attempt.id, { ...output, artifact: validated.success }),
       ).pipe(Effect.result);
       if (admission._tag === "Failure") {
@@ -1029,12 +1102,50 @@ const make = Effect.gen(function* () {
         );
       }
     });
-    const time = yield* remaining(job).pipe(Effect.result);
+    const time = yield* remaining(job, undefined, false).pipe(Effect.result);
     const timer =
       time._tag === "Success" ? setTimeout(() => controller.abort(), time.success.jobMs) : null;
     yield* Effect.gen(function* () {
+      if (frozen.diagnose && frozen.secretPreparation.mode === "closed-model-text-v1") {
+        if (time._tag === "Failure") {
+          // The accepted cutoff is already spent. Do not open a fresh full window.
+          partial = true;
+          yield* record(job, "review.limited", {
+            code: "DIAGNOSTIC_FAILED",
+            reason: time.failure.message,
+          });
+        } else {
+          const diagnosed = yield* frozen
+            .diagnose(controller.signal, time.success)
+            .pipe(Effect.result);
+          if (diagnosed._tag === "Failure") {
+            partial = true;
+            yield* record(job, "review.limited", {
+              code: "DIAGNOSTIC_FAILED",
+              reason: diagnosed.failure.message,
+            });
+          } else if (diagnosed.success.partial) {
+            // A real scanner report was incomplete. An unavailable tool is not this case.
+            partial = true;
+            yield* record(job, "review.limited", {
+              code: "DIAGNOSTIC_PARTIAL",
+              reason: "A diagnostic scanner returned partial coverage.",
+            });
+          }
+        }
+      }
       yield* attemptRole("discovery", []);
       yield* foldPreparation;
+      if (
+        (yield* store.listCandidates(job.id)).length === 0 &&
+        (yield* store.events(job.id)).some((event) => event.type === "diagnostic.leads")
+      ) {
+        // The lead is investigation input. It still has to be submitted as a candidate
+        // before challenge or evidence will accept it.
+        yield* attemptRole("investigation", []);
+        yield* foldPreparation;
+      }
+      // Snapshot once after triage; new candidates then use ordinary immutable single-candidate tasks.
       const groups = candidateGroups(yield* store.listCandidates(job.id));
       const primaryIds: C.FindingId[] = [];
       for (const group of groups) {

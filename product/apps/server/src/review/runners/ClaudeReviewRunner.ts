@@ -2,7 +2,6 @@ import * as Input from "../input/ModelInput.ts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
-import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
@@ -23,10 +22,10 @@ import {
   Stream,
 } from "effect";
 import * as Store from "../ReviewStore.ts";
-import * as Result from "../worker/VitestResult.ts";
 import * as Spec from "./NativeLaunchSpec.ts";
 import * as Runner from "./ReviewRunner.ts";
 import * as Tools from "./ReviewTools.ts";
+import * as Mcp from "./ReviewMcpHost.ts";
 
 export type PolicyEligibility =
   | {
@@ -58,6 +57,8 @@ export const unverifiedPolicyLayer = Layer.succeed(NativePolicy, {
 });
 /** Backend-only handles for one trusted native session; none is a result field or a model tool. */
 export interface NativeSessionControl {
+  /** Backend-selected schema hint; output still crosses the independent focus validator. */
+  readonly scannerTriage?: boolean;
   readonly attemptId: string;
   readonly preflight: () => Effect.Effect<void, C.ReviewError>;
   /** Persists one monotonic observed fact; a failure seals the session. */
@@ -197,34 +198,6 @@ const nativeFailure = () =>
     "The native review process failed; remote completion is unknown.",
     "uncertain",
   );
-const mcpRequestSchema = Schema.Struct({
-  jsonrpc: Schema.Literal("2.0"),
-  id: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
-  method: Schema.String,
-  params: Schema.optional(C.JsonObject),
-});
-
-const decodeMcpRequest = Schema.decodeUnknownSync(mcpRequestSchema, { onExcessProperty: "error" });
-const decodeMcpArguments = Schema.decodeUnknownSync(
-  Schema.Struct({ name: Schema.String, arguments: C.JsonObject }),
-  { onExcessProperty: "error" },
-);
-
-/** Count wire bytes before decoding, so a split character cannot change registered code. */
-const readMcpRequest = async (request: NodeHttp.IncomingMessage) => {
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  // Leave the socket alive long enough to send the explicit limit response.
-  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-    if (!Buffer.isBuffer(chunk)) throw nativeFailure();
-    bytes += chunk.byteLength;
-    if (bytes > 256 * 1024) return null;
-    chunks.push(chunk);
-  }
-  const body = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes));
-  return decodeMcpRequest(JSON.parse(body));
-};
-
 const reportedNativeUsage = Spec.reportedNativeUsage;
 
 /** Decode one bounded NDJSON stream; the caller owns the native session state machine. */
@@ -260,20 +233,9 @@ export interface NativeExecutableMeasurement {
   readonly form: "native" | "wrapper" | "unknown";
   readonly facts: Store.NativePrivateFacts;
 }
-export interface NativeHttpRequest {
-  readonly method: string;
-  readonly path: string;
-  readonly origin: string | undefined;
-  readonly authorization: string | undefined;
-  readonly body: Stream.Stream<Uint8Array, C.ReviewError>;
-}
-export interface NativeHttpReply {
-  readonly status: number;
-  readonly body?: C.JsonObject;
-}
-export type NativeRequestHandler = (
-  request: NativeHttpRequest,
-) => Effect.Effect<NativeHttpReply, C.ReviewError>;
+export type NativeHttpRequest = Mcp.ReviewMcpRequest;
+export type NativeHttpReply = Mcp.ReviewMcpReply;
+export type NativeRequestHandler = Mcp.ReviewMcpRequestHandler;
 /** Every resource below belongs to one attempt; each close effect must tolerate repeated calls. */
 export interface NativeOwnedTransport {
   readonly resources: Spec.NativeLaunchResources;
@@ -293,6 +255,8 @@ export interface NativeOwnedTransport {
   readonly closeInput: Effect.Effect<void, C.ReviewError>;
   readonly killCapturedChild: Effect.Effect<void, C.ReviewError>;
   readonly closeEndpoint: Effect.Effect<void, C.ReviewError>;
+  /** Listener lifetime failure, independent from native child or remote completion. */
+  readonly endpointFailure?: Effect.Effect<void, C.ReviewError>;
   readonly closeStreams: Effect.Effect<void, C.ReviewError>;
   readonly removeOwnedDirectory: Effect.Effect<void, C.ReviewError>;
 }
@@ -337,14 +301,6 @@ const terminalFailures = {
   limit: ["NATIVE_LIMIT", "The native runtime stopped at a limit; required work is incomplete."],
   "api-error": ["NATIVE_API_ERROR", "The native runtime reported an error."],
 } as const;
-const deniedReply: NativeHttpReply = {
-  status: 400,
-  body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Review request denied." } },
-};
-const placeholderReply: C.JsonObject = {
-  content: [{ type: "text", text: "Review tool did not complete; do not retry this request." }],
-  isError: true,
-};
 /** The wait for output already buffered when the child exits before any terminal result. */
 const exitDrain = Duration.millis(250);
 
@@ -417,13 +373,9 @@ export const makeTrustedRun =
       const stopped = yield* Deferred.make<void>();
       /** Who persists the disposal fact: the caller once it did so, otherwise the acknowledgement fiber. */
       const recording = yield* Deferred.make<"caller" | "acknowledgement">();
-      const toolScope = yield* Scope.make();
-      const toolLock = yield* Semaphore.make(1);
-      const replies = new Map<string | number, { fingerprint: string; reply: C.JsonObject }>();
+      const hostScope = yield* Scope.make();
+      let lease: Mcp.ReviewMcpLease | undefined;
       const state = {
-        admitted: false,
-        closed: false,
-        endpointInitialized: false,
         initSeen: false,
         accepted: false,
         terminalSeen: false,
@@ -473,128 +425,14 @@ export const makeTrustedRun =
       /** Seal first: no operational call is admitted once any end is decided. */
       const finish = (end: SessionEnd) =>
         Effect.suspend(() => {
-          state.admitted = false;
-          state.closed = true;
           state.decided = true;
-          return Deferred.succeed(finished, end).pipe(Effect.asVoid);
+          return (lease?.seal ?? Effect.void).pipe(
+            Effect.andThen(Deferred.succeed(finished, end)),
+            Effect.asVoid,
+          );
         });
       const fail = (failure: C.ReviewError, terminal: TerminalClass | null = "transport-error") =>
         finish({ ok: false, failure, terminal });
-
-      // ---- owned tool work: cancelling the scope interrupts every in-flight tool fiber
-      const runOwned = Effect.fnUntraced(function* <A>(work: Effect.Effect<A, C.ReviewError>) {
-        const fiber = yield* Effect.forkIn(Effect.result(work), toolScope);
-        const exit = yield* Fiber.await(fiber);
-        if (Exit.isFailure(exit))
-          return yield* Runner.error("CANCELLED", "The review tool was cancelled.");
-        if (exit.value._tag === "Failure") return yield* Effect.fail(exit.value.failure);
-        return exit.value.success;
-      });
-      const readBounded = Effect.fnUntraced(function* (
-        body: Stream.Stream<Uint8Array, C.ReviewError>,
-      ) {
-        const chunks: Uint8Array[] = [];
-        let bytes = 0;
-        const read = yield* Effect.result(
-          Stream.runForEach(body, (chunk) => {
-            bytes += chunk.byteLength;
-            if (bytes > Spec.nativeLimits.requestBytes)
-              return Effect.fail(Runner.error("REQUEST_LIMIT", "The request exceeded its limit."));
-            chunks.push(chunk);
-            return Effect.void;
-          }),
-        );
-        if (read._tag === "Failure") {
-          if (read.failure.code === "REQUEST_LIMIT") return null;
-          return yield* Effect.fail(read.failure);
-        }
-        return Buffer.concat(chunks, bytes);
-      });
-
-      // ---- the private MCP surface; only the four operational tools, only after the seal opens
-      const onRequest: NativeRequestHandler = (request) =>
-        Effect.gen(function* () {
-          if (
-            state.closed ||
-            transport === undefined ||
-            !Spec.isAuthorizedMcpRequest(request, transport.resources.token)
-          )
-            return { status: 403 };
-          const bytes = yield* readBounded(request.body);
-          if (bytes === null) return { status: 413 };
-          const message = yield* Effect.try({
-            try: () => Spec.parseMcpRequest(bytes),
-            catch: () => nativeFailure(),
-          });
-          if (message.method === "notifications/initialized" && message.id === undefined)
-            return { status: 202 };
-          if (message.id === undefined) return { status: 400 };
-          const id = message.id;
-          if (!Spec.isSafeMcpId(id)) return deniedReply;
-          yield* rejectReflection(id);
-          const result = (value: C.JsonObject): NativeHttpReply => ({
-            status: 200,
-            body: { jsonrpc: "2.0", id, result: value },
-          });
-          if (message.method === "initialize") {
-            const version = message.params?.protocolVersion;
-            if (!(Spec.mcpProtocolVersions as ReadonlyArray<unknown>).includes(version))
-              return { status: 400 };
-            state.endpointInitialized = true;
-            return result({
-              protocolVersion: version as string,
-              capabilities: { tools: {} },
-              serverInfo: { name: "review", version: "1" },
-            });
-          }
-          if (!state.endpointInitialized) return { status: 403 };
-          if (message.method === "ping") return result({});
-          if (message.method === "tools/list")
-            return result({
-              tools: Tools.toolDefinitions.map((tool) => ({
-                name: tool.name,
-                description: tool.description,
-                inputSchema: Tools.inputSchema(tool.schema),
-              })),
-            });
-          if (message.method !== "tools/call") return { status: 403 };
-          const parameters = yield* Effect.try({
-            try: () => Spec.parseMcpCall(message.params),
-            catch: () => nativeFailure(),
-          });
-          const definition = Tools.toolDefinitions.find((tool) => tool.name === parameters.name);
-          if (!definition) return { status: 403 };
-          return yield* toolLock.withPermit(
-            Effect.gen(function* () {
-              if (!state.admitted) return { status: 403 };
-              const fingerprint = Result.canonicalJson(parameters);
-              const saved = replies.get(id);
-              if (saved)
-                return saved.fingerprint === fingerprint ? result(saved.reply) : { status: 409 };
-              if (replies.size >= Spec.nativeLimits.requestIds) return { status: 429 };
-              replies.set(id, { fingerprint, reply: placeholderReply });
-              yield* rejectReflection(parameters.arguments);
-              const args = yield* Runner.decode(definition.schema, parameters.arguments);
-              const output = yield* runOwned(
-                tools.invoke(definition.engineName, Runner.json(args), task),
-              ).pipe(
-                Effect.tapError((failure) =>
-                  failure.code === "OUTPUT_LIMIT" ? fail(failure) : Effect.void,
-                ),
-              );
-              // Repository text may legitimately mention a host path; only allocated values are impossible.
-              yield* rejectReflection(output, allocatedValues());
-              const text = JSON.stringify(output);
-              if (Buffer.byteLength(text) > Spec.nativeLimits.toolOutputBytes) {
-                yield* fail(Runner.error("OUTPUT_LIMIT", "Native tool output exceeded its limit."));
-                return deniedReply;
-              }
-              const value: C.JsonObject = { content: [{ type: "text", text }], isError: false };
-              replies.set(id, { fingerprint, reply: value });
-              return result(value);
-            }),
-          );
-        }).pipe(Effect.catch(() => Effect.succeed(deniedReply)));
 
       // ---- native events: a closed projection with one initialization and one terminal
       const handleEvent = Effect.fnUntraced(function* (event: C.JsonObject) {
@@ -603,7 +441,7 @@ export const makeTrustedRun =
         if (kind === "inert") return;
         if (kind === "forbidden") return yield* nativeFailure();
         if (kind === "init") {
-          if (state.initSeen || state.terminalSeen || !state.endpointInitialized || !transport)
+          if (state.initSeen || state.terminalSeen || !lease?.initialized() || !transport)
             return yield* nativeFailure();
           state.initSeen = true;
           const observation = yield* Spec.evaluateInitialization(event, {
@@ -629,7 +467,7 @@ export const makeTrustedRun =
           state.accepted = true;
           state.model = observation.actualModel as C.NativeSafeIdentifier;
           // Facts are durable and the end is still open: only now may operational calls begin.
-          if (!state.decided) state.admitted = true;
+          if (!state.decided && lease) yield* lease.admit;
           return;
         }
         if (!state.accepted || state.terminalSeen) return yield* nativeFailure();
@@ -742,10 +580,15 @@ export const makeTrustedRun =
           );
         yield* Effect.all(
           [
-            step(Scope.close(toolScope, Exit.succeed(undefined)), () => {
+            step(
+              lease ? lease.close : current ? current.closeEndpoint : Effect.void,
+              () => undefined,
+            ),
+            // A captured transport may exist even when host.open never returned its lease.
+            step(lease ? lease.drained : Scope.close(hostScope, Exit.succeed(undefined)), () => {
               milestones.toolsSettled = true;
             }),
-            step(current ? current.closeEndpoint : Effect.void, () => {
+            step(lease ? lease.closed : current ? current.closeEndpoint : Effect.void, () => {
               milestones.endpointClosed = true;
             }),
             state.childStarted && current
@@ -759,6 +602,8 @@ export const makeTrustedRun =
           ],
           { concurrency: "unbounded", discard: true },
         );
+        // Fallback release and request finalizers must settle before owned data can be deleted.
+        yield* step(Scope.close(hostScope, Exit.succeed(undefined)), () => undefined);
         const confirmed =
           milestones.toolsSettled &&
           milestones.endpointClosed &&
@@ -804,11 +649,12 @@ export const makeTrustedRun =
       });
       const startDisposal = Effect.suspend(() => {
         // Every end seals before anything is torn down, including an interrupted caller.
-        state.admitted = false;
-        state.closed = true;
         if (state.disposalStarted) return Effect.void;
         state.disposalStarted = true;
-        return Effect.forkDetach(acknowledgement).pipe(Effect.asVoid);
+        return (lease?.seal ?? Effect.void).pipe(
+          Effect.andThen(Effect.forkDetach(acknowledgement)),
+          Effect.asVoid,
+        );
       });
       /** Record the terminal fact, dispose within the fixed deadline, then record what was observed. */
       const conclude = Effect.fnUntraced(function* (end: SessionEnd) {
@@ -886,16 +732,70 @@ export const makeTrustedRun =
           Effect.andThen(Effect.fail(failure)),
         );
       return yield* Effect.gen(function* () {
-        const allocated = yield* Effect.result(io.allocate(onRequest));
+        const allocated = yield* Effect.result(
+          Effect.gen(function* () {
+            const host = yield* Mcp.ReviewMcpHost.pipe(
+              Effect.provide(Mcp.layer),
+              Effect.provideService(Mcp.ReviewMcpTransport, {
+                listen: (onRequest) =>
+                  io.allocate(onRequest).pipe(
+                    Effect.flatMap((current) =>
+                      Effect.cached(current.closeEndpoint).pipe(
+                        Effect.map((closeEndpoint) => {
+                          transport = { ...current, closeEndpoint };
+                          return {
+                            endpoint: current.resources.endpoint,
+                            token: current.resources.token,
+                            get privateValues() {
+                              return privateValues();
+                            },
+                            get allocatedValues() {
+                              return allocatedValues();
+                            },
+                            close: closeEndpoint,
+                            failure: current.endpointFailure ?? Effect.never,
+                          };
+                        }),
+                      ),
+                    ),
+                  ),
+              }),
+            );
+            lease = yield* host.open({
+              owner: {
+                kind: "review",
+                reviewId: task.reviewId,
+                taskId: task.id,
+                attemptId: control.attemptId,
+              },
+              task,
+              tools,
+              signal,
+            });
+            yield* control.owned.retainUntil(task.id, Deferred.await(stopped));
+            return transport!;
+          }).pipe(
+            Effect.provideService(Scope.Scope, hostScope),
+            // Allocation already acquires uninterruptibly. Complete its local lease/owner handoff
+            // before a pending interruption can start disposal; no provider work is launched here.
+            Effect.uninterruptible,
+          ),
+        );
         if (allocated._tag === "Failure") return yield* preSpawn(allocated.failure);
         transport = allocated.success;
         const current = allocated.success;
         return yield* Effect.gen(function* () {
           const started = yield* Effect.result(
             Effect.gen(function* () {
-              yield* control.owned.retainUntil(task.id, Deferred.await(stopped));
               const plan = yield* Effect.try({
-                try: () => Spec.buildLaunch(binding, task, descriptor, current.resources),
+                try: () =>
+                  Spec.buildLaunch(
+                    binding,
+                    task,
+                    descriptor,
+                    current.resources,
+                    control.scannerTriage,
+                  ),
                 catch: asReviewError,
               });
               yield* current.start(
@@ -929,6 +829,7 @@ export const makeTrustedRun =
             if (facts.spawn !== "attempted") return yield* preSpawn(started.failure);
             yield* fail(started.failure);
           } else {
+            yield* Effect.forkChild(lease!.failure.pipe(Effect.catch(fail)));
             yield* Effect.forkChild(readOutput(current));
             yield* Effect.forkChild(readErrors(current));
             yield* Effect.forkChild(watchExit(current));
@@ -1024,163 +925,129 @@ const makeNodeIO = (platform: string, arch: string, live: Set<() => void>): Nati
   arch,
   measureExecutable: measureNodeExecutable,
   allocate: (onRequest) =>
-    Effect.tryPromise({
-      try: async (): Promise<NativeOwnedTransport> => {
-        // macOS may spell tmpdir through /var while the child reports /private/var.
-        const directory = await NodeFSP.realpath(
-          await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-review-native-")),
-        );
-        const cwd = NodePath.join(directory, "work");
-        const settingsPath = NodePath.join(directory, "settings.json");
-        const mcpPath = NodePath.join(directory, "mcp.json");
-        const token = NodeCrypto.randomBytes(32).toString("hex");
-        const server = NodeHttp.createServer((request, response) => {
-          const send = (reply: NativeHttpReply) => {
-            if (response.destroyed || response.writableEnded) return;
-            response.writeHead(reply.status, { "Content-Type": "application/json" });
-            response.end(reply.body ? JSON.stringify(reply.body) : undefined);
+    Effect.gen(function* () {
+      const listenerTransport = yield* Mcp.ReviewMcpTransport;
+      const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
+      let endpoint: Effect.Success<ReturnType<typeof listenerTransport.listen>> | undefined;
+      const allocated = yield* Effect.tryPromise({
+        try: async (): Promise<NativeOwnedTransport> => {
+          // macOS may spell tmpdir through /var while the child reports /private/var.
+          const directory = await NodeFSP.realpath(
+            await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-review-native-")),
+          );
+          const cwd = NodePath.join(directory, "work");
+          const settingsPath = NodePath.join(directory, "settings.json");
+          const mcpPath = NodePath.join(directory, "mcp.json");
+          try {
+            await NodeFSP.mkdir(cwd, { mode: 0o700 });
+            endpoint = await runPromise(listenerTransport.listen(onRequest));
+          } catch (cause) {
+            await NodeFSP.rm(directory, { recursive: true, force: true });
+            throw cause;
+          }
+          const listener = endpoint;
+          const ready = Promise.withResolvers<NodeChildProcess.ChildProcess>();
+          const exited = Promise.withResolvers<{
+            exitCode: number | null;
+            signal: string | null;
+          }>();
+          let child: NodeChildProcess.ChildProcess | undefined;
+          const kill = () => {
+            if (child && child.exitCode === null && child.signalCode === null)
+              child.kill("SIGKILL");
           };
-          Effect.runPromise(
-            onRequest({
-              method: request.method ?? "",
-              path: request.url ?? "",
-              origin: request.headers.origin,
-              authorization: request.headers.authorization,
-              body: Stream.fromAsyncIterable(
-                request.iterator({ destroyOnReturn: false }),
-                nativeFailure,
-              ).pipe(Stream.map((chunk) => Buffer.from(chunk))),
-            }),
-          ).then(
-            (reply) => {
-              if (reply.status === 413) {
-                // Do not offer this connection for reuse with an unread oversized body.
-                response.shouldKeepAlive = false;
-                request.resume();
-              }
-              send(reply);
+          live.add(kill);
+          const output = (read: (child: NodeChildProcess.ChildProcess) => AsyncIterable<Buffer>) =>
+            Stream.unwrap(
+              Effect.promise(() => ready.promise).pipe(
+                Effect.map((started) => Stream.fromAsyncIterable(read(started), nativeFailure)),
+              ),
+            );
+          return {
+            resources: {
+              directory,
+              cwd,
+              settingsPath,
+              mcpPath,
+              endpoint: listener.endpoint,
+              token: listener.token,
             },
-            () => send({ status: 400 }),
-          );
-        });
-        try {
-          await NodeFSP.mkdir(cwd, { mode: 0o700 });
-          await new Promise<void>((resolve, reject) => {
-            server.once("error", reject);
-            server.listen(0, "127.0.0.1", resolve);
-          });
-        } catch (cause) {
-          server.close();
-          await NodeFSP.rm(directory, { recursive: true, force: true });
-          throw cause;
-        }
-        const address = server.address();
-        if (!address || typeof address === "string") {
-          server.close();
-          await NodeFSP.rm(directory, { recursive: true, force: true });
-          throw nativeFailure();
-        }
-        const ready = Promise.withResolvers<NodeChildProcess.ChildProcess>();
-        const exited = Promise.withResolvers<{
-          exitCode: number | null;
-          signal: string | null;
-        }>();
-        let child: NodeChildProcess.ChildProcess | undefined;
-        const kill = () => {
-          if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-        };
-        live.add(kill);
-        const output = (read: (child: NodeChildProcess.ChildProcess) => AsyncIterable<Buffer>) =>
-          Stream.unwrap(
-            Effect.promise(() => ready.promise).pipe(
-              Effect.map((started) => Stream.fromAsyncIterable(read(started), nativeFailure)),
-            ),
-          );
-        return {
-          resources: {
-            directory,
-            cwd,
-            settingsPath,
-            mcpPath,
-            endpoint: `http://127.0.0.1:${address.port}/mcp`,
-            token,
-          },
-          start: (plan, beforeSpawn) =>
-            Effect.gen(function* () {
-              yield* Effect.tryPromise({
-                try: async () => {
-                  await NodeFSP.writeFile(settingsPath, JSON.stringify(Spec.settingsDocument), {
-                    mode: 0o600,
-                  });
-                  await NodeFSP.writeFile(mcpPath, JSON.stringify(Spec.mcpDocument(plan)), {
-                    mode: 0o600,
-                  });
-                },
+            start: (plan, beforeSpawn) =>
+              Effect.gen(function* () {
+                yield* Effect.tryPromise({
+                  try: async () => {
+                    await NodeFSP.writeFile(settingsPath, JSON.stringify(Spec.settingsDocument), {
+                      mode: 0o600,
+                    });
+                    await NodeFSP.writeFile(mcpPath, JSON.stringify(Spec.mcpDocument(plan)), {
+                      mode: 0o600,
+                    });
+                  },
+                  catch: asReviewError,
+                });
+                yield* beforeSpawn;
+                yield* Effect.try({
+                  try: () => {
+                    const started = NodeChildProcess.spawn(plan.executable, [...plan.argv], {
+                      cwd: plan.cwd,
+                      shell: false,
+                      stdio: ["pipe", "pipe", "pipe"],
+                      env: { ...plan.env },
+                    });
+                    child = started;
+                    // The child's own `exit`, independent of inherited pipes that may never close.
+                    started.once("exit", (exitCode, signal) =>
+                      exited.resolve({ exitCode, signal }),
+                    );
+                    started.once("error", () => {
+                      if (started.pid === undefined)
+                        exited.resolve({ exitCode: null, signal: null });
+                    });
+                    started.stdin.on("error", () => undefined);
+                    ready.resolve(started);
+                  },
+                  catch: () => {
+                    exited.resolve({ exitCode: null, signal: null });
+                    return nativeFailure();
+                  },
+                });
+              }),
+            writeInput: (text) =>
+              Effect.tryPromise({
+                try: () =>
+                  new Promise<void>((resolve, reject) => {
+                    if (!child) return reject(nativeFailure());
+                    child.stdin?.write(text, (error) => (error ? reject(error) : resolve()));
+                  }),
                 catch: asReviewError,
-              });
-              yield* beforeSpawn;
-              yield* Effect.try({
-                try: () => {
-                  const started = NodeChildProcess.spawn(plan.executable, [...plan.argv], {
-                    cwd: plan.cwd,
-                    shell: false,
-                    stdio: ["pipe", "pipe", "pipe"],
-                    env: { ...plan.env },
-                  });
-                  child = started;
-                  // The child's own `exit`, independent of inherited pipes that may never close.
-                  started.once("exit", (exitCode, signal) => exited.resolve({ exitCode, signal }));
-                  started.once("error", () => {
-                    if (started.pid === undefined) exited.resolve({ exitCode: null, signal: null });
-                  });
-                  started.stdin.on("error", () => undefined);
-                  ready.resolve(started);
-                },
-                catch: () => {
-                  exited.resolve({ exitCode: null, signal: null });
-                  return nativeFailure();
-                },
-              });
+              }),
+            stdout: output((started) => started.stdout!),
+            stderr: output((started) => started.stderr!),
+            awaitChildExit: Effect.promise(() => exited.promise),
+            closeInput: Effect.sync(() => {
+              if (child?.stdin && !child.stdin.destroyed) child.stdin.end();
             }),
-          writeInput: (text) =>
-            Effect.tryPromise({
-              try: () =>
-                new Promise<void>((resolve, reject) => {
-                  if (!child) return reject(nativeFailure());
-                  child.stdin?.write(text, (error) => (error ? reject(error) : resolve()));
-                }),
+            killCapturedChild: Effect.try({ try: kill, catch: asReviewError }),
+            closeEndpoint: listener.close,
+            endpointFailure: listener.failure,
+            closeStreams: Effect.sync(() => {
+              child?.stdin?.destroy();
+              child?.stdout?.destroy();
+              child?.stderr?.destroy();
+            }),
+            removeOwnedDirectory: Effect.tryPromise({
+              try: async () => {
+                await NodeFSP.rm(directory, { recursive: true, force: true });
+                live.delete(kill);
+              },
               catch: asReviewError,
             }),
-          stdout: output((started) => started.stdout!),
-          stderr: output((started) => started.stderr!),
-          awaitChildExit: Effect.promise(() => exited.promise),
-          closeInput: Effect.sync(() => {
-            if (child?.stdin && !child.stdin.destroyed) child.stdin.end();
-          }),
-          killCapturedChild: Effect.try({ try: kill, catch: asReviewError }),
-          closeEndpoint: Effect.promise(
-            () =>
-              new Promise<void>((resolve) => {
-                server.close(() => resolve());
-                server.closeAllConnections();
-              }),
-          ),
-          closeStreams: Effect.sync(() => {
-            child?.stdin?.destroy();
-            child?.stdout?.destroy();
-            child?.stderr?.destroy();
-          }),
-          removeOwnedDirectory: Effect.tryPromise({
-            try: async () => {
-              await NodeFSP.rm(directory, { recursive: true, force: true });
-              live.delete(kill);
-            },
-            catch: asReviewError,
-          }),
-        };
-      },
-      catch: asReviewError,
-    }),
+          };
+        },
+        catch: asReviewError,
+      });
+      return allocated;
+    }).pipe(Effect.provide(Mcp.nodeTransportLayer)),
 });
 
 /** Dedicated unmodified CLI transport. The private endpoint carries no T3 administration surface. */
@@ -1189,6 +1056,7 @@ export const nodeProcessLayer = Layer.effect(
   Effect.gen(function* () {
     const platform = yield* HostProcessPlatform;
     const architecture = yield* HostProcessArchitecture;
+    const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
     // Children still owned when the application scope closes are stopped; nothing else is touched.
     const live = new Set<() => void>();
     yield* Effect.addFinalizer(() =>
@@ -1203,10 +1071,11 @@ export const nodeProcessLayer = Layer.effect(
         Spec.supportedRuntimeDescriptors,
       ),
       run: (connection, task, tools, callerSignal, progress) =>
-        Effect.suspend(() => {
+        Effect.gen(function* () {
+          const hostScope = yield* Scope.make();
           const cleanup = Promise.withResolvers<void>();
           let started = false;
-          return Effect.tryPromise({
+          return yield* Effect.tryPromise({
             try: async (fiberSignal) => {
               started = true;
               const signal = AbortSignal.any([callerSignal, fiberSignal]);
@@ -1236,181 +1105,25 @@ export const nodeProcessLayer = Layer.effect(
                   await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-review-native-")),
                 );
                 const cwd = NodePath.join(directory, "work");
-                const token = NodeCrypto.randomBytes(32).toString("hex");
                 const settingsPath = NodePath.join(directory, "settings.json");
                 const mcpPath = NodePath.join(directory, "mcp.json");
                 const sessionController = new AbortController();
                 const sessionSignal = AbortSignal.any([signal, sessionController.signal]);
                 let processExit: Promise<number | null> | undefined;
                 let active = false;
-                let closed = false;
-                let endpointInitialized = false;
-                let taskBusy = false;
+                let lease: Mcp.ReviewMcpLease | undefined;
                 let processHandle: ReturnType<typeof NodeChildProcess.spawn> | undefined;
                 let actualModel = "unknown";
                 let usage: C.JsonObject = {};
                 let terminal: C.JsonObject | undefined;
                 let toolFailure: C.ReviewError | undefined;
-                const requestReplies = new Map<
-                  string | number,
-                  { fingerprint: string; reply: C.JsonObject }
-                >();
-                const server = NodeHttp.createServer(async (request, response) => {
-                  const reply = (status: number, body?: C.JsonObject) => {
-                    if (response.destroyed || response.writableEnded) return;
-                    response.writeHead(status, { "Content-Type": "application/json" });
-                    response.end(body ? JSON.stringify(body) : undefined);
-                  };
-                  try {
-                    const supplied = request.headers.authorization ?? "";
-                    const expected = `Bearer ${token}`;
-                    if (
-                      closed ||
-                      signal.aborted ||
-                      request.method !== "POST" ||
-                      request.url !== "/mcp" ||
-                      request.headers.origin ||
-                      supplied.length !== expected.length ||
-                      !NodeCrypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))
-                    ) {
-                      reply(403);
-                      return;
-                    }
-                    const message = await readMcpRequest(request);
-                    if (message === null) {
-                      // Do not offer this connection for reuse with an unread oversized body.
-                      response.shouldKeepAlive = false;
-                      request.resume();
-                      reply(413);
-                      return;
-                    }
-                    if (
-                      message.method === "notifications/initialized" &&
-                      message.id === undefined
-                    ) {
-                      reply(202);
-                      return;
-                    }
-                    if (message.id === undefined) {
-                      reply(400);
-                      return;
-                    }
-                    const result = (value: C.JsonObject) =>
-                      reply(200, { jsonrpc: "2.0", id: message.id!, result: value });
-                    if (message.method === "initialize") {
-                      const protocolVersion = message.params?.protocolVersion;
-                      if (
-                        protocolVersion !== "2024-11-05" &&
-                        protocolVersion !== "2025-03-26" &&
-                        protocolVersion !== "2025-06-18"
-                      ) {
-                        reply(400);
-                        return;
-                      }
-                      endpointInitialized = true;
-                      result({
-                        protocolVersion,
-                        capabilities: { tools: {} },
-                        serverInfo: { name: "review", version: "1" },
-                      });
-                      return;
-                    }
-                    if (!endpointInitialized) {
-                      reply(403);
-                      return;
-                    }
-                    if (message.method === "ping") {
-                      result({});
-                      return;
-                    }
-                    if (message.method === "tools/list") {
-                      result({
-                        tools: Tools.toolDefinitions.map((tool) => ({
-                          name: tool.name,
-                          description: tool.description,
-                          inputSchema: Tools.inputSchema(tool.schema),
-                        })),
-                      });
-                      return;
-                    }
-                    if (message.method !== "tools/call" || !active || taskBusy) {
-                      reply(403);
-                      return;
-                    }
-                    const parameters = decodeMcpArguments(message.params);
-                    const definition = Tools.toolDefinitions.find(
-                      (tool) => tool.name === parameters.name,
-                    );
-                    if (!definition) {
-                      reply(403);
-                      return;
-                    }
-                    const fingerprint = JSON.stringify(parameters);
-                    const saved = requestReplies.get(message.id);
-                    if (saved) {
-                      if (saved.fingerprint !== fingerprint) {
-                        reply(409);
-                        return;
-                      }
-                      result(saved.reply);
-                      return;
-                    }
-                    if (requestReplies.size >= 128) {
-                      reply(429);
-                      return;
-                    }
-                    taskBusy = true;
-                    try {
-                      requestReplies.set(message.id, {
-                        fingerprint,
-                        reply: {
-                          content: [
-                            {
-                              type: "text",
-                              text: "Review tool did not complete; do not retry this request.",
-                            },
-                          ],
-                          isError: true,
-                        },
-                      });
-                      const args = await Effect.runPromise(
-                        Runner.decode(definition.schema, parameters.arguments),
-                        { signal: sessionSignal },
-                      );
-                      const output = await Effect.runPromise(
-                        tools.invoke(definition.engineName, Runner.json(args), task),
-                        { signal: sessionSignal },
-                      );
-                      const text = JSON.stringify(output);
-                      if (Buffer.byteLength(text) > 1024 * 1024)
-                        throw Runner.error(
-                          "OUTPUT_LIMIT",
-                          "Native tool output exceeded its limit.",
-                        );
-                      const value = { content: [{ type: "text", text }], isError: false };
-                      requestReplies.set(message.id, { fingerprint, reply: value });
-                      result(value);
-                    } finally {
-                      taskBusy = false;
-                    }
-                  } catch (cause) {
-                    if (cause instanceof C.ReviewError && cause.code === "OUTPUT_LIMIT") {
-                      toolFailure = cause;
-                      abort();
-                    }
-                    // Never echo provider messages, model arguments, native diagnostics or credentials.
-                    reply(400, {
-                      jsonrpc: "2.0",
-                      id: null,
-                      error: { code: -32600, message: "Review request denied." },
-                    });
-                  }
-                });
                 const abort = () => {
                   active = false;
-                  closed = true;
                   sessionController.abort();
-                  server.closeAllConnections();
+                  if (lease) {
+                    void runPromise(lease.seal);
+                    void runPromise(lease.close).catch(() => undefined);
+                  }
                   processHandle?.kill("SIGKILL");
                 };
                 signal.addEventListener("abort", abort, { once: true });
@@ -1428,13 +1141,61 @@ export const nodeProcessLayer = Layer.effect(
                     }),
                     { mode: 0o600 },
                   );
-                  await new Promise<void>((resolve, reject) => {
-                    server.once("error", reject);
-                    server.listen(0, "127.0.0.1", resolve);
-                  });
-                  const address = server.address();
-                  if (!address || typeof address === "string") throw nativeFailure();
-                  const endpoint = `http://127.0.0.1:${address.port}/mcp`;
+                  const host = await runPromise(
+                    Mcp.ReviewMcpHost.pipe(
+                      Effect.provide(Mcp.layer),
+                      Effect.provideService(Mcp.ReviewMcpTransport, {
+                        listen: (handler) =>
+                          Mcp.ReviewMcpTransport.pipe(
+                            Effect.flatMap((listenerTransport) =>
+                              listenerTransport.listen(handler),
+                            ),
+                            Effect.provide(Mcp.nodeTransportLayer),
+                            Effect.map((listener) => ({
+                              ...listener,
+                              privateValues: [
+                                connection.executable,
+                                connection.home,
+                                directory,
+                                cwd,
+                                settingsPath,
+                                mcpPath,
+                              ],
+                              allocatedValues: [directory, cwd, settingsPath, mcpPath],
+                            })),
+                          ),
+                      }),
+                    ),
+                  );
+                  lease = await runPromise(
+                    host
+                      .open({
+                        owner: {
+                          kind: "review",
+                          reviewId: task.reviewId,
+                          taskId: task.id,
+                          attemptId: NodeCrypto.randomUUID(),
+                        },
+                        task,
+                        tools,
+                        signal: sessionSignal,
+                      })
+                      .pipe(Effect.provideService(Scope.Scope, hostScope)),
+                  );
+                  const endpoint = lease.tools.endpoint;
+                  await runPromise(
+                    Effect.forkIn(
+                      lease.failure.pipe(
+                        Effect.catch((failure) =>
+                          Effect.sync(() => {
+                            toolFailure = failure;
+                            abort();
+                          }),
+                        ),
+                      ),
+                      hostScope,
+                    ),
+                  );
                   await NodeFSP.writeFile(
                     mcpPath,
                     JSON.stringify({
@@ -1442,7 +1203,7 @@ export const nodeProcessLayer = Layer.effect(
                         review: {
                           type: "http",
                           url: endpoint,
-                          headers: { Authorization: `Bearer ${token}` },
+                          headers: { Authorization: lease.tools.authorizationHeader },
                         },
                       },
                     }),
@@ -1504,12 +1265,13 @@ export const nodeProcessLayer = Layer.effect(
                   })();
                   const readOutput = readNativeEvents(child.stdout, async (event) => {
                     if (event.type === "system" && event.subtype === "init") {
-                      if (active || terminal || !endpointInitialized) throw nativeFailure();
-                      actualModel = await Effect.runPromise(
+                      if (active || terminal || !lease?.initialized()) throw nativeFailure();
+                      actualModel = await runPromise(
                         validateInitialization(event, connection, cwd),
                         { signal: sessionSignal },
                       );
                       progress.model(actualModel);
+                      await runPromise(lease.admit);
                       active = true;
                     } else if (event.type === "result") {
                       if (
@@ -1523,6 +1285,7 @@ export const nodeProcessLayer = Layer.effect(
                       terminal = event;
                       usage = reportedNativeUsage(event.usage);
                       progress.usage(usage);
+                      await runPromise(lease!.seal);
                       active = false;
                       child.stdin.end();
                     } else if (
@@ -1557,7 +1320,8 @@ export const nodeProcessLayer = Layer.effect(
                 } finally {
                   abort();
                   signal.removeEventListener("abort", abort);
-                  await new Promise<void>((resolve) => server.close(() => resolve()));
+                  if (lease) await runPromise(lease.close).catch(() => undefined);
+                  await runPromise(Scope.close(hostScope, Exit.succeed(undefined)));
                   await processExit?.catch(() => undefined);
                   await NodeFSP.rm(directory, { recursive: true, force: true });
                 }
@@ -1688,6 +1452,7 @@ const makeTrusted = Effect.gen(function* () {
       return yield* Runner.error("TASK_DENIED", "The task has no running registered attempt.");
     let reserved = false;
     const control: NativeSessionControl = {
+      scannerTriage: yield* Tools.scannerTriage(store, task),
       attemptId: attempt.id,
       preflight: () => input.preflight(task),
       record: (fact) => store.recordNativeProgress(task.id, attempt.id, fact),

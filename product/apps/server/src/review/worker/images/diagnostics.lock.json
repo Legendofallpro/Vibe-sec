@@ -1,0 +1,28 @@
+{
+  "semgrep-ce": {
+    "tool": "semgrep-ce",
+    "image": "semgrep/semgrep:1.181.0",
+    "imageDigest": "sha256:81474464c1f07483ba0682a44787fd93c91397419762a04abe2bafaae396304b",
+    "toolVersion": "1.181.0",
+    "ruleSetDigest": "3e267721e6f7743286344f3a72f305dd3b506323ea0a29e810e4b9b207205585",
+    "configurationDigest": "b5f94f5ea707a752ac30efdc93a673d2b176aefd0352e51611cfd688f1a16986",
+    "license": "LGPL-2.1-only",
+    "noticePaths": [
+      "diagnostics/NOTICE"
+    ],
+    "dataSource": null
+  },
+  "osv-scanner": {
+    "tool": "osv-scanner",
+    "image": "ghcr.io/google/osv-scanner:v2.7.0",
+    "imageDigest": "sha256:4f3b7e2c64b9d38a5febc5a7e4a3dfef1d1362f726dea7a2ef4762b46469fcd0",
+    "toolVersion": "2.7.0",
+    "ruleSetDigest": null,
+    "configurationDigest": "4b8fa561cf9d38917521445b8aebb59d950abe6e563ec42178594e1428287e86",
+    "license": "Apache-2.0",
+    "noticePaths": [
+      "diagnostics/NOTICE"
+    ],
+    "dataSource": "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip"
+  }
+}

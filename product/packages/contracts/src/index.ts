@@ -62,6 +62,7 @@ export * from "./rpc.ts";
 export * from "./worktreeSetup.ts";
 
 export * from "./review/contracts.ts";
+export * from "./review/diagnostics.ts";
 export * from "./review/configuration.ts";
 export * from "./review/inputPreparation.ts";
 

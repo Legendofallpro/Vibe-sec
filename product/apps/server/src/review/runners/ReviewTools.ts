@@ -1,6 +1,6 @@
 import * as NodeCrypto from "node:crypto";
 import * as C from "@t3tools/contracts";
-import { Context, Effect, Layer, Schema } from "effect";
+import { Context, DateTime, Effect, Layer, Schema } from "effect";
 import * as Store from "../ReviewStore.ts";
 import * as Input from "../input/ModelInput.ts";
 import * as Runner from "./ReviewRunner.ts";
@@ -47,6 +47,17 @@ export type { TaskContext } from "../input/ModelInput.ts";
 const denied = () =>
   Runner.error("TOOL_DENIED", "The tool proposal is not authorized for this review task.");
 export { TaskFocus, bindTaskFocus, readTaskFocus } from "../TaskFocus.ts";
+/** Select only a schema hint; final validation independently rechecks backend authority. */
+export const scannerTriage = Effect.fnUntraced(function* (
+  store: Store.ReviewStore["Service"],
+  task: C.RoleTask,
+) {
+  if (task.role !== "investigation") return false;
+  const focus = yield* readTaskFocus(store, task);
+  if (!focus || focus.findingIds.length !== 0) return false;
+  yield* store.validateScannerTriage(task, []);
+  return true;
+});
 /** Apply the same recorded focus and grants to final output, including optional model judgments. */
 export const validateFocusedArtifact = Effect.fnUntraced(function* (
   store: Store.ReviewStore["Service"],
@@ -128,6 +139,16 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
     if (artifact.findingIds.some((id) => !focus.findingIds.includes(id)))
       return yield* Runner.error("INVALID_OUTPUT", "Reporting references an unrelated candidate.");
     yield* requireObservations(artifact.observationIds);
+  } else if (artifact.role === "investigation" && "candidateIds" in artifact) {
+    yield* store
+      .validateScannerTriage(task, artifact.candidateIds)
+      .pipe(
+        Effect.mapError(() =>
+          Runner.error("INVALID_OUTPUT", "The scanner completion is not authorized."),
+        ),
+      );
+    for (const id of artifact.candidateIds)
+      yield* requireSources(candidates.find((candidate) => candidate.id === id)!.sourceArtifactIds);
   } else {
     if (!focus.findingIds.includes(artifact.findingId))
       return yield* Runner.error(
@@ -312,7 +333,23 @@ const make = Effect.gen(function* () {
           id: NodeCrypto.randomUUID(),
           ...proposal,
         });
-        yield* input.retain(task, store.putCandidate(task.reviewId, candidate));
+        yield* input.retain(
+          task,
+          Effect.gen(function* () {
+            yield* store.putCandidate(task.reviewId, candidate);
+            yield* store.appendNext(task.reviewId, {
+              type: "candidate.submitted",
+              handler: "information",
+              at: DateTime.formatIso(yield* DateTime.now),
+              payload: {
+                taskId: task.id,
+                snapshotId: task.snapshotId,
+                findingId: candidate.id,
+                candidateDigest: Result.digest(Result.canonicalJson(candidate)),
+              },
+            });
+          }),
+        );
         return yield* input.projectResult(task, "candidate", Runner.json(candidate));
       }
       case "check.request": {

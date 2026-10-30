@@ -53,6 +53,21 @@ const runConnected: ReviewEffectRunner = async (effect, options) => {
   return Effect.runPromise(effect.pipe(Effect.provide(context)), options);
 };
 
+const decodeReport = Schema.decodeUnknownSync(C.JsonObject);
+const isReportObject = Schema.is(C.JsonObject);
+
+/** Read the server's public report projection without deriving availability or evidence decisions. */
+export function readProviderReviewAttempts(report: C.ReviewExport): ReadonlyArray<C.JsonObject> {
+  if (report.format !== "json") return [];
+  try {
+    const decoded = decodeReport(JSON.parse(report.content));
+    const body = isReportObject(decoded.report) ? decoded.report : decoded;
+    return Array.isArray(body.providerAttempts) ? body.providerAttempts.filter(isReportObject) : [];
+  } catch {
+    return [];
+  }
+}
+
 /** Uses the selected existing connection. It stores neither application tokens nor provider keys. */
 export class ReviewClient {
   constructor(
