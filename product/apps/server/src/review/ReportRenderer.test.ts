@@ -375,8 +375,11 @@ it("native reports whitelist original attempt facts and distinguish late owned s
     const connection = {
       id: "native-report",
       identity: "native-report",
+      label: "Native report",
       kind: "claude-native",
       nativeContract: "native-trusted-host-v1",
+      inventoryContract: "review-four-operational-v1",
+      launchBuilderVersion: "review-native-trusted-host-launch-v1",
       providerInstanceId: "claude-work",
       providerBindingIdentity: "binding-report",
       expectedRuntimeVersion: "2.1.295",

@@ -705,12 +705,17 @@ it.effect("Chat emits only the engine-owned strict request and replaces usage sn
         ),
       ).toBe(true);
       expect((body.messages as C.JsonObject[])[0]!.role).toBe("system");
-      expect(JSON.parse(String((body.messages as C.JsonObject[])[1]!.content))).toEqual({
+      const context = JSON.parse(String((body.messages as C.JsonObject[])[1]!.content));
+      expect(context).toMatchObject({
         role: "discovery",
-        paths: ["app.ts"],
         requirements: [],
-        contextArtifactIds: [],
+        candidates: [],
+        observations: [],
+        snapshot: { files: [{ path: "app.ts" }] },
       });
+      // The backend storage root never reaches a provider.
+      expect(context.snapshot).not.toHaveProperty("root");
+      expect(context.baseSnapshot).not.toHaveProperty("root");
       expect(result.usage).toMatchObject({
         providerMessages: [
           {

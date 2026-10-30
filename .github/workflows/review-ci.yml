@@ -1,0 +1,49 @@
+# GitHub only runs workflows from the repository root. The inherited T3 workflows in
+# product/.github stay as upstream reference; this one checks the Vibe-sec review code.
+name: Review CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  review-tests:
+    name: Review tests
+    # Vibe-sec's review server targets macOS; its tests use macOS paths such as /private/tmp.
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: product
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /*
+            !/product/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.13.1
+
+      - name: Enable the pinned pnpm
+        run: corepack enable && corepack prepare pnpm@11.10.0 --activate
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # Live provider, Docker and macOS capture tests skip themselves without their opt-in flags.
+      - name: Test review server, contracts and web
+        run: pnpm exec vp test run apps/server/src/review packages/contracts/src/review apps/web/src/review
