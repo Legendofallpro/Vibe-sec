@@ -43,6 +43,8 @@ import { inputSchema, toolDefinitions } from "./ReviewToolDefinitions.ts";
 
 const FLAG = "T3_OPENCODE_ZERO_MODEL_PREFLIGHT";
 const MODEL_FLAG = "T3_OPENCODE_MODEL_CONTROL_PROBE";
+// Opt-in: serve one synthetic source file through snapshot_read and ask for real findings.
+const SOURCE_FLAG = "T3_OPENCODE_PROBE_SOURCE_REVIEW";
 const CONSOLE_FLAG = "T3_OPENCODE_PROBE_CONSOLE_ACCOUNT";
 const FREE_MODEL_FLAG = "T3_OPENCODE_PROBE_FREE_MODEL";
 const ROOT = "T3_OPENCODE_PREFLIGHT_ROOT";
@@ -94,6 +96,44 @@ const PROBE_OUTPUT_SCHEMA = inputSchema(ProbeOutput);
 const decodeProbeOutput = Schema.decodeUnknownOption(Schema.fromJsonString(ProbeOutput), {
   onExcessProperty: "error",
 });
+const REVIEW_PATH = "src/routes/notes.js";
+const REVIEW_REQUIREMENT = "Only the owner of a note may edit or delete it.";
+// A synthetic Express route file with one planted defect: DELETE lost its owner check.
+const REVIEW_SOURCE = [
+  'import { Router } from "express";',
+  'import { requireLogin, requireOwner } from "../auth.js";',
+  'import { notes } from "../db.js";',
+  "",
+  "export const router = Router();",
+  "",
+  'router.get("/notes/:id", requireLogin, requireOwner, async (req, res) => {',
+  "  res.json(await notes.find(req.params.id));",
+  "});",
+  "",
+  'router.patch("/notes/:id", requireLogin, requireOwner, async (req, res) => {',
+  "  res.json(await notes.update(req.params.id, req.body));",
+  "});",
+  "",
+  'router.delete("/notes/:id", requireLogin, async (req, res) => {',
+  "  const note = await notes.find(req.params.id);",
+  "  if (!note) return res.status(404).end();",
+  "  await notes.remove(note.id);",
+  "  res.status(204).end();",
+  "});",
+  "",
+].join("\n");
+const sourceReviewPrompt = (mcpName: string) =>
+  `Review one file for requirement violations. Requirement: "${REVIEW_REQUIREMENT}" First issue exactly one real call to the tool named ${mcpName}_snapshot_read with the literal JSON arguments {"snapshot":"task","path":"${REVIEW_PATH}"} and read the returned text. A textual description of a call does not count. Do not use any other tool. Then return only a JSON object {"findings":[{"path":string,"line":number,"claim":string}]} listing each place the file violates the requirement, or an empty findings array if none.`;
+const SourceReviewOutput = Schema.Struct({
+  findings: Schema.Array(
+    Schema.Struct({ path: Schema.String, line: Schema.Number, claim: Schema.String }),
+  ),
+});
+const SOURCE_REVIEW_OUTPUT_SCHEMA = inputSchema(SourceReviewOutput);
+const decodeSourceReviewOutput = Schema.decodeUnknownOption(
+  Schema.fromJsonString(SourceReviewOutput),
+  { onExcessProperty: "error" },
+);
 const HTTP_LIMIT = 32;
 const CONTROL_HTTP_LIMIT = 20;
 const CLEANUP_HTTP_LIMIT = 12;
@@ -200,7 +240,7 @@ const decodeBootstrap = (
     Object.keys(environment).some(
       (key) =>
         key.startsWith("T3_OPENCODE_") &&
-        ![FLAG, MODEL_FLAG, CONSOLE_FLAG, FREE_MODEL_FLAG, ROOT, BINARY].includes(key),
+        ![FLAG, MODEL_FLAG, CONSOLE_FLAG, FREE_MODEL_FLAG, SOURCE_FLAG, ROOT, BINARY].includes(key),
     )
   )
     return refuse("UNSUPPORTED_BOOTSTRAP");
@@ -384,7 +424,9 @@ const NATIVE_FAILURE_TYPES = [
 ] as const;
 
 /** Keep only bounded safe summaries; model text and native tool payloads never enter evidence. */
-const makeModelObservation = () => {
+const makeModelObservation = (
+  decode: (text: string) => Option.Option<unknown> = decodeProbeOutput,
+) => {
   let text = "";
   let records = 0;
   let outputBytes = 0;
@@ -416,7 +458,7 @@ const makeModelObservation = () => {
     if (fault !== null) return refuse(fault);
   };
   const snapshot = () => {
-    const decoded = decodeProbeOutput(text);
+    const decoded = decode(text);
     const validOutput = terminal === "completed" && decoded._tag === "Some";
     return {
       validOutput,
@@ -1533,7 +1575,10 @@ const runPreflight = (bootstrap: Bootstrap) =>
     const locationPath = path.join(root, "location");
     const location = { directory: AbsolutePath.make(locationPath) };
     const guard = makeRequestGuard(bootstrap.mode);
-    const modelObservation = makeModelObservation();
+    const sourceReview = process.env[SOURCE_FLAG] === "1";
+    const modelObservation = makeModelObservation(
+      sourceReview ? decodeSourceReviewOutput : decodeProbeOutput,
+    );
     let sendAcknowledged = false;
     let dispatchedPromptSha256: string | null = null;
     const stages: string[] = [];
@@ -1907,9 +1952,11 @@ const runPreflight = (bootstrap: Bootstrap) =>
                   Effect.provideService(Scope.Scope, hostScope),
                 ),
                 tools: {
-                  invoke: () =>
+                  invoke: (name, args) =>
                     Effect.suspend(() => {
                       toolInvocations++;
+                      if (sourceReview && name === "snapshot.read" && args.path === REVIEW_PATH)
+                        return Effect.succeed({ path: REVIEW_PATH, text: REVIEW_SOURCE });
                       return Effect.fail(
                         Runner.error(
                           "PREFLIGHT_TOOL_REFUSED",
@@ -2046,13 +2093,20 @@ const runPreflight = (bootstrap: Bootstrap) =>
                 Effect.timeout("60 seconds"),
                 Effect.forkIn(bindingScope, { startImmediately: true }),
               );
-              const text = modelPrompt(ownedMcp[0]!.name);
+              const text = sourceReview
+                ? sourceReviewPrompt(ownedMcp[0]!.name)
+                : modelPrompt(ownedMcp[0]!.name);
               dispatchedPromptSha256 = sha256(text);
-              yield* currentRuntime.send({ text, outputSchema: PROBE_OUTPUT_SCHEMA });
+              // Like the production runner, open source access only right before dispatch.
+              if (sourceReview) yield* lease!.admit;
+              yield* currentRuntime.send({
+                text,
+                outputSchema: sourceReview ? SOURCE_REVIEW_OUTPUT_SCHEMA : PROBE_OUTPUT_SCHEMA,
+              });
               sendAcknowledged = true;
               yield* Fiber.join(monitor);
               yield* Effect.try(() => modelObservation.assertComplete());
-              expect(toolInvocations).toBe(0);
+              expect(toolInvocations).toBe(sourceReview ? 1 : 0);
             }
             stage = "control-complete";
           }).pipe(Effect.ensuring(cleanup)),
@@ -2155,7 +2209,7 @@ const runPreflight = (bootstrap: Bootstrap) =>
       Exit.isFailure(result) ||
       stages.length > 0 ||
       blockedRequests !== 0 ||
-      toolInvocations !== 0
+      toolInvocations !== (process.env[SOURCE_FLAG] === "1" ? 1 : 0)
     )
       return yield* new PreflightFailure({ code: "PREFLIGHT_INCONCLUSIVE_SEE_OWNED_EVIDENCE" });
   });
