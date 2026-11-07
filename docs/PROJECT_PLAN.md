@@ -1,6 +1,6 @@
 # Vibe-sec — project plan at a glance
 
-Last updated: 24 October 2026. Audience: collaborators who are new to the project.
+Last updated: 7 November 2026. Audience: collaborators who are new to the project.
 
 This is a short overview. It explains what we are building, how it works, where things stand, and how to help. The detailed specification and task plans stay with the owner; ask when you need more depth.
 
@@ -94,14 +94,16 @@ This is a **hypothesis**. Close prior work exists (mutation-testing approaches, 
 
 | Milestone | Delivers | Status |
 | --- | --- | --- |
-| **M1 — Core review** | Full GUI/API review path, one harness runner, one direct API runner, container checks, evidence, reports | Mostly built and merged (PRs #1–#16). Final gate open: needs real (live) provider checks. |
-| **Shared T3 bridge** | Use Codex and OpenCode through existing T3 sessions, reuse T3's model picker | In final task on branch `codex/t3-provider-review-bridge` (owner). |
+| **M1 — Core review** | Full GUI/API review path, one harness runner, one direct API runner, container checks, evidence, reports | Built and merged (PRs #1–#16, #24, #27). **Final gate open:** needs recorded live provider checks. This is the next main step. |
+| **Shared T3 bridge** | Use Codex and OpenCode through existing T3 sessions, reuse T3's model picker | Merged in #27 (30 October), with the OpenCode tool-registration fix. Not yet live-qualified. |
 | **M2 — Connections** | All provider types, credentials in the macOS keychain, capability records | Direct routes for OpenAI, Anthropic, DeepSeek, OpenRouter done. Live qualification pending. |
-| **M3 — Automatic feedback** | Diagnostics, saved-file feedback, freshness tracking, lost-protection investigation | Diagnostics in draft PR #17; input-preparation qualification in draft PR #18. Rest not started. |
-| **M4 — Security and evaluation** | Detailed security review, access-rule tests on a disposable HTTP app, evaluation cases and comparisons | Not started. **Evaluation cases are the first collaborator task.** |
-| **M4 extension — PentAGI** | Optional deep security testing worker against a prepared target | Planned only. Comes after M1 and M4 target support. |
+| **M3 — Automatic feedback** | Diagnostics, saved-file feedback, freshness tracking, lost-protection investigation | Diagnostics (#17) and input preparation (#18) merged through #27. Saved-file feedback, freshness and lost-protection not started. |
+| **M4 — Security and evaluation** | Detailed security review with a security context and coverage record (methods adapted from Cloudflare's MIT-licensed security-audit-skill, starting with authorization), access-rule tests on a disposable HTTP app, evaluation cases and comparisons | Security engine work not started. Evaluation: 12 development cases and the security-method suite SM01–SM08 merged (#20, #22), 19 of 20 ready (SM05 waits for M4.1b); baselines in open PR #23. The adapted method is unproven until compared. |
+| **M4 extension — PentAGI** | Optional deep security testing worker against a prepared target | Preview adapter merged in #26, **off by default**. Not supported: compatibility check (PG0), durable attempts, capacity, target support (M4.2), GUI and qualification remain. |
 
-Nothing has been validated against real provider accounts yet. Synthetic tests pass; "supported" claims wait for live checks.
+Nothing has been validated against real provider accounts yet. Synthetic tests pass (the 30 October integration ran 1,867 focused review tests); "supported" claims wait for live checks.
+
+**Next steps:** owner review of #23; record the M1 live gate; then a bounded, off-by-default M4.1 security experiment, compared on SM01–SM08.
 
 ## 7. How we measure usefulness
 
@@ -112,6 +114,8 @@ We plan 24 small evaluation cases:
 - **8 controls and evidence limits** (intended requirement changes, equivalent test rewrites, missing dependencies, flaky results).
 
 Half are for development and half are held out, so whoever tunes the reviewer never sees the held-out cases. Humans set the expected answers. We compare the reviewer against a capable coding agent with the same budget, and against itself with the lost-protection feature turned off. We count precision, recall, false alarms, setup failures, time, and cost when known. Failed setups always stay in the totals.
+
+A separate security-method suite (SM01–SM08) compares the current reviewer, the adapted security method and a capable agent on authorization cases. It includes vulnerable and fixed code, legitimate access, missed routes, stale evidence, fabricated claims, hostile notes and budget exhaustion. It is reported apart from the 24-case results.
 
 ## 8. What is out of scope for the first release
 
