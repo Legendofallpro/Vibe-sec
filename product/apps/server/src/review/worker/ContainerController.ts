@@ -310,6 +310,10 @@ const identitySchema = Schema.Struct({
   Architecture: Schema.Literals(["arm64", "amd64"]),
   Config: Schema.Struct({ Labels: Schema.Record(Schema.String, Schema.String) }),
 });
+const decodeImageIdentities = Schema.decodeUnknownEffect(Schema.Array(identitySchema));
+const decodeInventoryEntry = Schema.decodeUnknownEffect(
+  Schema.Struct({ ID: Schema.String, Names: Schema.String }),
+);
 const runtimeTools = Schema.Struct({
   nodeVersion: Schema.Literal("v24.13.1"),
   npmVersion: Schema.String,
@@ -470,9 +474,7 @@ const make = Effect.gen(function* () {
           .toString()
           .split("\n")
           .filter(Boolean)) {
-          const existing = yield* Schema.decodeUnknownEffect(
-            Schema.Struct({ ID: Schema.String, Names: Schema.String }),
-          )(yield* parse(line)).pipe(
+          const existing = yield* decodeInventoryEntry(yield* parse(line)).pipe(
             Effect.mapError(() =>
               failure("WORKER_RESULT", "The owned container inventory is invalid."),
             ),
@@ -488,7 +490,7 @@ const make = Effect.gen(function* () {
             );
         }
         const inspected = yield* command(["image", "inspect", image], undefined, scope);
-        const identities = yield* Schema.decodeUnknownEffect(Schema.Array(identitySchema))(
+        const identities = yield* decodeImageIdentities(
           yield* parse(Buffer.from(inspected.stdout.data).toString()),
         ).pipe(
           Effect.mapError(() =>

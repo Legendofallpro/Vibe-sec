@@ -17,6 +17,10 @@ import * as Preparation from "./DependencyPreparation.ts";
 import * as Result from "./VitestResult.ts";
 import * as Tools from "../runners/ReviewTools.ts";
 
+const decodeRoleTask = Schema.decodeUnknownSync(C.RoleTask);
+const decodeCheckRequest = Schema.decodeUnknownSync(C.CheckRequest);
+const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
+const decodeJsonObject = Schema.decodeUnknownSync(C.JsonObject);
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const output = (text = "", truncated = false) => ({
   text,
@@ -134,7 +138,7 @@ const fixture = async (
   await rig.run(rig.store.putSnapshot(snapshot));
   const job = rig.job();
   await rig.accept(job, "principal", "key", "digest");
-  const task = Schema.decodeUnknownSync(C.RoleTask)({
+  const task = decodeRoleTask({
     id: "worker-task",
     reviewId: job.id,
     role: "investigation",
@@ -145,7 +149,7 @@ const fixture = async (
   });
   await rig.run(rig.store.putTask(task));
   const checkId = NodeCrypto.randomUUID();
-  const request = Schema.decodeUnknownSync(C.CheckRequest)({
+  const request = decodeCheckRequest({
     taskId: task.id,
     snapshotId: snapshot.id,
     checkId,
@@ -171,14 +175,14 @@ const fixture = async (
       digest: hash(JSON.stringify(sourceContent)),
     }),
   );
-  const requestId = Schema.decodeUnknownSync(C.ArtifactId)(`check-request-${checkId}`);
+  const requestId = decodeArtifactId(`check-request-${checkId}`);
   await rig.run(
     rig.store.putArtifact({
       id: requestId,
       reviewId: job.id,
       snapshotId: snapshot.id,
       kind: "check-request",
-      content: Schema.decodeUnknownSync(C.JsonObject)(request),
+      content: decodeJsonObject(request),
       digest: hash(JSON.stringify(request)),
     }),
   );
@@ -960,7 +964,7 @@ const liveController = (onCheckStart?: () => void) => {
               if (args[args.indexOf("--network") + 1] === "none") checkHandles.add(handle);
               const inspected = yield* real.run(["inspect", handle]);
               inspections.push(
-                Schema.decodeUnknownSync(C.JsonObject)(
+                decodeJsonObject(
                   (JSON.parse(Buffer.from(inspected.stdout.data).toString()) as unknown[])[0],
                 ),
               );
