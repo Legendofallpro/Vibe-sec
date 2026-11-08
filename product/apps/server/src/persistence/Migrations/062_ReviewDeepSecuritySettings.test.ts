@@ -9,7 +9,10 @@ it.effect("062 upgrades 061 additively with a single settings row", () =>
     const sql = yield* SqlClient.SqlClient;
     yield* Migrations.runMigrations({ toMigrationInclusive: 61 });
     yield* sql`INSERT INTO review_deep_security_attempts VALUES ('a', 'review', 'marker', '{}')`;
-    expect(yield* Migrations.runMigrations()).toEqual([[62, "ReviewDeepSecuritySettings"]]);
+    expect(yield* Migrations.runMigrations()).toEqual([
+      [62, "ReviewDeepSecuritySettings"],
+      [64, "SecurityCoverage"],
+    ]);
     expect(yield* sql`SELECT attempt_id FROM review_deep_security_attempts`).toEqual([
       { attempt_id: "a" },
     ]);
