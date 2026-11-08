@@ -75,6 +75,7 @@ import Migration0058 from "./Migrations/058_ReviewConfiguration.ts";
 import Migration0059 from "./Migrations/059_ReviewConnectionCapabilities.ts";
 import Migration0060 from "./Migrations/060_ReviewAttemptCapabilities.ts";
 import Migration0061 from "./Migrations/061_ReviewDeepSecurityAttempts.ts";
+import Migration0063 from "./Migrations/063_ReviewTargets.ts";
 import Migration0062 from "./Migrations/062_ReviewDeepSecuritySettings.ts";
 
 /**
@@ -152,6 +153,7 @@ export const migrationEntries = [
   [60, "ReviewAttemptCapabilities", Migration0060],
   [61, "ReviewDeepSecurityAttempts", Migration0061],
   [62, "ReviewDeepSecuritySettings", Migration0062],
+  [63, "ReviewTargets", Migration0063],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

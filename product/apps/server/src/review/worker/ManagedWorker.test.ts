@@ -450,7 +450,14 @@ const copyResponse = (text: string): Containers.DockerCommandResult => {
   const bytes = Buffer.concat([header, Buffer.from(text), Buffer.alloc(1024)]);
   return { ...cliResult(), stdout: { data: bytes, bytes: bytes.length, truncated: false } };
 };
-const dockerBoundary = (kill?: () => Promise<void>) => {
+const dockerBoundary = (
+  kill?: () => Promise<void>,
+  override?: (
+    args: ReadonlyArray<string>,
+    input?: Uint8Array,
+  ) => Containers.DockerCommandResult | undefined,
+) => {
+  const calls: ReadonlyArray<string>[] = [];
   const creates: string[][] = [];
   const active = new Set<string>();
   const handles = new Map<string, { phase: string; outputVolume: string }>();
@@ -458,6 +465,9 @@ const dockerBoundary = (kill?: () => Promise<void>) => {
   const commands: Containers.DockerCommands["Service"] = {
     run: (args, input) =>
       Effect.gen(function* () {
+        calls.push(args);
+        const overridden = override?.(args, input);
+        if (overridden) return overridden;
         if (args[0] === "image")
           return cliResult(
             JSON.stringify([
@@ -571,7 +581,7 @@ const dockerBoundary = (kill?: () => Promise<void>) => {
       }),
     ),
   );
-  return { creates, commands, layer };
+  return { creates, commands, calls, layer };
 };
 const plan: Preparation.PreparationPlan = {
   manager: "npm",
@@ -1823,4 +1833,107 @@ it("an_unreconciled_attempt_cannot_silently_replay_a_registered_request", async 
   } finally {
     await f.dispose();
   }
+});
+
+describe("prepared HTTP container boundary", () => {
+  it.effect("uses a private network, two-slot authority and bounded HTTP helper", () => {
+    let input = "";
+    const boundary = dockerBoundary(undefined, (args, bytes) => {
+      if (args[0] === "start" && args.includes("--interactive")) {
+        input = Buffer.from(bytes!).toString();
+        return cliResult('{"status":403,"body":"denied"}');
+      }
+    });
+    return Effect.gen(function* () {
+      const controller = yield* Containers.ContainerController;
+      const http = yield* Containers.HttpTargetController;
+      const capacity = yield* Containers.ExecutionCapacity;
+      const workspace = yield* controller.provision([], plan, { ...checkMaterial, files: [] });
+      const prep = yield* controller.start(workspace.preparationProfile);
+      yield* controller.wait(prep, yield* Effect.abortSignal);
+      yield* controller.stop(prep);
+      const single = yield* capacity.acquireContainer();
+      expect(
+        (yield* Effect.result(http.start(workspace.id, ["node", "app.mjs"], 3000, single)))._tag,
+      ).toBe("Failure");
+      yield* capacity.releaseContainer(single);
+      const lease = yield* capacity.acquireContainer(2);
+      const target = yield* http.start(workspace.id, ["node", "app.mjs"], 3000, lease);
+      expect(
+        boundary.calls.some((args) => args[0] === "network" && args.includes("--internal")),
+      ).toBe(true);
+      expect(
+        (yield* Effect.result(
+          http.request(
+            target.handle,
+            { url: "http://elsewhere:3000/", method: "GET", headers: {} },
+            yield* Effect.abortSignal,
+          ),
+        ))._tag,
+      ).toBe("Failure");
+      const response = yield* http.request(
+        target.handle,
+        {
+          url: "http://target:3000/note",
+          method: "GET",
+          headers: { authorization: "test-credential" },
+        },
+        yield* Effect.abortSignal,
+      );
+      expect(response).toEqual({ status: 403, body: "denied" });
+      expect(input).toContain("test-credential");
+      for (const args of boundary.creates.slice(1)) {
+        expect(args).toContain("--read-only");
+        expect(args).toContain("1000:1000");
+        expect(args).toContain("128");
+        expect(args).not.toContain("test-credential");
+        expect(args).not.toContain("--publish");
+        expect(args).not.toContain("--privileged");
+      }
+      yield* http.stop(target.handle);
+      yield* controller.discard(workspace.id);
+      yield* capacity.releaseContainer(lease);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(boundary.layer.pipe(Layer.provideMerge(Containers.capacityLayer))),
+    );
+  });
+  it.effect("uncertain HTTP helper cleanup prevents another helper", () => {
+    let failCleanup = true;
+    const boundary = dockerBoundary(undefined, (args) => {
+      if (args[0] === "start" && args.includes("--interactive"))
+        return cliResult('{"status":200,"body":"ok"}');
+      if (args[0] === "rm" && args.at(-1)?.startsWith("review-http-") && failCleanup) {
+        failCleanup = false;
+        return { ...cliResult(), exitCode: 1 };
+      }
+    });
+    return Effect.gen(function* () {
+      const controller = yield* Containers.ContainerController;
+      const http = yield* Containers.HttpTargetController;
+      const capacity = yield* Containers.ExecutionCapacity;
+      const workspace = yield* controller.provision([], plan, { ...checkMaterial, files: [] });
+      const prep = yield* controller.start(workspace.preparationProfile);
+      yield* controller.wait(prep, yield* Effect.abortSignal);
+      yield* controller.stop(prep);
+      const lease = yield* capacity.acquireContainer(2);
+      const target = yield* http.start(workspace.id, ["node", "app.mjs"], 3000, lease);
+      const request = { url: "http://target:3000/", method: "GET", headers: {} };
+      expect(
+        (yield* Effect.flip(http.request(target.handle, request, yield* Effect.abortSignal))).retry,
+      ).toBe("uncertain");
+      const created = boundary.creates.length;
+      expect(
+        (yield* Effect.result(http.request(target.handle, request, yield* Effect.abortSignal)))
+          ._tag,
+      ).toBe("Failure");
+      expect(boundary.creates).toHaveLength(created);
+      yield* http.stop(target.handle);
+      yield* controller.discard(workspace.id);
+      yield* capacity.releaseContainer(lease);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(boundary.layer.pipe(Layer.provideMerge(Containers.capacityLayer))),
+    );
+  });
 });

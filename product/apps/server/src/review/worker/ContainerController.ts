@@ -39,7 +39,8 @@ export class ContainerRuntime extends Context.Service<
 export class ExecutionCapacity extends Context.Service<
   ExecutionCapacity,
   {
-    readonly acquireContainer: () => Effect.Effect<string>;
+    readonly acquireContainer: (slots?: 1 | 2) => Effect.Effect<string>;
+    readonly containerSlots: (lease: string) => Effect.Effect<number>;
     readonly bindContainer: (lease: string, handle: string) => Effect.Effect<void, C.ReviewError>;
     readonly ownsContainer: (handle: string) => Effect.Effect<boolean>;
     readonly releaseContainer: (lease: string) => Effect.Effect<void, C.ReviewError>;
@@ -56,14 +57,17 @@ export const capacityLayer = Layer.effect(
   Effect.gen(function* () {
     const containers = yield* Semaphore.make(2);
     const leases = new Map<string, Set<string>>();
+    const weights = new Map<string, number>();
     const jobs = new Map<string, Semaphore.Semaphore>();
     return ExecutionCapacity.of({
-      acquireContainer: Effect.fnUntraced(function* () {
-        yield* containers.take(1);
+      acquireContainer: Effect.fnUntraced(function* (slots: 1 | 2 = 1) {
+        yield* containers.take(slots);
         const lease = NodeCrypto.randomUUID();
         leases.set(lease, new Set());
+        weights.set(lease, slots);
         return lease;
       }),
+      containerSlots: (lease) => Effect.sync(() => weights.get(lease) ?? 0),
       bindContainer: (lease, handle) =>
         Effect.gen(function* () {
           const aliases = leases.get(lease);
@@ -82,7 +86,9 @@ export const capacityLayer = Layer.effect(
       releaseContainer: Effect.fnUntraced(function* (lease) {
         if (!leases.delete(lease))
           return yield* failure("WORKER_LEASE", "Execution lease is not owned by this runtime.");
-        yield* containers.release(1);
+        const slots = weights.get(lease)!;
+        weights.delete(lease);
+        yield* containers.release(slots);
       }),
       withJob: (reviewId, effect) =>
         Effect.suspend(() => {
@@ -240,6 +246,32 @@ export class ContainerController extends Context.Service<
     readonly discard: (workspaceId: string) => Effect.Effect<void, C.ReviewError>;
   }
 >()("t3/review/ContainerController") {}
+/** Backend-owned prepared HTTP operations. The caller holds an atomic two-slot lease. */
+export class HttpTargetController extends Context.Service<
+  HttpTargetController,
+  {
+    readonly start: (
+      workspaceId: string,
+      command: ReadonlyArray<string>,
+      port: number,
+      lease: string,
+    ) => Effect.Effect<{ handle: string; endpoint: string }, C.ReviewError>;
+    readonly reset: (
+      handle: string,
+      command: ReadonlyArray<string>,
+    ) => Effect.Effect<string, C.ReviewError>;
+    readonly request: (
+      handle: string,
+      request: {
+        readonly url: string;
+        readonly method: string;
+        readonly headers: Readonly<Record<string, string>>;
+      },
+      signal: AbortSignal,
+    ) => Effect.Effect<{ status: number; body: string }, C.ReviewError>;
+    readonly stop: (handle: string) => Effect.Effect<void, C.ReviewError>;
+  }
+>()("t3/review/worker/ContainerController/HttpTargetController") {}
 const cancellation = (
   signal: AbortSignal | undefined,
   deadline: number,
@@ -915,6 +947,224 @@ const make = Effect.gen(function* () {
       if (profile.workspace.id === id) profiles.delete(profileId);
     for (const [handle, owned] of handles) if (owned.workspace.id === id) handles.delete(handle);
   }, Effect.uninterruptible);
-  return ContainerController.of({ provision, start, wait, stop, discard });
+  const httpTargets = new Map<
+    string,
+    {
+      network: string;
+      endpoint: string;
+      lease: string;
+      checks: Set<string>;
+      busy: boolean;
+      blocked: boolean;
+    }
+  >();
+  const restrictions = [
+    "--label",
+    "t3.review.worker=true",
+    "--read-only",
+    "--user",
+    "1000:1000",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--cpus",
+    "2",
+    "--memory",
+    "2g",
+    "--memory-swap",
+    "2g",
+    "--pids-limit",
+    "128",
+    "--log-driver",
+    "none",
+    "--tmpfs",
+    "/tmp:rw,nosuid,nodev,size=256m,uid=1000,gid=1000",
+  ];
+  const httpStop = Effect.fnUntraced(
+    function* (handle: string) {
+      const target = httpTargets.get(handle);
+      if (!target) return yield* failure("TARGET_DENIED", "Unknown HTTP target.");
+      for (const check of target.checks) yield* command(["rm", "--force", check]);
+      yield* command(["rm", "--force", handle]);
+      yield* command(["network", "rm", target.network]);
+      httpTargets.delete(handle);
+    },
+    Effect.uninterruptible,
+    Effect.mapError(() =>
+      failure("WORKER_STOP_FAILED", "HTTP target cleanup is uncertain.", "uncertain"),
+    ),
+  );
+  const httpStart = Effect.fnUntraced(function* (
+    workspaceId: string,
+    args: ReadonlyArray<string>,
+    port: number,
+    lease: string,
+  ) {
+    const workspace = workspaces.get(workspaceId);
+    if (
+      !workspace?.verified ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535 ||
+      (yield* capacity.containerSlots(lease)) !== 2 ||
+      [...httpTargets.values()].some((target) => target.lease === lease)
+    )
+      return yield* failure("TARGET_DENIED", "HTTP target source or port is unverified.");
+    const handle = `review-target-${NodeCrypto.randomUUID()}`;
+    const network = `review-network-${NodeCrypto.randomUUID()}`;
+    const endpoint = `http://target:${port}`;
+    yield* capacity.bindContainer(lease, handle);
+    httpTargets.set(handle, {
+      network,
+      endpoint,
+      lease,
+      checks: new Set(),
+      busy: false,
+      blocked: false,
+    });
+    const result = yield* Effect.exit(
+      Effect.gen(function* () {
+        yield* command([
+          "network",
+          "create",
+          "--internal",
+          "--label",
+          "t3.review.worker=true",
+          network,
+        ]);
+        yield* command([
+          "create",
+          "--name",
+          handle,
+          ...restrictions,
+          "--network",
+          network,
+          "--network-alias",
+          "target",
+          "--mount",
+          `type=volume,source=${workspace.sourceVolume},target=/job,readonly`,
+          "--workdir",
+          "/job",
+          "--env",
+          "HOME=/tmp",
+          image,
+          ...args,
+        ]);
+        yield* command(["start", handle]);
+      }),
+    );
+    if (Exit.isFailure(result)) {
+      yield* httpStop(handle);
+      return yield* Effect.failCause(result.cause);
+    }
+    return { handle, endpoint };
+  }, Effect.uninterruptible);
+  const httpReset = Effect.fnUntraced(function* (handle: string, args: ReadonlyArray<string>) {
+    const target = httpTargets.get(handle);
+    if (!target || target.busy || target.blocked)
+      return yield* failure("TARGET_DENIED", "Unknown or blocked HTTP target.");
+    const result = yield* command(["exec", handle, ...args]);
+    return Buffer.from(result.stdout.data).toString().trim();
+  });
+  const httpRequest = Effect.fnUntraced(function* (
+    handle: string,
+    request: {
+      readonly url: string;
+      readonly method: string;
+      readonly headers: Readonly<Record<string, string>>;
+    },
+    signal: AbortSignal,
+  ) {
+    const target = httpTargets.get(handle);
+    if (
+      !target ||
+      target.busy ||
+      target.blocked ||
+      new URL(request.url).origin !== target.endpoint ||
+      signal.aborted
+    )
+      return yield* failure("WORKER_CANCELLED", "HTTP target request denied or cancelled.");
+    target.busy = true;
+    const check = `review-http-${NodeCrypto.randomUUID()}`;
+    target.checks.add(check);
+    // Input is delivered through stdin, never Docker argv, environment, a model, or a host file.
+    const script = `try{let s='';for await(const c of process.stdin)s+=c;const q=JSON.parse(s);const r=await fetch(q.url,{method:q.method,headers:q.headers,redirect:'manual',signal:AbortSignal.timeout(55000)});let b='',n=0;const d=new TextDecoder();for await(const c of r.body){n+=c.byteLength;if(n>65536)throw Error('output limit');b+=d.decode(c,{stream:true});}b+=d.decode();process.stdout.write(JSON.stringify({status:r.status,body:b}));}catch(e){process.exitCode=['AbortError','TimeoutError'].includes(e.name)?124:1;}`;
+    yield* capacity.bindContainer(target.lease, check);
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const result = yield* Effect.exit(
+          restore(
+            Effect.gen(function* () {
+              yield* command([
+                "create",
+                "--name",
+                check,
+                "-i",
+                ...restrictions,
+                "--network",
+                target.network,
+                image,
+                "node",
+                "--input-type=module",
+                "-e",
+                script,
+              ]);
+              const response = yield* docker.run(
+                ["start", "--attach", "--interactive", check],
+                Buffer.from(Result.canonicalJson(request)),
+                60000,
+                signal,
+              );
+              if (
+                response.termination !== "exited" ||
+                response.exitCode !== 0 ||
+                response.stdout.truncated
+              )
+                return yield* failure(
+                  response.termination === "cancelled"
+                    ? "WORKER_CANCELLED"
+                    : response.termination === "timeout" || response.exitCode === 124
+                      ? "WORKER_TIMEOUT"
+                      : "WORKER_RESULT",
+                  "HTTP check did not finish completely.",
+                );
+              return yield* decode(
+                Schema.Struct({ status: Schema.Int, body: Schema.String }),
+                yield* parse(Buffer.from(response.stdout.data).toString()),
+              );
+            }),
+          ),
+        );
+        const cleanup = yield* Effect.result(command(["rm", "--force", check]));
+        target.busy = false;
+        if (cleanup._tag === "Failure") {
+          target.blocked = true;
+          return yield* failure(
+            "WORKER_STOP_FAILED",
+            "HTTP check cleanup is uncertain.",
+            "uncertain",
+          );
+        }
+        target.checks.delete(check);
+        if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause);
+        return result.value;
+      }),
+    );
+  });
+  return Context.make(
+    ContainerController,
+    ContainerController.of({ provision, start, wait, stop, discard }),
+  ).pipe(
+    Context.add(
+      HttpTargetController,
+      HttpTargetController.of({
+        start: httpStart,
+        reset: httpReset,
+        request: httpRequest,
+        stop: httpStop,
+      }),
+    ),
+  );
 });
-export const layer = Layer.effect(ContainerController, make);
+export const layer = Layer.effectContext(make);
