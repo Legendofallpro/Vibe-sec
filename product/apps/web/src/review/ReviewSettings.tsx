@@ -1,4 +1,5 @@
 import * as C from "@t3tools/contracts";
+import { TargetProfileSettings } from "./TargetProfileSettings";
 import { Schema } from "effect";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -326,6 +327,7 @@ export function ReviewSettings({
   useLayoutEffect(() => {
     generation.current++;
     capabilityGeneration.current++;
+    // oxlint-disable-next-line react/set-state-in-effect -- Clear the previous environment's private settings before painting a new connection.
     setInspections({});
     setSettings(null);
     setPreparedRevision(null);
@@ -344,6 +346,7 @@ export function ReviewSettings({
       generation.current++;
       capabilityGeneration.current++;
     };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Both the client and environment identify the settings authority to invalidate.
   }, [client, environmentId]);
   const load = useCallback(
     async (current: number) => {
@@ -531,6 +534,17 @@ export function ReviewSettings({
       {notice && <p role="status">{notice}</p>}
       {settings && (
         <>
+          <TargetProfileSettings
+            key={client.environmentId}
+            repositoryIds={settings.repositories
+              .filter((repository) => !repository.retired)
+              .map((repository) => repository.id)}
+            load={(repositoryId) => client.targetProfiles(repositoryId)}
+            save={(registration) => client.saveTargetProfile(registration)}
+            remove={(repositoryId, profileId) =>
+              client.removeTargetProfile(repositoryId, profileId)
+            }
+          />
           <section>
             <h3>Availability</h3>
             <p>

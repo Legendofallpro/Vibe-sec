@@ -11,7 +11,7 @@ it.effect("063 upgrades 062 additively and preserves target evidence", () =>
     expect(yield* Migrations.runMigrations()).toEqual([[63, "ReviewTargets"]]);
     expect(yield* sql`SELECT body FROM review_deep_security_settings`).toEqual([{ body: "{}" }]);
     yield* sql`INSERT INTO review_snapshots (id,repository_id,body) VALUES ('snapshot','repo','{}')`;
-    yield* sql`INSERT INTO review_target_profiles VALUES ('profile','{}')`;
+    yield* sql`INSERT INTO review_target_profiles VALUES ('profile','repo','{}')`;
     yield* sql`INSERT INTO review_target_instances VALUES ('t','snapshot','{}')`;
     yield* sql`INSERT INTO review_target_observations VALUES ('o', 't', '{}')`;
     expect((yield* Effect.result(sql`DELETE FROM review_target_observations`))._tag).toBe(

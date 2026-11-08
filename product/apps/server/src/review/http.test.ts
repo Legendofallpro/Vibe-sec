@@ -47,6 +47,7 @@ import * as Authority from "./ReviewAuthority.ts";
 import * as Http from "./http.ts";
 import * as Engine from "./AutomatedReviewService.ts";
 import * as Settings from "./ReviewSettingsService.ts";
+import * as TargetSettings from "./security/TargetProfileSettingsService.ts";
 import * as Policy from "./EvidencePolicy.ts";
 import * as Reports from "./ReportRenderer.ts";
 import * as Source from "./SourceAccess.ts";
@@ -61,6 +62,29 @@ import * as Application from "./ReviewApplication.ts";
 import * as Containers from "./worker/ContainerController.ts";
 import * as Resolver from "./ReviewRunnerResolver.ts";
 import * as Result from "./worker/VitestResult.ts";
+
+const decodeFixtureSourceSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot);
+const decodeFixtureRepositoryRegistrationConfiguration = Schema.decodeUnknownSync(
+  Configuration.RepositoryRegistrationConfiguration,
+);
+const decodeFixturePreparedReviewRequirements = Schema.decodeUnknownSync(
+  C.PreparedReviewRequirements,
+);
+const decodeFixtureReviewEvent = Schema.decodeUnknownSync(C.ReviewEvent);
+const decodeFixtureReviewEventArray = Schema.decodeUnknownSync(Schema.Array(C.ReviewEvent));
+const decodeFixtureJsonObjectArray = Schema.decodeUnknownSync(Schema.Array(C.JsonObject));
+const decodeFixtureJsonObject = Schema.decodeUnknownSync(C.JsonObject);
+const decodeFixtureCandidate = Schema.decodeUnknownSync(C.Candidate);
+const decodeFixtureCandidateArray = Schema.decodeUnknownSync(Schema.Array(C.Candidate));
+const decodeFixturePreparationArtifacts = Schema.decodeUnknownSync(
+  Schema.Struct({
+    manifest: Schema.Array(C.JsonObject),
+    overlays: Schema.Array(C.JsonObject),
+    plan: Result.DependencyPlan,
+  }),
+);
+const decodeFixtureRoleTask = Schema.decodeUnknownSync(C.RoleTask);
+const decodeFixtureCheckRequest = Schema.decodeUnknownSync(C.CheckRequest);
 
 const decodePreparationSettings = Schema.decodeUnknownSync(C.PublicReviewSettingsV2);
 const decodePreparationToken = Schema.decodeUnknownSync(C.IssuedReviewToken);
@@ -174,7 +198,7 @@ const setup = (
                   ? requested.headRef
                   : head;
               const baseCommit = "b".repeat(40);
-              const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+              const snapshot = decodeFixtureSourceSnapshot({
                 id: `capture-${repositoryId}-${resolvedHead}-${hash(JSON.stringify(requirements))}`,
                 repositoryId,
                 baseCommit,
@@ -313,6 +337,22 @@ const setup = (
       Layer.provideMerge(Policy.requirementVerificationLayer),
       Layer.provideMerge(Source.layer),
       Layer.provideMerge(snapshots),
+      Layer.provideMerge(
+        TargetSettings.layer.pipe(
+          Layer.provide(
+            Layer.succeed(TargetSettings.TargetPreparationActions, {
+              commands: { start: ["node", "app.js"], reset: ["node", "reset.js"] },
+              accounts: {
+                alice: {
+                  repositoryId: "repo-one",
+                  actorId: "alice",
+                  credentialRef: C.ConnectionId.make("target-test-alice"),
+                },
+              },
+            }),
+          ),
+        ),
+      ),
       Layer.provideMerge(Settings.layer),
       Layer.provideMerge(PreparationConfiguration.layer),
       Layer.provideMerge(Capabilities.layer),
@@ -358,7 +398,7 @@ const setup = (
     for (const id of ["repo-one", "repo-two"])
       yield* run(
         configuration.putRepository(
-          Schema.decodeUnknownSync(Configuration.RepositoryRegistrationConfiguration)({
+          decodeFixtureRepositoryRegistrationConfiguration({
             id,
             projectId: "project",
             version: 1,
@@ -492,7 +532,7 @@ const create = (
       ),
     );
     expect(response.status).toBe(200);
-    return Schema.decodeUnknownSync(C.ReviewJob)(yield* Effect.promise(() => response.json()));
+    return decodeCreatedJob(yield* Effect.promise(() => response.json()));
   });
 
 it.live("authorized_review_records_and_one_time_tokens_are_not_http_cached", () =>
@@ -608,9 +648,7 @@ it.live("restricted_tokens_are_http_authenticated_but_cannot_delegate_terminal_o
         ),
       );
       expect(issued.status).toBe(200);
-      const token = Schema.decodeUnknownSync(C.IssuedReviewToken)(
-        yield* Effect.promise(() => issued.json()),
-      );
+      const token = decodeNativeIssuedToken(yield* Effect.promise(() => issued.json()));
       expect(
         (yield* Effect.promise(() =>
           fixture.routes.handler(get(`/api/v1/reviews/${job.id}`, token.token), fixture.context),
@@ -743,7 +781,7 @@ it.live(
           ),
         );
         expect(preparedResponse.status).toBe(200);
-        const prepared = Schema.decodeUnknownSync(C.PreparedReviewRequirements)(
+        const prepared = decodeFixturePreparedReviewRequirements(
           yield* Effect.promise(() => preparedResponse.json()),
         );
         expect(prepared).toEqual({
@@ -883,9 +921,7 @@ it.live("canonical_v1_review_family_uses_the_authenticated_engine", () =>
         ),
       );
       expect(response.status).toBe(200);
-      const job = Schema.decodeUnknownSync(C.ReviewJob)(
-        yield* Effect.promise(() => response.json()),
-      );
+      const job = decodeCreatedJob(yield* Effect.promise(() => response.json()));
       for (const suffix of [
         "",
         `/${job.id}`,
@@ -938,7 +974,7 @@ const eventFrame = (frame: string) => {
     .filter((line) => line.startsWith("data:"))
     .map((line) => line.slice(5).trimStart())
     .join("\n");
-  const event = Schema.decodeUnknownSync(C.ReviewEvent)(JSON.parse(data));
+  const event = decodeFixtureReviewEvent(JSON.parse(data));
   expect(id).toBe(String(event.sequence));
   expect(frame).toContain("event: review");
   return event;
@@ -1210,9 +1246,7 @@ it.live("ordered_replay_public_reads_and_exports_preserve_literal_manual_expecta
           fixture.context,
         ),
       );
-      const events = Schema.decodeUnknownSync(Schema.Array(C.ReviewEvent))(
-        yield* Effect.promise(() => replay.json()),
-      );
+      const events = decodeFixtureReviewEventArray(yield* Effect.promise(() => replay.json()));
       expect(events.map((event) => event.sequence)).toEqual(
         Array.from({ length: events.length }, (_, index) => index + 1),
       );
@@ -1243,11 +1277,9 @@ it.live("ordered_replay_public_reads_and_exports_preserve_literal_manual_expecta
         ),
       );
       expect(reportResponse.status).toBe(200);
-      const report = Schema.decodeUnknownSync(C.ReviewExport)(
-        yield* Effect.promise(() => reportResponse.json()),
-      );
+      const report = decodeReviewExport(yield* Effect.promise(() => reportResponse.json()));
       const exported = JSON.parse(report.content);
-      const sharedJob = Schema.decodeUnknownSync(C.ReviewJob)(publicJob);
+      const sharedJob = decodeCreatedJob(publicJob);
       expect(exported).toMatchObject({
         reviewId: sharedJob.id,
         state: sharedJob.state,
@@ -1291,7 +1323,7 @@ it.live("source_read_denies_before_capture_and_foreign_artifacts_deny_even_when_
       yield* grant(fixture);
       const job = yield* create(fixture);
       const store = yield* fixture.run(Store.ReviewStore);
-      const foreignSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+      const foreignSnapshot = decodeFixtureSourceSnapshot({
         ...(yield* fixture.run(store.getSnapshot(job.snapshotId))),
         id: "foreign-snapshot",
         repositoryId: "repo-two",
@@ -1385,7 +1417,7 @@ const applicationFixture = (
     const configuration = yield* runBase(Configuration.ReviewConfigurationStore);
     let original: C.ReviewJob | null = null;
     if (options.crash) {
-      const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+      const snapshot = decodeFixtureSourceSnapshot({
         id: "crash-snapshot",
         repositoryId: "repo-one",
         baseCommit: commit,
@@ -1396,7 +1428,7 @@ const applicationFixture = (
         configDigest: "original-config",
       });
       yield* runBase(reviews.putSnapshot(snapshot));
-      original = Schema.decodeUnknownSync(C.ReviewJob)({
+      original = decodeCreatedJob({
         id: "crash-job",
         state: "queued",
         input,
@@ -1584,18 +1616,14 @@ const applicationFixture = (
             return yield* Effect.sync(() => {
               inspectionPort();
               requests++;
-              const history = Schema.decodeUnknownSync(Schema.Array(C.JsonObject))(
-                request.body.input,
-              );
+              const history = decodeFixtureJsonObjectArray(request.body.input);
               const assigned = JSON.parse(String(history[0]!.content)) as {
                 role: C.ReviewRole;
                 snapshot: { files: ReadonlyArray<{ path: string }> };
               };
               const outputs = history
                 .filter((item) => item.type === "function_call_output")
-                .map((item) =>
-                  Schema.decodeUnknownSync(C.JsonObject)(JSON.parse(String(item.output))),
-                );
+                .map((item) => decodeFixtureJsonObject(JSON.parse(String(item.output))));
               const tool = (name: string, args: C.JsonObject) =>
                 frames([
                   {
@@ -1625,11 +1653,11 @@ const applicationFixture = (
               const context =
                 assigned.role === "discovery"
                   ? null
-                  : Schema.decodeUnknownSync(C.JsonObject)(outputs[0]!.taskContext);
+                  : decodeFixtureJsonObject(outputs[0]!.taskContext);
               const candidates =
                 assigned.role === "discovery"
-                  ? [Schema.decodeUnknownSync(C.Candidate)(outputs[1])]
-                  : Schema.decodeUnknownSync(Schema.Array(C.Candidate))(context!.candidates);
+                  ? [decodeFixtureCandidate(outputs[1])]
+                  : decodeFixtureCandidateArray(context!.candidates);
               if (
                 options.requestedCheck &&
                 assigned.role === "investigation" &&
@@ -1879,7 +1907,7 @@ it.live("bom_prepare_create_freezes_raw_publication_and_renders_parsed_expectati
         ),
       );
       expect(response.status).toBe(200);
-      const prepared = Schema.decodeUnknownSync(C.PreparedReviewRequirements)(
+      const prepared = decodeFixturePreparedReviewRequirements(
         yield* Effect.promise(() => response.json()),
       );
       const requirement = prepared.requirements[0]!;
@@ -1955,9 +1983,7 @@ it.live("bom_prepare_create_freezes_raw_publication_and_renders_parsed_expectati
         ),
       );
       expect(created.status).toBe(200);
-      const job = Schema.decodeUnknownSync(C.ReviewJob)(
-        yield* Effect.promise(() => created.json()),
-      );
+      const job = decodeCreatedJob(yield* Effect.promise(() => created.json()));
       expect(job.input.requirements).toEqual(prepared.requirements);
       const events = yield* fixture.run(fixture.reviews.events(job.id));
       const binding = events.find((event) => event.type === "requirement.bound")!;
@@ -1991,8 +2017,7 @@ it.live("bom_prepare_create_freezes_raw_publication_and_renders_parsed_expectati
       );
       expect(exported.status).toBe(200);
       const report = JSON.parse(
-        Schema.decodeUnknownSync(C.ReviewExport)(yield* Effect.promise(() => exported.json()))
-          .content,
+        decodeReviewExport(yield* Effect.promise(() => exported.json())).content,
       );
       expect(report.requirements[0]).toMatchObject({
         expectation: "Return an array for empty input.",
@@ -2021,13 +2046,7 @@ const configuredDockerBoundary = Effect.fn(function* () {
   const live = new Set<string>();
   const running = new Set<string>();
   const volumes = new Set<string>();
-  const decodeControl = Schema.decodeUnknownSync(
-    Schema.Struct({
-      manifest: Schema.Array(C.JsonObject),
-      overlays: Schema.Array(C.JsonObject),
-      plan: Result.DependencyPlan,
-    }),
-  );
+  const decodeControl = decodeFixturePreparationArtifacts;
   const controls = new Map<string, ReturnType<typeof decodeControl>>();
   let maximum = 0;
   const guard = {
@@ -2293,7 +2312,7 @@ it.live(
         const requests: C.CheckRequest[] = [];
         for (const [index, profileIndex] of [0, 1, 0].entries()) {
           const producing = profiles[profileIndex]!;
-          const snapshot = Schema.decodeUnknownSync(C.SourceSnapshot)({
+          const snapshot = decodeFixtureSourceSnapshot({
             id: `configured-snapshot-${index}`,
             repositoryId: input.repositoryId,
             baseCommit: fixture.commit,
@@ -2311,7 +2330,7 @@ it.live(
             configDigest: "synthetic-configured-graph",
           });
           yield* fixture.run(fixture.reviews.putSnapshot(snapshot));
-          const job = Schema.decodeUnknownSync(C.ReviewJob)({
+          const job = decodeCreatedJob({
             id: `configured-job-${index}`,
             state: "queued",
             input: {
@@ -2332,7 +2351,7 @@ it.live(
               `configured-digest-${index}`,
             ),
           );
-          const task = Schema.decodeUnknownSync(C.RoleTask)({
+          const task = decodeFixtureRoleTask({
             id: `configured-task-${index}`,
             reviewId: job.id,
             role: "investigation",
@@ -2342,7 +2361,7 @@ it.live(
             contextArtifactIds: [],
           });
           yield* fixture.run(fixture.reviews.putTask(task));
-          const request = Schema.decodeUnknownSync(C.CheckRequest)({
+          const request = decodeFixtureCheckRequest({
             taskId: task.id,
             snapshotId: snapshot.id,
             checkId: NodeCrypto.randomUUID(),
@@ -2696,9 +2715,7 @@ it.live.each([false, true])(
           ),
         );
         expect(created.status).toBe(200);
-        const job = Schema.decodeUnknownSync(C.ReviewJob)(
-          yield* Effect.promise(() => created.json()),
-        );
+        const job = decodeCreatedJob(yield* Effect.promise(() => created.json()));
         yield* fixture.run(fixture.engine.drain());
         const events = yield* fixture.run(fixture.reviews.events(job.id));
         expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(
@@ -2714,9 +2731,7 @@ it.live.each([false, true])(
           ),
         );
         expect(reportResponse.status).toBe(200);
-        const report = Schema.decodeUnknownSync(C.ReviewExport)(
-          yield* Effect.promise(() => reportResponse.json()),
-        );
+        const report = decodeReviewExport(yield* Effect.promise(() => reportResponse.json()));
         expect(report.content).toContain("Empty input returns null");
         expect(report.content).toContain("observed-direct-model");
         const capabilities = JSON.parse(report.content).capabilityAttempts;
@@ -4953,4 +4968,107 @@ it.live("recovery_never_rescans_replays_or_rebills_at_application_startup", () =
       yield* Effect.promise(() => fixture.dispose());
     }
   }).pipe(Effect.scoped),
+);
+
+it.live(
+  "target_settings_are_authenticated_scoped_and_secret_free_and_create_validates_profiles",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const registration = {
+        repositoryId: "repo-one",
+        port: 3000,
+        seedDigest: `sha256:${"a".repeat(64)}`,
+        profile: {
+          id: "http",
+          startCommandId: "start",
+          resetCommandId: "reset",
+          readinessPath: "/ready",
+          accountRefs: ["alice"],
+          rules: [],
+        },
+      };
+      const send = (request: Request) =>
+        Effect.promise(() => fixture.routes.handler(request, fixture.context));
+      try {
+        yield* grant(fixture);
+        const unauthenticated = yield* send(
+          new Request("http://review.test/api/reviews/settings/targets?repositoryId=repo-one"),
+        );
+        expect(unauthenticated.status).toBe(401);
+        const reader = yield* fixture.run(
+          fixture.auth.issueSession({ subject: "reader", scopes: [] }),
+        );
+        expect(
+          (yield* send(post("/api/reviews/settings/targets", registration, reader.token))).status,
+        ).toBe(403);
+        expect(
+          (yield* send(get("/api/reviews/settings/targets?repositoryId=repo-one", reader.token)))
+            .status,
+        ).toBe(403);
+        const saved = yield* send(
+          post("/api/reviews/settings/targets", registration, fixture.owner.token),
+        );
+        expect(saved.status).toBe(200);
+        expect(yield* Effect.promise(() => saved.json())).toEqual(registration);
+        for (const [repositoryId, expected] of [
+          ["repo-one", [registration]],
+          ["repo-two", []],
+        ] as const) {
+          const response = yield* send(
+            get(`/api/reviews/settings/targets?repositoryId=${repositoryId}`, fixture.owner.token),
+          );
+          expect(response.status).toBe(200);
+          expect(response.headers.get("cache-control")).toBe("no-store");
+          const body = yield* Effect.promise(() => response.json());
+          expect(body).toEqual(expected);
+          expect(JSON.stringify(body)).not.toContain("synthetic-direct-secret");
+        }
+        for (const targetProfileId of ["missing", "bad id", "", "x".repeat(129)]) {
+          const response = yield* send(
+            post(
+              "/api/v1/reviews",
+              { input: { ...input, targetProfileId }, idempotencyKey: `target-${targetProfileId}` },
+              fixture.owner.token,
+            ),
+          );
+          expect(response.status).toBe(400);
+          expect(yield* Effect.promise(() => response.json())).toMatchObject({
+            code: "TARGET_DENIED",
+            locator: null,
+            retry: "none",
+          });
+        }
+        expect(fixture.captures).toBe(0);
+        const foreign = {
+          ...registration,
+          repositoryId: "repo-two",
+          profile: { ...registration.profile, id: "foreign", accountRefs: [] },
+        };
+        expect(
+          (yield* send(post("/api/reviews/settings/targets", foreign, fixture.owner.token))).status,
+        ).toBe(200);
+        const denied = yield* send(
+          post(
+            "/api/v1/reviews",
+            { input: { ...input, targetProfileId: "foreign" }, idempotencyKey: "foreign-target" },
+            fixture.owner.token,
+          ),
+        );
+        expect(denied.status).toBe(400);
+        expect(yield* Effect.promise(() => denied.json())).toMatchObject({ code: "TARGET_DENIED" });
+        const job = yield* create(fixture, { ...input, targetProfileId: "http" }, "saved-target");
+        expect(job.input.targetProfileId).toBe("http");
+        const removed = yield* send(
+          post(
+            "/api/reviews/settings/targets/remove",
+            { repositoryId: "repo-one", profileId: "http" },
+            fixture.owner.token,
+          ),
+        );
+        expect(removed.status).toBe(200);
+      } finally {
+        yield* Effect.promise(() => fixture.dispose());
+      }
+    }).pipe(Effect.scoped),
 );

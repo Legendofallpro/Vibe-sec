@@ -63,6 +63,7 @@ const decodeProfileEdit = Schema.decodeUnknownSync(C.ReviewProfileEdit);
 const decodeRepository = Schema.decodeUnknownSync(C.ReviewRepositoryRegistration);
 const decodeSource = Schema.decodeUnknownSync(C.ReviewSourceEdit);
 const decodeConnection = Schema.decodeUnknownSync(C.ReviewConnectionCommand);
+const decodeTarget = Schema.decodeUnknownSync(C.TargetProfileRegistration);
 const availability = {
   status: "limited" as const,
   code: "EXECUTION_UNAVAILABLE",
@@ -115,6 +116,7 @@ const fixture = Effect.fn(function* (
   });
   const calls: { url: URL; authorization: string | null; body: unknown }[] = [];
   const profiles: C.SavedReviewProfile[] = [];
+  let targets: C.TargetProfileRegistration[] = [];
   const retiredConnections: C.PublicReviewConnection[] = [];
   const context = yield* Layer.build(
     remoteHttpClientLayer(async (input, init) => {
@@ -271,6 +273,18 @@ const fixture = Effect.fn(function* (
           availability,
         };
         settings = decodeSettings({ ...settings, repositories: [response] });
+      } else if (url.pathname.endsWith("/settings/targets")) {
+        if (request.method === "POST") {
+          const target = decodeTarget(body);
+          targets = [...targets.filter((saved) => saved.profile.id !== target.profile.id), target];
+          response = target;
+        } else
+          response = targets.filter(
+            (target) => target.repositoryId === url.searchParams.get("repositoryId"),
+          );
+      } else if (url.pathname.endsWith("/settings/targets/remove")) {
+        const id = (body as { profileId: string }).profileId;
+        targets = targets.filter((target) => target.profile.id !== id);
       } else if (url.pathname.endsWith("/sources")) {
         const source = decodeSource(body);
         response = {
@@ -307,6 +321,22 @@ const fixture = Effect.fn(function* (
     return response;
   });
   yield* Effect.addFinalizer(() => Effect.sync(() => reloadSpy.mockRestore()));
+  let observeTargets:
+    | ((response: Promise<ReadonlyArray<C.TargetProfileRegistration>>) => void)
+    | undefined;
+  const targetsRequest = client.targetProfiles.bind(client);
+  const targetsSpy = vi.spyOn(client, "targetProfiles").mockImplementation((repositoryId) => {
+    const response = targetsRequest(repositoryId);
+    const notify = observeTargets;
+    observeTargets = undefined;
+    notify?.(response);
+    return response;
+  });
+  yield* Effect.addFinalizer(() => Effect.sync(() => targetsSpy.mockRestore()));
+  const nextTargetsReload = () =>
+    new Promise<ReadonlyArray<C.TargetProfileRegistration>>((resolve) => {
+      observeTargets = resolve;
+    });
   let observeCapability: ((response: Promise<C.PublicCapabilityInspection>) => void) | undefined;
   const capabilityRequest = client.capabilities.bind(client);
   const capabilitySpy = vi.spyOn(client, "capabilities").mockImplementation((...args) => {
@@ -328,6 +358,7 @@ const fixture = Effect.fn(function* (
       observeReload = resolve;
     });
   return {
+    nextTargetsReload,
     client,
     calls,
     profiles,
@@ -1956,6 +1987,98 @@ it.live.each(["missing", "disabled", "unavailable"] as const)(
           );
         } finally {
           observedSave.mockRestore();
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "target_profiles_in_settings_save_list_and_remove_with_masked_references_in_selected_environment",
+  () =>
+    Effect.gen(function* () {
+      const transport = yield* fixture();
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await waitForText(container, "Activate retained storage.");
+          const repository = form(container, "Register review repository");
+          fill(repository, "projectId", "active-project");
+          await submit(repository, transport.nextReload);
+          const section = container.querySelector<HTMLElement>(
+            'section[aria-label="HTTP target profiles"]',
+          )!;
+          const select = section.querySelector("select")!;
+          expect(select.value).toBe("");
+          const selected = transport.nextTargetsReload();
+          await act(async () => {
+            select.value = "registered-repository";
+            select.dispatchEvent(new Event("change", { bubbles: true }));
+            await selected;
+          });
+          const target = form(container, "Save target profile");
+          fill(target, "id", "saved-http");
+          fill(target, "startCommandId", "start");
+          fill(target, "resetCommandId", "reset");
+          fill(target, "port", "3000");
+          fill(target, "seedDigest", `sha256:${"a".repeat(64)}`);
+          fill(target, "accountRefs", "private-reference-canary");
+          fill(
+            target,
+            "rules",
+            JSON.stringify([
+              {
+                actorId: "alice",
+                resourceId: "note",
+                method: "GET",
+                path: "/notes/1",
+                expectedStatus: 403,
+                bodyCondition: null,
+              },
+            ]),
+          );
+          expect((target.elements.namedItem("accountRefs") as HTMLInputElement).type).toBe(
+            "password",
+          );
+          const saved = transport.nextTargetsReload();
+          await act(async () => {
+            target.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+            await saved;
+          });
+          expect(section.textContent).toContain("saved-http");
+          for (const value of ["alice", "note", "GET", "/notes/1", "403", "••••"])
+            expect(section.textContent).toContain(value);
+          expect(section.innerHTML).not.toContain("private-reference-canary");
+          expect((target.elements.namedItem("accountRefs") as HTMLInputElement).value).toBe("");
+          const removed = transport.nextTargetsReload();
+          await act(async () => {
+            button(container, "Remove target profile saved-http").click();
+            await removed;
+          });
+          expect(section.textContent).toContain("No target profiles saved.");
+          const requests = transport.calls.filter((call) =>
+            call.url.pathname.includes("/settings/targets"),
+          );
+          expect(
+            requests.some(
+              (call) =>
+                (call.body as C.TargetProfileRegistration | null)?.profile?.id === "saved-http",
+            ),
+          ).toBe(true);
+          expect(
+            requests.every(
+              (call) =>
+                call.url.origin === prepared.httpBaseUrl &&
+                call.authorization === "Bearer disposable-selected-session",
+            ),
+          ).toBe(true);
+        } finally {
           await act(async () => root.unmount());
           container.remove();
         }

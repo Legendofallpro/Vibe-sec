@@ -25,6 +25,7 @@ import * as Containers from "./worker/ContainerController.ts";
 import * as Preparation from "./worker/DependencyPreparation.ts";
 import * as Worker from "./worker/ManagedWorker.ts";
 import * as DeepAttempts from "./security/deep/DeepSecurityAttemptStore.ts";
+import * as TargetSettings from "./security/TargetProfileSettingsService.ts";
 import * as DeepHandoff from "./security/deep/DeepSecurityHandoff.ts";
 import * as DeepStartup from "./security/deep/DeepSecurityStartup.ts";
 import * as ReviewMcpHost from "./runners/ReviewMcpHost.ts";
@@ -162,6 +163,11 @@ const settingsLayer = Settings.layer.pipe(
   Layer.provide(authorityLayer),
   Layer.provide(Configuration.layer),
 );
+const targetSettingsLayer = TargetSettings.layer.pipe(
+  Layer.provide(authorityLayer),
+  Layer.provide(Configuration.layer),
+  Layer.provide(credentialAccessLayer),
+);
 const sourceLayer = Source.layer.pipe(Layer.provide(recoveredStoreLayer));
 
 /** No default storage root exists. Resolve the owner's retained binding only at the capture boundary. */
@@ -268,6 +274,7 @@ const enginePortsLayer = Layer.mergeAll(
 /** One memoized graph owns engine/store/configuration/authority and aggregate execution capacity. */
 export const layer = Layer.mergeAll(
   Engine.layer.pipe(
+    Layer.provide(targetSettingsLayer),
     Layer.provide(Configuration.layer),
     Layer.provide(secretPreparationStoreLayer),
     Layer.provide(enginePortsLayer),
@@ -282,6 +289,7 @@ export const layer = Layer.mergeAll(
     Layer.provide(recoveredStoreLayer),
   ),
   settingsLayer,
+  targetSettingsLayer,
   capabilityLayer,
   capabilityStoreLayer,
   authorityLayer,

@@ -107,6 +107,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   const [history, setHistory] = useState<C.ReviewPageResult>({ jobs: [], nextCursor: null });
   const [selected, setSelected] = useState<C.ReviewId | null>(reviewId ?? null);
   useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect -- Synchronize selection with the router's review id.
     setSelected(reviewId ?? null);
   }, [reviewId]);
   const [job, setJob] = useState<C.ReviewJob | null>(null);
@@ -130,6 +131,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     connectionGeneration.current++;
     pending.current = null;
     profileRequest.current++;
+    // oxlint-disable-next-line react/set-state-in-effect -- Clear the previous client's private view before painting the new connection.
     setStartProfile(null);
     setHistory({ jobs: [], nextCursor: null });
     setBusy(false);
@@ -137,6 +139,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     return () => {
       connectionGeneration.current++;
     };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Client identity is the authority boundary for this reset.
   }, [client]);
   const reportError = useCallback((cause: unknown, view: number, connection: number) => {
     if (view === viewGeneration.current && connection === connectionGeneration.current)
@@ -153,6 +156,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     }
   }, [client, reportError]);
   useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect -- Load history from the external review service after connecting.
     void refreshHistory();
   }, [refreshHistory]);
   const refresh = useCallback(
@@ -186,6 +190,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   useLayoutEffect(() => {
     viewGeneration.current++;
     lastSequence.current = 0;
+    // oxlint-disable-next-line react/set-state-in-effect -- Invalidate the previous review's private data before painting a new selection.
     setEvents([]);
     setArtifact(null);
     setJob(null);
@@ -197,11 +202,13 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
       generation.current++;
       viewGeneration.current++;
     };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- A selected review or client change must invalidate pending requests.
   }, [selected, client]);
   useEffect(() => {
     if (!selected) return;
     const view = viewGeneration.current;
     const connection = connectionGeneration.current;
+    // oxlint-disable-next-line react/set-state-in-effect -- Fetch and subscribe to the external review after selection or reconnection.
     void refresh(selected);
     const stop = client.subscribe(
       selected,
@@ -217,6 +224,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
       (cause) => reportError(cause, view, connection),
     );
     return stop;
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Reconnection deliberately replaces the subscription even with the same client.
   }, [client, selected, reconnect, refresh, reportError]);
   useEffect(() => {
     const resume = () => setReconnect((value) => value + 1);
@@ -317,7 +325,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
             .map((path) => path.trim())
             .filter(Boolean),
           limits: null,
-          targetProfileId: null,
+          targetProfileId: text(data, "targetProfileId").trim() || null,
         });
         if (connection !== connectionGeneration.current) return;
         pending.current = { client, input: structuredClone(input), key: randomUUID() };
@@ -424,6 +432,14 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           <label>
             Registered repository ID
             <Input name="repositoryId" required />
+          </label>
+          <label>
+            Target profile ID (optional)
+            <Input name="targetProfileId" />
+            <span>
+              Use a saved target profile for this repository. Targets are not started by creating a
+              review.
+            </span>
           </label>
           <label>
             Saved profile ID

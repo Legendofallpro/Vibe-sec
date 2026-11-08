@@ -73,7 +73,6 @@ const decodeSource = Schema.decodeUnknownEffect(
   ]),
 );
 const encodeInstance = Schema.encodeSync(Schema.fromJsonString(C.TargetInstance));
-const encodeProfile = Schema.encodeSync(Schema.fromJsonString(C.TargetProfile));
 const make = Effect.gen(function* () {
   const serviceScope = yield* Effect.scope;
   const sql = yield* SqlClient.SqlClient;
@@ -157,9 +156,6 @@ const make = Effect.gen(function* () {
     );
     if (profile.id !== profileId || !/^sha256:[a-f0-9]{64}$/.test(registration.seedDigest))
       return yield* targetError();
-    yield* sql`INSERT INTO review_target_profiles (id,body) VALUES (${profile.id},${encodeProfile(profile)}) ON CONFLICT(id) DO UPDATE SET body=excluded.body`.pipe(
-      Effect.mapError(targetError),
-    );
     const snapshot = yield* store.getSnapshot(snapshotId);
     if (!snapshot || snapshot.repositoryId !== registration.repositoryId)
       return yield* targetError();

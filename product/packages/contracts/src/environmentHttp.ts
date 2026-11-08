@@ -1,4 +1,5 @@
 import * as InputPreparation from "./review/inputPreparation.ts";
+import * as Targets from "./review/targets.ts";
 import * as Capabilities from "./review/capabilities.ts";
 import * as DeepSecurity from "./review/deepSecurity.ts";
 import * as Context from "effect/Context";
@@ -1099,6 +1100,34 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
     HttpApiEndpoint.post("retireRepository", "/api/reviews/settings/repositories/:id/retire", {
       ...reviewEndpointOptions,
       params: identityParams,
+      success: successVoid,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("targetProfiles", "/api/reviews/settings/targets", {
+      ...reviewEndpointOptions,
+      query: strictReviewSchema(
+        Schema.Struct({ repositoryId: ReviewConfiguration.ReviewConfigurationId }),
+      ),
+      success: Schema.Array(Targets.TargetProfileRegistration),
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("saveTargetProfile", "/api/reviews/settings/targets", {
+      ...reviewEndpointOptions,
+      payload: strictReviewSchema(Targets.TargetProfileRegistration),
+      success: Targets.TargetProfileRegistration,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("removeTargetProfile", "/api/reviews/settings/targets/remove", {
+      ...reviewEndpointOptions,
+      payload: strictReviewSchema(
+        Schema.Struct({
+          repositoryId: ReviewConfiguration.ReviewConfigurationId,
+          profileId: Targets.TargetProfileId,
+        }),
+      ),
       success: successVoid,
     }),
   )

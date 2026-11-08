@@ -33,6 +33,7 @@ import * as Chat from "./runners/ChatCompletionsRunner.ts";
 import * as Containers from "./worker/ContainerController.ts";
 import * as NativeRig from "./testkit/NativeProcessRig.ts";
 import * as C from "@t3tools/contracts";
+import * as Targets from "./security/TargetService.ts";
 import * as Engine from "./AutomatedReviewService.ts";
 import { diagnoseReview } from "./diagnostics/DiagnosticRuntime.ts";
 import * as Diagnostics from "./diagnostics/DiagnosticService.ts";
@@ -47,6 +48,10 @@ import * as Snapshots from "./SnapshotService.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
 import * as Worker from "./worker/ManagedWorker.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
+
+const decodeFixtureSnapshotId = Schema.decodeUnknownSync(C.SnapshotId);
+const decodeFixtureJsonObject = Schema.decodeUnknownSync(C.JsonObject);
+const decodeFixtureObservationId = Schema.decodeUnknownSync(C.ObservationId);
 
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const decodeNativeMcpReply = Schema.decodeUnknownEffect(
@@ -83,6 +88,7 @@ const candidateProposal = {
 };
 const setup = Effect.fnUntraced(function* (
   options: {
+    targetRepositoryId?: string;
     filename?: string;
     sourceFilename?: string;
     preparationIO?: ScannerProcess.ScannerProcessIO["Service"];
@@ -140,7 +146,7 @@ const setup = Effect.fnUntraced(function* (
     scope,
     Effect.promise(() => rig.dispose()),
   );
-  const baseProfile = Schema.decodeUnknownSync(C.ReviewProfile)({
+  const baseProfile = decodeReviewProfile({
     ...rig.job().profile,
     limits: {
       jobMs: 900000,
@@ -162,7 +168,7 @@ const setup = Effect.fnUntraced(function* (
         ]),
       ),
     });
-  const input = Schema.decodeUnknownSync(C.CreateReviewInput)({
+  const input = decodeCreateInput({
     ...rig.job().input,
     mode: "detailed",
     ...(options.preparedContext
@@ -180,7 +186,7 @@ const setup = Effect.fnUntraced(function* (
       : {}),
   });
   const snapshots = ["base-captured", "head-captured"].map((id) =>
-    Schema.decodeUnknownSync(C.SourceSnapshot)({
+    decodeSourceSnapshot({
       ...rig.snapshot(),
       id,
       baseCommit: "base-commit",
@@ -351,12 +357,12 @@ const setup = Effect.fnUntraced(function* (
         return Effect.succeed({
           baseSnapshot: {
             ...snapshots[0]!,
-            id: Schema.decodeUnknownSync(C.SnapshotId)(`base-${repositoryId}`),
+            id: decodeFixtureSnapshotId(`base-${repositoryId}`),
             repositoryId,
           },
           snapshot: {
             ...snapshots[1]!,
-            id: Schema.decodeUnknownSync(C.SnapshotId)(`head-${repositoryId}`),
+            id: decodeFixtureSnapshotId(`head-${repositoryId}`),
             repositoryId,
           },
         });
@@ -409,7 +415,7 @@ const setup = Effect.fnUntraced(function* (
         Effect.gen(function* () {
           const content = { path, text: "export const empty = () => null;\n" };
           const artifact = {
-            id: Schema.decodeUnknownSync(C.ArtifactId)(`source-${snapshotId}`),
+            id: decodeArtifactId(`source-${snapshotId}`),
             reviewId: null,
             snapshotId,
             kind: "source",
@@ -425,7 +431,7 @@ const setup = Effect.fnUntraced(function* (
             ? { path: "binary.dat", encoding: "base64", data: options.preparedContext.binary }
             : { query, matches: [] };
           const artifact = {
-            id: Schema.decodeUnknownSync(C.ArtifactId)(`search-${snapshotId}-${hash(query)}`),
+            id: decodeArtifactId(`search-${snapshotId}-${hash(query)}`),
             reviewId: null,
             snapshotId,
             kind: "source",
@@ -459,10 +465,8 @@ const setup = Effect.fnUntraced(function* (
             yield* options.preparedContext.received(response);
             return yield* Runner.error("SYNTHETIC_STOP", "Context captured.");
           }
-          const context = Schema.decodeUnknownSync(C.JsonObject)(response.taskContext);
-          const candidates = Schema.decodeUnknownSync(Schema.Array(C.Candidate))(
-            context.candidates,
-          );
+          const context = decodeFixtureJsonObject(response.taskContext);
+          const candidates = decodeTriageCandidates(context.candidates);
           if (options.submitDuring === task.role) {
             const source = yield* tools.invoke(
               "snapshot.read",
@@ -476,7 +480,7 @@ const setup = Effect.fnUntraced(function* (
                 claim: options.duplicateSubmission
                   ? candidateProposal.claim
                   : "A newly discovered branch violates the obligation.",
-                sourceArtifactIds: [Schema.decodeUnknownSync(C.ArtifactId)(source.artifactId)],
+                sourceArtifactIds: [decodeArtifactId(source.artifactId)],
               },
               task,
             );
@@ -489,12 +493,12 @@ const setup = Effect.fnUntraced(function* (
                 { snapshot: "task", path: "app.ts" },
                 task,
               );
-              const candidate = Schema.decodeUnknownSync(C.Candidate)(
+              const candidate = decodeSubmittedCandidate(
                 yield* tools.invoke(
                   "finding.submit",
                   {
                     ...candidateProposal,
-                    sourceArtifactIds: [Schema.decodeUnknownSync(C.ArtifactId)(source.artifactId)],
+                    sourceArtifactIds: [decodeArtifactId(source.artifactId)],
                   },
                   task,
                 ),
@@ -569,9 +573,7 @@ const setup = Effect.fnUntraced(function* (
                 narrative: "The recorded source shows a null return.",
                 findingIds: candidates.map((candidate) => candidate.id),
                 observationIds:
-                  options.behavior === "foreign"
-                    ? [Schema.decodeUnknownSync(C.ObservationId)("invented")]
-                    : [],
+                  options.behavior === "foreign" ? [decodeFixtureObservationId("invented")] : [],
               };
               break;
           }
@@ -606,6 +608,28 @@ const setup = Effect.fnUntraced(function* (
   );
   const context = yield* Layer.buildWithScope(
     Engine.layer.pipe(
+      Layer.provideMerge(
+        Layer.succeed(Targets.TargetRegistry, {
+          get: () =>
+            options.targetRepositoryId
+              ? Effect.succeed({
+                  repositoryId: options.targetRepositoryId,
+                  port: 3000,
+                  seedDigest: `sha256:${"a".repeat(64)}`,
+                  profile: {
+                    id: "http",
+                    startCommandId: "start",
+                    resetCommandId: "reset",
+                    readinessPath: "/ready",
+                    accountRefs: [],
+                    rules: [],
+                  },
+                })
+              : Effect.fail(Targets.targetError()),
+          command: () => Effect.die("create must not resolve commands"),
+          account: () => Effect.die("create must not resolve accounts"),
+        }),
+      ),
       Layer.provideMerge(Reports.layer),
       Layer.provideMerge(Layer.succeedContext(preparationContext)),
       Layer.provideMerge(Policy.layer),
@@ -1162,6 +1186,60 @@ const nativeSetup = Effect.fnUntraced(function* (
 });
 
 describe("automated review engine", () => {
+  it.effect("chosen_target_profile_is_retained_without_starting_a_target", () =>
+    Effect.gen(function* () {
+      const test = yield* setup({ targetRepositoryId: "repo" });
+      const job = yield* test.service.create(
+        { ...test.input, targetProfileId: "http" },
+        principal,
+        "chosen-target",
+      );
+      expect(job.input.targetProfileId).toBe("http");
+      expect((yield* test.rig.store.get(job.id))?.input.targetProfileId).toBe("http");
+      yield* test.dispose();
+    }).pipe(Effect.scoped),
+  );
+  it.effect("other_repository_target_profile_is_rejected_on_create", () =>
+    Effect.gen(function* () {
+      const test = yield* setup({ targetRepositoryId: "other" });
+      const failure = yield* Effect.flip(
+        test.service.create(
+          { ...test.input, targetProfileId: "http" },
+          principal,
+          "foreign-target",
+        ),
+      );
+      expect(failure.code).toBe("TARGET_DENIED");
+      expect(test.captures()).toBe(0);
+      yield* test.dispose();
+    }).pipe(Effect.scoped),
+  );
+  it.effect("unknown_target_profile_is_rejected_on_create", () =>
+    Effect.gen(function* () {
+      const test = yield* setup();
+      for (const targetProfileId of ["missing", "bad id", "", "x".repeat(129)]) {
+        const failure = yield* Effect.flip(
+          test.service.create(
+            { ...test.input, targetProfileId },
+            principal,
+            `target-${targetProfileId}`,
+          ),
+        );
+        expect(failure.code).toBe("TARGET_DENIED");
+      }
+      expect(test.captures()).toBe(0);
+      yield* test.dispose();
+    }).pipe(Effect.scoped),
+  );
+  it.effect("review_without_profile_is_unchanged", () =>
+    Effect.gen(function* () {
+      const test = yield* setup();
+      const job = yield* test.service.create(test.input, principal, "no-target");
+      expect(job.input.targetProfileId).toBeNull();
+      expect(test.captures()).toBe(1);
+      yield* test.dispose();
+    }).pipe(Effect.scoped),
+  );
   it.effect("foreign_cancelled_and_late_input_registration_is_denied", () =>
     Effect.gen(function* () {
       let captured: { taskId: C.TaskId; sink: ScannerProcess.InputChildSink } | undefined;
