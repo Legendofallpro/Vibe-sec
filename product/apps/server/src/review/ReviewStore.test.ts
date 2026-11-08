@@ -36,12 +36,14 @@ const decodeMixedJob = Schema.decodeUnknownSync(Contracts.ReviewJob);
 const decodeMixedCandidate = Schema.decodeUnknownSync(Contracts.Candidate);
 const decodeMixedTask = Schema.decodeUnknownSync(Contracts.RoleTask);
 const decodeStoreArtifactId = Schema.decodeUnknownSync(Contracts.ArtifactId);
-const decodeStoreCheckObservation = Schema.decodeUnknownSync(Contracts.CheckObservation);
 const decodeStoreCheckRequest = Schema.decodeUnknownSync(Contracts.CheckRequest);
-const decodeStoreFindingDecision = Schema.decodeUnknownSync(Contracts.FindingDecision);
 const decodeStoreJsonObject = Schema.decodeUnknownSync(Contracts.JsonObject);
-const decodeStoreNativeRuntimeVersion = Schema.decodeUnknownSync(Contracts.NativeRuntimeVersion);
 const decodeStoreReviewEvent = Schema.decodeUnknownSync(Contracts.ReviewEvent);
+const decodeStoreTaskId = Schema.decodeUnknownSync(Contracts.TaskId);
+const decodeStoreCheckObservation = Schema.decodeUnknownSync(Contracts.CheckObservation);
+const decodeStoreFindingDecision = Schema.decodeUnknownSync(Contracts.FindingDecision);
+const decodeStoreRunnerResult = Schema.decodeUnknownSync(Contracts.RunnerResult);
+const decodeStoreNativeRuntimeVersion = Schema.decodeUnknownSync(Contracts.NativeRuntimeVersion);
 const registered = async () => {
   const rig = await makeReviewRig();
   await rig.run(rig.store.putSnapshot(rig.snapshot()));
@@ -669,7 +671,7 @@ describe("durable review acceptance", () => {
       await rig.run(
         rig.store.putAttempt({
           id: "attempt",
-          taskId: decodeTaskId("task"),
+          taskId: decodeStoreTaskId("task"),
           state: "running",
           requestDigest: "request",
           remoteStop: "unknown",
@@ -937,6 +939,7 @@ describe("durable review acceptance", () => {
         [60, "ReviewAttemptCapabilities"],
         [61, "ReviewDeepSecurityAttempts"],
         [62, "ReviewDeepSecuritySettings"],
+        [64, "SecurityCoverage"],
         [65, "ReviewFindingProjection"],
       ]);
       expect(yield* sql`SELECT * FROM auth_pairing_links WHERE id = 'legacy-link'`).toEqual(before);
@@ -956,7 +959,7 @@ describe("durable review acceptance", () => {
       rig.advance(750);
       expect(rig.now()).toBe(750);
       const runner = rig.deferredRunner("task");
-      const resultFixture = decodeNativeRunnerResult({
+      const resultFixture = decodeStoreRunnerResult({
         status: "completed",
         artifact: null,
         actualConnectionId: "connection",

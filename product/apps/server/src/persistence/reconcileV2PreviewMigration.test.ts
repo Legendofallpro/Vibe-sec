@@ -43,6 +43,7 @@ describe("V2 preview upgrade", () => {
         [60, "ReviewAttemptCapabilities"],
         [61, "ReviewDeepSecurityAttempts"],
         [62, "ReviewDeepSecuritySettings"],
+        [64, "SecurityCoverage"],
         [65, "ReviewFindingProjection"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
@@ -129,6 +130,7 @@ describe("V2 preview upgrade", () => {
         [60, "ReviewAttemptCapabilities"],
         [61, "ReviewDeepSecurityAttempts"],
         [62, "ReviewDeepSecuritySettings"],
+        [64, "SecurityCoverage"],
         [65, "ReviewFindingProjection"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),

@@ -2,6 +2,12 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import * as Configuration from "./configuration.ts";
 
+const decodeRegistration = Schema.decodeUnknownSync(Configuration.ReviewRepositoryRegistration, {
+  onExcessProperty: "error",
+});
+const decodeRepository = Schema.decodeUnknownSync(Configuration.PublicReviewRepository, {
+  onExcessProperty: "error",
+});
 const route = {
   connectionId: "direct-one",
   model: "owner-model@2026",
@@ -21,8 +27,9 @@ const profile = {
     interventionsPerCandidate: 8,
   },
 };
-const decode = (value: unknown) =>
-  Schema.decodeUnknownSync(Configuration.SavedReviewProfile, { onExcessProperty: "error" })(value);
+const decode = Schema.decodeUnknownSync(Configuration.SavedReviewProfile, {
+  onExcessProperty: "error",
+});
 const decodePublicSettings = Schema.decodeUnknownSync(Configuration.PublicReviewSettings, {
   onExcessProperty: "error",
 });
@@ -69,7 +76,7 @@ describe("saved review configuration", () => {
     };
     expect(() => decode(input)).not.toThrow();
     expect(decode(input).routes.discovery).toEqual(input.routes.discovery);
-    expect(decode(profile)).toEqual(profile);
+    expect(decode(profile)).toEqual({ ...profile, securityMethod: "current" });
     expect(Object.hasOwn(decode(profile).routes.discovery, "nativeContract")).toBe(false);
     expect(() =>
       decode({
@@ -115,10 +122,6 @@ describe("saved review configuration", () => {
   it("registration records only the supported M1 capture values", () => {
     const capture = { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 };
     const registration = { projectId: "project", untrackedPaths: [], capture };
-    const decodeRegistration = (value: unknown) =>
-      Schema.decodeUnknownSync(Configuration.ReviewRepositoryRegistration, {
-        onExcessProperty: "error",
-      })(value);
     expect(decodeRegistration(registration).capture).toEqual({
       settlingMs: 750,
       maximumCoalescingMs: 5000,
@@ -149,10 +152,6 @@ describe("saved review configuration", () => {
         message: "Register a supported repository and grant it explicitly.",
       },
     };
-    const decodeRepository = (value: unknown) =>
-      Schema.decodeUnknownSync(Configuration.PublicReviewRepository, {
-        onExcessProperty: "error",
-      })(value);
     for (const retained of [
       { ...capture, retries: 1 },
       { ...capture, retries: 2 },
@@ -313,4 +312,10 @@ it("retained connection settings preserve only a separate minimal read-only refe
     expect(() =>
       decodePublicSettings({ ...settings, retainedConnections: [{ ...original, ...extra }] }),
     ).toThrow();
+});
+
+it("security_method_defaults_to_current", () => {
+  expect(decode(profile).securityMethod).toBe("current");
+  expect(decode({ ...profile, securityMethod: "adapted" }).securityMethod).toBe("adapted");
+  expect(() => decode({ ...profile, securityMethod: "unknown" })).toThrow();
 });

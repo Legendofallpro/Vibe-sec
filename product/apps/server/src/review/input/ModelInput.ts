@@ -336,6 +336,27 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                 return yield* denied();
               content = Runner.json(yield* Runner.decode(C.RoleArtifact, artifact.content));
               break;
+            case "security-context":
+            case "coverage-view": {
+              if (artifact.digest !== Result.digest(Result.canonicalJson(artifact.content)))
+                return yield* denied();
+              if (Buffer.byteLength(Result.canonicalJson(artifact.content)) > 65536)
+                return yield* denied();
+              if (artifact.kind === "security-context") {
+                const context = yield* Runner.decode(C.SecurityContext, artifact.content);
+                if (context.id !== artifact.id || context.snapshotId !== artifact.snapshotId)
+                  return yield* denied();
+                content = Runner.json(context);
+              } else {
+                content = Runner.json(
+                  yield* Runner.decode(
+                    Schema.Struct({ units: Schema.Array(C.CoverageUnit) }),
+                    artifact.content,
+                  ),
+                );
+              }
+              break;
+            }
             case "diagnostic-leads": {
               // Leads are granted context, not findings. Unknown extra fields are rejected.
               if (artifact.digest !== Result.digest(Result.canonicalJson(artifact.content)))
@@ -557,6 +578,15 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
             break;
           case "role-artifact":
             value = yield* Runner.decode(C.RoleArtifact, artifact.content);
+            break;
+          case "security-context":
+            value = yield* Runner.decode(C.SecurityContext, artifact.content);
+            break;
+          case "coverage-view":
+            value = yield* Runner.decode(
+              Schema.Struct({ units: Schema.Array(C.CoverageUnit) }),
+              artifact.content,
+            );
             break;
           case "diagnostic-leads":
             // The closed projection masks every string. Leads stay leads.

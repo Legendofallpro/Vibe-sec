@@ -323,6 +323,8 @@ const validateUrl = (
         "Use an HTTPS endpoint without credentials or query parameters.",
       ),
   });
+const decodeConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
+
 const make = Effect.gen(function* () {
   const store = yield* Configuration.ReviewConfigurationStore;
   const preparationConfiguration = yield* PreparationConfiguration.PreparationConfiguration;
@@ -592,8 +594,7 @@ const make = Effect.gen(function* () {
     yield* store.initializeStorage({ configuredPath, root });
     return yield* sources();
   });
-  const newConnectionId = () =>
-    Schema.decodeUnknownSync(C.ConnectionId)(`connection-${NodeCrypto.randomUUID()}`);
+  const newConnectionId = () => decodeConnectionId(`connection-${NodeCrypto.randomUUID()}`);
   const provision = (connection: Configuration.ConnectionConfiguration, secret?: string) =>
     Effect.uninterruptible(
       Effect.gen(function* () {
@@ -758,6 +759,7 @@ const make = Effect.gen(function* () {
     const profile = yield* strict(C.SavedReviewProfile, {
       id: edit.id,
       version: edit.expectedVersion + 1,
+      securityMethod: edit.securityMethod,
       routes: edit.routes,
       limits: edit.limits,
     });
