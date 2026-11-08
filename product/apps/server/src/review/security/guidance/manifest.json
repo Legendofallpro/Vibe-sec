@@ -1,1 +1,15 @@
-[{ "id": "method", "file": "method.md", "attackClasses": [], "boundaryKinds": [] }]
+[
+  { "id": "method", "file": "method.md", "attackClasses": [], "boundaryKinds": [] },
+  {
+    "id": "authorization",
+    "file": "authorization.md",
+    "attackClasses": ["authentication", "authorization"],
+    "boundaryKinds": ["access_path", "route", "handler", "role"]
+  },
+  {
+    "id": "data-isolation",
+    "file": "data-isolation.md",
+    "attackClasses": ["object_ownership", "tenant_isolation"],
+    "boundaryKinds": ["object", "tenant", "lifecycle", "derived-copy"]
+  }
+]
