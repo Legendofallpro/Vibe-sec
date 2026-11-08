@@ -70,6 +70,22 @@ export const projectTool = (
       variant: object(Tools.inputSchema(wireCheck).properties).variant!,
     };
   }
+  if (toolName === "finding_submit") {
+    const properties = object(root.properties);
+    if (properties.semanticLocation !== undefined) {
+      const original = object(Tools.inputSchema(Tools.FindingProposal).properties);
+      if (
+        !NodeUtil.isDeepStrictEqual(properties.semanticLocation, original.semanticLocation) ||
+        !Array.isArray(root.required) ||
+        root.required.includes("semanticLocation")
+      )
+        throw unsupported();
+      // This dialect cannot express an optional nullable anchor. Absence keeps matching conservative;
+      // discovery artifacts can still record anchors through their original Candidate decoder.
+      const { semanticLocation: _anchor, ...rest } = properties;
+      root.properties = rest;
+    }
+  }
   const definitions = root.$defs === undefined ? {} : object(root.$defs);
   const removedConstraints: string[] = [];
   const visiting = new Set<object>();

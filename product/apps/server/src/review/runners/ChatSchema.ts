@@ -48,8 +48,11 @@ const bounds = new Set([
   "maxItems",
 ]);
 
-/** The three reviewed source optional shapes only. Generated nullable JSON is not source semantics. */
+/** Only the reviewed source optional shapes. Generated nullable JSON is not source semantics. */
 const optionalShapes = () => {
+  const discovery = object(roleSchema("discovery").properties);
+  const candidates = object(object(discovery.candidates).items);
+  const anchor = object(candidates.properties).semanticLocation;
   const investigation = object(roleSchema("investigation").properties);
   const challenge = object(roleSchema("challenge").properties);
   const semantic = object(challenge.semanticAssessment);
@@ -57,6 +60,8 @@ const optionalShapes = () => {
   const assessment = semantic.anyOf.find((node) => object(node).type === "object");
   const controls = object(object(assessment).properties).controls;
   return new Map<string, C.JsonObject[string]>([
+    ["discovery:/candidates/*/semanticLocation", anchor!],
+    ["undefined:/semanticLocation", anchor!],
     ["investigation:/impactAssessment", investigation.impactAssessment!],
     ["challenge:/semanticAssessment", challenge.semanticAssessment!],
     ["challenge:/semanticAssessment/controls", controls!],
