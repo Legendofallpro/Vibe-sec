@@ -319,6 +319,29 @@ const make = Effect.gen(function* () {
         if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
         content = yield* decode(C.RoleArtifact, artifact.content);
         break;
+      case "security-context": {
+        if (
+          hash(canonical(artifact.content)) !== artifact.digest ||
+          Buffer.byteLength(canonical(artifact.content)) > 65536
+        )
+          return yield* error();
+        const context = yield* decode(C.SecurityContext, artifact.content);
+        if (context.id !== artifact.id || context.snapshotId !== artifact.snapshotId)
+          return yield* error();
+        content = context;
+        break;
+      }
+      case "coverage-view":
+        if (
+          hash(canonical(artifact.content)) !== artifact.digest ||
+          Buffer.byteLength(canonical(artifact.content)) > 65536
+        )
+          return yield* error();
+        content = yield* decode(
+          Schema.Struct({ units: Schema.Array(C.CoverageUnit) }),
+          artifact.content,
+        );
+        break;
       case "diagnostic-leads":
         if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
         content = yield* decode(

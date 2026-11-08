@@ -78,6 +78,7 @@ export const SavedReviewLimits = Schema.Struct({
   interventionsPerCandidate: bounded(8),
 });
 export const SavedReviewProfile = Schema.Struct({
+  securityMethod: Review.ReviewProfile.fields.securityMethod,
   id: ReviewConfigurationId.pipe(Schema.brand("ProfileId")),
   version: PositiveInt,
   routes: Schema.Struct({
@@ -90,6 +91,7 @@ export const SavedReviewProfile = Schema.Struct({
 });
 export type SavedReviewProfile = typeof SavedReviewProfile.Type;
 export const ReviewProfileEdit = Schema.Struct({
+  securityMethod: Review.ReviewProfile.fields.securityMethod,
   id: SavedReviewProfile.fields.id,
   expectedVersion: NonNegativeInt,
   routes: SavedReviewProfile.fields.routes,

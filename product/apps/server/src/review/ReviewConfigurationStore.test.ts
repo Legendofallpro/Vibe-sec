@@ -750,3 +750,29 @@ it.effect("retains immutable T3 selections with the explicit trusted contract", 
     }),
   ),
 );
+
+it.effect("security_method_defaults_to_current_and_round_trips_adapted", () =>
+  database(
+    Effect.gen(function* () {
+      const store = yield* seed;
+      const sql = yield* SqlClient.SqlClient;
+      const { securityMethod: _method, ...legacyProfile } = profile.profile;
+      const legacy = { ...profile, profile: legacyProfile };
+      yield* sql`INSERT INTO review_configuration_profiles (id, current_version) VALUES (${profile.profile.id}, 1)`;
+      yield* sql`INSERT INTO review_configuration_profile_versions (id, version, execution_id, body) VALUES (${profile.profile.id}, 1, ${execution.id}, ${JSON.stringify(legacy)})`;
+      expect((yield* store.getProfile(profile.profile.id, 1))?.value.profile.securityMethod).toBe(
+        "current",
+      );
+      const successor = {
+        ...profile,
+        profile: { ...profile.profile, version: 2, securityMethod: "adapted" as const },
+      };
+      yield* store.appendProfile(successor, 1);
+      expect((yield* store.getProfile(profile.profile.id, 2))?.value).toEqual(successor);
+      const rows = yield* sql<{
+        body: string;
+      }>`SELECT body FROM review_configuration_profile_versions WHERE id = ${profile.profile.id} AND version = 1`;
+      expect(rows[0]?.body).toBe(JSON.stringify(legacy));
+    }),
+  ),
+);

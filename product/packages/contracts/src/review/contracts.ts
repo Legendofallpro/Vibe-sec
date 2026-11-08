@@ -242,7 +242,11 @@ export const RouteAssignment = Schema.Struct({
   ...RouteAssignmentWithoutFallback.fields,
   fallback: Schema.NullOr(RouteAssignmentWithoutFallback),
 });
+export const SecurityMethod = Schema.Literals(["current", "adapted"]);
 export const ReviewProfile = Schema.Struct({
+  securityMethod: SecurityMethod.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed("current" as const)),
+  ),
   id: ProfileId,
   version: PositiveInt,
   routes: Schema.Struct({

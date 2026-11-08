@@ -107,6 +107,16 @@ const decodeCapabilityRecord = Schema.decodeUnknownSync(C.CapabilityRecord);
 const decodeTrustedConnection = Schema.decodeUnknownSync(Settings.TrustedReviewConnection);
 
 const projectId = Schema.decodeUnknownSync(C.ProjectId)("project-one");
+const decodeReviewProfileEdit = Schema.decodeUnknownSync(C.ReviewProfileEdit);
+
+const decodeProfileId = Schema.decodeUnknownSync(C.ProfileId);
+
+const decodeConnectionId = Schema.decodeUnknownSync(C.ConnectionId);
+
+const decodePublicReviewSettings = Schema.decodeUnknownSync(C.PublicReviewSettings, {
+  onExcessProperty: "error",
+});
+
 const principal = C.EnvironmentAuthenticatedPrincipal.of({
   sessionId: Schema.decodeUnknownSync(C.AuthSessionId)("settings-owner"),
   subject: "owner",
@@ -2591,9 +2601,7 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
           expect(rig.entries.get(first.id)).toBe(secret);
           expect(rig.credentialAcquisitions()).toBe(before);
           expect((yield* store.getConnection(first.id))?.retired).toBe(true);
-          expect(
-            Schema.decodeUnknownSync(C.PublicReviewSettings, { onExcessProperty: "error" })(status),
-          ).toEqual(status);
+          expect(decodePublicReviewSettings(status)).toEqual(status);
           expect(JSON.stringify(status)).not.toContain(secret);
           expect(JSON.stringify(status)).not.toContain("/fixture/private");
           const sql = yield* SqlClient.SqlClient;
@@ -2623,7 +2631,7 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
             fallback: null,
           };
           const saved = yield* settings.saveProfile(
-            Schema.decodeUnknownSync(C.ReviewProfileEdit)({
+            decodeReviewProfileEdit({
               id: "credential-profile",
               expectedVersion: 0,
               executionId,
@@ -2774,7 +2782,7 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
           options: {},
           fallback: null,
         };
-        const edit = Schema.decodeUnknownSync(C.ReviewProfileEdit)({
+        const edit = decodeReviewProfileEdit({
           id: "owner-profile",
           expectedVersion: 0,
           executionId,
@@ -2791,6 +2799,14 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
         const saved = yield* settings.saveProfile(edit);
         expect(saved.routes.discovery.model).toBe("exact-model@version");
         expect(saved.version).toBe(1);
+        expect(saved.securityMethod).toBe("current");
+        const adapted = yield* settings.saveProfile({
+          ...edit,
+          expectedVersion: 1,
+          securityMethod: "adapted",
+        });
+        expect(adapted.securityMethod).toBe("adapted");
+        expect((yield* store.getProfile(edit.id, 2))?.value.profile.securityMethod).toBe("adapted");
         expect((yield* store.getExecution(executionId))?.value.preparation).toEqual({
           registry: "https://registry.npmjs.org/",
           commands: [],
@@ -2811,12 +2827,12 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
           (yield* Effect.flip(
             settings.saveProfile({
               ...edit,
-              id: Schema.decodeUnknownSync(C.ProfileId)("missing-route"),
+              id: decodeProfileId("missing-route"),
               routes: {
                 ...edit.routes,
                 challenge: {
                   ...route,
-                  connectionId: Schema.decodeUnknownSync(C.ConnectionId)("missing"),
+                  connectionId: decodeConnectionId("missing"),
                 },
               },
             }),
