@@ -16,6 +16,7 @@ export const FindingProposal = Schema.Struct({
   claim: text,
   conditions: text,
   expected: text,
+  semanticLocation: C.Candidate.fields.semanticLocation,
   path,
   line: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1000000 })),
   requirementIds: ids,

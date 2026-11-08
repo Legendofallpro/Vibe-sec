@@ -325,6 +325,8 @@ export const Candidate = Schema.Struct({
   expected: Schema.String,
   path: Schema.String,
   line: PositiveInt,
+  /** Stable symbol or semantic anchor; absence permits related links, never an exact cross-run match. */
+  semanticLocation: Schema.optionalKey(Schema.NullOr(Schema.String.check(Schema.isNonEmpty()))),
   requirementIds: Schema.Array(Schema.String),
   sourceArtifactIds: Schema.Array(ArtifactId),
 });

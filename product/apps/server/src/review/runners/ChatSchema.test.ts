@@ -249,3 +249,34 @@ it("projects scanner triage as a distinct object while retaining ordinary invest
   const value = { role: "investigation", mode: "scanner-triage", candidateIds: [] };
   expect(decode(value)).toEqual(value);
 });
+
+it("strict discovery and finding tools support recorded semantic locations", () => {
+  const discovery = Chat.project([Chat.roleSchema("discovery")])[0]!;
+  const candidates = (discovery.schema.properties as C.JsonObject).candidates as C.JsonObject;
+  const item = candidates.items as C.JsonObject;
+  expect(item.required).toContain("semanticLocation");
+  expect((item.properties as C.JsonObject).semanticLocation).toEqual({
+    anyOf: [{ type: "string", minLength: 1 }, { type: "null" }],
+  });
+  const tool = Chat.project([Tools.inputSchema(Tools.FindingProposal)])[0]!;
+  expect(tool.schema.required).toContain("semanticLocation");
+  const candidate = {
+    id: "candidate-1",
+    type: "production_defect",
+    claim: "Claim",
+    conditions: "Conditions",
+    expected: "Expectation",
+    path: "src.ts",
+    line: 1,
+    requirementIds: [],
+    sourceArtifactIds: [],
+    semanticLocation: null,
+  };
+  const value = {
+    role: "discovery",
+    candidates: [candidate],
+    reviewedPaths: [],
+    unreviewedPaths: [],
+  };
+  expect(decode(value)).toEqual(value);
+});

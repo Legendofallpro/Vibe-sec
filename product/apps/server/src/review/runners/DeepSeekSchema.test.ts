@@ -149,3 +149,18 @@ it("DeepSeek preserves finite numeric bounds and acyclic local reference authori
   cyclic.required = ["self"];
   expect(() => DeepSeek.projectTool("snapshot_read", cyclic)).toThrow();
 });
+
+it("DeepSeek omits only the reviewed optional semantic anchor from strict finding tools", () => {
+  const schema = Tools.inputSchema(Tools.FindingProposal);
+  const saved = structuredClone(schema);
+  const projected = DeepSeek.projectTool("finding_submit", schema).wireSchema;
+  expect(projected.properties).not.toHaveProperty("semanticLocation");
+  expect(projected.required).not.toContain("semanticLocation");
+  expect(schema).toEqual(saved);
+  expect(() =>
+    DeepSeek.projectTool("finding_submit", {
+      ...schema,
+      properties: { ...(schema.properties as C.JsonObject), semanticLocation: { type: "boolean" } },
+    }),
+  ).toThrow();
+});

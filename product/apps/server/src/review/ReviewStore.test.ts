@@ -35,6 +35,13 @@ const decodeMixedSnapshot = Schema.decodeUnknownSync(Contracts.SourceSnapshot);
 const decodeMixedJob = Schema.decodeUnknownSync(Contracts.ReviewJob);
 const decodeMixedCandidate = Schema.decodeUnknownSync(Contracts.Candidate);
 const decodeMixedTask = Schema.decodeUnknownSync(Contracts.RoleTask);
+const decodeStoreArtifactId = Schema.decodeUnknownSync(Contracts.ArtifactId);
+const decodeStoreCheckObservation = Schema.decodeUnknownSync(Contracts.CheckObservation);
+const decodeStoreCheckRequest = Schema.decodeUnknownSync(Contracts.CheckRequest);
+const decodeStoreFindingDecision = Schema.decodeUnknownSync(Contracts.FindingDecision);
+const decodeStoreJsonObject = Schema.decodeUnknownSync(Contracts.JsonObject);
+const decodeStoreNativeRuntimeVersion = Schema.decodeUnknownSync(Contracts.NativeRuntimeVersion);
+const decodeStoreReviewEvent = Schema.decodeUnknownSync(Contracts.ReviewEvent);
 const registered = async () => {
   const rig = await makeReviewRig();
   await rig.run(rig.store.putSnapshot(rig.snapshot()));
@@ -176,7 +183,7 @@ describe("durable review acceptance", () => {
     const rig = await registered();
     try {
       const job = await rig.accept(rig.job(), "owner", "legacy-budget", "digest");
-      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+      const task = decodeMixedTask({
         id: "legacy-discovery",
         reviewId: job.id,
         role: "discovery",
@@ -208,7 +215,7 @@ describe("durable review acceptance", () => {
         },
       };
       await rig.accept(job, "owner", "candidate-rounds", "digest");
-      const candidate = Schema.decodeUnknownSync(Contracts.Candidate)({
+      const candidate = decodeMixedCandidate({
         id: "round-finding",
         type: "production_defect",
         claim: "A null return",
@@ -221,7 +228,7 @@ describe("durable review acceptance", () => {
       });
       await rig.run(rig.store.putCandidate(job.id, candidate));
       const tasks = ["first-specialist", "repair-specialist"].map((id) =>
-        Schema.decodeUnknownSync(Contracts.RoleTask)({
+        decodeMixedTask({
           id,
           reviewId: job.id,
           role: "investigation",
@@ -256,7 +263,7 @@ describe("durable review acceptance", () => {
         },
       };
       await rig.accept(job, "owner", "mode-cap", "digest");
-      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+      const task = decodeMixedTask({
         id: "automatic-task",
         reviewId: job.id,
         role: "discovery",
@@ -281,7 +288,7 @@ describe("durable review acceptance", () => {
     const rig = await registered();
     try {
       const job = await rig.accept(rig.job(), "owner", "expired", "digest");
-      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+      const task = decodeMixedTask({
         id: "expired-task",
         reviewId: job.id,
         role: "discovery",
@@ -317,7 +324,7 @@ describe("durable review acceptance", () => {
     const rig = await registered();
     try {
       const job = await rig.accept(rig.job(), "owner", "interventions", "digest");
-      const candidate = Schema.decodeUnknownSync(Contracts.Candidate)({
+      const candidate = decodeMixedCandidate({
         id: "bounded-finding",
         type: "production_defect",
         claim: "A null return",
@@ -329,7 +336,7 @@ describe("durable review acceptance", () => {
         sourceArtifactIds: [],
       });
       await rig.run(rig.store.putCandidate(job.id, candidate));
-      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+      const task = decodeMixedTask({
         id: "bounded-investigation",
         reviewId: job.id,
         role: "investigation",
@@ -340,7 +347,7 @@ describe("durable review acceptance", () => {
       });
       await rig.run(rig.store.putTask(task));
       await rig.run(Tools.bindTaskFocus(rig.store, task, [candidate.id]));
-      const challenge = Schema.decodeUnknownSync(Contracts.RoleTask)({
+      const challenge = decodeMixedTask({
         ...task,
         id: "bounded-challenge",
         role: "challenge",
@@ -349,7 +356,7 @@ describe("durable review acceptance", () => {
       await rig.run(Tools.bindTaskFocus(rig.store, challenge, [candidate.id]));
       const requests: Contracts.CheckRequest[] = [];
       for (let index = 0; index < 9; index++) {
-        const sourceId = Schema.decodeUnknownSync(Contracts.ArtifactId)(`bounded-source-${index}`);
+        const sourceId = decodeStoreArtifactId(`bounded-source-${index}`);
         await rig.run(
           rig.store.putArtifact({
             id: sourceId,
@@ -360,7 +367,7 @@ describe("durable review acceptance", () => {
             digest: "fixture",
           }),
         );
-        const request = Schema.decodeUnknownSync(Contracts.CheckRequest)({
+        const request = decodeStoreCheckRequest({
           taskId: index % 2 ? challenge.id : task.id,
           snapshotId: job.snapshotId,
           checkId: `bounded-${index}`,
@@ -372,11 +379,11 @@ describe("durable review acceptance", () => {
         });
         await rig.run(
           rig.store.putArtifact({
-            id: Schema.decodeUnknownSync(Contracts.ArtifactId)(`check-request-${request.checkId}`),
+            id: decodeStoreArtifactId(`check-request-${request.checkId}`),
             reviewId: job.id,
             snapshotId: job.snapshotId,
             kind: "check-request",
-            content: Schema.decodeUnknownSync(Contracts.JsonObject)(request),
+            content: decodeStoreJsonObject(request),
             digest: "fixture",
           }),
         );
@@ -413,7 +420,7 @@ describe("durable review acceptance", () => {
       const rig = await registered();
       try {
         const job = await rig.accept(rig.job(), "owner", `expired-check-${deadline}`, "digest");
-        const candidate = Schema.decodeUnknownSync(Contracts.Candidate)({
+        const candidate = decodeMixedCandidate({
           id: "expired-check-finding",
           type: "production_defect",
           claim: "Null",
@@ -425,7 +432,7 @@ describe("durable review acceptance", () => {
           sourceArtifactIds: [],
         });
         await rig.run(rig.store.putCandidate(job.id, candidate));
-        const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+        const task = decodeMixedTask({
           id: "expired-check-task",
           reviewId: job.id,
           role: "investigation",
@@ -436,7 +443,7 @@ describe("durable review acceptance", () => {
         });
         await rig.run(rig.store.putTask(task));
         await rig.run(Tools.bindTaskFocus(rig.store, task, [candidate.id]));
-        const sourceId = Schema.decodeUnknownSync(Contracts.ArtifactId)("expired-check-source");
+        const sourceId = decodeStoreArtifactId("expired-check-source");
         await rig.run(
           rig.store.putArtifact({
             id: sourceId,
@@ -447,7 +454,7 @@ describe("durable review acceptance", () => {
             digest: "fixture",
           }),
         );
-        const request = Schema.decodeUnknownSync(Contracts.CheckRequest)({
+        const request = decodeStoreCheckRequest({
           taskId: task.id,
           snapshotId: job.snapshotId,
           checkId: "expired",
@@ -459,11 +466,11 @@ describe("durable review acceptance", () => {
         });
         await rig.run(
           rig.store.putArtifact({
-            id: Schema.decodeUnknownSync(Contracts.ArtifactId)("check-request-expired"),
+            id: decodeStoreArtifactId("check-request-expired"),
             reviewId: job.id,
             snapshotId: job.snapshotId,
             kind: "check-request",
-            content: Schema.decodeUnknownSync(Contracts.JsonObject)(request),
+            content: decodeStoreJsonObject(request),
             digest: "fixture",
           }),
         );
@@ -506,7 +513,7 @@ describe("durable review acceptance", () => {
     const rig = await registered();
     try {
       const job = await rig.accept(rig.job(), "principal", "key", "digest");
-      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+      const task = decodeMixedTask({
         id: "accounted-task",
         reviewId: job.id,
         role: "discovery",
@@ -550,7 +557,7 @@ describe("durable review acceptance", () => {
     const rig = await registered();
     try {
       const job = await rig.accept(rig.job(), "principal", "key", "digest");
-      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+      const task = decodeMixedTask({
         id: "uncertain-task",
         reviewId: job.id,
         role: "discovery",
@@ -581,7 +588,7 @@ describe("durable review acceptance", () => {
     try {
       const job = rig.job();
       const first = await rig.run(rig.store.accept(job, "principal", "key", "digest"));
-      const changed = Schema.decodeUnknownSync(Contracts.ReviewJob)({
+      const changed = decodeMixedJob({
         ...job,
         id: "second-review",
         snapshotId: "later-resolution",
@@ -622,7 +629,7 @@ describe("durable review acceptance", () => {
     try {
       const job = rig.job();
       await rig.run(rig.store.accept(job, "principal", "key", "digest"));
-      const event = Schema.decodeUnknownSync(Contracts.ReviewEvent)({
+      const event = decodeStoreReviewEvent({
         reviewId: job.id,
         sequence: 2,
         type: "task.requested",
@@ -648,7 +655,7 @@ describe("durable review acceptance", () => {
       await rig.run(rig.store.accept(job, "principal", "key", "digest"));
       await rig.run(
         rig.store.putTask(
-          Schema.decodeUnknownSync(Contracts.RoleTask)({
+          decodeMixedTask({
             id: "task",
             reviewId: job.id,
             role: "discovery",
@@ -662,7 +669,7 @@ describe("durable review acceptance", () => {
       await rig.run(
         rig.store.putAttempt({
           id: "attempt",
-          taskId: Schema.decodeUnknownSync(Contracts.TaskId)("task"),
+          taskId: decodeTaskId("task"),
           state: "running",
           requestDigest: "request",
           remoteStop: "unknown",
@@ -715,12 +722,12 @@ describe("durable review acceptance", () => {
     const rig = await registered();
     try {
       const original = rig.job();
-      const alternateSnapshot = Schema.decodeUnknownSync(Contracts.SourceSnapshot)({
+      const alternateSnapshot = decodeMixedSnapshot({
         ...rig.snapshot(),
         id: "snapshot-alternate",
       });
       await rig.run(rig.store.putSnapshot(alternateSnapshot));
-      const alternate = Schema.decodeUnknownSync(Contracts.ReviewJob)({
+      const alternate = decodeMixedJob({
         ...original,
         id: "review-alternate",
         snapshotId: alternateSnapshot.id,
@@ -758,7 +765,7 @@ describe("durable review acceptance", () => {
   it("invalid_acceptance_rolls_back_all_durable_work", async () => {
     const rig = await registered();
     try {
-      const invalid = Schema.decodeUnknownSync(Contracts.ReviewJob)({
+      const invalid = decodeMixedJob({
         ...rig.job(),
         baseSnapshotId: "unregistered",
       });
@@ -777,7 +784,7 @@ describe("durable review acceptance", () => {
     const rig = await registered();
     try {
       const job = rig.job();
-      const sourceId = Schema.decodeUnknownSync(Contracts.ArtifactId)("source");
+      const sourceId = decodeStoreArtifactId("source");
       await rig.run(
         rig.store.putArtifact({
           id: sourceId,
@@ -806,7 +813,7 @@ describe("durable review acceptance", () => {
         ).code,
       ).toBe("ownership");
       await rig.accept(job, "principal", "key", "digest");
-      const task = Schema.decodeUnknownSync(Contracts.RoleTask)({
+      const task = decodeMixedTask({
         id: "task",
         reviewId: job.id,
         role: "investigation",
@@ -816,7 +823,7 @@ describe("durable review acceptance", () => {
         contextArtifactIds: [sourceId],
       });
       await rig.run(rig.store.putTask(task));
-      const candidate = Schema.decodeUnknownSync(Contracts.Candidate)({
+      const candidate = decodeMixedCandidate({
         id: "finding",
         type: "production_defect",
         claim: "fixture",
@@ -828,7 +835,7 @@ describe("durable review acceptance", () => {
         sourceArtifactIds: [sourceId],
       });
       await rig.run(rig.store.putCandidate(job.id, candidate));
-      const observation = Schema.decodeUnknownSync(Contracts.CheckObservation)({
+      const observation = decodeStoreCheckObservation({
         id: "observation",
         request: {
           taskId: task.id,
@@ -846,14 +853,14 @@ describe("durable review acceptance", () => {
         environmentDigest: "fixture-environment",
         truncated: false,
       });
-      const wrongTask = Schema.decodeUnknownSync(Contracts.CheckObservation)({
+      const wrongTask = decodeStoreCheckObservation({
         ...observation,
         request: { ...observation.request, taskId: "unknown-task" },
       });
       expect((await rig.run(Effect.flip(rig.store.putObservation(job.id, wrongTask)))).code).toBe(
         "ownership",
       );
-      const wrongSnapshot = Schema.decodeUnknownSync(Contracts.CheckObservation)({
+      const wrongSnapshot = decodeStoreCheckObservation({
         ...observation,
         request: { ...observation.request, snapshotId: "unregistered-snapshot" },
       });
@@ -861,7 +868,7 @@ describe("durable review acceptance", () => {
         (await rig.run(Effect.flip(rig.store.putObservation(job.id, wrongSnapshot)))).code,
       ).toBe("ownership");
       await rig.run(rig.store.putObservation(job.id, observation));
-      const decision = Schema.decodeUnknownSync(Contracts.FindingDecision)({
+      const decision = decodeStoreFindingDecision({
         findingId: candidate.id,
         type: candidate.type,
         severity: "high",
@@ -870,7 +877,7 @@ describe("durable review acceptance", () => {
         observationIds: [observation.id],
         limitations: [],
       });
-      const invalidDecision = Schema.decodeUnknownSync(Contracts.FindingDecision)({
+      const invalidDecision = decodeStoreFindingDecision({
         ...decision,
         observationIds: ["missing-observation"],
       });
@@ -930,6 +937,7 @@ describe("durable review acceptance", () => {
         [60, "ReviewAttemptCapabilities"],
         [61, "ReviewDeepSecurityAttempts"],
         [62, "ReviewDeepSecuritySettings"],
+        [65, "ReviewFindingProjection"],
       ]);
       expect(yield* sql`SELECT * FROM auth_pairing_links WHERE id = 'legacy-link'`).toEqual(before);
       expect(yield* sql`PRAGMA foreign_key_check`).toEqual([]);
@@ -948,7 +956,7 @@ describe("durable review acceptance", () => {
       rig.advance(750);
       expect(rig.now()).toBe(750);
       const runner = rig.deferredRunner("task");
-      const resultFixture = Schema.decodeUnknownSync(Contracts.RunnerResult)({
+      const resultFixture = decodeNativeRunnerResult({
         status: "completed",
         artifact: null,
         actualConnectionId: "connection",
@@ -1553,9 +1561,7 @@ describe("native progress", () => {
             identity: decodeSafeIdentifier("native-trusted"),
             providerInstanceId: decodeProviderInstance("claude-work"),
             providerBindingIdentity: decodeSafeIdentifier("binding-1"),
-            expectedRuntimeVersion: Schema.decodeUnknownSync(Contracts.NativeRuntimeVersion)(
-              "2.1.295",
-            ),
+            expectedRuntimeVersion: decodeStoreNativeRuntimeVersion("2.1.295"),
             executableDigest: "b".repeat(64),
           },
           task.id,
