@@ -351,9 +351,11 @@ export const runReviewDiagnostics = (input: {
                 put: (artifact) =>
                   Effect.gen(function* () {
                     const id = yield* decodeArtifact(artifact.id);
+                    // Raw scanner bytes are content-addressed and shared by every review of the
+                    // snapshot. The observation and leads that cite them stay review-owned.
                     yield* input.store.putArtifact({
                       id,
-                      reviewId: input.job.id,
+                      reviewId: null,
                       snapshotId: input.job.snapshotId,
                       kind: "diagnostic-raw",
                       content: artifact.content,
@@ -364,7 +366,8 @@ export const runReviewDiagnostics = (input: {
                 read: (id) =>
                   Effect.gen(function* () {
                     const found = yield* input.store.getArtifact(id);
-                    if (!found || found.reviewId !== input.job.id) return null;
+                    if (!found || (found.reviewId !== null && found.reviewId !== input.job.id))
+                      return null;
                     return found.content;
                   }),
               }),
