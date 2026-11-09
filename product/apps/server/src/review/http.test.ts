@@ -253,6 +253,7 @@ const setup = (
         propose: () => Effect.die("unused coverage proposal"),
         close: () => Effect.void,
         read: () => Effect.succeed({ units: [], closedReason: null, history: [] }),
+        seed: () => Effect.die("unused coverage seed"),
       }),
       sources,
       Layer.succeed(Engine.Profiles, { resolve: () => Effect.succeed(profile) }),
