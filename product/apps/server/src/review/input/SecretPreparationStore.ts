@@ -7,7 +7,79 @@ import * as Reviews from "../ReviewStore.ts";
 import * as Evidence from "../ManagedEvidence.ts";
 import * as Result from "../worker/VitestResult.ts";
 
+type StoreUnavailableDetail =
+  | "storage-failure"
+  | "schema-invalid"
+  | "job-missing"
+  | "profile-mismatch"
+  | "execution-missing"
+  | "artifact-not-owned"
+  | "artifact-not-granted"
+  | "snapshot-repository-mismatch"
+  | "task-text-origin-mismatch"
+  | "requirement-missing"
+  | "source-snapshot-mismatch"
+  | "source-path-field-mismatch"
+  | "source-file-missing"
+  | "artifact-snapshot-mismatch"
+  | "source-artifact-verification"
+  | "source-file-digest-mismatch"
+  | "unsupported-content-state"
+  | "artifact-digest-mismatch"
+  | "check-request-identity-mismatch"
+  | "check-request-digest-mismatch"
+  | "security-context-bounds"
+  | "security-context-identity-mismatch"
+  | "coverage-view-bounds"
+  | "security-artifact-bounds"
+  | "check-result-missing"
+  | "check-result-verification"
+  | "artifact-kind-unsupported"
+  | "origin-field-missing"
+  | "selection-digest-mismatch"
+  | "task-snapshot-mismatch"
+  | "captured-task-text-invalid"
+  | "captured-active-task-invalid"
+  | "captured-task-not-dispatched"
+  | "material-identity-mismatch"
+  | "text-not-utf8"
+  | "span-bounds-invalid"
+  | "provenance-rules-mismatch"
+  | "provenance-installation-mismatch"
+  | "provenance-containment-invalid"
+  | "provenance-limitations-missing"
+  | "provenance-managed-invalid"
+  | "scanner-input-digest-mismatch"
+  | "scanner-absent-inconsistent"
+  | "process-counters-invalid"
+  | "process-output-limit-invalid"
+  | "prepared-state-invalid"
+  | "provenance-installation-missing"
+  | "provenance-qualification-missing"
+  | "prepared-view-mismatch"
+  | "withheld-state-invalid"
+  | "unsupported-original-inconsistent"
+  | "view-null-invalid"
+  | "view-envelope-mismatch"
+  | "artifact-read-mismatch"
+  | "observation-identity-mismatch"
+  | "observation-limit"
+  | "observation-event-mismatch"
+  | "task-text-capture-missing"
+  | "revision-prior-invalid"
+  | "revision-conflict"
+  | "store-limit"
+  | "view-artifact-exists"
+  | "body-execution-mismatch"
+  | "body-task-mismatch"
+  | "body-route-mismatch"
+  | "body-connection-invalid"
+  | "body-selection-mismatch"
+  | "body-observation-mismatch"
+  | "body-conflict"
+  | "body-admission-invalid";
 const error = (
+  detail: StoreUnavailableDetail,
   code:
     | "PREPARATION_INVALID"
     | "PREPARATION_CONFLICT"
@@ -15,7 +87,7 @@ const error = (
 ) =>
   new C.ReviewError({
     code,
-    message: "Retained input preparation is unavailable.",
+    message: `Retained input preparation is unavailable (${detail}).`,
     field: null,
     retry: "none",
   });
@@ -23,7 +95,7 @@ const mapError = (cause: unknown) =>
   cause instanceof C.ReviewError &&
   ["PREPARATION_INVALID", "PREPARATION_CONFLICT", "PREPARATION_STORAGE"].includes(cause.code)
     ? cause
-    : error("PREPARATION_STORAGE");
+    : error("storage-failure", "PREPARATION_STORAGE");
 const canonical = Result.canonicalJson;
 const hash = (bytes: string | Uint8Array) =>
   NodeCrypto.createHash("sha256").update(bytes).digest("hex");
@@ -33,7 +105,7 @@ const decode = <S extends Schema.Top & { readonly DecodingServices: never }>(
   value: unknown,
 ) =>
   Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" })(value).pipe(
-    Effect.mapError(() => error()),
+    Effect.mapError(() => error("schema-invalid")),
   );
 const artifactId = Schema.decodeUnknownSync(C.ArtifactId);
 const observationArtifactId = (id: C.ObservationId) =>
@@ -147,11 +219,12 @@ const make = Effect.gen(function* () {
     sql.withTransaction(effect).pipe(Effect.mapError(mapError));
   const producing = Effect.fnUntraced(function* (id: C.ReviewId) {
     const job = yield* reviews.get(id);
-    if (!job) return yield* error();
+    if (!job) return yield* error("job-missing");
     const profile = yield* configuration.getProfile(job.input.profileId, job.input.profileVersion);
-    if (!profile || !same(profile.value.profile, job.profile)) return yield* error();
+    if (!profile || !same(profile.value.profile, job.profile))
+      return yield* error("profile-mismatch");
     const saved = yield* configuration.getExecution(profile.value.executionId);
-    if (!saved) return yield* error();
+    if (!saved) return yield* error("execution-missing");
     return { job, execution: saved.value };
   });
   const ownedArtifact = Effect.fnUntraced(function* (
@@ -165,7 +238,7 @@ const make = Effect.gen(function* () {
       ![job.snapshotId, job.baseSnapshotId].includes(artifact.snapshotId) ||
       (artifact.reviewId !== job.id && !(artifact.reviewId === null && artifact.kind === "source"))
     )
-      return yield* error();
+      return yield* error("artifact-not-owned");
     if (task && !task.contextArtifactIds.includes(id)) {
       const sourceGrant =
         artifact.kind === "source" &&
@@ -186,10 +259,11 @@ const make = Effect.gen(function* () {
             artifactId(`check-request-${entry.request.checkId}`),
           ].includes(id),
       );
-      if (!sourceGrant && !own) return yield* error();
+      if (!sourceGrant && !own) return yield* error("artifact-not-granted");
     }
     const snapshot = yield* reviews.getSnapshot(artifact.snapshotId);
-    if (!snapshot || snapshot.repositoryId !== job.input.repositoryId) return yield* error();
+    if (!snapshot || snapshot.repositoryId !== job.input.repositoryId)
+      return yield* error("snapshot-repository-mismatch");
     return artifact;
   });
   const originBytes = Effect.fnUntraced(function* (
@@ -205,13 +279,13 @@ const make = Effect.gen(function* () {
         observation.taskId !== task.id ||
         !transientField(origin.field)
       )
-        return yield* error();
+        return yield* error("task-text-origin-mismatch");
       // Historical immutable metadata has no replayable original text. Only insert validation receives it.
       return { bytes: null, text: null, unsupported: false };
     }
     if (origin.kind === "requirement") {
       const requirement = job.input.requirements[origin.requirementIndex];
-      if (!requirement) return yield* error();
+      if (!requirement) return yield* error("requirement-missing");
       return {
         bytes: Buffer.from(requirement[origin.field]),
         text: requirement[origin.field],
@@ -219,21 +293,24 @@ const make = Effect.gen(function* () {
       };
     }
     if (origin.kind === "source") {
-      if (![job.snapshotId, job.baseSnapshotId].includes(origin.snapshotId)) return yield* error();
+      if (![job.snapshotId, job.baseSnapshotId].includes(origin.snapshotId))
+        return yield* error("source-snapshot-mismatch");
       const snapshot = yield* reviews.getSnapshot(origin.snapshotId);
-      if (!snapshot || snapshot.repositoryId !== job.input.repositoryId) return yield* error();
+      if (!snapshot || snapshot.repositoryId !== job.input.repositoryId)
+        return yield* error("snapshot-repository-mismatch");
       if (origin.artifactId === null) {
-        if (origin.field !== "path") return yield* error();
+        if (origin.field !== "path") return yield* error("source-path-field-mismatch");
         const file = snapshot.files.find(
           (file) => file.digest === origin.fileDigest && hash(file.path) === observation.rawDigest,
         );
-        if (!file) return yield* error();
+        if (!file) return yield* error("source-file-missing");
         return { bytes: Buffer.from(file.path), text: file.path, unsupported: false };
       }
       const artifact = yield* ownedArtifact(job, origin.artifactId, task);
-      if (artifact.snapshotId !== origin.snapshotId) return yield* error();
+      if (artifact.snapshotId !== origin.snapshotId)
+        return yield* error("artifact-snapshot-mismatch");
       yield* Evidence.verifySourceArtifact(reviews, job, artifact.id).pipe(
-        Effect.mapError(() => error()),
+        Effect.mapError(() => error("source-artifact-verification")),
       );
       const content = yield* decode(textSource, artifact.content);
       if (
@@ -242,7 +319,7 @@ const make = Effect.gen(function* () {
         ) ||
         hash(content.text) !== origin.fileDigest
       )
-        return yield* error();
+        return yield* error("source-file-digest-mismatch");
       return {
         bytes: Buffer.from(content[origin.field]),
         text: content[origin.field],
@@ -257,14 +334,14 @@ const make = Effect.gen(function* () {
           (reason) => reason === "unsupported-artifact" || reason === "unsupported-content",
         )
       )
-        return yield* error();
+        return yield* error("unsupported-content-state");
       return { bytes: Buffer.from(canonical(artifact.content)), text: null, unsupported: true };
     }
     let content: unknown;
     switch (artifact.kind) {
       case "source":
         yield* Evidence.verifySourceArtifact(reviews, job, artifact.id).pipe(
-          Effect.mapError(() => error()),
+          Effect.mapError(() => error("source-artifact-verification")),
         );
         content = yield* decode(searchableSource, artifact.content);
         break;
@@ -277,7 +354,7 @@ const make = Effect.gen(function* () {
             JSON.stringify({ text: decoded.text, path: decoded.path }),
           ].some((body) => hash(body) === artifact.digest)
         )
-          return yield* error();
+          return yield* error("artifact-digest-mismatch");
         content = decoded;
         break;
       }
@@ -292,7 +369,7 @@ const make = Effect.gen(function* () {
           ![producer.snapshotId, job.baseSnapshotId].includes(request.snapshotId) ||
           artifact.id !== artifactId(`check-request-${request.checkId}`)
         )
-          return yield* error();
+          return yield* error("check-request-identity-mismatch");
         const body = JSON.stringify({
           taskId: request.taskId,
           snapshotId: request.snapshotId,
@@ -309,14 +386,15 @@ const make = Effect.gen(function* () {
             job.input.requirements.some((ref) => ref.id === id),
           )
         )
-          return yield* error();
+          return yield* error("check-request-digest-mismatch");
         yield* ownedArtifact(job, request.sourceArtifactId, null);
         if (request.variantArtifactId) yield* ownedArtifact(job, request.variantArtifactId, null);
         content = request;
         break;
       }
       case "role-artifact":
-        if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
+        if (hash(canonical(artifact.content)) !== artifact.digest)
+          return yield* error("artifact-digest-mismatch");
         content = yield* decode(C.RoleArtifact, artifact.content);
         break;
       case "security-context": {
@@ -324,10 +402,10 @@ const make = Effect.gen(function* () {
           hash(canonical(artifact.content)) !== artifact.digest ||
           Buffer.byteLength(canonical(artifact.content)) > 65536
         )
-          return yield* error();
+          return yield* error("security-context-bounds");
         const context = yield* decode(C.SecurityContext, artifact.content);
         if (context.id !== artifact.id || context.snapshotId !== artifact.snapshotId)
-          return yield* error();
+          return yield* error("security-context-identity-mismatch");
         content = context;
         break;
       }
@@ -336,7 +414,7 @@ const make = Effect.gen(function* () {
           hash(canonical(artifact.content)) !== artifact.digest ||
           Buffer.byteLength(canonical(artifact.content)) > 65536
         )
-          return yield* error();
+          return yield* error("coverage-view-bounds");
         content = yield* decode(
           Schema.Struct({ units: Schema.Array(C.CoverageUnit) }),
           artifact.content,
@@ -348,14 +426,15 @@ const make = Effect.gen(function* () {
           hash(canonical(artifact.content)) !== artifact.digest ||
           Buffer.byteLength(canonical(artifact.content)) > 65536
         )
-          return yield* error();
+          return yield* error("security-artifact-bounds");
         content =
           artifact.kind === "security-guidance"
             ? yield* decode(C.SecurityGuidanceContent, artifact.content)
             : yield* decode(C.SecurityHypothesis, artifact.content);
         break;
       case "diagnostic-leads":
-        if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
+        if (hash(canonical(artifact.content)) !== artifact.digest)
+          return yield* error("artifact-digest-mismatch");
         content = yield* decode(
           Schema.Struct({
             observationId: C.ObservationId,
@@ -368,21 +447,21 @@ const make = Effect.gen(function* () {
         const stored = (yield* reviews.listObservations(job.id)).find(
           (entry) => entry.resultArtifactId === artifact.id,
         );
-        if (!stored) return yield* error();
+        if (!stored) return yield* error("check-result-missing");
         const verified = yield* Evidence.verifyObservation(
           reviews,
           job,
           stored,
           task ?? undefined,
-        ).pipe(Effect.mapError(() => error()));
+        ).pipe(Effect.mapError(() => error("check-result-verification")));
         content = yield* decode(Result.ExecutionResultArtifact, verified.result);
         break;
       }
       default:
-        return yield* error();
+        return yield* error("artifact-kind-unsupported");
     }
     const text = leaves(content).get(origin.field);
-    if (text === undefined) return yield* error();
+    if (text === undefined) return yield* error("origin-field-missing");
     return { bytes: Buffer.from(text), text, unsupported: false };
   });
   const validate = Effect.fnUntraced(function* (
@@ -400,14 +479,14 @@ const make = Effect.gen(function* () {
         policyDigest: observation.policyDigest,
       })
     )
-      return yield* error();
+      return yield* error("selection-digest-mismatch");
     const task =
       observation.taskId === null
         ? null
         : ((yield* reviews.listTasks(job.id)).find((entry) => entry.id === observation.taskId) ??
           null);
     if (observation.taskId !== null && (!task || task.snapshotId !== job.snapshotId))
-      return yield* error();
+      return yield* error("task-snapshot-mismatch");
     const history = yield* originBytes(observation, job, task);
     if (captured !== undefined) {
       if (
@@ -417,7 +496,7 @@ const make = Effect.gen(function* () {
         !Buffer.from(captured).equals(Buffer.from(Buffer.from(captured).toString("utf8"))) ||
         captured.includes(0)
       )
-        return yield* error();
+        return yield* error("captured-task-text-invalid");
       const activeTask =
         initiatingTaskId === undefined
           ? task
@@ -428,7 +507,7 @@ const make = Effect.gen(function* () {
         activeTask.snapshotId !== job.snapshotId ||
         (initiatingTaskId !== undefined && activeTask.id === task.id)
       )
-        return yield* error();
+        return yield* error("captured-active-task-invalid");
       const events = yield* reviews.events(job.id);
       const dispatches = events.filter(
         (event) => event.type === "task.dispatch" && event.payload.taskId === activeTask.id,
@@ -469,7 +548,7 @@ const make = Effect.gen(function* () {
             event.payload.taskId === activeTask.id,
         )
       )
-        return yield* error();
+        return yield* error("captured-task-not-dispatched");
     }
     const original =
       captured === undefined
@@ -486,7 +565,7 @@ const make = Effect.gen(function* () {
       observation.materialId !==
         `preparation-material-${hash(canonical({ reviewId: job.id, origin: observation.origin, rawDigest: observation.rawDigest }))}`
     )
-      return yield* error();
+      return yield* error("material-identity-mismatch");
     if (
       original.bytes !== null &&
       original.text !== null &&
@@ -497,7 +576,7 @@ const make = Effect.gen(function* () {
         observation.scannerInputDigest === null
       )
     )
-      return yield* error();
+      return yield* error("text-not-utf8");
     let end = 0;
     for (const span of observation.spans) {
       if (
@@ -510,17 +589,18 @@ const make = Effect.gen(function* () {
           span.endByte < original.bytes.length &&
           (original.bytes[span.endByte]! & 0xc0) === 0x80)
       )
-        return yield* error();
+        return yield* error("span-bounds-invalid");
       end = span.endByte;
     }
     const provenance = observation.provenance;
-    if (provenance.rulesId !== observation.selection.rulesId) return yield* error();
+    if (provenance.rulesId !== observation.selection.rulesId)
+      return yield* error("provenance-rules-mismatch");
     if (observation.selection.mode === "trusted-static-host-v1") {
       if (
         provenance.installationId !== null &&
         provenance.installationId !== observation.selection.installationId
       )
-        return yield* error();
+        return yield* error("provenance-installation-mismatch");
       if (
         !(
           (provenance.containment === "trusted-host-unconfined" &&
@@ -529,13 +609,13 @@ const make = Effect.gen(function* () {
         ) ||
         provenance.imageDigest !== null
       )
-        return yield* error();
+        return yield* error("provenance-containment-invalid");
       if (
         provenance.containment === "trusted-host-unconfined" &&
         (!observation.limitations.includes("trusted-host-unconfined") ||
           !observation.limitations.includes("network-not-enforced"))
       )
-        return yield* error();
+        return yield* error("provenance-limitations-missing");
     } else if (
       provenance.installationId !== null ||
       !(
@@ -544,7 +624,7 @@ const make = Effect.gen(function* () {
         (provenance.containment === "unavailable" && provenance.network === "unavailable")
       )
     )
-      return yield* error();
+      return yield* error("provenance-managed-invalid");
     if (observation.scannerInputDigest !== null) {
       if (
         original.unsupported ||
@@ -556,20 +636,20 @@ const make = Effect.gen(function* () {
             ),
           ) !== observation.scannerInputDigest)
       )
-        return yield* error();
+        return yield* error("scanner-input-digest-mismatch");
     } else if (
       observation.process.termination !== "not-started" ||
       observation.spans.some((span) => span.reason !== "known-credential") ||
       observation.mapping !== "none"
     )
-      return yield* error();
+      return yield* error("scanner-absent-inconsistent");
     if (
       observation.process.termination === "not-started" &&
       (observation.process.exitCode !== null ||
         observation.process.stdoutBytes !== 0 ||
         observation.process.stderrBytes !== 0)
     )
-      return yield* error();
+      return yield* error("process-counters-invalid");
     if (
       (observation.process.stdoutBytes > 262144 || observation.process.stderrBytes > 65536) &&
       !(
@@ -578,7 +658,7 @@ const make = Effect.gen(function* () {
         observation.process.truncated
       )
     )
-      return yield* error();
+      return yield* error("process-output-limit-invalid");
     if (observation.state === "prepared") {
       if (
         original.unsupported ||
@@ -602,17 +682,17 @@ const make = Effect.gen(function* () {
         !observation.limitations.includes("detection-may-miss-secrets") ||
         !observation.limitations.includes("stdin-fragment-context")
       )
-        return yield* error();
+        return yield* error("prepared-state-invalid");
       if (
         observation.selection.mode === "trusted-static-host-v1" &&
         provenance.installationId === null
       )
-        return yield* error();
+        return yield* error("provenance-installation-missing");
       if (
         provenance.qualificationEvidenceId === null &&
         !observation.limitations.includes("physical-qualification-unverified")
       )
-        return yield* error();
+        return yield* error("provenance-qualification-missing");
       if (
         observation.mapping !== "all_exact_match_occurrences" ||
         !view ||
@@ -621,21 +701,21 @@ const make = Effect.gen(function* () {
           view.text !== mask(original.bytes, observation.spans).toString("utf8")) ||
         hash(view.text) !== observation.viewDigest
       )
-        return yield* error();
+        return yield* error("prepared-view-mismatch");
     } else if (
       observation.reasons.length === 0 ||
       observation.viewDigest !== null ||
       view?.text != null
     )
-      return yield* error();
+      return yield* error("withheld-state-invalid");
     if (
       original.unsupported &&
       (observation.scannerInputDigest !== null || observation.spans.length !== 0)
     )
-      return yield* error();
+      return yield* error("unsupported-original-inconsistent");
     if (view === null) {
       if (observation.viewArtifactId !== null || observation.viewDigest !== null)
-        return yield* error();
+        return yield* error("view-null-invalid");
     } else if (
       observation.viewArtifactId !== viewArtifactId(observation.id) ||
       !same(
@@ -654,7 +734,7 @@ const make = Effect.gen(function* () {
         { ...view, text: undefined },
       )
     )
-      return yield* error();
+      return yield* error("view-envelope-mismatch");
     return job;
   });
   const readArtifact = Effect.fnUntraced(function* (
@@ -673,7 +753,7 @@ const make = Effect.gen(function* () {
       stored.snapshotId !== job.snapshotId ||
       hash(canonical(stored.content)) !== stored.digest
     )
-      return yield* error();
+      return yield* error("artifact-read-mismatch");
     return stored;
   });
   const get = Effect.fn("SecretPreparationStore.get")(function* (
@@ -686,7 +766,8 @@ const make = Effect.gen(function* () {
       "secret-preparation-observation",
     );
     const observation = yield* decode(C.SecretPreparationObservationV1, stored.content);
-    if (observation.id !== id || observation.reviewId !== reviewId) return yield* error();
+    if (observation.id !== id || observation.reviewId !== reviewId)
+      return yield* error("observation-identity-mismatch");
     const view =
       observation.viewArtifactId === null
         ? null
@@ -703,7 +784,7 @@ const make = Effect.gen(function* () {
     const events = (yield* reviews.events(reviewId)).filter(
       (event) => event.type === "secret-preparation.observed",
     );
-    if (events.length > 4096) return yield* error();
+    if (events.length > 4096) return yield* error("observation-limit");
     const ids = new Set<string>();
     return yield* Effect.forEach(events, (event) =>
       Effect.gen(function* () {
@@ -716,7 +797,7 @@ const make = Effect.gen(function* () {
           event.payload.observationArtifactId !== observationArtifactId(id) ||
           event.payload.viewArtifactId !== record.observation.viewArtifactId
         )
-          return yield* error();
+          return yield* error("observation-event-mismatch");
         ids.add(id);
         return record.observation;
       }),
@@ -743,7 +824,8 @@ const make = Effect.gen(function* () {
   ) {
     const observation = yield* decode(C.SecretPreparationObservationV1, input);
     const view = inputView === null ? null : yield* decode(C.SecretPreparationViewV1, inputView);
-    if (observation.origin.kind === "task-text" && captured === undefined) return yield* error();
+    if (observation.origin.kind === "task-text" && captured === undefined)
+      return yield* error("task-text-capture-missing");
     const bytes = captured?.slice();
     return yield* transaction(
       Effect.gen(function* () {
@@ -781,13 +863,14 @@ const make = Effect.gen(function* () {
               })) ||
             (yield* reviews.getArtifact(observationArtifactId(observation.id))) !== null
           )
-            return yield* error();
+            return yield* error("revision-prior-invalid");
         }
         const job = yield* validate(observation, view, bytes, revision?.initiatingTaskId);
         const old = yield* reviews.getArtifact(observationArtifactId(observation.id));
         if (old) {
           const existing = yield* get(observation.reviewId, observation.id);
-          if (!same(existing, { observation, view })) return yield* error("PREPARATION_CONFLICT");
+          if (!same(existing, { observation, view }))
+            return yield* error("revision-conflict", "PREPARATION_CONFLICT");
           return material(observation);
         }
         const history = yield* list(observation.reviewId);
@@ -799,10 +882,11 @@ const make = Effect.gen(function* () {
           [...unique.values()].reduce((sum, count) => sum + count, 0) > 4 * 1024 * 1024 ||
           history.reduce((sum, entry) => sum + entry.spans.length, observation.spans.length) > 4096
         )
-          return yield* error();
+          return yield* error("store-limit");
         if (view) {
           const id = viewArtifactId(observation.id);
-          if (yield* reviews.getArtifact(id)) return yield* error("PREPARATION_CONFLICT");
+          if (yield* reviews.getArtifact(id))
+            return yield* error("view-artifact-exists", "PREPARATION_CONFLICT");
           yield* reviews.putArtifact(
             artifact(id, job, "secret-preparation-view", yield* decode(C.JsonObject, view)),
           );
@@ -903,20 +987,20 @@ const make = Effect.gen(function* () {
             policyDigest: record.policyDigest,
           })
         )
-          return yield* error();
+          return yield* error("body-execution-mismatch");
         const task = (yield* reviews.listTasks(job.id)).find((entry) => entry.id === record.taskId);
         if (
           !task ||
           task.snapshotId !== job.snapshotId ||
           record.selectedConnectionId !== task.route.connectionId
         )
-          return yield* error();
+          return yield* error("body-task-mismatch");
         const route = job.profile.routes[task.role];
         if (
           !same(task.route, route) &&
           !same(task.route, route.fallback ? { ...route.fallback, fallback: null } : null)
         )
-          return yield* error();
+          return yield* error("body-route-mismatch");
         const selected = yield* configuration.getConnection(record.selectedConnectionId);
         const primary = yield* configuration.getConnection(route.connectionId);
         const fallback = route.fallback
@@ -928,7 +1012,7 @@ const make = Effect.gen(function* () {
           (route.fallback && !fallback) ||
           !Configuration.routeContractsMatch(route, primary.value, fallback?.value ?? null)
         )
-          return yield* error();
+          return yield* error("body-connection-invalid");
         const selection =
           selected.value.kind === "openai-responses"
             ? "responses"
@@ -941,7 +1025,7 @@ const make = Effect.gen(function* () {
           selection !== record.selection ||
           new Set(record.observationIds).size !== record.observationIds.length
         )
-          return yield* error();
+          return yield* error("body-selection-mismatch");
         const latest = new Map((yield* list(job.id)).map((entry) => [entry.materialId, entry.id]));
         for (const id of record.observationIds) {
           const { observation } = yield* get(job.id, id);
@@ -951,7 +1035,7 @@ const make = Effect.gen(function* () {
             (observation.taskId !== null && observation.taskId !== task.id) ||
             latest.get(observation.materialId) !== id
           )
-            return yield* error();
+            return yield* error("body-observation-mismatch");
           yield* originBytes(observation, job, task);
         }
         const stored = artifact(
@@ -961,7 +1045,7 @@ const make = Effect.gen(function* () {
           yield* decode(C.JsonObject, record),
         );
         const old = yield* reviews.getArtifact(record.id);
-        if (old && !same(old, stored)) return yield* error("PREPARATION_CONFLICT");
+        if (old && !same(old, stored)) return yield* error("body-conflict", "PREPARATION_CONFLICT");
         const events = yield* reviews.events(job.id);
         const accepted = events.find(
           (event) => event.sequence === 1 && event.type === "review.accepted",
@@ -1009,7 +1093,7 @@ const make = Effect.gen(function* () {
           !Number.isFinite(Reviews.taskDeadline(task, dispatch, limits.taskMs)) ||
           now >= Reviews.taskDeadline(task, dispatch, limits.taskMs)
         )
-          return yield* error();
+          return yield* error("body-admission-invalid");
         if (!old) yield* reviews.putArtifact(stored);
         yield* reviews.appendNext(job.id, {
           type: "secret-preparation.body-finalized",

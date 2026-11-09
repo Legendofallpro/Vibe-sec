@@ -513,6 +513,23 @@ const runMaterial = (text: string, report: unknown, exitCode: number | null = 0)
       );
     }),
   );
+it.effect("unavailable_messages_name_the_failed_check", () =>
+  Effect.gen(function* () {
+    const failure = yield* Effect.flip(
+      Session.materialFromString(
+        job.id,
+        { kind: "requirement", requirementIndex: 0, field: "text" },
+        "a\ud800b",
+      ),
+    );
+    expect(failure).toMatchObject({
+      code: "PREPARATION_UNAVAILABLE",
+      message: "Input preparation is unavailable (text-not-utf8).",
+      field: null,
+      retry: "none",
+    });
+  }),
+);
 it.effect("ordinary_identifier_is_not_a_secret", () =>
   Effect.gen(function* () {
     const text = "validateRepositoryAuthorizationBoundary ZGF0YS1pZGVudGlmaWVy";

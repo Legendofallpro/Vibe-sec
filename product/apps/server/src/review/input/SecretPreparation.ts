@@ -96,10 +96,81 @@ export class SecretPreparationFactory extends Context.Service<
     ) => Effect.Effect<SecretPreparation["Service"], C.ReviewError>;
   }
 >()("t3/review/input/SecretPreparationFactory") {}
-const unavailable = () =>
+type PreparationUnavailableDetail =
+  | "schema-invalid"
+  | "text-not-utf8"
+  | "scanner-output-json"
+  | "scanner-output-shape"
+  | "scanner-exit-mismatch"
+  | "scanner-finding-invalid"
+  | "artifact-not-owned"
+  | "artifact-not-granted"
+  | "snapshot-repository-mismatch"
+  | "task-text-origin-mismatch"
+  | "requirement-missing"
+  | "source-snapshot-mismatch"
+  | "source-path-field-mismatch"
+  | "source-file-missing"
+  | "artifact-snapshot-mismatch"
+  | "source-artifact-verification"
+  | "source-file-digest-mismatch"
+  | "unsupported-content-state"
+  | "artifact-digest-mismatch"
+  | "check-request-identity-mismatch"
+  | "check-request-digest-mismatch"
+  | "security-context-bounds"
+  | "security-context-identity-mismatch"
+  | "coverage-view-bounds"
+  | "security-artifact-bounds"
+  | "check-result-missing"
+  | "check-result-verification"
+  | "artifact-kind-unsupported"
+  | "origin-field-missing"
+  | "job-profile-mismatch"
+  | "execution-missing"
+  | "legacy-execution-mismatch"
+  | "body-over-1mib"
+  | "legacy-prepare-unsupported"
+  | "legacy-read-view-unsupported"
+  | "legacy-register-unsupported"
+  | "legacy-seal-output-unsupported"
+  | "selection-digest-mismatch"
+  | "qualified-host-mismatch"
+  | "managed-availability-mismatch"
+  | "admission-not-running"
+  | "admission-deadline-invalid"
+  | "span-limit"
+  | "vocabulary-limit"
+  | "material-over-4mib"
+  | "material-identity-mismatch"
+  | "material-original-mismatch"
+  | "admission-limit"
+  | "scanner-run-failed"
+  | "prepared-after-admission-loss"
+  | "read-view-blocked"
+  | "read-view-entry-invalid"
+  | "read-view-expired"
+  | "read-view-missing"
+  | "admission-dispatch-mismatch"
+  | "admission-expired"
+  | "register-selected-blocked"
+  | "credential-registration-failed"
+  | "generation-changed"
+  | "detected-value-reflection"
+  | "finalize-blocked"
+  | "finalize-entry-unusable"
+  | "finalize-expired"
+  | "provider-body-finalize-failed"
+  | "provider-selection-mismatch"
+  | "seal-blocked"
+  | "provider-body-changed"
+  | "seal-output-blocked"
+  | "cached-view-stale"
+  | "availability-not-qualified";
+const unavailable = (detail: PreparationUnavailableDetail) =>
   new C.ReviewError({
     code: "PREPARATION_UNAVAILABLE",
-    message: "Input preparation is unavailable.",
+    message: `Input preparation is unavailable (${detail}).`,
     field: null,
     retry: "none",
   });
@@ -116,7 +187,7 @@ const decode = <S extends Schema.Top & { readonly DecodingServices: never }>(
   value: unknown,
 ) =>
   Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" })(value).pipe(
-    Effect.mapError(error),
+    Effect.mapError(() => error("schema-invalid")),
   );
 const textSource = Schema.Struct({ path: Schema.String, text: Schema.String });
 const searchableSource = Schema.Union([
@@ -153,7 +224,8 @@ export const materialFromString = (
   text: string,
 ): Effect.Effect<SecretMaterial, C.ReviewError> =>
   Effect.gen(function* () {
-    if (Buffer.from(text).toString("utf8") !== text || text.includes("\0")) return yield* error();
+    if (Buffer.from(text).toString("utf8") !== text || text.includes("\0"))
+      return yield* error("text-not-utf8");
     const checked = yield* decode(C.PreparationOriginV1, origin);
     const bytes = Buffer.from(text);
     return {
@@ -215,17 +287,18 @@ const parseReport = Effect.fnUntraced(function* (
       JSON.parse(
         new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(report),
       ) as unknown,
-    catch: error,
+    catch: () => error("scanner-output-json"),
   });
-  if (!Array.isArray(value)) return yield* error();
+  if (!Array.isArray(value)) return yield* error("scanner-output-shape");
   if (value.length > 256) return { reason: "finding-limit" as const, spans: [], values: [] };
   const findings = yield* decode(Schema.Array(finding), value);
   if (!((exitCode === 0 && findings.length === 0) || (exitCode === 10 && findings.length > 0)))
-    return yield* error();
+    return yield* error("scanner-exit-mismatch");
   let spans: ReadonlyArray<C.SecretSpan> = [];
   const values: { value: string; ruleId: string }[] = [];
   for (const item of findings) {
-    if (!ruleIds.has(item.RuleID) || !item.Match.includes(item.Secret)) return yield* error();
+    if (!ruleIds.has(item.RuleID) || !item.Match.includes(item.Secret))
+      return yield* error("scanner-finding-invalid");
     const matches = Guard.exactSpans(input, item.Match, "scanner-match", item.RuleID);
     const secrets = Guard.exactSpans(input, item.Secret, "detected-value", item.RuleID);
     if (matches.length === 0 || secrets.length === 0)
@@ -263,7 +336,7 @@ const make = Effect.gen(function* () {
       ![job.snapshotId, job.baseSnapshotId].includes(artifact.snapshotId) ||
       (artifact.reviewId !== job.id && !(artifact.reviewId === null && artifact.kind === "source"))
     )
-      return yield* error();
+      return yield* error("artifact-not-owned");
     if (task && !task.contextArtifactIds.includes(id)) {
       const sourceGrant =
         artifact.kind === "source" &&
@@ -286,10 +359,11 @@ const make = Effect.gen(function* () {
               artifactId(`check-request-${entry.request.checkId}`),
             ].includes(id),
         );
-      if (!sourceGrant && !own) return yield* error();
+      if (!sourceGrant && !own) return yield* error("artifact-not-granted");
     }
     const snapshot = yield* reviews.getSnapshot(artifact.snapshotId);
-    if (!snapshot || snapshot.repositoryId !== job.input.repositoryId) return yield* error();
+    if (!snapshot || snapshot.repositoryId !== job.input.repositoryId)
+      return yield* error("snapshot-repository-mismatch");
     return artifact;
   });
   const originBytes = Effect.fnUntraced(function* (
@@ -303,12 +377,12 @@ const make = Effect.gen(function* () {
     const origin = observation.origin;
     if (origin.kind === "task-text") {
       if (!task || origin.taskId !== task.id || !Store.transientField(origin.field))
-        return yield* error();
+        return yield* error("task-text-origin-mismatch");
       return { bytes: null, text: null, unsupported: false };
     }
     if (origin.kind === "requirement") {
       const requirement = job.input.requirements[origin.requirementIndex];
-      if (!requirement) return yield* error();
+      if (!requirement) return yield* error("requirement-missing");
       return {
         bytes: Buffer.from(requirement[origin.field]),
         text: requirement[origin.field],
@@ -316,21 +390,24 @@ const make = Effect.gen(function* () {
       };
     }
     if (origin.kind === "source") {
-      if (![job.snapshotId, job.baseSnapshotId].includes(origin.snapshotId)) return yield* error();
+      if (![job.snapshotId, job.baseSnapshotId].includes(origin.snapshotId))
+        return yield* error("source-snapshot-mismatch");
       const snapshot = yield* reviews.getSnapshot(origin.snapshotId);
-      if (!snapshot || snapshot.repositoryId !== job.input.repositoryId) return yield* error();
+      if (!snapshot || snapshot.repositoryId !== job.input.repositoryId)
+        return yield* error("snapshot-repository-mismatch");
       if (origin.artifactId === null) {
-        if (origin.field !== "path") return yield* error();
+        if (origin.field !== "path") return yield* error("source-path-field-mismatch");
         const file = snapshot.files.find(
           (file) => file.digest === origin.fileDigest && hash(file.path) === observation.rawDigest,
         );
-        if (!file) return yield* error();
+        if (!file) return yield* error("source-file-missing");
         return { bytes: Buffer.from(file.path), text: file.path, unsupported: false };
       }
       const artifact = yield* ownedArtifact(job, origin.artifactId, task);
-      if (artifact.snapshotId !== origin.snapshotId) return yield* error();
+      if (artifact.snapshotId !== origin.snapshotId)
+        return yield* error("artifact-snapshot-mismatch");
       yield* Evidence.verifySourceArtifact(reviews, job, artifact.id).pipe(
-        Effect.mapError(() => error()),
+        Effect.mapError(() => error("source-artifact-verification")),
       );
       const content = yield* decode(textSource, artifact.content);
       if (
@@ -339,7 +416,7 @@ const make = Effect.gen(function* () {
         ) ||
         hash(content.text) !== origin.fileDigest
       )
-        return yield* error();
+        return yield* error("source-file-digest-mismatch");
       return {
         bytes: Buffer.from(content[origin.field]),
         text: content[origin.field],
@@ -354,14 +431,14 @@ const make = Effect.gen(function* () {
           (reason) => reason === "unsupported-artifact" || reason === "unsupported-content",
         )
       )
-        return yield* error();
+        return yield* error("unsupported-content-state");
       return { bytes: Buffer.from(canonical(artifact.content)), text: null, unsupported: true };
     }
     let content: unknown;
     switch (artifact.kind) {
       case "source":
         yield* Evidence.verifySourceArtifact(reviews, job, artifact.id).pipe(
-          Effect.mapError(() => error()),
+          Effect.mapError(() => error("source-artifact-verification")),
         );
         content = yield* decode(searchableSource, artifact.content);
         break;
@@ -374,7 +451,7 @@ const make = Effect.gen(function* () {
             JSON.stringify({ text: decoded.text, path: decoded.path }),
           ].some((body) => hash(body) === artifact.digest)
         )
-          return yield* error();
+          return yield* error("artifact-digest-mismatch");
         content = decoded;
         break;
       }
@@ -389,7 +466,7 @@ const make = Effect.gen(function* () {
           ![producer.snapshotId, job.baseSnapshotId].includes(request.snapshotId) ||
           artifact.id !== artifactId(`check-request-${request.checkId}`)
         )
-          return yield* error();
+          return yield* error("check-request-identity-mismatch");
         const body = JSON.stringify({
           taskId: request.taskId,
           snapshotId: request.snapshotId,
@@ -406,14 +483,15 @@ const make = Effect.gen(function* () {
             job.input.requirements.some((ref) => ref.id === id),
           )
         )
-          return yield* error();
+          return yield* error("check-request-digest-mismatch");
         yield* ownedArtifact(job, request.sourceArtifactId, null);
         if (request.variantArtifactId) yield* ownedArtifact(job, request.variantArtifactId, null);
         content = request;
         break;
       }
       case "role-artifact":
-        if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
+        if (hash(canonical(artifact.content)) !== artifact.digest)
+          return yield* error("artifact-digest-mismatch");
         content = yield* decode(C.RoleArtifact, artifact.content);
         break;
       case "security-context": {
@@ -421,10 +499,10 @@ const make = Effect.gen(function* () {
           hash(canonical(artifact.content)) !== artifact.digest ||
           Buffer.byteLength(canonical(artifact.content)) > 65536
         )
-          return yield* error();
+          return yield* error("security-context-bounds");
         const context = yield* decode(C.SecurityContext, artifact.content);
         if (context.id !== artifact.id || context.snapshotId !== artifact.snapshotId)
-          return yield* error();
+          return yield* error("security-context-identity-mismatch");
         content = context;
         break;
       }
@@ -433,7 +511,7 @@ const make = Effect.gen(function* () {
           hash(canonical(artifact.content)) !== artifact.digest ||
           Buffer.byteLength(canonical(artifact.content)) > 65536
         )
-          return yield* error();
+          return yield* error("coverage-view-bounds");
         content = yield* decode(
           Schema.Struct({ units: Schema.Array(C.CoverageUnit) }),
           artifact.content,
@@ -446,7 +524,7 @@ const make = Effect.gen(function* () {
           hash(canonical(artifact.content)) !== artifact.digest ||
           Buffer.byteLength(canonical(artifact.content)) > 65536
         )
-          return yield* error();
+          return yield* error("security-artifact-bounds");
         content =
           artifact.kind === "security-guidance"
             ? yield* decode(C.SecurityGuidanceContent, artifact.content)
@@ -454,7 +532,8 @@ const make = Effect.gen(function* () {
         break;
       case "diagnostic-leads":
         // Leads are prepared text. A secret in a message is masked; the alert is not a finding.
-        if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
+        if (hash(canonical(artifact.content)) !== artifact.digest)
+          return yield* error("artifact-digest-mismatch");
         content = yield* decode(
           Schema.Struct({
             observationId: C.ObservationId,
@@ -467,21 +546,21 @@ const make = Effect.gen(function* () {
         const stored = (yield* reviews.listObservations(job.id)).find(
           (entry) => entry.resultArtifactId === artifact.id,
         );
-        if (!stored) return yield* error();
+        if (!stored) return yield* error("check-result-missing");
         const verified = yield* Evidence.verifyObservation(
           reviews,
           job,
           stored,
           task ?? undefined,
-        ).pipe(Effect.mapError(() => error()));
+        ).pipe(Effect.mapError(() => error("check-result-verification")));
         content = yield* decode(Result.ExecutionResultArtifact, verified.result);
         break;
       }
       default:
-        return yield* error();
+        return yield* error("artifact-kind-unsupported");
     }
     const text = leaves(content).get(origin.field);
-    if (text === undefined) return yield* error();
+    if (text === undefined) return yield* error("origin-field-missing");
     return { bytes: Buffer.from(text), text, unsupported: false };
   });
   const open = Effect.fn("SecretPreparationFactory.open")(function* (
@@ -502,17 +581,18 @@ const make = Effect.gen(function* () {
       job.snapshotId !== input.snapshotId ||
       job.baseSnapshotId !== input.baseSnapshotId
     )
-      return yield* error();
+      return yield* error("job-profile-mismatch");
     const execution = yield* configuration.getExecution(profile.value.executionId);
-    if (!execution) return yield* error();
+    if (!execution) return yield* error("execution-missing");
     if (selected.kind === "legacy-unprepared") {
       if ("schemaVersion" in execution.value || selected.executionId !== execution.value.id)
-        return yield* error();
+        return yield* error("legacy-execution-mismatch");
       const finalize = (_task: C.RoleTask, _id: C.ConnectionId, body: C.JsonObject) =>
         Effect.gen(function* () {
           const frozen = Guard.freezeBody(body),
             serializedBody = JSON.stringify(frozen);
-          if (Buffer.byteLength(serializedBody) > 1024 * 1024) return yield* error();
+          if (Buffer.byteLength(serializedBody) > 1024 * 1024)
+            return yield* error("body-over-1mib");
           return {
             body: frozen,
             serializedBody,
@@ -522,12 +602,12 @@ const make = Effect.gen(function* () {
         });
       return SecretPreparation.of({
         mode: "legacy-unprepared",
-        prepare: () => Effect.fail(error()),
-        readView: () => Effect.fail(error()),
+        prepare: () => Effect.fail(error("legacy-prepare-unsupported")),
+        readView: () => Effect.fail(error("legacy-read-view-unsupported")),
         summary: () => store.summary(job.id),
-        registerSelected: () => Effect.fail(error()),
+        registerSelected: () => Effect.fail(error("legacy-register-unsupported")),
         assertNoKnownValue: () => Effect.void,
-        sealOutput: () => Effect.fail(error()),
+        sealOutput: () => Effect.fail(error("legacy-seal-output-unsupported")),
         finalizeProviderBody: finalize,
         sealProviderRequest: (task, _selection, id, body) => finalize(task, id, body),
         close: () => Effect.void,
@@ -541,7 +621,7 @@ const make = Effect.gen(function* () {
         Store.preparationDigests(execution.value),
       )
     )
-      return yield* error();
+      return yield* error("selection-digest-mismatch");
     const frozen = structuredClone(selected);
     if (frozen.availability.state === "qualified-host") {
       if (
@@ -549,7 +629,7 @@ const make = Effect.gen(function* () {
         frozen.availability.installation.id !== frozen.selection.installationId ||
         frozen.availability.rules.id !== frozen.selection.rulesId
       )
-        return yield* error();
+        return yield* error("qualified-host-mismatch");
       yield* validateQualifiedDeclaration({
         installation: frozen.availability.installation,
         rules: frozen.availability.rules,
@@ -558,7 +638,7 @@ const make = Effect.gen(function* () {
       frozen.selection.mode === "managed-container-v1" &&
       frozen.availability.reason !== "managed-preparation-unavailable"
     )
-      return yield* error();
+      return yield* error("managed-availability-mismatch");
     const guard = yield* guards.open(job);
     const mutex = yield* Semaphore.make(1);
     const limits = Reviews.effectiveLimits(job);
@@ -628,7 +708,7 @@ const make = Effect.gen(function* () {
             event.payload.taskId === task.id,
         )
       )
-        return yield* error();
+        return yield* error("admission-not-running");
       const jobDeadline = Date.parse(accepted.at) + limits.jobMs;
       const taskDeadline = Reviews.taskDeadline(task, dispatch, limits.taskMs);
       if (
@@ -642,7 +722,7 @@ const make = Effect.gen(function* () {
         window.jobDeadline > jobDeadline ||
         window.taskDeadline > taskDeadline
       )
-        return yield* error();
+        return yield* error("admission-deadline-invalid");
       return {
         task,
         jobDeadline: Math.min(jobDeadline, window.jobDeadline),
@@ -673,7 +753,7 @@ const make = Effect.gen(function* () {
       usable = false,
       initiatingTaskId = window.taskId,
     ) {
-      if (spanCount + spans.length > 4096) return yield* error();
+      if (spanCount + spans.length > 4096) return yield* error("span-limit");
       const id = observationId(`preparation-${NodeCrypto.randomUUID()}`);
       const state = reason === null ? ("prepared" as const) : ("withheld" as const);
       const text =
@@ -785,7 +865,7 @@ const make = Effect.gen(function* () {
         1024 * 1024
       ) {
         yield* latchVocabulary(initiatingTaskId);
-        return yield* error();
+        return yield* error("vocabulary-limit");
       }
     });
     const prepare = (
@@ -797,7 +877,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const admittedAt = yield* Clock.currentTimeMillis;
         if (!(supplied.bytes instanceof Uint8Array) || supplied.bytes.byteLength > 4 * 1024 * 1024)
-          return yield* error();
+          return yield* error("material-over-4mib");
         const origin = yield* decode(C.PreparationOriginV1, supplied.origin);
         const captured = { ...window };
         const material = {
@@ -813,7 +893,7 @@ const make = Effect.gen(function* () {
               material.reviewId !== job.id ||
               material.id !== materialIdFor(job.id, material.origin, rawDigest)
             )
-              return yield* error();
+              return yield* error("material-identity-mismatch");
             const original = yield* originBytes(
               {
                 origin: material.origin,
@@ -828,13 +908,13 @@ const make = Effect.gen(function* () {
               original.bytes !== null &&
               !Buffer.from(original.bytes).equals(Buffer.from(material.bytes))
             )
-              return yield* error();
+              return yield* error("material-original-mismatch");
             // Store ceilings cannot admit an extra unit as an observation either; reject before acquiring credentials.
             if (
               !admitted.has(material.id) &&
               (admitted.size >= 256 || totalBytes + material.bytes.length > 4 * 1024 * 1024)
             )
-              return yield* error();
+              return yield* error("admission-limit");
             if (!admitted.has(material.id)) {
               admitted.set(material.id, material.bytes.length);
               totalBytes += material.bytes.length;
@@ -979,11 +1059,12 @@ const make = Effect.gen(function* () {
                     original.jobDeadline,
                   )
               )
-                return yield* error();
+                return yield* error("cached-view-stale");
               return structuredClone(prior.result);
             }
             const availability = frozen.availability;
-            if (availability.state !== "qualified-host") return yield* error();
+            if (availability.state !== "qualified-host")
+              return yield* error("availability-not-qualified");
             const scanned = yield* scanner
               .run(
                 {
@@ -997,7 +1078,7 @@ const make = Effect.gen(function* () {
                 signal,
                 inputOwned,
               )
-              .pipe(Effect.mapError(error));
+              .pipe(Effect.mapError(() => error("scanner-run-failed")));
             const parsed =
               scanned.reason !== null || scanned.report === null
                 ? { reason: scanned.reason ?? ("invalid-report" as const), spans: [], values: [] }
@@ -1082,7 +1163,7 @@ const make = Effect.gen(function* () {
                 (yield* Clock.currentTimeMillis) >= deadline ||
                 signal.aborted)
             )
-              return yield* error();
+              return yield* error("prepared-after-admission-loss");
             if (result.state === "prepared") {
               const current = entries.get(material.id)!;
               entries.set(material.id, { ...current, usable: true });
@@ -1109,7 +1190,7 @@ const make = Effect.gen(function* () {
             (material.state === "prepared" &&
               (vocabularyLimited || requiresPreparationRefresh || revisionPending))
           )
-            return yield* error();
+            return yield* error("read-view-blocked");
           const entry = [...entries.values()].find(
             (entry) => entry.result.observationId === material.observationId,
           );
@@ -1118,18 +1199,18 @@ const make = Effect.gen(function* () {
             !same(entry.result, material) ||
             (material.state === "prepared" && !entry.usable)
           )
-            return yield* error();
+            return yield* error("read-view-entry-invalid");
           const bounds = yield* admission(entry.window);
           if ((yield* Clock.currentTimeMillis) >= Math.min(bounds.taskDeadline, bounds.jobDeadline))
-            return yield* error();
+            return yield* error("read-view-expired");
           const record = yield* store.get(job.id, material.observationId);
-          if (!record.view) return yield* error();
+          if (!record.view) return yield* error("read-view-missing");
           yield* originBytes(entry.observation, job, bounds.task);
           const current = yield* admission(entry.window);
           if (
             (yield* Clock.currentTimeMillis) >= Math.min(current.taskDeadline, current.jobDeadline)
           )
-            return yield* error();
+            return yield* error("read-view-expired");
           return record.view;
         }),
       );
@@ -1141,7 +1222,8 @@ const make = Effect.gen(function* () {
       const dispatches = events.filter(
         (event) => event.type === "task.dispatch" && event.payload.taskId === task.id,
       );
-      if (!accepted || dispatches.length !== 1 || task.reviewId !== job.id) return yield* error();
+      if (!accepted || dispatches.length !== 1 || task.reviewId !== job.id)
+        return yield* error("admission-dispatch-mismatch");
       const window = {
         taskId: task.id,
         jobDeadline: Date.parse(accepted.at) + limits.jobMs,
@@ -1150,19 +1232,19 @@ const make = Effect.gen(function* () {
       };
       const bounds = yield* admission(window);
       if ((yield* Clock.currentTimeMillis) >= Math.min(bounds.taskDeadline, bounds.jobDeadline))
-        return yield* error();
+        return yield* error("admission-expired");
     });
     const registerSelected = (task: C.RoleTask, id: C.ConnectionId, actual: string) =>
       mutex.withPermit(
         Effect.gen(function* () {
           if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
-            return yield* error();
+            return yield* error("register-selected-blocked");
           yield* admitTaskNow(task);
           const selected = yield* Effect.result(guard.registerSelected(task, id, actual));
           if (selected._tag === "Failure") {
             if (selected.failure.code === "PREPARATION_VOCABULARY_LIMIT")
               yield* latchVocabulary(task.id);
-            return yield* error();
+            return yield* error("credential-registration-failed");
           }
           yield* checkVocabulary(selected.success.vocabularyBytes, task.id);
           const next = selected.success.generationId;
@@ -1170,7 +1252,7 @@ const make = Effect.gen(function* () {
             requiresPreparationRefresh = true;
             generation = next;
             yield* invalidate(task.id);
-            return yield* error();
+            return yield* error("generation-changed");
           }
           generation = next;
         }),
@@ -1193,7 +1275,7 @@ const make = Effect.gen(function* () {
       for (const value of vocabulary.keys()) {
         const escaped = JSON.stringify(value).slice(1, -1);
         if (texts.some((text) => text.includes(value) || text.includes(escaped)))
-          return yield* error();
+          return yield* error("detected-value-reflection");
       }
     });
     const finalizeProtected = (
@@ -1204,20 +1286,21 @@ const make = Effect.gen(function* () {
     ) =>
       Effect.gen(function* () {
         if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
-          return yield* error();
+          return yield* error("finalize-blocked");
         const originals = [...entries.values()].filter((entry) => entry.taskId === task.id);
         for (const entry of originals) {
-          if (entry.observation.state === "prepared" && !entry.usable) return yield* error();
+          if (entry.observation.state === "prepared" && !entry.usable)
+            return yield* error("finalize-entry-unusable");
           const bounds = yield* admission(entry.window);
           if ((yield* Clock.currentTimeMillis) >= Math.min(bounds.taskDeadline, bounds.jobDeadline))
-            return yield* error();
+            return yield* error("finalize-expired");
           yield* originBytes(entry.observation, job, bounds.task);
         }
         const finalized = yield* Effect.result(guard.finalizeProviderBody(task, id, body, actual));
         if (finalized._tag === "Failure") {
           if (finalized.failure.code === "PREPARATION_VOCABULARY_LIMIT")
             yield* latchVocabulary(task.id);
-          return yield* error();
+          return yield* error("provider-body-finalize-failed");
         }
         const result = finalized.success;
         yield* checkVocabulary(result.vocabularyBytes, task.id);
@@ -1225,11 +1308,11 @@ const make = Effect.gen(function* () {
           requiresPreparationRefresh = true;
           generation = result.generationId;
           yield* invalidate(task.id);
-          return yield* error();
+          return yield* error("generation-changed");
         }
         yield* assertNoDetectedValue(result.body, result.serializedBody);
         if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
-          return yield* error();
+          return yield* error("finalize-blocked");
         let deadline = Number.MAX_SAFE_INTEGER;
         for (const entry of originals) {
           const current = yield* admission(entry.window);
@@ -1237,7 +1320,7 @@ const make = Effect.gen(function* () {
           yield* originBytes(entry.observation, job, current.task);
         }
         yield* admitTaskNow(task);
-        if ((yield* Clock.currentTimeMillis) >= deadline) return yield* error();
+        if ((yield* Clock.currentTimeMillis) >= deadline) return yield* error("finalize-expired");
         return {
           body: result.body,
           serializedBody: result.serializedBody,
@@ -1276,7 +1359,7 @@ const make = Effect.gen(function* () {
                   : original?.kind === "chat-completions"
                     ? original.dialect
                     : null;
-            if (selection !== expected) return yield* error();
+            if (selection !== expected) return yield* error("provider-selection-mismatch");
             if (
               body.model !== task.route.model ||
               (original?.kind === "chat-completions" &&
@@ -1324,13 +1407,13 @@ const make = Effect.gen(function* () {
             // The information record confers no dispatch authority after an await.
             yield* admitTaskNow(task);
             if (closed || vocabularyLimited || requiresPreparationRefresh || revisionPending)
-              return yield* error();
+              return yield* error("seal-blocked");
             const current = yield* finalizeProtected(task, id, finalized.body, actual);
             if (
               current.serializedBody !== finalized.serializedBody ||
               current.bodyDigest !== finalized.bodyDigest
             )
-              return yield* error();
+              return yield* error("provider-body-changed");
             return finalized;
           }),
         );
@@ -1342,11 +1425,13 @@ const make = Effect.gen(function* () {
       summary: () => store.summary(job.id),
       registerSelected,
       assertNoKnownValue: (task, value) =>
-        vocabularyLimited ? Effect.fail(error()) : guard.assertNoKnownValue(task, value),
+        vocabularyLimited
+          ? Effect.fail(error("vocabulary-limit"))
+          : guard.assertNoKnownValue(task, value),
       sealOutput: (text, admit) =>
         mutex.withPermit(
           Effect.gen(function* () {
-            if (closed || vocabularyLimited) return yield* error();
+            if (closed || vocabularyLimited) return yield* error("seal-output-blocked");
             // Read the map now, after the scanner has returned, not when the scan started.
             const detected = [...vocabulary.keys()];
             const origin: C.PreparationOriginV1 = {
