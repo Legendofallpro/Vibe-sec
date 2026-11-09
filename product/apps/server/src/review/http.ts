@@ -9,6 +9,8 @@ import * as Engine from "./AutomatedReviewService.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Settings from "./ReviewSettingsService.ts";
 import * as TargetSettings from "./security/TargetProfileSettingsService.ts";
+import * as CoverageLedgerService from "./security/CoverageLedger.ts";
+import { securityCoverageView } from "./security/CoverageView.ts";
 import * as Store from "./ReviewStore.ts";
 import * as AttemptStore from "./security/deep/DeepSecurityAttemptStore.ts";
 import { handoffsFromEvents } from "./security/deep/DeepSecurityHandoff.ts";
@@ -129,6 +131,8 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
     const reviews = yield* Engine.AutomatedReviewService;
     const authority = yield* Authority.ReviewAuthority;
     const settings = yield* Settings.ReviewSettingsService;
+    const store = yield* Store.ReviewStore;
+    const coverageLedger = yield* Effect.serviceOption(CoverageLedgerService.CoverageLedger);
     const targetSettings = yield* Effect.serviceOption(TargetSettings.TargetProfileSettingsService);
     const withTargets = <A, R>(
       operation: (
@@ -280,6 +284,29 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
           authority
             .forJob(params.reviewId, "read")
             .pipe(Effect.flatMap((principal) => reviews.findings(params.reviewId, principal))),
+        ),
+      )
+      .handle("coverage", ({ params }) =>
+        read(
+          Effect.gen(function* () {
+            const principal = yield* authority.forJob(params.reviewId, "read");
+            const job = yield* reviews.inspect(params.reviewId, principal);
+            if (Option.isNone(coverageLedger))
+              return yield* new C.ReviewError({
+                code: "COVERAGE_UNAVAILABLE",
+                message: "Security coverage records are unavailable.",
+                field: null,
+                retry: "none",
+              });
+            const state = yield* coverageLedger.value.read(params.reviewId);
+            return securityCoverageView({
+              reviewId: params.reviewId,
+              method: job.profile.securityMethod,
+              units: state.units,
+              closedReason: state.closedReason,
+              events: yield* store.events(params.reviewId),
+            });
+          }),
         ),
       )
       .handle("events", ({ params, query, headers }) =>

@@ -9,6 +9,7 @@ import { Input } from "../components/ui/input";
 import { randomUUID } from "../lib/utils";
 import { useEnvironments } from "../state/environments";
 import { ReviewClient, readProviderReviewAttempts } from "./ReviewClient";
+import { SecurityCoverage } from "./SecurityCoverage";
 
 type SavedRoute = C.SavedReviewProfile["routes"]["discovery"];
 const terminalStates = new Set(["completed", "partial", "cancelled", "failed", "interrupted"]);
@@ -113,6 +114,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   const [job, setJob] = useState<C.ReviewJob | null>(null);
   const [preparation, setPreparation] = useState<C.SecretPreparationSummaryV1 | null>(null);
   const [findings, setFindings] = useState<ReadonlyArray<C.FindingDecision>>([]);
+  const [coverage, setCoverage] = useState<C.SecurityCoverageView | null>(null);
   const [events, setEvents] = useState<ReadonlyArray<C.ReviewEvent>>([]);
   const [report, setReport] = useState<C.ReviewExport | null>(null);
   const [artifact, setArtifact] = useState<C.PublicReviewArtifact | null>(null);
@@ -171,6 +173,8 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           client.export(id, "json"),
           client.secretPreparation(id),
         ]);
+        const recordedCoverage =
+          inspected.profile.securityMethod === "adapted" ? await client.coverage(id) : null;
         if (
           current !== generation.current ||
           view !== viewGeneration.current ||
@@ -181,6 +185,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
         setFindings(decisions);
         setReport(exported);
         setPreparation(prepared);
+        setCoverage(recordedCoverage);
       } catch (cause) {
         reportError(cause, view, connection);
       }
@@ -197,6 +202,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     setPreparation(null);
     setReport(null);
     setFindings([]);
+    setCoverage(null);
     setError("");
     return () => {
       generation.current++;
@@ -715,6 +721,9 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
               </li>
             ))}
           </ul>
+          {job?.profile.securityMethod === "adapted" && coverage && (
+            <SecurityCoverage coverage={coverage} />
+          )}
           <form
             aria-label="Read evidence"
             onSubmit={(event) => {

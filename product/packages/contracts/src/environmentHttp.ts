@@ -2,6 +2,7 @@ import * as InputPreparation from "./review/inputPreparation.ts";
 import * as Targets from "./review/targets.ts";
 import * as Capabilities from "./review/capabilities.ts";
 import * as DeepSecurity from "./review/deepSecurity.ts";
+import * as Security from "./review/security.ts";
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -953,6 +954,13 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
       ...reviewEndpointOptions,
       params: reviewParams,
       success: Schema.Array(Review.FindingDecision),
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("coverage", "/api/v1/reviews/:reviewId/coverage", {
+      ...reviewEndpointOptions,
+      params: reviewParams,
+      success: Security.SecurityCoverageView,
     }),
   )
   .add(

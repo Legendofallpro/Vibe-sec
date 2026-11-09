@@ -154,6 +154,13 @@ export class ReviewClient {
       (client, headers) => client.findings({ headers, params: { reviewId } }),
     );
   }
+  coverage(reviewId: C.ReviewId) {
+    return this.request(
+      "GET",
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/coverage`,
+      (client, headers) => client.coverage({ headers, params: { reviewId } }),
+    );
+  }
   replay(reviewId: C.ReviewId, afterSequence: number) {
     return this.request(
       "GET",
