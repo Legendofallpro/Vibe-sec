@@ -104,6 +104,33 @@ describe("DeepSecurityAttemptStatus", () => {
   });
 });
 
+describe("DeepSecurityAttemptState", () => {
+  const state = (input: Partial<Parameters<typeof DeepSecurity.deepSecurityAttemptState>[0]>) =>
+    DeepSecurity.deepSecurityAttemptState({
+      phase: "running",
+      capacityReleased: false,
+      startUncertain: false,
+      reviewCancelled: false,
+      ...input,
+    });
+
+  it("separates waiting and uncertain starts from running and completed attempts", () => {
+    expect(state({ phase: "planned" })).toBe("waiting");
+    expect(state({ phase: "creating" })).toBe("uncertain start");
+    expect(state({ phase: "uncertain", startUncertain: true })).toBe("uncertain start");
+    expect(state({ phase: "running" })).toBe("running");
+    expect(state({ phase: "finished", capacityReleased: true })).toBe("completed");
+  });
+
+  it("keeps incomplete, cancelled and unresolved stages distinct from completed", () => {
+    expect(state({ phase: "stopping" })).toBe("partial");
+    expect(state({ phase: "uncertain" })).toBe("partial");
+    expect(state({ phase: "running", reviewCancelled: true })).toBe("cancelled");
+    expect(state({ phase: "quarantined", reviewCancelled: true })).toBe("unresolved cleanup");
+    expect(state({ phase: "finished", capacityReleased: false })).toBe("partial");
+  });
+});
+
 describe("DeepSecurityLead", () => {
   const lead = {
     kind: "deep-security-lead",

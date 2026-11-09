@@ -9,6 +9,7 @@ import { Input } from "../components/ui/input";
 import { randomUUID } from "../lib/utils";
 import { useEnvironments } from "../state/environments";
 import { ReviewClient, readProviderReviewAttempts } from "./ReviewClient";
+import { DeepSecurityStatus } from "./DeepSecurityStatus";
 import { SecurityCoverage } from "./SecurityCoverage";
 
 type SavedRoute = C.SavedReviewProfile["routes"]["discovery"];
@@ -115,6 +116,8 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   const [preparation, setPreparation] = useState<C.SecretPreparationSummaryV1 | null>(null);
   const [findings, setFindings] = useState<ReadonlyArray<C.FindingDecision>>([]);
   const [coverage, setCoverage] = useState<C.SecurityCoverageView | null>(null);
+  const [deepSecurity, setDeepSecurity] = useState<C.DeepSecurityJobView | null>(null);
+  const [deepSecurityUnavailable, setDeepSecurityUnavailable] = useState(false);
   const [events, setEvents] = useState<ReadonlyArray<C.ReviewEvent>>([]);
   const [report, setReport] = useState<C.ReviewExport | null>(null);
   const [artifact, setArtifact] = useState<C.PublicReviewArtifact | null>(null);
@@ -167,6 +170,11 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
       const view = viewGeneration.current;
       const connection = connectionGeneration.current;
       try {
+        // Start the optional external read alongside the core reads so a UI barrier covers it.
+        const recordedDeep = client.deepSecurity(id).then(
+          (value) => ({ value, unavailable: false as const }),
+          () => ({ value: null, unavailable: true as const }),
+        );
         const [inspected, decisions, exported, prepared] = await Promise.all([
           client.inspect(id),
           client.findings(id),
@@ -175,6 +183,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
         ]);
         const recordedCoverage =
           inspected.profile.securityMethod === "adapted" ? await client.coverage(id) : null;
+        const deep = await recordedDeep;
         if (
           current !== generation.current ||
           view !== viewGeneration.current ||
@@ -186,6 +195,8 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
         setReport(exported);
         setPreparation(prepared);
         setCoverage(recordedCoverage);
+        setDeepSecurity(deep.value);
+        setDeepSecurityUnavailable(deep.unavailable);
       } catch (cause) {
         reportError(cause, view, connection);
       }
@@ -203,6 +214,8 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     setReport(null);
     setFindings([]);
     setCoverage(null);
+    setDeepSecurity(null);
+    setDeepSecurityUnavailable(false);
     setError("");
     return () => {
       generation.current++;
@@ -723,6 +736,13 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           </ul>
           {job?.profile.securityMethod === "adapted" && coverage && (
             <SecurityCoverage coverage={coverage} />
+          )}
+          {deepSecurity && <DeepSecurityStatus view={deepSecurity} />}
+          {deepSecurityUnavailable && !deepSecurity && (
+            <section aria-label="Deep security">
+              <h3>Deep security</h3>
+              <p>Deep security status is unavailable. No deep security attempt is shown.</p>
+            </section>
           )}
           <form
             aria-label="Read evidence"

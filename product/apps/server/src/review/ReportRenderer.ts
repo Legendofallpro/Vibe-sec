@@ -15,6 +15,7 @@ import * as Evidence from "./ManagedEvidence.ts";
 import * as Result from "./worker/VitestResult.ts";
 import * as Policy from "./EvidencePolicy.ts";
 import { handoffsFromEvents } from "./security/deep/DeepSecurityHandoff.ts";
+import * as DeepAttempts from "./security/deep/DeepSecurityAttemptStore.ts";
 
 export interface ExportArtifact {
   readonly format: "json" | "markdown";
@@ -127,6 +128,9 @@ const publicNative = (facts: C.NativeExecutionFacts) => ({
   limitations: facts.limitations,
 });
 const isJsonObject = Schema.is(C.JsonObject);
+const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
+const decodeJsonObject = Schema.decodeUnknownSync(C.JsonObject);
+const decodeRoleArtifact = Schema.decodeUnknownEffect(C.RoleArtifact);
 const isNativeIdentifier = Schema.is(C.NativeSafeIdentifier);
 const decodePublicNative = Schema.decodeUnknownOption(C.NativeExecutionFacts);
 const nativeUsage = (facts: C.NativeExecutionFacts, value: unknown) => {
@@ -353,7 +357,7 @@ const make = Effect.gen(function* () {
       const task = tasks.find((task) => task.id === event.payload.taskId);
       const reference =
         typeof event.payload.artifactId === "string"
-          ? Schema.decodeUnknownSync(C.ArtifactId)(event.payload.artifactId)
+          ? decodeArtifactId(event.payload.artifactId)
           : null;
       const artifact = reference ? yield* store.getArtifact(reference) : null;
       if (
@@ -369,9 +373,7 @@ const make = Effect.gen(function* () {
         );
         continue;
       }
-      const decoded = yield* Schema.decodeUnknownEffect(C.RoleArtifact)(artifact.content).pipe(
-        Effect.result,
-      );
+      const decoded = yield* decodeRoleArtifact(artifact.content).pipe(Effect.result);
       if (decoded._tag === "Failure") {
         limitations.push("A recorded role output has an invalid schema.");
         continue;
@@ -387,7 +389,8 @@ const make = Effect.gen(function* () {
         ? event.payload.duplicateFindingIds.filter((id): id is string => typeof id === "string")
         : [],
     );
-    const primary = candidates.filter((candidate) => !duplicateIds.includes(candidate.id));
+    const duplicateIdSet = new Set(duplicateIds);
+    const primary = candidates.filter((candidate) => !duplicateIdSet.has(candidate.id));
     const findings = primary.map((candidate) => {
       const decision = decisions.find((decision) => decision.findingId === candidate.id);
       const investigation = completed.find(
@@ -462,7 +465,7 @@ const make = Effect.gen(function* () {
       }
       const result = verified.success.result;
       checks.push(
-        Schema.decodeUnknownSync(C.JsonObject)({
+        decodeJsonObject({
           observationId: observation.id,
           checkId: observation.request.checkId,
           taskId: result.taskId,
@@ -583,14 +586,46 @@ const make = Effect.gen(function* () {
         .map(({ observation }) => observation.id),
     };
     // Leads are context for a person to replay. They are never findings and carry no evidence state
-    // above "Inconclusive"; null means no deep security run was handed to this job.
+    // above "Inconclusive"; null means no deep security attempt or hand-off was recorded for this job.
     const deepHandoffs = handoffsFromEvents(events);
+    const deepAttemptStore = yield* Effect.serviceOption(DeepAttempts.DeepSecurityAttemptStore);
+    let deepAttempts: ReadonlyArray<DeepAttempts.StoredDeepSecurityAttempt> = [];
+    if (Option.isSome(deepAttemptStore)) {
+      const read = yield* Effect.result(deepAttemptStore.value.listForReview(job.id));
+      if (read._tag === "Success") deepAttempts = read.success;
+      else limitations.push("Deep security attempt records could not be read.");
+    }
     const deepSecurity =
-      deepHandoffs.length === 0
+      deepHandoffs.length === 0 && deepAttempts.length === 0
         ? null
         : {
             statement:
               "Unverified leads from an external agent. They are not findings and are not reproduced.",
+            attempts: deepAttempts.map((attempt) => ({
+              attemptId: attempt.request.attemptId,
+              phase: attempt.status.phase,
+              state: C.deepSecurityAttemptState({
+                phase: attempt.status.phase,
+                capacityReleased: attempt.status.capacityReleased,
+                startUncertain: attempt.status.flowRef === null,
+                reviewCancelled: job.state === "cancelled",
+              }),
+              capacityReleased: attempt.status.capacityReleased,
+              startedAt: attempt.startedAt,
+              scope: {
+                targetId: attempt.request.targetId,
+                actorIds: attempt.request.scope.actorIds,
+                question: attempt.request.scope.question,
+              },
+            })),
+            // Only the recorded authorization question was selected; everything else stays
+            // visible as unexamined instead of being implied by a quiet run.
+            unexaminedScope: {
+              statement:
+                "Only the recorded target, actors and question were selected for this attempt. Other endpoints, actors, paths and attack classes were not examined.",
+              paths: unreviewedPaths,
+              attackClasses: coverage?.unexaminedAttackClasses ?? [],
+            },
             handoffs: deepHandoffs.map((handoff) => ({
               attemptId: handoff.attemptId,
               outcome: handoff.outcome,
@@ -599,6 +634,10 @@ const make = Effect.gen(function* () {
                 handoff.outcome === "leads"
                   ? `${handoff.leads.length} unverified lead(s). Replay is required before any finding.`
                   : "No leads. This is not a clean result.",
+              mappedEvidence: {
+                observationIds: handoff.observationIds,
+                artifactId: handoff.artifactId,
+              },
               leads: handoff.leads,
               limitations: handoff.limitations,
             })),
@@ -798,7 +837,7 @@ const make = Effect.gen(function* () {
         limitations: [
           ...limitations,
           ...events
-            .filter((event) => /\.limited$/.test(event.type))
+            .filter((event) => event.type.endsWith(".limited"))
             .map(
               (event) =>
                 `${event.type}: ${String(event.payload.code ?? "unavailable")}${event.payload.reason ? ` — ${String(event.payload.reason)}` : ""}`,
@@ -808,7 +847,7 @@ const make = Effect.gen(function* () {
       },
       [snapshot.root, base.root],
     );
-    const json = Schema.decodeUnknownSync(C.JsonObject)(output);
+    const json = decodeJsonObject(output);
     let content: string;
     if (format === "json") content = JSON.stringify(json, null, 2);
     else {
@@ -985,13 +1024,39 @@ const make = Effect.gen(function* () {
       const deepReport = json.deepSecurity as C.JsonObject | null;
       if (deepReport) {
         lines.push("## Deep security leads (unverified)", prose(deepReport.statement), "");
+        const deepAttempts = deepReport.attempts as C.JsonObject[];
+        if (deepAttempts.length > 0) {
+          lines.push("### Attempts");
+          for (const attempt of deepAttempts) {
+            lines.push(
+              `Attempt ${prose(attempt.attemptId)}: ${prose(attempt.state)}; phase ${prose(attempt.phase)}; capacity released: ${prose(attempt.capacityReleased)}.`,
+              "",
+            );
+            writeRecord("Recorded attempt scope", attempt.scope);
+          }
+        }
+        const unexamined = deepReport.unexaminedScope as C.JsonObject;
+        lines.push(
+          "### Unexamined scope",
+          prose(unexamined.statement),
+          `Unreviewed paths: ${(unexamined.paths as string[]).map(prose).join(", ") || "None recorded."}`,
+          `Unexamined attack classes: ${(unexamined.attackClasses as string[]).map(prose).join(", ") || "None recorded."}`,
+          "",
+          "### Unverified leads",
+        );
+        if ((deepReport.handoffs as C.JsonObject[]).length === 0)
+          lines.push("No unverified leads were recorded. This is not a clean result.", "");
         for (const handoff of deepReport.handoffs as C.JsonObject[]) {
+          const evidence = handoff.mappedEvidence as C.JsonObject;
           lines.push(
-            `### Attempt ${prose(handoff.attemptId)}`,
+            `#### Attempt ${prose(handoff.attemptId)}`,
             `Evidence state: ${prose(handoff.evidenceState)}. ${prose(handoff.summary)}`,
-            `Limitations: ${(handoff.limitations as string[]).map(prose).join(", ")}.`,
+            `Mapped evidence: observations ${(evidence.observationIds as string[]).map(prose).join(", ") || "none recorded"}; artifact ${prose(evidence.artifactId)}.`,
+            `Limitations: ${(handoff.limitations as string[]).map(prose).join(", ") || "none recorded"}.`,
             "",
           );
+          if ((handoff.leads as C.JsonObject[]).length === 0)
+            lines.push("No unverified leads were recorded. This is not a clean result.", "");
           for (const lead of handoff.leads as C.JsonObject[])
             writeRecord("Unverified lead (agent-authored text, not a finding)", lead);
         }

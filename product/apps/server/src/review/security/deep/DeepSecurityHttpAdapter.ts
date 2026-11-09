@@ -233,9 +233,10 @@ const make = Effect.gen(function* () {
 
   const sleep = (ms: number) => Effect.sleep(Duration.millis(ms));
 
-  // One execution slot per attempt, from before the create call until a terminal read-back.
-  // An acknowledgement alone never releases it. A slot that has to wait is still queued, so
-  // a restart cannot let new work take the place of an unresolved attempt.
+  // One execution footprint (two slots, like a target plus its worker) per attempt, from before
+  // the create call until a terminal read-back. An acknowledgement alone never releases it. A
+  // slot that has to wait is still queued, so a restart cannot let new work take the place of an
+  // unresolved attempt.
   interface Hold {
     readonly lease: Deferred.Deferred<string, C.ReviewError>;
     readonly fiber: Fiber.Fiber<void>;
@@ -248,7 +249,7 @@ const make = Effect.gen(function* () {
       const lease = yield* Deferred.make<string, C.ReviewError>();
       const acquire = Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const id = yield* restore(capacity.acquireContainer());
+          const id = yield* restore(capacity.acquireContainer(2));
           yield* capacity
             .bindContainer(id, `deep-security:${key}`)
             .pipe(Effect.tapError(() => Effect.ignore(capacity.releaseContainer(id))));
@@ -388,19 +389,36 @@ const make = Effect.gen(function* () {
       const record = found.record;
       return yield* record.lock.withPermits(1)(
         Effect.gen(function* () {
-          // A second start, or one after a restart, never creates again.
-          if (!found.created) return record.status;
+          // A second start, or one after a restart, never creates again. A `planned` record has
+          // not sent a create, so a retried start may safely resume it (for example after the
+          // caller was interrupted while it waited for capacity).
+          if (!found.created && record.status.phase !== "planned") return record.status;
+          // Persist the intent before the capacity wait, so a queued attempt is visible as
+          // `waiting`; `begin` is idempotent for a resumed planned attempt.
+          const closeWithoutStart = Effect.gen(function* () {
+            attempts.delete(request.attemptId);
+            yield* releaseSlot(request.attemptId).pipe(Effect.ignore);
+            yield* store
+              .append({
+                attemptId: request.attemptId,
+                phase: "finished",
+                flowRef: record.status.flowRef,
+                capacityReleased: true,
+              })
+              .pipe(Effect.ignore);
+          });
           const abandon = <E>(error: E) =>
-            Effect.suspend(() => {
-              attempts.delete(request.attemptId);
-              return releaseSlot(request.attemptId).pipe(Effect.andThen(Effect.fail(error)));
-            });
-          // Capacity first, then the durable intent, then the marker-bearing create call.
-          yield* awaitSlot(request.attemptId).pipe(Effect.catch(abandon));
+            Effect.suspend(() => closeWithoutStart.pipe(Effect.andThen(Effect.fail(error))));
           const stored = yield* store
             .begin(request)
             .pipe(Effect.mapError(storage), Effect.catch(abandon));
           record.startedAt = stored.startedAt;
+          // Both slots first, then the marker-bearing create call. An interruption while queued
+          // must not leak the queued footprint.
+          yield* awaitSlot(request.attemptId).pipe(
+            Effect.onInterrupt(() => closeWithoutStart.pipe(Effect.ignore)),
+            Effect.catch(abandon),
+          );
           yield* setStatus(record, "creating").pipe(Effect.catch(abandon));
           const outcome = yield* send(
             "POST",

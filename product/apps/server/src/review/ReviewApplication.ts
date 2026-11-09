@@ -325,6 +325,7 @@ const engineLayer = Engine.layer.pipe(
       Layer.provide(secretPreparationStoreLayer),
       // Adapted reports read recorded coverage; without it they state coverage as unreported.
       Layer.provide(coverageLedgerLayer),
+      Layer.provideMerge(DeepAttempts.layer),
     ),
   ),
   Layer.provide(recoveredStoreLayer),

@@ -5,6 +5,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as C from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -597,35 +598,79 @@ describe("DeepSecurityWorker durable attempts", () => {
     }).pipe(Effect.provide(fake.layer));
   });
 
-  it.live("holds one slot from creating and never releases on an acknowledgement alone", () => {
+  it.live("deep_attempt_holds_capacity_until_confirmed_stop", () => {
     const fake = makeFake({ closeWorks: false });
     return Effect.gen(function* () {
       const worker = yield* Worker.DeepSecurityWorker;
       assert.strictEqual(yield* freeSlots, 2);
       yield* worker.start(request("attempt-1"));
-      assert.strictEqual(yield* freeSlots, 1);
+      // One attempt reserves the full two-slot execution footprint.
+      assert.strictEqual(yield* freeSlots, 0);
       // Stop and finish were acknowledged, but the read-back is still not terminal.
       const stopped = yield* worker.stop(attempt("attempt-1"));
       assert.strictEqual(stopped.phase, "quarantined");
       assert.isFalse(stopped.capacityReleased);
-      assert.strictEqual(yield* freeSlots, 1);
+      assert.strictEqual(yield* freeSlots, 0);
     }).pipe(Effect.provide(fake.layer));
   });
 
-  it.live("makes a third attempt wait for a slot before it creates anything", () => {
+  it.live("capacity_wait_is_reported_as_waiting", () => {
+    const fake = makeFake();
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      const store = yield* Store.DeepSecurityAttemptStore;
+      yield* worker.start(request("attempt-1"));
+      const waiting = yield* Effect.forkChild(worker.start(request("attempt-2")));
+      let stored = yield* store.get(attempt("attempt-2"));
+      for (let round = 0; round < 50 && stored === null; round++) {
+        yield* Effect.yieldNow;
+        stored = yield* store.get(attempt("attempt-2"));
+      }
+      assert.strictEqual(stored?.status.phase, "planned");
+      assert.strictEqual(
+        C.deepSecurityAttemptState({
+          phase: stored!.status.phase,
+          capacityReleased: stored!.status.capacityReleased,
+          startUncertain: stored!.status.flowRef === null,
+          reviewCancelled: false,
+        }),
+        "waiting",
+      );
+      assert.strictEqual(created(fake.calls), 1);
+      assert.strictEqual(yield* freeSlots, 0);
+      yield* worker.stop(attempt("attempt-1"));
+      const started = yield* Fiber.join(waiting);
+      assert.strictEqual(started.phase, "running");
+      assert.strictEqual(created(fake.calls), 2);
+      yield* worker.stop(attempt("attempt-2"));
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("releases both slots only after a confirmed stop", () => {
     const fake = makeFake();
     return Effect.gen(function* () {
       const worker = yield* Worker.DeepSecurityWorker;
       yield* worker.start(request("attempt-1"));
-      yield* worker.start(request("attempt-2"));
-      const waiting = yield* worker
-        .start(request("attempt-3"))
-        .pipe(Effect.timeoutOption("40 millis"));
-      assert.isTrue(Option.isNone(waiting));
-      assert.strictEqual(created(fake.calls), 2);
+      assert.strictEqual(yield* freeSlots, 0);
+      const stopped = yield* worker.stop(attempt("attempt-1"));
+      assert.strictEqual(stopped.phase, "finished");
+      assert.isTrue(stopped.capacityReleased);
+      assert.strictEqual(yield* freeSlots, 2);
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("makes a second attempt wait for the full footprint before it creates anything", () => {
+    const fake = makeFake();
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      yield* worker.start(request("attempt-1"));
+      const waiting = yield* Effect.forkChild(worker.start(request("attempt-2")));
+      assert.strictEqual(created(fake.calls), 1);
       assert.strictEqual(yield* freeSlots, 0);
       yield* worker.stop(attempt("attempt-1"));
-      assert.strictEqual(yield* freeSlots, 1);
+      const second = yield* Fiber.join(waiting);
+      assert.strictEqual(second.phase, "running");
+      assert.strictEqual(created(fake.calls), 2);
     }).pipe(Effect.provide(fake.layer));
   });
 
@@ -635,7 +680,7 @@ describe("DeepSecurityWorker durable attempts", () => {
       const worker = yield* Worker.DeepSecurityWorker;
       const status = yield* worker.start(request());
       assert.strictEqual(status.phase, "uncertain");
-      assert.strictEqual(yield* freeSlots, 1);
+      assert.strictEqual(yield* freeSlots, 0);
     }).pipe(Effect.provide(fake.layer));
   });
 
@@ -667,7 +712,6 @@ describe("DeepSecurityWorker durable attempts", () => {
       yield* Effect.gen(function* () {
         const worker = yield* Worker.DeepSecurityWorker;
         yield* worker.start(request("attempt-1"));
-        yield* worker.start(request("attempt-2"));
         assert.strictEqual(yield* freeSlots, 0);
       }).pipe(Effect.provide(fake.layerOver(database)));
       // The process is gone: the new worker has no memory and a fresh capacity.
@@ -676,18 +720,15 @@ describe("DeepSecurityWorker durable attempts", () => {
         const recovery = yield* worker.recover();
         assert.deepStrictEqual(
           recovery.statuses.map((status) => [status.attemptId, status.phase]),
-          [
-            ["attempt-1", "finished"],
-            ["attempt-2", "finished"],
-          ],
+          [["attempt-1", "finished"]],
         );
         assert.strictEqual(yield* freeSlots, 2);
-        assert.strictEqual(created(fake.calls), 2);
-        assert.strictEqual(puts(fake.calls).length, 4);
+        assert.strictEqual(created(fake.calls), 1);
+        assert.strictEqual(puts(fake.calls).length, 2);
         // A repeated start after the restart never creates again.
         const again = yield* worker.start(request("attempt-1"));
         assert.strictEqual(again.phase, "finished");
-        assert.strictEqual(created(fake.calls), 2);
+        assert.strictEqual(created(fake.calls), 1);
         assert.deepStrictEqual(yield* worker.recover(), { statuses: [], unreadable: [] });
       }).pipe(Effect.provide(fake.layerOver(database)));
       yield* Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true }));
@@ -704,14 +745,13 @@ describe("DeepSecurityWorker durable attempts", () => {
       yield* Effect.gen(function* () {
         const worker = yield* Worker.DeepSecurityWorker;
         yield* worker.start(request("attempt-1"));
-        yield* worker.start(request("attempt-2"));
       }).pipe(Effect.provide(fake.layerOver(database)));
       yield* Effect.gen(function* () {
         const worker = yield* Worker.DeepSecurityWorker;
         const recovery = yield* worker.recover();
         assert.deepStrictEqual(
           recovery.statuses.map((status) => status.phase),
-          ["quarantined", "quarantined"],
+          ["quarantined"],
         );
         assert.isTrue(recovery.statuses.every((status) => !status.capacityReleased));
         assert.strictEqual(yield* freeSlots, 0);
@@ -756,7 +796,7 @@ describe("DeepSecurityWorker durable attempts", () => {
           ],
         );
         assert.strictEqual(created(fake.calls), 0);
-        assert.strictEqual(yield* freeSlots, 1);
+        assert.strictEqual(yield* freeSlots, 0);
       }).pipe(Effect.provide(fake.layerOver(database)));
       yield* Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true }));
     }),
@@ -778,7 +818,9 @@ describe("DeepSecurityWorker durable attempts", () => {
         );
         assert.deepStrictEqual(recovery.unreadable, ["broken"]);
         assert.deepStrictEqual(fake.calls, []);
-        assert.strictEqual(yield* freeSlots, 1);
+        // The unreadable row still holds the full execution footprint until an operator acts.
+        yield* Effect.yieldNow;
+        assert.strictEqual(yield* freeSlots, 0);
       }).pipe(Effect.provide(fake.layer));
     }),
   );

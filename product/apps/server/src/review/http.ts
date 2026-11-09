@@ -468,6 +468,7 @@ export const deepSecurityHttpApiLayer = HttpApiBuilder.group(
         read(
           Effect.gen(function* () {
             yield* authority.forJob(params.reviewId, "read");
+            const job = yield* store.get(params.reviewId);
             const events = yield* store.events(params.reviewId);
             const stored = yield* attempts.listForReview(params.reviewId).pipe(
               Effect.mapError(
@@ -480,11 +481,25 @@ export const deepSecurityHttpApiLayer = HttpApiBuilder.group(
                   }),
               ),
             );
+            const status = yield* settings.status().pipe(Effect.catch(() => Effect.succeed(null)));
+            const availability: C.DeepSecurityAvailability =
+              status === null || status.credential === "unavailable"
+                ? "unavailable"
+                : status.enabled && status.ready
+                  ? "ready"
+                  : "disabled";
             return {
               reviewId: params.reviewId,
+              availability,
               attempts: stored.map((attempt) => ({
                 attemptId: attempt.request.attemptId,
                 phase: attempt.status.phase,
+                state: C.deepSecurityAttemptState({
+                  phase: attempt.status.phase,
+                  capacityReleased: attempt.status.capacityReleased,
+                  startUncertain: attempt.status.flowRef === null,
+                  reviewCancelled: job?.state === "cancelled",
+                }),
                 capacityReleased: attempt.status.capacityReleased,
                 startedAt: attempt.startedAt,
               })),
