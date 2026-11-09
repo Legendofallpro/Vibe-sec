@@ -739,12 +739,16 @@ const make = Effect.gen(function* () {
           "The remaining review limits prevent a bounded protection investigation.",
         );
       } else {
-        const worker = Option.isSome(suppliedProtectionWorker)
+        const worker: ProtectionInvestigator.ProtectionWorker["Service"] = Option.isSome(
+          suppliedProtectionWorker,
+        )
           ? suppliedProtectionWorker.value
           : {
               run: (input, _limits, signal) => runProtectionCheck(job, frozen, task, input, signal),
             };
-        const edits = Option.isSome(suppliedRecordedEdits)
+        const edits: ProtectionInvestigator.RecordedTestEdits["Service"] = Option.isSome(
+          suppliedRecordedEdits,
+        )
           ? suppliedRecordedEdits.value
           : { list: (candidate, snapshotId) => recordedTestEdits(job, candidate, snapshotId) };
         const result = yield* protectionInvestigator.value

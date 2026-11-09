@@ -166,7 +166,7 @@ it.effect.each(["caller", "requirements", "dependencies", "configuration"])(
             : {
                 files:
                   input === "caller"
-                    ? original.snap.files.map((file) =>
+                    ? original.snap.files.map((file: (typeof original.snap.files)[number]) =>
                         file.path === "caller.ts" ? { ...file, digest: "changed" } : file,
                       )
                     : [
