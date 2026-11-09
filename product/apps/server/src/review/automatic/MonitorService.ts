@@ -22,6 +22,10 @@ export class MonitorService extends Context.Service<
       config: C.MonitorConfig,
       principal: C.ReviewPrincipal,
     ) => Effect.Effect<C.MonitorRecord, C.ReviewError>;
+    readonly list: (
+      principal: C.ReviewPrincipal,
+      repositoryId?: string,
+    ) => Effect.Effect<ReadonlyArray<C.MonitorRecord>, C.ReviewError>;
     readonly inspect: (
       id: C.MonitorId,
       principal: C.ReviewPrincipal,
@@ -268,6 +272,25 @@ const make = Effect.gen(function* () {
       return record;
     }).pipe(Effect.mapError(mapError));
 
+  const list = (rawPrincipal: C.ReviewPrincipal, repositoryId?: string) =>
+    Effect.gen(function* () {
+      const principal = yield* decodePrincipalSchema(rawPrincipal).pipe(
+        Effect.mapError(() => error("INVALID_INPUT", "The principal is invalid.")),
+      );
+      if (repositoryId !== undefined && !authorized(principal, repositoryId, "read"))
+        return yield* forbidden();
+      const rows =
+        repositoryId === undefined
+          ? yield* sql<{
+              body: string;
+            }>`SELECT body FROM review_monitors ORDER BY repository_id, id`
+          : yield* sql<{
+              body: string;
+            }>`SELECT body FROM review_monitors WHERE repository_id = ${repositoryId} ORDER BY id`;
+      const records = yield* Effect.forEach(rows, (row) => parse(C.MonitorRecord, row.body));
+      return records.filter((record) => authorized(principal, record.repositoryId, "read"));
+    }).pipe(Effect.mapError(mapError));
+
   const pause = (raw: C.MonitorId, principal: C.ReviewPrincipal) =>
     Effect.gen(function* () {
       const id = monitorId(raw);
@@ -346,7 +369,7 @@ const make = Effect.gen(function* () {
       return record.repositoryId;
     }).pipe(Effect.mapError(mapError));
 
-  return MonitorService.of({ create, inspect, pause, resume, remove, observe, repositoryOf });
+  return MonitorService.of({ create, list, inspect, pause, resume, remove, observe, repositoryOf });
 });
 
 export const layer = Layer.effect(MonitorService, make);

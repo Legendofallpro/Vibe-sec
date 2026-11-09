@@ -63,6 +63,7 @@ const setup = (scopes: ReadonlySet<string>) =>
     } as Authority.ReviewAuthority["Service"]);
     const monitors = Layer.succeed(MonitorService.MonitorService, {
       create: (input) => Effect.succeed({ ...record, ...input }),
+      list: () => Effect.succeed([record]),
       inspect: () => Effect.succeed(record),
       pause: () => Effect.succeed({ ...record, state: "paused" }),
       resume: () => Effect.succeed(record),
