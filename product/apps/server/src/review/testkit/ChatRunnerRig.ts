@@ -159,6 +159,7 @@ interface Options {
   readonly afterReserve?: (controller: AbortController) => void;
   readonly finding?: C.Candidate;
   readonly interventions?: number;
+  readonly repairReason?: string;
 }
 export const fixture = (options: Options = {}) => {
   const requests: Array<{
@@ -341,6 +342,8 @@ export const fixture = (options: Options = {}) => {
           interventionsPerCandidate: options.interventions ?? limits.interventionsPerCandidate,
         },
         contextArtifactIds: [],
+        focusedFindingIds: options.finding ? [options.finding.id] : [],
+        ...(options.repairReason === undefined ? {} : { repairReason: options.repairReason }),
       });
       if (options.finding) yield* store.putCandidate(producingJob.id, options.finding);
       yield* store.putTask(task);

@@ -1292,3 +1292,130 @@ it.effect.each(["openai-strict", "deepseek-nonthinking-json-v1"] as const)(
     );
   },
 );
+
+const challengeSemantic = {
+  interpretation: semantic.interpretation,
+  claim: semantic.claim,
+  conditions: semantic.conditions,
+  expected: semantic.expected,
+  explanation: semantic.explanation,
+  requirementIds: semantic.requirementIds,
+  sourceArtifactIds: semantic.sourceArtifactIds,
+  checks: semantic.checks,
+};
+const recordedMistakes = [
+  {
+    role: "discovery" as const,
+    reason:
+      "Each discovery candidate must exactly match one returned by finding.submit for this task.",
+    rule: "call finding.submit for every candidate before final output",
+    invalid: {
+      role: "discovery" as const,
+      candidates: [{ ...focusedFinding, id: "unregistered-finding" }],
+      reviewedPaths: ["app.ts"],
+      unreviewedPaths: [],
+    },
+    repaired: {
+      role: "discovery" as const,
+      candidates: [],
+      reviewedPaths: ["app.ts"],
+      unreviewedPaths: [],
+    },
+  },
+  {
+    role: "investigation" as const,
+    reason: "The output findingId must equal the focused finding id recorded for this task.",
+    rule: `the final findingId must be exactly ${JSON.stringify(focusedFinding.id)}`,
+    invalid: {
+      role: "investigation" as const,
+      findingId: "other-finding",
+      requirementIds: [],
+      sourceArtifactIds: [],
+      checkRequests: [],
+      assumptions: [],
+      conflicts: [],
+    },
+    repaired: {
+      role: "investigation" as const,
+      findingId: focusedFinding.id,
+      requirementIds: [],
+      sourceArtifactIds: [],
+      checkRequests: [],
+      assumptions: [],
+      conflicts: [],
+    },
+  },
+  {
+    role: "challenge" as const,
+    reason:
+      "The semanticAssessment must restate the focused candidate's claim, conditions, and expected text exactly.",
+    rule: "If semanticAssessment is present, its claim, conditions, and expected must exactly restate",
+    invalid: {
+      role: "challenge" as const,
+      findingId: focusedFinding.id,
+      semanticAssessment: { ...challengeSemantic, claim: "a different claim" },
+      objections: [],
+    },
+    repaired: {
+      role: "challenge" as const,
+      findingId: focusedFinding.id,
+      semanticAssessment: challengeSemantic,
+      objections: [],
+    },
+  },
+];
+it.effect.each(recordedMistakes)(
+  "$role instructions state the validated rule and carry the fixed repair reason",
+  ({ role, reason, rule, repaired }) => {
+    const rig = fixture({
+      role,
+      ...(role === "discovery" ? {} : { finding: focusedFinding }),
+      repairReason: reason,
+      rounds: [round(JSON.stringify(repaired))],
+    });
+    return rig.use(({ run, task }) =>
+      Effect.gen(function* () {
+        const result = yield* run();
+        expect(result.status).toBe("completed");
+        const system = (rig.requests[0]!.body.messages as C.JsonObject[])[0]!.content;
+        expect(String(system)).toContain(rule);
+        expect(String(system)).toContain(reason);
+        if (role !== "discovery")
+          expect(String(system)).toContain(JSON.stringify(focusedFinding.id));
+        expect(task.focusedFindingIds).toEqual(role === "discovery" ? [] : [focusedFinding.id]);
+      }),
+    );
+  },
+);
+it.effect.each(recordedMistakes)(
+  "focused validation still rejects the recorded $role mistake unchanged",
+  ({ role, reason, invalid }) => {
+    const rig = fixture({
+      role,
+      ...(role === "discovery" ? {} : { finding: focusedFinding }),
+    });
+    return rig.use(({ store, task }) =>
+      Effect.gen(function* () {
+        const result = yield* Effect.result(Tools.validateFocusedArtifact(store, task, invalid));
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure") {
+          expect(result.failure.code).toBe("INVALID_OUTPUT");
+          expect(result.failure.message).toBe(reason);
+        }
+      }),
+    );
+  },
+);
+it.effect("focused validation still rejects an invalid role artifact schema", () => {
+  const rig = fixture({ role: "challenge", finding: focusedFinding });
+  return rig.use(({ store, task }) =>
+    Effect.gen(function* () {
+      const result = yield* Effect.result(Tools.validateFocusedArtifact(store, task, {}));
+      expect(result._tag).toBe("Failure");
+      if (result._tag === "Failure")
+        expect(result.failure.message).toBe(
+          "The role output does not match the required RoleArtifact schema.",
+        );
+    }),
+  );
+});
