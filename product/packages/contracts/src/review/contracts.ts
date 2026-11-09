@@ -334,7 +334,8 @@ export const Candidate = Schema.Struct({
   requirementIds: Schema.Array(Schema.String),
   sourceArtifactIds: Schema.Array(ArtifactId),
 });
-export const CheckRequest = Schema.Struct({
+/** Model-proposed checks never carry backend-derived production variants. */
+export const ModelCheckRequest = Schema.Struct({
   taskId: TaskId,
   snapshotId: SnapshotId,
   checkId: Schema.String,
@@ -343,6 +344,11 @@ export const CheckRequest = Schema.Struct({
   assertionRequirementIds: Schema.Array(Schema.String),
   profile: Schema.Literals(["vitest", "http-access"]),
   targetId: Schema.NullOr(TargetId),
+});
+export const CheckRequest = Schema.Struct({
+  ...ModelCheckRequest.fields,
+  /** Optional backend-derived production variant; absent on legacy and model-authored checks. */
+  productionVariantArtifactId: Schema.optionalKey(Schema.NullOr(ArtifactId)),
 });
 export const CheckObservation = Schema.Struct({
   id: ObservationId,
@@ -410,7 +416,7 @@ const roleArtifactShape = Schema.Union([
     findingId: FindingId,
     requirementIds: Schema.Array(Schema.String),
     sourceArtifactIds: Schema.Array(ArtifactId),
-    checkRequests: Schema.Array(CheckRequest),
+    checkRequests: Schema.Array(ModelCheckRequest),
     assumptions: Schema.Array(Schema.String),
     conflicts: Schema.Array(Schema.String),
     impactAssessment: Schema.optionalKey(
@@ -537,6 +543,7 @@ export type ReviewEvent = typeof ReviewEvent.Type;
 export type ReviewJob = typeof ReviewJob.Type;
 export type FindingType = typeof FindingType.Type;
 export type Candidate = typeof Candidate.Type;
+export type ModelCheckRequest = typeof ModelCheckRequest.Type;
 export type CheckRequest = typeof CheckRequest.Type;
 export type CheckObservation = typeof CheckObservation.Type;
 export type RoleTask = typeof RoleTask.Type;

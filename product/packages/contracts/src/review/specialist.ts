@@ -25,12 +25,19 @@ export const ManagedTestVariant = Schema.Struct({
 });
 export type ManagedTestVariant = typeof ManagedTestVariant.Type;
 
-/** Controlled violating production variant used only to establish protection loss independently. */
+/**
+ * Controlled violating production variant used only to establish protection loss independently.
+ * Paths are replayed from a recorded snapshot; model-written production bytes are never accepted.
+ */
 export const ProductionVariant = Schema.Struct({
   version: Schema.Literal(1),
-  snapshotId: SnapshotId,
-  path: text,
-  text: text,
+  sourceSnapshotId: SnapshotId,
+  /** Digest of the production code after these recorded paths replace the submitted snapshot's. */
+  productionDigest: sha256,
+  paths: Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024))).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(64),
+  ),
 });
 export type ProductionVariant = typeof ProductionVariant.Type;
 

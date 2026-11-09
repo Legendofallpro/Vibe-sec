@@ -55,6 +55,9 @@ const requestSerialization = (request: C.CheckRequest) =>
     assertionRequirementIds: request.assertionRequirementIds,
     profile: request.profile,
     targetId: request.targetId,
+    ...(request.productionVariantArtifactId
+      ? { productionVariantArtifactId: request.productionVariantArtifactId }
+      : {}),
   });
 /** The predecessor has two published text layouts. Canonical store ordering never changes their digest meaning. */
 const textDigestMatches = (
@@ -236,10 +239,56 @@ export const verifyObservation = Effect.fnUntraced(function* (
   });
   const source = yield* overlay(request.sourceArtifactId, "check-source");
   const variant =
-    request.variantArtifactId === null
+    request.variantArtifactId === null || request.variantArtifactId === undefined
       ? null
       : yield* overlay(request.variantArtifactId, "check-variant");
   if (variant?.descriptor.path === source.descriptor.path) return yield* denied();
+  const production = yield* Effect.gen(function* () {
+    if (!request.productionVariantArtifactId) return [];
+    const artifact = yield* store.getArtifact(request.productionVariantArtifactId);
+    if (
+      !artifact ||
+      artifact.reviewId !== job.id ||
+      artifact.snapshotId !== snapshot.id ||
+      artifact.kind !== "production-variant"
+    )
+      return yield* denied();
+    const content = yield* strict(C.ProductionVariant, artifact.content);
+    if (
+      artifact.digest !== Result.digest(Result.canonicalJson(content)) ||
+      content.sourceSnapshotId !== job.baseSnapshotId ||
+      new Set(content.paths).size !== content.paths.length
+    )
+      return yield* denied();
+    const base = yield* ownedSnapshot(store, job, job.baseSnapshotId);
+    const descriptors: Array<{
+      artifactId: C.ArtifactId;
+      path: string;
+      digest: string;
+      contentDigest: string;
+      replacedDigest: string | null;
+    }> = [];
+    for (const path of content.paths) {
+      const entry = base.files.find((file) => file.path === path);
+      const replaced = snapshot.files.find((file) => file.path === path);
+      if (
+        !safePath(path) ||
+        /\.(?:test|spec)\.(?:[cm]?[jt]sx?)$/.test(path) ||
+        !entry ||
+        entry.kind !== "file" ||
+        (replaced !== undefined && replaced.kind !== "file")
+      )
+        return yield* denied();
+      descriptors.push({
+        artifactId: artifact.id,
+        path,
+        digest: artifact.digest,
+        contentDigest: entry.digest,
+        replacedDigest: replaced?.digest ?? null,
+      });
+    }
+    return descriptors;
+  });
   const saved = yield* store.getArtifact(resultId);
   if (
     !saved ||
@@ -261,7 +310,8 @@ export const verifyObservation = Effect.fnUntraced(function* (
     !same(result.request, request) ||
     result.snapshotDigest !== Result.digest(Result.canonicalJson(snapshot.files)) ||
     !same(result.source, source.descriptor) ||
-    !same(result.variant, variant?.descriptor ?? null)
+    !same(result.variant, variant?.descriptor ?? null) ||
+    !same(result.production ?? null, production.length === 0 ? null : production)
   )
     return yield* denied();
   const truncated = [result.preparation, result.check].some(

@@ -1012,7 +1012,11 @@ const make = Effect.gen(function* () {
     yield* allowedSnapshot(job, request.snapshotId);
     yield* requireArtifacts(
       job.id,
-      [request.sourceArtifactId, ...(request.variantArtifactId ? [request.variantArtifactId] : [])],
+      [
+        request.sourceArtifactId,
+        ...(request.variantArtifactId ? [request.variantArtifactId] : []),
+        ...(request.productionVariantArtifactId ? [request.productionVariantArtifactId] : []),
+      ],
       request.snapshotId,
     );
     const existing = yield* sql<{
