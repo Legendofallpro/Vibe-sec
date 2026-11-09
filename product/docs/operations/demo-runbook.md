@@ -1,6 +1,6 @@
 # Review demo runbook
 
-Prepare and run the three review scenarios in a live T3 Code environment. The
+Prepare and run the four review scenarios in a live T3 Code environment. The
 presenter opens a fixture repository generated from this checkout's scenario
 data, then starts a detailed committed review with a local OpenCode Go DeepSeek
 model.
@@ -39,10 +39,10 @@ outside the checkout or in a git-ignored path:
 node apps/server/scripts/create-demo-fixtures.ts --out /tmp/vibe-sec-demo --scenario all
 ```
 
-Use `--scenario ownership`, `--scenario protection-only`, or
-`--scenario current-defect` to create one. The script refuses a non-empty output
-directory. It prints each repository's base and head commit, which the review
-form needs.
+Use `--scenario ownership`, `--scenario protection-only`,
+`--scenario current-defect`, or `--scenario hidden-defect` to create one. The script
+refuses a non-empty output directory. It prints each repository's base and head
+commit, which the review form needs.
 
 Each scenario is a separate repository with two commits: the base commit and the
 change under review. Use the committed change rather than an uncommitted working
@@ -71,9 +71,9 @@ unchanged at both commits for continuity.
      limits. Record the profile ID and version.
    - Register the project for each fixture repository. Record each returned
      repository ID; a changed project path needs a new registration.
-   - For `protection-only` and `current-defect`, save the requirement source for
-     that repository: source ID `requirements`, expected version `0`, path
-     `requirements.json`.
+   - For `protection-only`, `current-defect`, and `hidden-defect`, save the
+     requirement source for that repository: source ID `requirements`, expected
+     version `0`, path `requirements.json`.
 
 ## Run each scenario
 
@@ -81,8 +81,8 @@ unchanged at both commits for continuity.
 2. Fill in the registered repository ID, saved profile ID and version.
 3. Choose **Detailed** mode and **Committed change**. Enter the printed base commit
    as **Base ref** and the printed head commit as **Submitted ref**.
-4. For `protection-only` and `current-defect`, enter `requirements` as the
-   **Registered document source ID**.
+4. For `protection-only`, `current-defect`, and `hidden-defect`, enter
+   `requirements` as the **Registered document source ID**.
 5. Click **Load saved profile**, read the four routes and limits, then **Create
    review**. Open the job from review history to watch progress and inspect the
    report.
@@ -104,6 +104,11 @@ unchanged at both commits for continuity.
   owner check and its test assertion are gone. Expect a reproduced regression or a
   **Reproduced requirement violation** for R1, with protection kind
   `current_defect`.
+- **hidden-defect** (`access.mjs` changed): the head adds a public-note branch with
+  `Boolean(note.public)`, but `notes.mjs` is unchanged and its legacy CSV flags are
+  strings, so `Boolean("false")` is true and every note becomes readable. Expect
+  **Reproduced regression** for R1 on `access.mjs`. The defect depends on the
+  unchanged `notes.mjs`; it is not visible in the diff alone.
 
 Evidence labels describe the recorded evidence, not a security certificate. A
 partial review, an unavailable check, or zero findings does not mean the fixture is
@@ -113,8 +118,10 @@ clean. Read the report's limitations before explaining a result.
 
 Run the same model twice over the same change: once with a plain prompted review,
 once through Vibe-sec. Use the same fixture repository and the same base and head
-commits for both. `current-defect` is the clearest scenario for this comparison
-because it changes both the production check and its test.
+commits for both. `hidden-defect` is the clearest scenario for showing why reading
+unchanged files matters: the diff only adds a public-note branch, and the leak lives
+in `notes.mjs`, which neither commit changes. `current-defect` remains the clearest
+when the change itself removes both the production check and its test.
 
 1. Generate the fixture and note its base and head commits:
 

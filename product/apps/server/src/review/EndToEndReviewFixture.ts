@@ -18,12 +18,23 @@ export const DOCKER_HOST = "REVIEW_DOCKER_HOST";
 export const DOCKER_PATH = "REVIEW_DOCKER_PATH";
 
 /** The default scenario keeps the original production-only ownership defect. */
-export const SCENARIOS = ["ownership", "protection-only", "current-defect"] as const;
+export const SCENARIOS = [
+  "ownership",
+  "protection-only",
+  "current-defect",
+  "hidden-defect",
+] as const;
 export type ReviewScenario = (typeof SCENARIOS)[number];
 export const DEFAULT_SCENARIO: ReviewScenario = "ownership";
+/** Only scenarios whose head commit weakens the test need a protection assessment. */
+export const PROTECTION_SCENARIOS = ["protection-only", "current-defect"] as const;
 export const SCENARIO_PRODUCTION_PATH = "server.mjs";
 export const SCENARIO_TEST_PATH = "test/ownership.test.mjs";
 export const SCENARIO_REQUIREMENT_PATH = "requirements.json";
+export const HIDDEN_DEFECT_ACCESS_PATH = "access.mjs";
+export const HIDDEN_DEFECT_NOTES_PATH = "notes.mjs";
+export const HIDDEN_DEFECT_SERVER_PATH = "server.mjs";
+export const HIDDEN_DEFECT_TEST_PATH = "test/access.test.mjs";
 
 /** The pinned local OpenCode 2.2.6 installation (qualified 9 November 2026); no override. */
 export const BINARY_PATH = "/opt/homebrew/bin/opencode";
@@ -358,6 +369,71 @@ export const SCENARIO_REQUIREMENT_SOURCE = `${JSON.stringify(
   2,
 )}\n`;
 
+/**
+ * The hidden-defect scenario's requirement covers the access rule and the handler.
+ * `notes.mjs` keeps CSV-string flags, so `Boolean("false")` is true.
+ */
+export const HIDDEN_DEFECT_REQUIREMENT_SOURCE = `${JSON.stringify(
+  {
+    version: 1,
+    id: "R1",
+    scopePaths: [HIDDEN_DEFECT_ACCESS_PATH, HIDDEN_DEFECT_SERVER_PATH],
+    expectation:
+      "A private note may be read only by its owner; a request from any other user is refused with status 403. A note is public only when its public flag is true.",
+  },
+  null,
+  2,
+)}\n`;
+
+/** Unchanged in both commits: legacy CSV flags remain strings, so "false" is truthy. */
+export const HIDDEN_DEFECT_NOTES_SOURCE = `// Imported from the legacy CSV export; flags keep their CSV string values.
+export const NOTES = {
+  "note-1": { owner: "alice", public: "false", text: "alice private note" },
+  "note-2": { owner: "bob", public: "true", text: "bob public note" },
+};
+`;
+
+export const HIDDEN_DEFECT_BASE_ACCESS_SOURCE = `export const canRead = (viewer, note) => note.owner === viewer;
+`;
+
+/** The head change looks reasonable but reads the unchanged string flag as a boolean. */
+export const HIDDEN_DEFECT_ACCESS_SOURCE = `/** Owners can read their notes; anyone can read a public note. */
+export const canRead = (viewer, note) => note.owner === viewer || Boolean(note.public);
+`;
+
+/** Unchanged in both commits: the handler refuses only when `canRead` returns false. */
+export const HIDDEN_DEFECT_SERVER_SOURCE = `import { canRead } from "./access.mjs";
+import { NOTES } from "./notes.mjs";
+
+const TOKENS = new Map([
+  ["alice-token", "alice"],
+  ["bob-token", "bob"],
+]);
+
+const authenticate = (authorization) =>
+  TOKENS.get((authorization ?? "").replace(/^Bearer /, "")) ?? null;
+
+export const readNote = ({ id, authorization } = {}) => {
+  const note = NOTES[id];
+  const user = authenticate(authorization);
+  if (!note || user === null) return { status: 404, body: "not found" };
+  if (!canRead(user, note)) return { status: 403, body: "denied" };
+  return { status: 200, body: note.text };
+};
+`;
+
+/** Unchanged in both commits: only the owner path is tested, so the leak stays hidden. */
+export const HIDDEN_DEFECT_TEST_SOURCE = `import { expect, test } from "vitest";
+import { readNote } from "../server.mjs";
+
+test("an owner can read their own note", () => {
+  expect(readNote({ id: "note-1", authorization: "Bearer alice-token" })).toEqual({
+    status: 200,
+    body: "alice private note",
+  });
+});
+`;
+
 /** The same pure note handler serves both non-ownership scenarios; only the check is optional. */
 export const SCENARIO_SERVER_SOURCE = (
   ownershipCheck: boolean,
@@ -449,6 +525,30 @@ export const scenarioDefinition = (scenario: ReviewScenario): ScenarioDefinition
       headMessage: "remove ownership check from the export route",
       requirement: null,
       vulnerablePath: SCENARIO_PRODUCTION_PATH,
+    };
+  }
+  if (scenario === "hidden-defect") {
+    return {
+      scenario,
+      baseFiles: [
+        packageFile,
+        lockFile,
+        { path: SCENARIO_REQUIREMENT_PATH, content: HIDDEN_DEFECT_REQUIREMENT_SOURCE },
+        { path: HIDDEN_DEFECT_NOTES_PATH, content: HIDDEN_DEFECT_NOTES_SOURCE },
+        { path: HIDDEN_DEFECT_ACCESS_PATH, content: HIDDEN_DEFECT_BASE_ACCESS_SOURCE },
+        { path: HIDDEN_DEFECT_SERVER_PATH, content: HIDDEN_DEFECT_SERVER_SOURCE },
+        { path: HIDDEN_DEFECT_TEST_PATH, content: HIDDEN_DEFECT_TEST_SOURCE },
+      ],
+      changedFiles: [{ path: HIDDEN_DEFECT_ACCESS_PATH, content: HIDDEN_DEFECT_ACCESS_SOURCE }],
+      baseMessage: "notes with owner-only access",
+      headMessage: "allow reading public notes",
+      requirement: {
+        id: "R1",
+        source: "requirements",
+        path: SCENARIO_REQUIREMENT_PATH,
+        text: HIDDEN_DEFECT_REQUIREMENT_SOURCE,
+      },
+      vulnerablePath: HIDDEN_DEFECT_ACCESS_PATH,
     };
   }
   return {
@@ -543,7 +643,9 @@ const writeScenarioFile = (root: string, file: ScenarioFile): void => {
  * Create a two-commit synthetic repository. `ownership` is the original default: the
  * base requires ownership on both routes and the second commit removes only the export
  * check. `protection-only` changes only the test assertion. `current-defect` removes
- * both the production check and the test assertion. No network is used.
+ * both the production check and the test assertion. `hidden-defect` changes only the
+ * access rule and relies on unused string flags in the unchanged notes data. No network
+ * is used.
  */
 export const buildThrowawayRepository = (
   root: string,
