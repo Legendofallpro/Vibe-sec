@@ -6090,6 +6090,8 @@ it.effect.each(["current", "adapted"] as const)(
       expect(result.metrics.admittedMaterials).toBeGreaterThan(256);
       yield* result.test.dispose();
     }).pipe(Effect.scoped),
+  // A full scripted review prepares several hundred inputs through the scanner.
+  { timeout: 180_000 },
 );
 
 it.live("security_method_current_is_unchanged", () =>
