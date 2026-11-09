@@ -179,6 +179,7 @@ import * as RelayClient from "@t3tools/shared/relayClient";
 import { disableTailscaleServe, ensureTailscaleServe } from "@t3tools/tailscale";
 import * as ServerActivation from "./serverActivation.ts";
 import * as ReviewApplication from "./review/ReviewApplication.ts";
+import * as ReviewQualificationRegistry from "./review/ReviewQualificationRegistry.ts";
 import * as ReviewSettings from "./review/ReviewSettingsService.ts";
 import * as ReviewResponses from "./review/runners/OpenAIResponsesRunner.ts";
 import * as ReviewMessages from "./review/runners/AnthropicMessagesRunner.ts";
@@ -669,6 +670,8 @@ const automatedReviewBaseLayer = ReviewApplication.layer.pipe(
       ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
       ReviewApplication.sourceReaderLayer,
       ReviewApplication.credentialAccessLayer,
+      // Startup opt-in: an owner-declared manifest supplies the production qualifications.
+      ReviewQualificationRegistry.layer,
       ReviewResponses.httpLayer,
       ReviewMessages.httpLayer,
       ReviewChat.httpLayer,

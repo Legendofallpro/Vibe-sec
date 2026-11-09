@@ -68,6 +68,10 @@ export class McpRegistrySettle extends Context.Reference<Duration.Input>(
 
 const AUDITED_VERSIONS = new Set(["2.1.4", "2.2.6"]);
 
+/** A startup qualification may name only a release this adapter would also accept at dispatch. */
+export const isAuditedReviewRuntimeVersion = (driver: string, version: string): boolean =>
+  driver === "opencode" && (/^2\.0\.[0-9]+$/.test(version) || AUDITED_VERSIONS.has(version));
+
 export const open = Effect.fn("OpenCode2Review.open")(function* (
   connection: OpenCode2Connection,
   input: Review.ProviderReviewOpenInput,
