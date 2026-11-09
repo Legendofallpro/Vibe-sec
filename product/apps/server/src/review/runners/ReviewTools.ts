@@ -1,6 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as C from "@t3tools/contracts";
 import { Context, DateTime, Effect, Layer, Option, Schema } from "effect";
+import * as SchemaIssue from "effect/SchemaIssue";
 import * as Store from "../ReviewStore.ts";
 import * as Input from "../input/ModelInput.ts";
 import * as Runner from "./ReviewRunner.ts";
@@ -9,6 +10,9 @@ import * as Result from "../worker/VitestResult.ts";
 import { readTaskFocus } from "../TaskFocus.ts";
 
 const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
+const decodeRoleArtifact = Schema.decodeUnknownEffect(C.RoleArtifact, {
+  onExcessProperty: "error",
+});
 
 import {
   ReadProposal,
@@ -34,6 +38,79 @@ const validCheckContent = (content: { readonly path: string; readonly text: stri
   Runner.safePath(content.path) &&
   Buffer.byteLength(content.text, "utf8") <= 65536 &&
   !content.text.includes("\0");
+
+interface LocatedSchemaIssue {
+  readonly path: ReadonlyArray<PropertyKey>;
+  readonly issue: SchemaIssue.Issue;
+}
+
+/** Follow the first reported failure, accumulating only the pointers the schema itself supplied. */
+const firstSchemaIssue = (
+  issue: SchemaIssue.Issue,
+  path: ReadonlyArray<PropertyKey> = [],
+): LocatedSchemaIssue => {
+  switch (issue._tag) {
+    case "Encoding":
+      return firstSchemaIssue(issue.issue, path);
+    case "Pointer":
+      return firstSchemaIssue(issue.issue, [...path, ...issue.path]);
+    case "Composite":
+    case "AnyOf": {
+      const [first] = issue.issues;
+      return first === undefined ? { path, issue } : firstSchemaIssue(first, path);
+    }
+    default:
+      return { path, issue };
+  }
+};
+
+const formatSchemaPath = (path: ReadonlyArray<PropertyKey>): string =>
+  path.reduce<string>((text, segment) => {
+    if (typeof segment === "number") return `${text}[${segment}]`;
+    // Schema property names are identifiers. Drop anything else so a model-supplied key cannot
+    // leak through a pointer that the validator did not derive from its own schema.
+    if (typeof segment !== "string" || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(segment)) return text;
+    return text.length === 0 ? segment : `${text}.${segment}`;
+  }, "");
+
+/** A fixed repair hint built only from schema-derived paths and issue kinds, never model text. */
+const describeRoleArtifactIssue = (root: SchemaIssue.Issue): string => {
+  const { path, issue } = firstSchemaIssue(root);
+  const formatted = formatSchemaPath(path);
+  const at = formatted.length === 0 ? "" : ` at ${formatted}`;
+  const description = (() => {
+    switch (issue._tag) {
+      case "MissingKey":
+        return formatted.length === 0 ? "a required key is missing" : `missing required key${at}`;
+      case "UnexpectedKey": {
+        const parent = formatSchemaPath(path.slice(0, -1));
+        return parent.length === 0
+          ? "an undeclared key at the top level"
+          : `an undeclared key under ${parent}`;
+      }
+      case "InvalidType":
+        return formatted.length === 0 ? "wrong type" : `wrong type${at}`;
+      case "AnyOf":
+        return `invalid literal at ${formatted.length === 0 ? "role" : formatted}`;
+      case "Filter":
+      case "InvalidValue":
+        return formatted.length === 0
+          ? "a length or limit violation"
+          : `a length or limit violation${at}`;
+      case "OneOf":
+        return formatted.length === 0
+          ? "more than one allowed shape matched"
+          : `more than one allowed shape matched${at}`;
+      case "Forbidden":
+        return formatted.length === 0 ? "a forbidden operation" : `a forbidden operation${at}`;
+      default:
+        return formatted.length === 0
+          ? "an unsupported schema issue"
+          : `an unsupported schema issue${at}`;
+    }
+  })();
+  return description.slice(0, 300);
+};
 
 export class CheckDispatch extends Context.Service<
   CheckDispatch,
@@ -82,11 +159,11 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
   const savedTask = (yield* store.listTasks(task.reviewId)).find((entry) => entry.id === task.id);
   if (!job || !savedTask || Result.canonicalJson(savedTask) !== Result.canonicalJson(task))
     return yield* Runner.error("INVALID_OUTPUT", "The output task is not registered.");
-  const artifact = yield* Runner.decode(C.RoleArtifact, value).pipe(
-    Effect.mapError(() =>
+  const artifact = yield* decodeRoleArtifact(value).pipe(
+    Effect.mapError((error) =>
       Runner.error(
         "INVALID_OUTPUT",
-        "The role output does not match the required RoleArtifact schema.",
+        `The role output does not match the required RoleArtifact schema: ${describeRoleArtifactIssue(error.issue)}`,
       ),
     ),
   );
