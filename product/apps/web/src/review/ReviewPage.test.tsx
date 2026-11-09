@@ -119,6 +119,8 @@ const fixture = Effect.fn(function* (
     providerAttempts?: ReadonlyArray<C.JsonObject>;
     savedProfile?: C.SavedReviewProfile;
     preparation?: C.SecretPreparationSummaryV1;
+    securityMethod?: "current" | "adapted";
+    coverage?: C.SecurityCoverageView;
   } = {},
 ) {
   const calls: { url: URL; method: string; authorization: string | null; body: unknown }[] = [];
@@ -240,6 +242,17 @@ const fixture = Effect.fn(function* (
           }),
           { headers: { "content-type": "text/event-stream" } },
         );
+      } else if (url.pathname.endsWith("/coverage")) {
+        response = options.coverage ?? {
+          schemaVersion: 1,
+          reviewId: C.ReviewId.make(url.pathname.split("/")[4]!),
+          method: "adapted",
+          methodStatement: C.adaptedSecurityMethodStatement,
+          investigatedStatement: C.investigatedSecurityCoverageStatement,
+          unexaminedAttackClasses: ["resource_exhaustion"],
+          closedReason: "complete",
+          units: [],
+        };
       } else if (url.pathname.endsWith("/findings")) {
         if (options.holdNextFindings && url.pathname.includes("/review-next/")) await nextFindings;
         response = options.holdNextFindings
@@ -298,7 +311,7 @@ const fixture = Effect.fn(function* (
         };
       } else {
         const id = C.ReviewId.make(url.pathname.split("/").at(-1)!);
-        response = job
+        const selected = job
           ? options.holdAction && id === "review-next"
             ? {
                 ...job,
@@ -313,6 +326,10 @@ const fixture = Effect.fn(function* (
               }
             : { ...job, id }
           : null;
+        response =
+          selected && options.securityMethod === "adapted"
+            ? { ...selected, profile: { ...selected.profile, securityMethod: "adapted" } }
+            : selected;
       }
       return Response.json(response);
     }),
@@ -489,6 +506,38 @@ it.live("reconnect_recovers_missing_events_in_order_without_duplicates", () =>
       } finally {
         await act(async () => root.unmount());
         container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("coverage_view_is_mounted_only_for_adapted_reviews", () =>
+  Effect.gen(function* () {
+    const adapted = yield* fixture({ initialJob: true, securityMethod: "adapted" });
+    const current = yield* fixture({ initialJob: true });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(
+            <ReviewPage client={adapted.client} reviewId={C.ReviewId.make("review-wire")} />,
+          ),
+        );
+        await waitForText(container, "Security coverage");
+        expect(container.textContent).toContain("does not mean the code is secure");
+        expect(container.textContent).toContain(C.AdaptedSecurityMethodRevision);
+        expect(adapted.calls.some((call) => call.url.pathname.endsWith("/coverage"))).toBe(true);
+        await act(async () =>
+          root.render(
+            <ReviewPage client={current.client} reviewId={C.ReviewId.make("review-wire")} />,
+          ),
+        );
+        await waitForText(container, "saved-profile version 1");
+        expect(container.textContent).not.toContain("Security coverage");
+        expect(current.calls.some((call) => call.url.pathname.endsWith("/coverage"))).toBe(false);
+      } finally {
+        await act(async () => root.unmount());
       }
     });
   }).pipe(Effect.scoped),

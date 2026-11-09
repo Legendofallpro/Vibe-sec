@@ -4,8 +4,11 @@ import * as C from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Store from "./ReviewStore.ts";
+import * as CoverageLedgerService from "./security/CoverageLedger.ts";
+import { securityCoverageView } from "./security/CoverageView.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Capabilities from "./ReviewCapabilityStore.ts";
 import * as Evidence from "./ManagedEvidence.ts";
@@ -183,6 +186,7 @@ const make = Effect.gen(function* () {
   const configuration = yield* Configuration.ReviewConfigurationStore;
   const preparation = yield* PreparationStore.SecretPreparationStore;
   const capabilities = yield* Capabilities.ReviewCapabilityStore;
+  const coverageLedger = yield* Effect.serviceOption(CoverageLedgerService.CoverageLedger);
   const preparationLimits = Effect.fnUntraced(function* (
     job: C.ReviewJob,
     summary: C.SecretPreparationSummaryV1,
@@ -423,6 +427,25 @@ const make = Effect.gen(function* () {
         groupedCandidateIds: group?.payload.duplicateFindingIds ?? [],
       };
     });
+    // Adapted reviews report recorded coverage facts. A missing ledger is stated as a limitation,
+    // never rendered as empty or complete coverage.
+    const adapted = job.profile.securityMethod === "adapted";
+    const coverageState =
+      adapted && Option.isSome(coverageLedger) ? yield* coverageLedger.value.read(job.id) : null;
+    const coverage =
+      adapted && coverageState
+        ? securityCoverageView({
+            reviewId: job.id,
+            method: job.profile.securityMethod,
+            units: coverageState.units,
+            closedReason: coverageState.closedReason,
+            events,
+          })
+        : null;
+    if (adapted && !coverageState)
+      limitations.push(
+        "The adapted security method has no recorded coverage ledger; coverage is unreported.",
+      );
     const checks: C.JsonObject[] = [];
     for (const observation of yield* store.listObservations(job.id)) {
       const verified = yield* Evidence.verifyObservation(store, job, observation).pipe(
@@ -765,6 +788,7 @@ const make = Effect.gen(function* () {
           : { reviewedPaths, unreviewedPaths, exclusions: job.input.exclusions },
         findings,
         deepSecurity,
+        ...(coverage ? { securityCoverage: coverage } : {}),
         checks,
         missingWork,
         cancellationReason: job.cancellationReason,
@@ -932,6 +956,30 @@ const make = Effect.gen(function* () {
             );
           }
           lines.push("");
+        }
+      }
+      const coverageReport = json.securityCoverage as C.JsonObject | undefined;
+      if (coverageReport) {
+        lines.push(
+          "## Security coverage",
+          prose(coverageReport.methodStatement),
+          prose(coverageReport.investigatedStatement),
+          `Unexamined attack classes: ${(coverageReport.unexaminedAttackClasses as string[])
+            .map(prose)
+            .join(", ")}.`,
+          ...(coverageReport.closedReason
+            ? [`Coverage closed: ${prose(coverageReport.closedReason)}.`]
+            : []),
+          "",
+        );
+        for (const unit of coverageReport.units as C.JsonObject[]) {
+          lines.push(
+            `### ${prose(unit.surface)} · ${prose(unit.boundary)} · ${prose(unit.attackClass)}`,
+            `Disposition: ${prose(unit.disposition)}. Subsystem: ${prose(unit.subsystem)}.`,
+            `Blockers: ${(unit.blockers as string[]).map(prose).join(", ") || "None recorded."}`,
+            `Remaining work: ${(unit.remainingWork as string[]).map(prose).join(", ") || "None recorded."}`,
+            "",
+          );
         }
       }
       const deepReport = json.deepSecurity as C.JsonObject | null;

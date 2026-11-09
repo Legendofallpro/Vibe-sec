@@ -17,6 +17,7 @@ import * as Tools from "./runners/ReviewTools.ts";
 import * as NodeCrypto from "node:crypto";
 import * as Result from "./worker/VitestResult.ts";
 import * as Reports from "./ReportRenderer.ts";
+import * as CoverageLedger from "./security/CoverageLedger.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 
 const reportLayer = Reports.layer.pipe(
@@ -1256,3 +1257,254 @@ it.effect.each(["managed-container-v1", "trusted-static-host-v1"] as const)(
       }),
     ),
 );
+
+const decodeCoverageJob = Schema.decodeUnknownSync(C.ReviewJob);
+const coverageTask = C.TaskId.make("coverage-task");
+const adaptedCoverageJob = (job: C.ReviewJob, id = "coverage-review") =>
+  decodeCoverageJob({
+    ...job,
+    id,
+    profile: { ...job.profile, securityMethod: "adapted" },
+  });
+const coverageUnit = (
+  id: string,
+  attackClass: C.AttackClass,
+  overrides: Partial<
+    Omit<C.CoverageUnit, "id" | "producerTaskId" | "checks" | "evidenceRefs" | "disposition">
+  > = {},
+) => ({
+  id: C.CoverageUnitId.make(id),
+  surface: `${attackClass} surface ${id}`,
+  boundary: "route",
+  subsystem: "fixture",
+  attackClass,
+  sourceVersion: "coverage-source",
+  blockers: [],
+  remainingWork: [],
+  ...overrides,
+});
+const addCoverageUnit = (
+  reviewId: C.ReviewId,
+  unit: Omit<C.CoverageUnit, "producerTaskId" | "checks" | "evidenceRefs" | "disposition">,
+) =>
+  Effect.flatMap(CoverageLedger.CoverageLedger, (ledger) =>
+    ledger.propose(reviewId, coverageTask, { kind: "add_unit", unit }),
+  );
+const updateCoverageUnit = (
+  reviewId: C.ReviewId,
+  unitId: C.CoverageUnitId,
+  requestedDisposition: C.CoverageDisposition,
+  updates: {
+    readonly blockers?: ReadonlyArray<string>;
+    readonly remainingWork?: ReadonlyArray<string>;
+    readonly checks?: ReadonlyArray<Omit<C.CoverageCheck, "producerTaskId">>;
+  } = {},
+) =>
+  Effect.flatMap(CoverageLedger.CoverageLedger, (ledger) =>
+    ledger.propose(reviewId, coverageTask, {
+      kind: "update_unit",
+      unitId,
+      requestedDisposition,
+      checks: updates.checks ?? [],
+      evidenceRefs: [],
+      blockers: updates.blockers ?? [],
+      remainingWork: updates.remainingWork ?? [],
+    }),
+  );
+const closeCoverage = (reviewId: C.ReviewId, reason: "complete" | "budget_exhausted") =>
+  Effect.flatMap(CoverageLedger.CoverageLedger, (ledger) => ledger.close(reviewId, reason));
+const renderAdapted = (job: C.ReviewJob, format: "json" | "markdown") =>
+  Effect.gen(function* () {
+    const renderer = yield* Reports.ReportRenderer;
+    return yield* renderer.render(job, format);
+  }).pipe(Effect.provide(reportLayer), Effect.provide(CoverageLedger.layer));
+
+describe("adapted security coverage reports", () => {
+  it("adapted_report_lists_coverage_units", async () => {
+    const rig = await makeReviewRig();
+    try {
+      await rig.run(rig.store.putSnapshot(rig.snapshot()));
+      const job = adaptedCoverageJob(rig.job());
+      await rig.accept(job, "owner", "coverage-units", "digest");
+      await rig.run(
+        addCoverageUnit(job.id, coverageUnit("unit-authentication", "authentication")).pipe(
+          Effect.provide(CoverageLedger.layer),
+        ),
+      );
+      await rig.run(
+        updateCoverageUnit(
+          job.id,
+          C.CoverageUnitId.make("unit-authentication"),
+          "in_progress",
+        ).pipe(Effect.provide(CoverageLedger.layer)),
+      );
+      await rig.run(
+        updateCoverageUnit(job.id, C.CoverageUnitId.make("unit-authentication"), "investigated", {
+          checks: [
+            {
+              id: "check-authentication",
+              kind: "source_assessment",
+              summary: "The login gate was inspected.",
+              sourceRefs: [],
+              evidenceRefs: [],
+            },
+          ],
+        }).pipe(Effect.provide(CoverageLedger.layer)),
+      );
+      await rig.run(closeCoverage(job.id, "complete").pipe(Effect.provide(CoverageLedger.layer)));
+      await rig.run(
+        rig.store.appendNext(job.id, {
+          type: "security.planned",
+          handler: "information",
+          at: "2026-11-09T00:00:00Z",
+          payload: { unavailableProfiles: ["injection"] },
+        }),
+      );
+      const json = JSON.parse((await rig.run(renderAdapted(job, "json"))).content);
+      expect(json.securityCoverage).toMatchObject({
+        method: "adapted",
+        closedReason: "complete",
+        units: [
+          {
+            id: "unit-authentication",
+            surface: "authentication surface unit-authentication",
+            boundary: "route",
+            attackClass: "authentication",
+            disposition: "investigated",
+          },
+        ],
+      });
+      expect(json.securityCoverage.unexaminedAttackClasses).toEqual(
+        expect.arrayContaining(["resource_exhaustion", "injection"]),
+      );
+      const markdown = (await rig.run(renderAdapted(job, "markdown"))).content;
+      expect(markdown).toContain("## Security coverage");
+      expect(markdown).toContain("authentication surface unit-authentication");
+      expect(markdown).toContain("Disposition: investigated");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  it("unfinished_units_are_listed_with_remaining_work", async () => {
+    const rig = await makeReviewRig();
+    try {
+      await rig.run(rig.store.putSnapshot(rig.snapshot()));
+      const job = adaptedCoverageJob(rig.job(), "coverage-unfinished");
+      await rig.accept(job, "owner", "coverage-unfinished", "digest");
+      const unit = coverageUnit("unit-unfinished", "tenant_isolation", {
+        remainingWork: ["Inspect the tenant selector."],
+      });
+      await rig.run(addCoverageUnit(job.id, unit).pipe(Effect.provide(CoverageLedger.layer)));
+      await rig.run(
+        updateCoverageUnit(job.id, unit.id, "blocked", {
+          blockers: ["The ownership control is unavailable."],
+          remainingWork: ["Recheck the ownership control."],
+        }).pipe(Effect.provide(CoverageLedger.layer)),
+      );
+      const blocked = JSON.parse((await rig.run(renderAdapted(job, "json"))).content);
+      expect(blocked.securityCoverage.units[0]).toMatchObject({
+        disposition: "blocked",
+        blockers: ["The ownership control is unavailable."],
+        remainingWork: ["Recheck the ownership control."],
+      });
+      await rig.run(
+        closeCoverage(job.id, "budget_exhausted").pipe(Effect.provide(CoverageLedger.layer)),
+      );
+      const json = JSON.parse((await rig.run(renderAdapted(job, "json"))).content);
+      expect(json.securityCoverage.closedReason).toBe("budget_exhausted");
+      expect(json.securityCoverage.units).toEqual([
+        expect.objectContaining({
+          disposition: "unfinished",
+          remainingWork: ["Recheck the ownership control."],
+        }),
+      ]);
+      const markdown = (await rig.run(renderAdapted(job, "markdown"))).content;
+      expect(markdown).toContain("Disposition: unfinished");
+      expect(markdown).toContain("Remaining work: Recheck the ownership control.");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  it("investigated_is_never_described_as_secure", async () => {
+    const rig = await makeReviewRig();
+    try {
+      await rig.run(rig.store.putSnapshot(rig.snapshot()));
+      const job = adaptedCoverageJob(rig.job(), "coverage-investigated");
+      await rig.accept(job, "owner", "coverage-investigated", "digest");
+      await rig.run(
+        addCoverageUnit(job.id, coverageUnit("unit-investigated", "object_ownership")).pipe(
+          Effect.provide(CoverageLedger.layer),
+        ),
+      );
+      await rig.run(
+        updateCoverageUnit(job.id, C.CoverageUnitId.make("unit-investigated"), "in_progress").pipe(
+          Effect.provide(CoverageLedger.layer),
+        ),
+      );
+      await rig.run(
+        updateCoverageUnit(job.id, C.CoverageUnitId.make("unit-investigated"), "investigated", {
+          checks: [
+            {
+              id: "check-investigated",
+              kind: "source_assessment",
+              summary: "The object lookup was inspected.",
+              sourceRefs: [],
+              evidenceRefs: [],
+            },
+          ],
+        }).pipe(Effect.provide(CoverageLedger.layer)),
+      );
+      const json = JSON.parse((await rig.run(renderAdapted(job, "json"))).content);
+      expect(json.securityCoverage.investigatedStatement).toBe(
+        C.investigatedSecurityCoverageStatement,
+      );
+      expect(json.securityCoverage.units[0].disposition).toBe("investigated");
+      const markdown = (await rig.run(renderAdapted(job, "markdown"))).content;
+      expect(markdown).toContain("Investigated means an investigation was recorded");
+      expect(markdown).toContain("It does not mean the code is secure.");
+      expect(markdown).not.toContain("Investigated units are secure");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  it("report_names_method_as_adapted_not_conformant", async () => {
+    const rig = await makeReviewRig();
+    try {
+      await rig.run(rig.store.putSnapshot(rig.snapshot()));
+      const job = adaptedCoverageJob(rig.job(), "coverage-method");
+      await rig.accept(job, "owner", "coverage-method", "digest");
+      await rig.run(closeCoverage(job.id, "complete").pipe(Effect.provide(CoverageLedger.layer)));
+      const json = JSON.parse((await rig.run(renderAdapted(job, "json"))).content);
+      expect(json.securityCoverage.method).toBe("adapted");
+      expect(json.securityCoverage.methodStatement).toContain(C.AdaptedSecurityMethodRevision);
+      expect(json.securityCoverage.methodStatement).toContain("not upstream-conformant");
+      const markdown = (await rig.run(renderAdapted(job, "markdown"))).content;
+      expect(markdown).toContain(C.AdaptedSecurityMethodRevision);
+      expect(markdown).toContain("not upstream-conformant");
+      expect(markdown).not.toContain("upstream-conformant method");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  it("current_report_is_unchanged", async () => {
+    const rig = await makeReviewRig();
+    try {
+      await rig.run(rig.store.putSnapshot(rig.snapshot()));
+      const job = rig.job();
+      expect(job.profile.securityMethod).toBe("current");
+      await rig.accept(job, "owner", "current-report", "digest");
+      const jsonArtifact = await rig.run(renderAdapted(job, "json"));
+      const json = JSON.parse(jsonArtifact.content);
+      expect(json).not.toHaveProperty("securityCoverage");
+      const markdown = (await rig.run(renderAdapted(job, "markdown"))).content;
+      expect(markdown).not.toContain("## Security coverage");
+      expect(markdown).not.toContain(C.AdaptedSecurityMethodRevision);
+    } finally {
+      await rig.dispose();
+    }
+  });
+});

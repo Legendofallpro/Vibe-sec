@@ -3,7 +3,14 @@ import * as Schema from "effect/Schema";
 import * as SchemaParser from "effect/SchemaParser";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import { PositiveInt, TrimmedNonEmptyString } from "../baseSchemas.ts";
-import { ArtifactId, ObservationId, SnapshotId, TaskId } from "./contracts.ts";
+import {
+  ArtifactId,
+  ObservationId,
+  ReviewId,
+  SecurityMethod,
+  SnapshotId,
+  TaskId,
+} from "./contracts.ts";
 
 export const AttackClass = Schema.Literals([
   "authentication",
@@ -216,3 +223,56 @@ export const SecurityProposal = Schema.Struct({
   hypotheses: Schema.Array(SecurityHypothesis).check(Schema.isMaxLength(64)),
 });
 export type SecurityProposal = typeof SecurityProposal.Type;
+
+/**
+ * Coverage companion classes that the initial authorization profile deliberately leaves out.
+ * They are reported as unexamined scope, never as investigated or secure.
+ */
+export const UnexaminedSecurityAttackClasses = [
+  "resource_exhaustion",
+  "native_memory",
+  "cloud_specific",
+] as const;
+
+/** The pinned upstream revision named by GUI and export text. */
+export const AdaptedSecurityMethodRevision = "c1c8a8c1471069fb0e188eeaff69b8e8db6564a8";
+
+/** Adapted means the method was rewritten here. It is not upstream-conformant. */
+export const adaptedSecurityMethodStatement = `Security coverage uses a method adapted from Cloudflare's security-audit-skill at revision ${AdaptedSecurityMethodRevision}; it is not upstream-conformant.`;
+
+/** `investigated` records that an investigation happened, never that the code is secure. */
+export const investigatedSecurityCoverageStatement =
+  "Investigated means an investigation was recorded for the unit. It does not mean the code is secure.";
+
+export const SecurityCoverageClosedReason = Schema.Literals([
+  "complete",
+  "budget_exhausted",
+  "cancelled",
+  "failed",
+]);
+export type SecurityCoverageClosedReason = typeof SecurityCoverageClosedReason.Type;
+
+/** One recorded coverage unit as shown by the GUI and export. No evidence state is derived here. */
+export const SecurityCoverageUnitView = Schema.Struct({
+  id: CoverageUnitId,
+  surface: TrimmedNonEmptyString,
+  boundary: TrimmedNonEmptyString,
+  subsystem: TrimmedNonEmptyString,
+  attackClass: AttackClass,
+  disposition: CoverageDisposition,
+  blockers: Schema.Array(TrimmedNonEmptyString),
+  remainingWork: Schema.Array(TrimmedNonEmptyString),
+});
+export type SecurityCoverageUnitView = typeof SecurityCoverageUnitView.Type;
+
+export const SecurityCoverageView = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  reviewId: ReviewId,
+  method: SecurityMethod,
+  methodStatement: Schema.String,
+  investigatedStatement: Schema.String,
+  unexaminedAttackClasses: Schema.Array(TrimmedNonEmptyString),
+  closedReason: Schema.NullOr(SecurityCoverageClosedReason),
+  units: Schema.Array(SecurityCoverageUnitView),
+});
+export type SecurityCoverageView = typeof SecurityCoverageView.Type;

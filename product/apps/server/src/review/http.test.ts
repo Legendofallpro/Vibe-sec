@@ -48,6 +48,7 @@ import * as Http from "./http.ts";
 import * as Engine from "./AutomatedReviewService.ts";
 import * as Settings from "./ReviewSettingsService.ts";
 import * as TargetSettings from "./security/TargetProfileSettingsService.ts";
+import * as CoverageLedger from "./security/CoverageLedger.ts";
 import * as Policy from "./EvidencePolicy.ts";
 import * as Reports from "./ReportRenderer.ts";
 import * as Source from "./SourceAccess.ts";
@@ -248,6 +249,11 @@ const setup = (
       }),
     );
     const boundaries = Layer.mergeAll(
+      Layer.succeed(CoverageLedger.CoverageLedger, {
+        propose: () => Effect.die("unused coverage proposal"),
+        close: () => Effect.void,
+        read: () => Effect.succeed({ units: [], closedReason: null, history: [] }),
+      }),
       sources,
       Layer.succeed(Engine.Profiles, { resolve: () => Effect.succeed(profile) }),
       Layer.succeed(Engine.ExecutionSelection, {
@@ -500,6 +506,25 @@ it.live("evidence_requires_scope", () =>
   }).pipe(Effect.scoped),
 );
 
+it.live("coverage_requires_scope", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          new Request("http://review.test/api/v1/reviews/known/coverage", {
+            headers: { authorization: `Bearer ${fixture.other.token}` },
+          }),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(403);
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
 const grant = (
   fixture: Effect.Success<ReturnType<typeof setup>>,
   operations: C.ReviewOperation[] = ["create", "read", "cancel", "evidence"],
@@ -557,6 +582,33 @@ it.live("authorized_review_records_and_one_time_tokens_are_not_http_cached", () 
       );
       expect(token.status).toBe(200);
       expect(token.headers.get("cache-control")).toBe("no-store");
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("coverage_reads_recorded_ledger_for_an_authorized_review", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const created = yield* create(fixture, input, "coverage-key");
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${created.id}/coverage`, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(yield* Effect.promise(() => response.json())).toMatchObject({
+        schemaVersion: 1,
+        reviewId: created.id,
+        method: "current",
+        units: [],
+        closedReason: null,
+      });
     } finally {
       yield* Effect.promise(() => fixture.dispose());
     }
