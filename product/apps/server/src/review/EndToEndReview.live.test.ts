@@ -53,6 +53,8 @@ import {
   CONSOLE_DB,
   CONSOLE_ROOT,
   DEEPSEEK_FIXTURE,
+  GO_ACCOUNT_DB,
+  GO_ACCOUNT_ROOT,
   E2E_FLAG,
   FLINT_FIXTURE,
   GLM_FIXTURE,
@@ -66,6 +68,7 @@ import {
   decodeBootstrap,
   fixtureModel,
   selectFreeModel,
+  selectGoModel,
 } from "./EndToEndReviewFixture.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 
@@ -121,6 +124,17 @@ const assertOwnedBootstrap = (bootstrap: ReturnType<typeof decodeBootstrap>) =>
       }
       NodeFS.mkdirSync(bootstrap.root, { mode: 0o700 });
       if (NodeFS.realpathSync(bootstrap.root) !== bootstrap.root) return refuse("RUN_ROOT_SYMLINK");
+      if (bootstrap.goAccount) {
+        // The owner prepares this Go-only OpenCode database; the test never reads their login.
+        for (const entry of [GO_ACCOUNT_ROOT, GO_ACCOUNT_DB]) {
+          if (NodeFS.lstatSync(entry).isSymbolicLink()) return refuse("GO_ACCOUNT_SYMLINK");
+        }
+        if ((NodeFS.statSync(GO_ACCOUNT_ROOT).mode & 0o077) !== 0)
+          return refuse("GO_ACCOUNT_NOT_OWNER_ONLY");
+        if (!NodeFS.statSync(GO_ACCOUNT_DB).isFile()) return refuse("GO_ACCOUNT_UNAVAILABLE");
+        NodeFS.copyFileSync(GO_ACCOUNT_DB, NodePath.join(bootstrap.root, "go-account.db"));
+        NodeFS.chmodSync(NodePath.join(bootstrap.root, "go-account.db"), 0o600);
+      }
       return bootstrap;
     },
     catch: (cause) => (cause instanceof Error ? cause : new Error("INVALID_E2E_LIVE_BOOTSTRAP")),
@@ -165,7 +179,9 @@ const makeOpenCodeServer = (bootstrap: NonNullable<ReturnType<typeof decodeBoots
         OPENCODE_CONFIG_DIR: path.join(bootstrap.root, "native-config"),
         OPENCODE_DB: bootstrap.consoleAccount
           ? CONSOLE_DB
-          : path.join(bootstrap.root, "native-data/account.db"),
+          : bootstrap.goAccount
+            ? path.join(bootstrap.root, "go-account.db")
+            : path.join(bootstrap.root, "native-data/account.db"),
         TMPDIR: path.join(bootstrap.root, "tmp"),
         OPENCODE_CONFIG_CONTENT: ENCODED(SAFE_CONFIG),
         OPENCODE_DISABLE_PROJECT_CONFIG: "1",
@@ -443,6 +459,12 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
       Effect.scoped(
         Effect.gen(function* () {
           const bootstrap = yield* assertOwnedBootstrap(decodeBootstrap(NodeProcess.env));
+          // The per-run copy of the Go account database never outlives the run.
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() =>
+              NodeFS.rmSync(NodePath.join(bootstrap.root, "go-account.db"), { force: true }),
+            ),
+          );
           const repositoryRoot = NodePath.join(bootstrap.root, "repository");
           const repository = buildThrowawayRepository(repositoryRoot);
           const repositoryPhysical = NodeFS.realpathSync(repositoryRoot);
@@ -457,7 +479,9 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
                 .list({ location })
                 .pipe(Effect.timeout("30 seconds"));
               expect(listed.location.directory).toBe(location.directory);
-              const model = selectFreeModel(listed.data, bootstrap.fixture);
+              const model = bootstrap.goAccount
+                ? selectGoModel(listed.data, bootstrap.fixture)
+                : selectFreeModel(listed.data, bootstrap.fixture);
               return {
                 version: connection.version,
                 model: fixtureModel(bootstrap.fixture),

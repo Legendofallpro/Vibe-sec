@@ -57,6 +57,18 @@ export const FLINT_FIXTURE: FreeModelFixture = Object.freeze({
 const FIXTURES = [GLM_FIXTURE, DEEPSEEK_FIXTURE, OPENROUTER_FIXTURE, FLINT_FIXTURE] as const;
 export const fixtureModel = (fixture: FreeModelFixture) => `${fixture.providerID}/${fixture.id}`;
 
+/**
+ * Opt-in paid OpenCode Go model for demo dry runs. OpenCode 2.2 keeps logins in its database,
+ * so the owner prepares an owner-only Go-only OpenCode database at GO_ACCOUNT_DB (see
+ * docs/operations/review-validation.md); each run uses a deleted-after copy.
+ */
+export const GO_MODEL_FLAG = "T3_REVIEW_E2E_GO_MODEL";
+export const GO_ACCOUNT_ROOT = `${SCRATCH_PARENT}/go-account`;
+export const GO_ACCOUNT_DB = `${GO_ACCOUNT_ROOT}/account.db`;
+export const GO_MODELS = ["deepseek-v4.1-flash", "deepseek-v4-pro"] as const;
+export const goFixture = (id: (typeof GO_MODELS)[number]): FreeModelFixture =>
+  Object.freeze({ providerID: "opencode-go", id, name: id });
+
 export interface CatalogEntry {
   readonly providerID: string;
   readonly id: string;
@@ -93,6 +105,7 @@ export interface E2EBootstrap {
   readonly dockerPath: string;
   readonly dockerHost: string;
   readonly consoleAccount: boolean;
+  readonly goAccount: boolean;
 }
 
 /**
@@ -111,8 +124,17 @@ export const decodeBootstrap = (
   if (flag === undefined) return undefined;
   if (flag !== "1") return refuse("INVALID_E2E_LIVE_OPT_IN");
   const selected = environment[FREE_MODEL_FLAG];
+  const goModel = environment[GO_MODEL_FLAG];
+  if (goModel !== undefined && !GO_MODELS.some((id) => id === goModel))
+    return refuse("INVALID_GO_MODEL");
+  if (goModel !== undefined && (selected !== undefined || environment[CONSOLE_FLAG] !== undefined))
+    return refuse("CONFLICTING_MODEL_ROUTE");
   const fixture =
-    selected === undefined ? GLM_FIXTURE : FIXTURES.find((entry) => entry.id === selected);
+    goModel !== undefined
+      ? goFixture(goModel as (typeof GO_MODELS)[number])
+      : selected === undefined
+        ? GLM_FIXTURE
+        : FIXTURES.find((entry) => entry.id === selected);
   if (fixture === undefined) return refuse("INVALID_FREE_MODEL");
   const root = environment[ROOT_FLAG];
   if (
@@ -135,7 +157,8 @@ export const decodeBootstrap = (
   if (
     Object.keys(environment).some(
       (key) =>
-        key.startsWith("T3_REVIEW_E2E_") && ![E2E_FLAG, ROOT_FLAG, CONSOLE_FLAG].includes(key),
+        key.startsWith("T3_REVIEW_E2E_") &&
+        ![E2E_FLAG, ROOT_FLAG, CONSOLE_FLAG, GO_MODEL_FLAG].includes(key),
     ) ||
     Object.keys(environment).some((key) => key.startsWith("T3_OPENCODE_MODEL_"))
   )
@@ -148,10 +171,31 @@ export const decodeBootstrap = (
     dockerPath,
     dockerHost,
     consoleAccount: consoleFlag === "1",
+    goAccount: goModel !== undefined,
   };
 };
 
 /** A free-looking name is insufficient: every declared token/cache tier must be zero. */
+/** A paid Go model is selected by exact provider and id; it must be enabled and tool-capable. */
+export const selectGoModel = <T extends CatalogEntry>(
+  models: ReadonlyArray<T>,
+  fixture: FreeModelFixture,
+): T => {
+  const matches = models.filter(
+    (model) => model.providerID === fixture.providerID && model.id === fixture.id,
+  );
+  const model = matches[0];
+  if (
+    matches.length !== 1 ||
+    !model ||
+    !model.enabled ||
+    !["alpha", "beta", "active"].includes(model.status) ||
+    !model.capabilities.tools
+  )
+    return refuse("GO_TOOL_MODEL_UNAVAILABLE");
+  return model;
+};
+
 export const selectFreeModel = <T extends CatalogEntry>(
   models: ReadonlyArray<T>,
   fixture: FreeModelFixture,
