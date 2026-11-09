@@ -234,21 +234,35 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
               "SEMANTIC_CASE_AMBIGUOUS",
               "The named check case matches multiple reported cases; its interpretation is unavailable.",
             );
+          // Each fixed reason names one rule so a repair attempt can correct exactly that mistake.
+          const unbound = (reason: string) =>
+            Runner.error(
+              "INVALID_OUTPUT",
+              `The named case or assertion is not unambiguously bound to the witness: ${reason}`,
+            );
+          if (check.resultArtifactId !== observation.resultArtifactId)
+            return yield* unbound("resultArtifactId must be the observation's result artifact.");
+          if (matches.length !== 1)
+            return yield* unbound(
+              "file and name must equal exactly one reported test case of the observation.",
+            );
+          if (!check.assertion.trim() || !check.inputs.trim() || !check.setup.trim())
+            return yield* unbound("assertion, inputs and setup must be non-empty.");
+          if (!["investigation", "challenge"].includes(verified.producer.role))
+            return yield* unbound(
+              "the observation must come from an investigation or challenge check.",
+            );
           if (
-            check.resultArtifactId !== observation.resultArtifactId ||
-            matches.length !== 1 ||
-            !check.assertion.trim() ||
-            !check.inputs.trim() ||
-            !check.setup.trim() ||
-            !["investigation", "challenge"].includes(verified.producer.role) ||
             assessment.requirementIds.some(
               (id) => !verified.result.request.assertionRequirementIds.includes(id),
-            ) ||
-            !verified.sourceText.includes(check.assertion)
+            )
           )
-            return yield* Runner.error(
-              "INVALID_OUTPUT",
-              "The named case or assertion is not unambiguously bound to the witness.",
+            return yield* unbound(
+              "every requirementId must be one the check request's assertions were registered for.",
+            );
+          if (!verified.sourceText.includes(check.assertion))
+            return yield* unbound(
+              "assertion must be copied verbatim from the checked test source.",
             );
           return verified;
         });

@@ -557,11 +557,14 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
       Effect.scoped(
         Effect.gen(function* () {
           const bootstrap = yield* assertOwnedBootstrap(decodeBootstrap(NodeProcess.env));
-          // The per-run copy of the Go account database never outlives the run.
+          // The per-run copy of the Go account database, and SQLite's side files, never outlive the run.
           yield* Effect.addFinalizer(() =>
-            Effect.sync(() =>
-              NodeFS.rmSync(NodePath.join(bootstrap.root, "go-account.db"), { force: true }),
-            ),
+            Effect.sync(() => {
+              for (const suffix of ["", "-wal", "-shm", "-journal"])
+                NodeFS.rmSync(NodePath.join(bootstrap.root, `go-account.db${suffix}`), {
+                  force: true,
+                });
+            }),
           );
           const repositoryRoot = NodePath.join(bootstrap.root, "repository");
           const repository = buildThrowawayRepository(repositoryRoot, bootstrap.scenario);
