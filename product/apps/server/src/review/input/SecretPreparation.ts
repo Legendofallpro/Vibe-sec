@@ -655,6 +655,15 @@ const make = Effect.gen(function* () {
     let generation: string | null = null;
     // Admission is bounded by distinct content, not by how many origins name the same bytes.
     const admitted = new Map<string, number>();
+    const scans = new Map<
+      string,
+      {
+        readonly reason: C.PreparationReason | null;
+        readonly spans: ReadonlyArray<C.SecretSpan>;
+        readonly values: ReadonlyArray<{ readonly value: string; readonly ruleId: string }>;
+        readonly process: C.SecretPreparationObservationV1["process"];
+      }
+    >();
     const vocabulary = new Map<string, string>();
     interface Entry {
       readonly material: SecretMaterial;
@@ -1082,7 +1091,15 @@ const make = Effect.gen(function* () {
               readonly values: ReadonlyArray<{ readonly value: string; readonly ruleId: string }>;
             };
             let process: C.SecretPreparationObservationV1["process"];
-            {
+            // The scanner is deterministic for one input under this job's fixed rules, and its input is
+            // already masked with the current detected-value vocabulary, so a new detection changes the
+            // input and forces a fresh scan. Reusing an exact repeat keeps resent provider history from
+            // draining the job's scanner budget; each origin still records its own observation.
+            const cachedScan = scans.get(scannerInputDigest);
+            if (cachedScan) {
+              parsed = cachedScan;
+              process = cachedScan.process;
+            } else {
               const scanned = yield* scanner
                 .run(
                   {
@@ -1125,6 +1142,8 @@ const make = Effect.gen(function* () {
                 stderrBytes: scanned.stderrBytes,
                 truncated: scanned.truncated,
               };
+              // Only a completed, parsed scan is reusable; timeouts and failures are retried.
+              if (parsed.reason === null) scans.set(scannerInputDigest, { ...parsed, process });
             }
             reason = parsed.reason;
             if (reason === null) {
@@ -1542,6 +1561,7 @@ const make = Effect.gen(function* () {
             closed = true;
             entries.clear();
             admitted.clear();
+            scans.clear();
             vocabulary.clear();
             generation = null;
             yield* guard.close();

@@ -839,7 +839,7 @@ it.effect("detected_values_invalidate_still_unsent_view_revisions", () =>
       const text = "prefix detected-secret tail";
       const requirements = [
         { ...job.input.requirements[0]!, text, digest: hash(text) },
-        { ...job.input.requirements[0]!, id: "other", text, digest: hash(text) },
+        { ...job.input.requirements[0]!, id: "other", text: `${text} `, digest: hash(`${text} `) },
       ];
       const seeded = yield* seedFor(text, "automatic", requirements);
       let calls = 0;
@@ -857,7 +857,7 @@ it.effect("detected_values_invalidate_still_unsent_view_revisions", () =>
           const second = yield* Session.materialFromString(
             job.id,
             { kind: "requirement", requirementIndex: 1, field: "text" },
-            text,
+            `${text} `,
           );
           const old = yield* session.prepare(
             first,
@@ -1304,7 +1304,8 @@ it.effect("exact_source_grants_are_required_before_private_io", () =>
           expect(
             (yield* session.prepare(material, window, new AbortController().signal, sink)).state,
           ).toBe("prepared");
-          expect(calls).toBe(2);
+          // The identical input reuses the completed scan; the grant still gated a new observation.
+          expect(calls).toBe(1);
           const latest = (yield* seeded.preparation.list(job.id)).at(-1)!;
           expect(latest.taskId).toBe(fresh.id);
           expect(latest.materialId).toBe(material.id);
@@ -1946,8 +1947,8 @@ it.effect("failed_detected_value_revision_cannot_leave_an_unsent_view_usable", (
         requirements = [0, 1].map((index) => ({
           ...job.input.requirements[0]!,
           id: `req-${index}`,
-          text,
-          digest: hash(text),
+          text: index === 0 ? text : `${text} `,
+          digest: hash(index === 0 ? text : `${text} `),
         }));
       const seeded = yield* seedFor(text, "automatic", requirements),
         sql = yield* SqlClient.SqlClient;
@@ -1973,7 +1974,7 @@ it.effect("failed_detected_value_revision_cannot_leave_an_unsent_view_usable", (
           const second = yield* Session.materialFromString(
             job.id,
             { kind: "requirement", requirementIndex: 1, field: "text" },
-            text,
+            `${text} `,
           );
           expect(
             (yield* Effect.result(
@@ -2207,8 +2208,8 @@ it.effect("stale_captured_body_is_refused_after_detected_value_revision", () =>
       const requirements = [0, 1].map((index) => ({
         ...job.input.requirements[0]!,
         id: `req-${index}`,
-        text,
-        digest: hash(text),
+        text: index === 0 ? text : `${text} `,
+        digest: hash(index === 0 ? text : `${text} `),
       }));
       const seeded = yield* seedFor(text, "automatic", requirements),
         sql = yield* SqlClient.SqlClient;
@@ -2228,7 +2229,7 @@ it.effect("stale_captured_body_is_refused_after_detected_value_revision", () =>
           const second = yield* Session.materialFromString(
             job.id,
             { kind: "requirement", requirementIndex: 1, field: "text" },
-            text,
+            `${text} `,
           );
           const old = yield* session.prepare(
             first,
@@ -2333,7 +2334,8 @@ it.effect.each([
               ),
               "z",
             ]
-          : [`prefix ${secret} tail`, `prefix ${secret} tail`];
+          : // Different bytes so the second unit is scanned rather than reusing the first scan.
+            [`prefix ${secret} tail`, `prefix ${secret} tail `];
       const requirements = texts.map((text, index) => ({
         ...job.input.requirements[0]!,
         id: `req-${index}`,
