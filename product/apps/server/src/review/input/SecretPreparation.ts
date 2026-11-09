@@ -880,7 +880,6 @@ const make = Effect.gen(function* () {
       inputOwned: InputChildSink,
     ) =>
       Effect.gen(function* () {
-        const admittedAt = yield* Clock.currentTimeMillis;
         if (!(supplied.bytes instanceof Uint8Array) || supplied.bytes.byteLength > 4 * 1024 * 1024)
           return yield* error("material-over-4mib");
         const origin = yield* decode(C.PreparationOriginV1, supplied.origin);
@@ -890,8 +889,12 @@ const make = Effect.gen(function* () {
           origin,
           bytes: supplied.bytes.slice(),
         };
+        // Time starts once this preparation holds the lock: queued preparations would otherwise each be
+        // charged for every scan ahead of them and drain the job's shared scanner budget.
+        let admittedAt = 0;
         return yield* mutex.withPermit(
           Effect.gen(function* () {
+            admittedAt = yield* Clock.currentTimeMillis;
             const { task, taskDeadline, jobDeadline } = yield* admission(captured);
             const rawDigest = hash(material.bytes);
             if (

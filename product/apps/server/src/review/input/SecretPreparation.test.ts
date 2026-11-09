@@ -3008,3 +3008,45 @@ it.effect("prepared_same_task_context_read_and_search_reuse_exact_refs_without_s
     }),
   );
 });
+it.effect("queued_preparations_are_not_charged_for_waiting_behind_other_scans", () =>
+  database(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(0);
+      const seeded = yield* seedFor("safe");
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          // Thirty queued scans of 100 ms take 3 s; charging each one for the wait ahead of it
+          // would cost about 46 s and exhaust the 30 s detailed-review scanner budget.
+          const materials = yield* Effect.forEach(
+            Array.from({ length: 30 }, (_, index) => index),
+            (index) =>
+              Session.materialFromString(
+                job.id,
+                { kind: "task-text", taskId: task.id, field: `candidate.${index}.claim` },
+                `queued text ${index}`,
+              ),
+          );
+          const results = yield* Effect.forEach(
+            materials,
+            (material) =>
+              Effect.result(
+                session.prepare(material, defaultWindow, new AbortController().signal, sink),
+              ),
+            { concurrency: "unbounded" },
+          );
+          expect(
+            results.map((result) => (result._tag === "Success" ? result.success.state : "failed")),
+          ).toEqual(Array.from({ length: 30 }, () => "prepared"));
+          yield* session.close();
+        }),
+        {
+          acquire: () => TestClock.adjust(100).pipe(Effect.as(childFor(Buffer.from("[]"), 0))),
+        },
+      );
+    }),
+  ),
+);
