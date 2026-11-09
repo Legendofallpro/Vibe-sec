@@ -42,6 +42,7 @@ import * as InvestigationInputSource from "./security/InvestigationInputSource.t
 import * as Guidance from "./security/Guidance.ts";
 import * as Engine from "./AutomatedReviewService.ts";
 import { diagnoseReview } from "./diagnostics/DiagnosticRuntime.ts";
+import * as Advisory from "./diagnostics/AdvisoryStore.ts";
 import * as Diagnostics from "./diagnostics/DiagnosticService.ts";
 import * as Guard from "./input/CredentialGuard.ts";
 import * as PreparationRig from "./testkit/PreparationRig.ts";
@@ -64,6 +65,7 @@ const decodeFixtureSnapshotId = Schema.decodeUnknownSync(C.SnapshotId);
 const decodeFixtureJsonObject = Schema.decodeUnknownSync(C.JsonObject);
 const decodeFixtureObservationId = Schema.decodeUnknownSync(C.ObservationId);
 const decodeFixtureCheckObservation = Schema.decodeUnknownSync(C.CheckObservation);
+const decodeFixtureDiagnosticObservation = Schema.decodeUnknownSync(C.DiagnosticObservation);
 const decodeFixtureProtectionAssessment = Schema.decodeUnknownSync(C.ProtectionAssessment);
 
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -5030,6 +5032,171 @@ it.effect("diagnostic leads reach investigation and do not become findings", () 
       expect(decisions.every((decision) => decision.findingId === findingId)).toBe(true);
       expect(timeouts.some((timeout) => timeout > 0 && timeout <= 60_000)).toBe(true);
       expect(timeouts.some((timeout) => timeout >= 900_000)).toBe(false);
+    } finally {
+      yield* test.dispose();
+    }
+  }),
+);
+
+it.effect("second_review_of_same_snapshot_completes_with_diagnostics", () =>
+  Effect.gen(function* () {
+    const semgrep = semgrepEvalReport("matched the same snapshot");
+    let findingId: C.FindingId | null = null;
+    const completed = (artifact: C.RoleArtifact, task: C.RoleTask): C.RunnerResult => ({
+      status: "completed",
+      artifact,
+      actualConnectionId: task.route.connectionId,
+      actualModel: "observed-model",
+      usage: { controllableRequests: 1 },
+      remoteStop: "confirmed",
+    });
+    const test = yield* setup({
+      sourceFilename: "app.ts",
+      preparedContext: { key: "repeat-review", binary: "YmluYXJ5", received: () => Effect.void },
+      diagnose: (job, session, signal, store, limits) =>
+        diagnoseReview({
+          job,
+          session,
+          signal,
+          store,
+          limits,
+          advisories: Advisory.AdvisoryCache.of({
+            read: () => Effect.succeed({ digest: null, refreshedAt: null }),
+            commit: () => Effect.die("A review scan does not refresh advisories."),
+          }),
+          containers: Diagnostics.DiagnosticContainers.of({
+            run: (request) =>
+              Effect.succeed({
+                tool: request.tool,
+                exitCode: 0,
+                termination: "exited" as const,
+                stdout: request.tool === "semgrep-ce" ? semgrep : JSON.stringify({ results: [] }),
+                stderr: "",
+                truncated: false,
+                toolVersion: request.toolVersion,
+                imageDigest: request.imageDigest,
+              }),
+          }),
+        }).pipe(
+          // Artifact identity is this test's subject; scanner coverage policy is exercised by
+          // the diagnostic integration tests. One non-code captured file makes the real scan
+          // partial, which is not the failure under test.
+          Effect.map(() => ({ partial: false })),
+        ),
+      dispatch: (task, tools, _input, _signal, store) =>
+        Effect.gen(function* () {
+          const snapshot = yield* store.getSnapshot(task.snapshotId);
+          const reviewedPaths = snapshot?.files.map((file) => file.path) ?? [];
+          if (task.role === "discovery") {
+            const source = yield* tools.invoke(
+              "snapshot.read",
+              { snapshot: "task", path: "app.ts" },
+              task,
+            );
+            const candidate = decodeSubmittedCandidate(
+              yield* tools.invoke(
+                "finding.submit",
+                { ...candidateProposal, sourceArtifactIds: [decodeArtifactId(source.artifactId)] },
+                task,
+              ),
+            );
+            findingId = candidate.id;
+            return completed(
+              {
+                role: "discovery",
+                candidates: [candidate],
+                reviewedPaths,
+                unreviewedPaths: [],
+              },
+              task,
+            );
+          }
+          if (task.role === "investigation")
+            return completed(
+              {
+                role: "investigation",
+                findingId: findingId!,
+                requirementIds: [],
+                sourceArtifactIds: [],
+                checkRequests: [],
+                assumptions: [],
+                conflicts: [],
+              },
+              task,
+            );
+          if (task.role === "challenge")
+            return completed({ role: "challenge", findingId: findingId!, objections: [] }, task);
+          return completed(
+            {
+              role: "reporting",
+              narrative: "The recorded source shows a null return.",
+              findingIds: findingId ? [findingId] : [],
+              observationIds: [],
+            },
+            task,
+          );
+        }),
+    });
+    try {
+      const first = yield* test.service.create(test.input, principal, "repeat-review-first");
+      yield* test.service.drain();
+      const second = yield* test.service.create(test.input, principal, "repeat-review-second");
+      yield* test.service.drain();
+
+      // Both reviews really did observe one immutable snapshot, not two captures.
+      expect(first.id).not.toBe(second.id);
+      expect(first.snapshotId).toBe(second.snapshotId);
+      expect((yield* test.service.inspect(first.id, principal)).state).toBe("completed");
+      expect((yield* test.service.inspect(second.id, principal)).state).toBe("completed");
+
+      const eventsFor = (id: C.ReviewId) => test.run(test.rig.store.events(id));
+      const firstEvents = yield* eventsFor(first.id);
+      const secondEvents = yield* eventsFor(second.id);
+      expect(firstEvents.some((event) => event.payload.code === "DIAGNOSTIC_FAILED")).toBe(false);
+      expect(secondEvents.some((event) => event.payload.code === "DIAGNOSTIC_FAILED")).toBe(false);
+
+      const retainedFor = (events: ReadonlyArray<C.ReviewEvent>) =>
+        events
+          .filter((event) => event.type === "diagnostic.retained")
+          .map((event) => decodeArtifactId(String(event.payload.artifactId)));
+      const leadsFor = (events: ReadonlyArray<C.ReviewEvent>) =>
+        events
+          .filter((event) => event.type === "diagnostic.leads")
+          .map((event) => decodeArtifactId(String(event.payload.artifactId)));
+      const firstRetained = retainedFor(firstEvents);
+      const secondRetained = retainedFor(secondEvents);
+      const firstLeads = leadsFor(firstEvents);
+      const secondLeads = leadsFor(secondEvents);
+      expect(firstRetained).toHaveLength(2);
+      expect(secondRetained).toHaveLength(2);
+      expect(firstLeads).toHaveLength(1);
+      expect(secondLeads).toHaveLength(1);
+      // The observation and leads artifacts are scoped to their own review.
+      expect(firstRetained.filter((id) => secondRetained.includes(id))).toEqual([]);
+      expect(firstLeads.filter((id) => secondLeads.includes(id))).toEqual([]);
+
+      const rawIdsFor = (reviewId: C.ReviewId, retained: ReadonlyArray<C.ArtifactId>) =>
+        Effect.gen(function* () {
+          const rawIds: string[] = [];
+          for (const artifactId of retained) {
+            const artifact = yield* test.rig.store.getArtifact(artifactId);
+            expect(artifact?.kind).toBe("diagnostic-observation");
+            expect(artifact?.reviewId).toBe(reviewId);
+            const observation = decodeFixtureDiagnosticObservation(artifact!.content);
+            for (const rawId of observation.artifactIds) {
+              rawIds.push(rawId);
+              const raw = yield* test.rig.store.getArtifact(rawId);
+              // Raw scanner bytes are content-addressed and shared, never review-owned.
+              expect(raw?.kind).toBe("diagnostic-raw");
+              expect(raw?.reviewId).toBeNull();
+            }
+          }
+          return rawIds;
+        });
+      const firstRaw = yield* rawIdsFor(first.id, firstRetained);
+      const secondRaw = yield* rawIdsFor(second.id, secondRetained);
+      expect(firstRaw.sort()).toEqual(secondRaw.sort());
+      expect(new Set(firstRaw).size).toBeGreaterThan(0);
     } finally {
       yield* test.dispose();
     }

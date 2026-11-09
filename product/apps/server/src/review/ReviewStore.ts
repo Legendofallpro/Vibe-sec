@@ -832,7 +832,7 @@ const make = Effect.gen(function* () {
           !observation.artifactIds.includes(alert.rawArtifactId) ||
           !raw ||
           raw.kind !== "diagnostic-raw" ||
-          raw.reviewId !== task.reviewId ||
+          (raw.reviewId !== null && raw.reviewId !== task.reviewId) ||
           raw.snapshotId !== task.snapshotId ||
           raw.digest !== Result.digest(Result.canonicalJson(raw.content))
         )
@@ -1130,10 +1130,12 @@ const make = Effect.gen(function* () {
   const putArtifact = Effect.fn("ReviewStore.putArtifact")(function* (input: StoredArtifact) {
     const artifact = yield* decode(StoredArtifact, input);
     if (artifact.reviewId === null) {
-      if (artifact.kind !== "source")
+      // Sealed source and raw diagnostic bytes are content-addressed facts about one snapshot.
+      // They are shared by every review of that snapshot; only review-owned records carry an id.
+      if (artifact.kind !== "source" && artifact.kind !== "diagnostic-raw")
         return yield* error(
           "ownership",
-          "Only source artifacts may precede review acceptance.",
+          "Only source and raw diagnostic artifacts may be review-neutral.",
           "reviewId",
         );
       if (!(yield* read("review_snapshots", artifact.snapshotId, C.SourceSnapshot)))
