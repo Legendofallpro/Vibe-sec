@@ -1406,16 +1406,121 @@ it.effect.each(recordedMistakes)(
     );
   },
 );
-it.effect("focused validation still rejects an invalid role artifact schema", () => {
-  const rig = fixture({ role: "challenge", finding: focusedFinding });
-  return rig.use(({ store, task }) =>
-    Effect.gen(function* () {
-      const result = yield* Effect.result(Tools.validateFocusedArtifact(store, task, {}));
-      expect(result._tag).toBe("Failure");
-      if (result._tag === "Failure")
-        expect(result.failure.message).toBe(
-          "The role output does not match the required RoleArtifact schema.",
+const roleArtifactSchemaMistakes = [
+  {
+    name: "a missing required key",
+    role: "challenge" as const,
+    finding: focusedFinding,
+    invalid: { role: "challenge", objections: [] },
+    expected:
+      "The role output does not match the required RoleArtifact schema: missing required key at findingId",
+  },
+  {
+    name: "a wrong type",
+    role: "challenge" as const,
+    finding: focusedFinding,
+    invalid: { role: "challenge", findingId: 42, objections: [] },
+    expected:
+      "The role output does not match the required RoleArtifact schema: wrong type at findingId",
+  },
+  {
+    name: "an undeclared key",
+    role: "discovery" as const,
+    finding: undefined,
+    invalid: {
+      role: "discovery",
+      candidates: [
+        {
+          id: focusedFinding.id,
+          type: "production_defect",
+          claim: "registered claim",
+          conditions: "registered conditions",
+          expected: "registered expected",
+          path: "app.ts",
+          line: 1,
+          requirementIds: [],
+          sourceArtifactIds: [],
+          severity: "high",
+        },
+      ],
+      reviewedPaths: [],
+      unreviewedPaths: [],
+    },
+    expected:
+      "The role output does not match the required RoleArtifact schema: an undeclared key under candidates[0]",
+  },
+  {
+    name: "an invalid literal",
+    role: "challenge" as const,
+    finding: focusedFinding,
+    invalid: {
+      role: "challenge",
+      findingId: focusedFinding.id,
+      objections: [],
+      semanticAssessment: { interpretation: "not-a-declared-literal" },
+    },
+    expected:
+      "The role output does not match the required RoleArtifact schema: invalid literal at semanticAssessment.interpretation",
+  },
+  {
+    name: "a length or limit violation",
+    role: "investigation" as const,
+    finding: focusedFinding,
+    invalid: {
+      role: "investigation",
+      findingId: focusedFinding.id,
+      requirementIds: [],
+      sourceArtifactIds: [],
+      checkRequests: [],
+      assumptions: [],
+      conflicts: [],
+      impactAssessment: { impact: "", severity: "high" },
+    },
+    expected:
+      "The role output does not match the required RoleArtifact schema: a length or limit violation at impactAssessment.impact",
+  },
+];
+it.effect.each(roleArtifactSchemaMistakes)(
+  "role artifact schema repair reason reports $name",
+  ({ role, finding, invalid, expected }) => {
+    const rig = fixture({ role, ...(finding === undefined ? {} : { finding }) });
+    return rig.use(({ store, task }) =>
+      Effect.gen(function* () {
+        const result = yield* Effect.result(Tools.validateFocusedArtifact(store, task, invalid));
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure") {
+          expect(result.failure.code).toBe("INVALID_OUTPUT");
+          expect(result.failure.message).toBe(expected);
+        }
+      }),
+    );
+  },
+);
+it.effect(
+  "role artifact schema repair reason never echoes model values or undeclared key names",
+  () => {
+    const rig = fixture({ role: "challenge", finding: focusedFinding });
+    const modelValue = "model-supplied-string-value";
+    const undeclaredKey = "undeclaredModelKeyName";
+    return rig.use(({ store, task }) =>
+      Effect.gen(function* () {
+        const result = yield* Effect.result(
+          Tools.validateFocusedArtifact(store, task, {
+            role: "challenge",
+            findingId: modelValue,
+            objections: [],
+            [undeclaredKey]: modelValue,
+          }),
         );
-    }),
-  );
-});
+        expect(result._tag).toBe("Failure");
+        if (result._tag === "Failure") {
+          expect(result.failure.message).toBe(
+            "The role output does not match the required RoleArtifact schema: an undeclared key at the top level",
+          );
+          expect(result.failure.message).not.toContain(modelValue);
+          expect(result.failure.message).not.toContain(undeclaredKey);
+        }
+      }),
+    );
+  },
+);
