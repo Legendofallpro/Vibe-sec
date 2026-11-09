@@ -6,6 +6,7 @@ import { HttpApiBuilder } from "effect/unstable/httpapi";
 import * as Config from "../config.ts";
 import * as Auth from "../auth/EnvironmentAuth.ts";
 import * as Engine from "./AutomatedReviewService.ts";
+import * as FindingProjectionService from "./FindingProjection.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Settings from "./ReviewSettingsService.ts";
 import * as TargetSettings from "./security/TargetProfileSettingsService.ts";
@@ -132,6 +133,9 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
     const authority = yield* Authority.ReviewAuthority;
     const settings = yield* Settings.ReviewSettingsService;
     const store = yield* Store.ReviewStore;
+    const findingProjection = yield* Effect.serviceOption(
+      FindingProjectionService.FindingProjection,
+    );
     const coverageLedger = yield* Effect.serviceOption(CoverageLedgerService.CoverageLedger);
     const targetSettings = yield* Effect.serviceOption(TargetSettings.TargetProfileSettingsService);
     const withTargets = <A, R>(
@@ -284,6 +288,21 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
           authority
             .forJob(params.reviewId, "read")
             .pipe(Effect.flatMap((principal) => reviews.findings(params.reviewId, principal))),
+        ),
+      )
+      .handle("findingViews", ({ query }) =>
+        read(
+          Effect.gen(function* () {
+            yield* authority.forRepository(query.repositoryId, "read");
+            if (Option.isNone(findingProjection))
+              return yield* new C.ReviewError({
+                code: "FINDING_VIEWS_UNAVAILABLE",
+                message: "Recorded finding views are unavailable.",
+                field: null,
+                retry: "none",
+              });
+            return yield* findingProjection.value.list(query.repositoryId);
+          }),
         ),
       )
       .handle("coverage", ({ params }) =>

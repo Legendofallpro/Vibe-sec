@@ -28,6 +28,14 @@ export const monitorHttpApiLayer = HttpApiBuilder.group(
         } satisfies C.ReviewPrincipal;
       });
     return handlers
+      .handle("listMonitors", ({ query }) =>
+        read(
+          (query.repositoryId === undefined
+            ? authority.readList()
+            : authority.forRepository(query.repositoryId, "read")
+          ).pipe(Effect.flatMap((principal) => monitors.list(principal, query.repositoryId))),
+        ),
+      )
       .handle("createMonitor", ({ payload }) =>
         mutation(
           admin(payload.repositoryId).pipe(

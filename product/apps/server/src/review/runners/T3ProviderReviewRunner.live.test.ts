@@ -138,8 +138,8 @@ const HTTP_LIMIT = 32;
 const CONTROL_HTTP_LIMIT = 20;
 const CLEANUP_HTTP_LIMIT = 12;
 const NATIVE_REALPATH = "/opt/homebrew/lib/node_modules/@opencode/cli/bin/opencode.exe";
-const NATIVE_SHA256 = "d8a65dd253dbea759ae0dd829792ff219b40178c7decffea822430a4d1ccadb3";
-const VERSION = "2.1.4";
+const NATIVE_SHA256 = "90e4d03597b03d2051b65b4d793467764e55bacd8e22bf4824479c7233ea0e15";
+const VERSION = "2.2.6";
 const CONTROL_MS = 115_000;
 const CLEANUP_MS = 60_000;
 const EVIDENCE_MS = 5_000;
@@ -2231,7 +2231,7 @@ describe.runIf(process.env[FLAG] !== undefined)(
   "opt-in native binding/control/host preflight",
   () => {
     it.live(
-      "observes one exact 2.1.4 server without model or source work",
+      "observes one exact pinned server without model or source work",
       () => preflight("control-only"),
       185_000,
     );

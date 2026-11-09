@@ -24,7 +24,7 @@ export class RequirementChallenge extends Context.Service<
     readonly assess: (
       candidate: C.Candidate,
       snapshotId: C.SnapshotId,
-    ) => Effect.Effect<RequirementChallengeAssessment, C.ReviewError>;
+    ) => Effect.Effect<RequirementChallengeAssessment, C.ReviewError, ProtectionReview>;
   }
 >()("t3/review/specialist/RequirementChallenge") {}
 
@@ -43,11 +43,11 @@ const decodeSnapshotId = Schema.decodeUnknownEffect(C.SnapshotId);
 const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
   const verification = yield* Policy.RequirementVerification;
-  const { reviewId } = yield* ProtectionReview;
   const assess = Effect.fn("RequirementChallenge.assess")(function* (
     rawCandidate: C.Candidate,
     rawSnapshotId: C.SnapshotId,
   ) {
+    const { reviewId } = yield* ProtectionReview;
     const candidate = yield* decodeCandidate(rawCandidate).pipe(Effect.mapError(denied));
     const snapshotId = yield* decodeSnapshotId(rawSnapshotId).pipe(Effect.mapError(denied));
     const job = yield* store.get(reviewId);

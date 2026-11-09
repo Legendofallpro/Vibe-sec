@@ -1,9 +1,10 @@
 import * as NodeCrypto from "node:crypto";
-import { Context, Effect, Layer, Schema } from "effect";
+import { Context, Effect, Layer, Option, Schema } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as C from "@t3tools/contracts";
 import * as F from "../../../../packages/contracts/src/review/freshness.ts";
 import * as Store from "./ReviewStore.ts";
+import * as Protection from "./specialist/ProtectionInvestigator.ts";
 import * as Result from "./worker/VitestResult.ts";
 
 const Identity = Schema.Struct({
@@ -27,6 +28,7 @@ const denied = () =>
 const parseIdentity = Schema.decodeUnknownEffect(Schema.fromJsonString(Identity));
 const parseEntry = Schema.decodeUnknownEffect(Schema.fromJsonString(Entry));
 const findingId = Schema.decodeUnknownSync(C.FindingId);
+const decodeProtectionAssessment = Schema.decodeUnknownEffect(C.ProtectionAssessment);
 const same = (a: unknown, b: unknown) => Result.canonicalJson(a) === Result.canonicalJson(b);
 /** Full investigation-group comparison deliberately includes callers and setup files, not only citations. */
 const relevantInputs = (snapshot: C.SourceSnapshot) => ({
@@ -57,6 +59,9 @@ export class FindingProjection extends Context.Service<
       reviewId: C.ReviewId,
       snapshotId: C.SnapshotId,
       observations: ReadonlyArray<C.ObservationId>,
+    ) => Effect.Effect<ReadonlyArray<F.FindingView>, C.ReviewError>;
+    readonly list: (
+      repositoryId: string,
     ) => Effect.Effect<ReadonlyArray<F.FindingView>, C.ReviewError>;
     readonly assessApplicability: (
       findingId: C.FindingId,
@@ -149,6 +154,22 @@ const make = Effect.gen(function* () {
           same(candidate.requirementIds, identity.requirementIds));
       if (sharesAnchor || sharesPathAndRequirement) relatedFindingIds.push(findingId(other.id));
     }
+    // Protection evidence is recorded per review and finding; a historical revision keeps its own
+    // assessment and never inherits the current run's specialist result.
+    let protection: C.ProtectionAssessment | undefined;
+    if (applicable) {
+      const artifact = yield* store.getArtifact(
+        Protection.assessmentArtifactId(applicable.reviewId, applicable.decision.findingId),
+      );
+      if (
+        artifact?.kind === "protection-assessment" &&
+        artifact.reviewId === applicable.reviewId &&
+        artifact.snapshotId === applicable.snapshotId
+      ) {
+        const decoded = yield* decodeProtectionAssessment(artifact.content).pipe(Effect.option);
+        if (Option.isSome(decoded)) protection = decoded.value;
+      }
+    }
     return {
       id,
       relatedFindingIds,
@@ -157,10 +178,17 @@ const make = Effect.gen(function* () {
       applicability,
       currentObservationIds,
       currentDecision: applicable?.decision ?? null,
+      ...(protection ? { protection } : {}),
     } satisfies F.FindingView;
   });
   const append = (id: C.FindingId, key: string, entry: typeof Entry.Type) =>
     sql`INSERT INTO review_finding_history (finding_id, entry_key, body) VALUES (${id}, ${key}, ${Result.canonicalJson(entry)})`;
+  const list = Effect.fn("FindingProjection.list")(function* (repositoryId: string) {
+    const rows = yield* sql<{
+      id: string;
+    }>`SELECT id FROM review_finding_identities WHERE repository_id = ${repositoryId} ORDER BY id`;
+    return yield* Effect.forEach(rows, (row) => view(findingId(row.id)));
+  }, Effect.mapError(denied));
   const apply = Effect.fn("FindingProjection.apply")(function* (
     reviewId: C.ReviewId,
     snapshotId: C.SnapshotId,
@@ -263,6 +291,6 @@ const make = Effect.gen(function* () {
       yield* append(id, `dismissal-${NodeCrypto.randomUUID()}`, { kind: "dismissal", dismissed });
     return yield* view(id);
   }, transaction);
-  return FindingProjection.of({ apply, assessApplicability, correct, setDismissed });
+  return FindingProjection.of({ apply, list, assessApplicability, correct, setDismissed });
 });
 export const layer = Layer.effect(FindingProjection, make);

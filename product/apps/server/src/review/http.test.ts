@@ -46,6 +46,7 @@ import * as Store from "./ReviewStore.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Http from "./http.ts";
 import * as Engine from "./AutomatedReviewService.ts";
+import * as FindingProjection from "./FindingProjection.ts";
 import * as Settings from "./ReviewSettingsService.ts";
 import * as TargetSettings from "./security/TargetProfileSettingsService.ts";
 import * as CoverageLedger from "./security/CoverageLedger.ts";
@@ -77,6 +78,7 @@ const decodeFixtureJsonObjectArray = Schema.decodeUnknownSync(Schema.Array(C.Jso
 const decodeFixtureJsonObject = Schema.decodeUnknownSync(C.JsonObject);
 const decodeFixtureCandidate = Schema.decodeUnknownSync(C.Candidate);
 const decodeFixtureCandidateArray = Schema.decodeUnknownSync(Schema.Array(C.Candidate));
+const decodeFixtureFindingViews = Schema.decodeUnknownSync(Schema.Array(C.FindingView));
 const decodeFixturePreparationArtifacts = Schema.decodeUnknownSync(
   Schema.Struct({
     manifest: Schema.Array(C.JsonObject),
@@ -367,6 +369,7 @@ const setup = (
       Layer.provideMerge(nativeSelectionFixtures),
       Layer.provideMerge(boundaries),
       Layer.provideMerge(domainLayer),
+      Layer.provideMerge(FindingProjection.layer.pipe(Layer.provide(domainLayer))),
     );
     const context = yield* Layer.build(engineLayer);
     const run = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
@@ -609,6 +612,67 @@ it.live("coverage_reads_recorded_ledger_for_an_authorized_review", () =>
         method: "current",
         units: [],
         closedReason: null,
+      });
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("finding_views_require_repository_read_and_return_recorded_views", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const created = yield* create(fixture, input, "finding-views-key");
+      yield* fixture.run(fixture.reviews.drain());
+      const store = yield* fixture.run(Store.ReviewStore);
+      const job = yield* fixture.run(store.get(created.id));
+      expect(job).not.toBeNull();
+      const candidate = decodeFixtureCandidate({
+        id: "finding-view-fixture",
+        type: "production_defect",
+        claim: "The empty-input branch returns null.",
+        conditions: "Input is empty.",
+        expected: "Return an array.",
+        path: "app.ts",
+        line: 1,
+        requirementIds: [],
+        sourceArtifactIds: [],
+      });
+      yield* fixture.run(store.putCandidate(job!.id, candidate));
+      yield* fixture.run(
+        store.putDecision(job!.id, {
+          findingId: candidate.id,
+          type: "production_defect",
+          severity: "high",
+          evidenceState: "Supported by source evidence",
+          requirementIds: [],
+          observationIds: [],
+          limitations: [],
+        }),
+      );
+      const projection = yield* fixture.run(FindingProjection.FindingProjection);
+      yield* fixture.run(projection.apply(job!.id, job!.snapshotId, []));
+      const refused = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get("/api/v1/review-findings?repositoryId=repo-one", fixture.other.token),
+          fixture.context,
+        ),
+      );
+      expect(refused.status).toBe(403);
+      const authorized = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get("/api/v1/review-findings?repositoryId=repo-one", fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      expect(authorized.status).toBe(200);
+      const views = decodeFixtureFindingViews(yield* Effect.promise(() => authorized.json()));
+      expect(views).toHaveLength(1);
+      expect(views[0]).toMatchObject({
+        applicability: "current",
+        currentDecision: { evidenceState: "Supported by source evidence" },
       });
     } finally {
       yield* Effect.promise(() => fixture.dispose());
