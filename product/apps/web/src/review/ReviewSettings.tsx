@@ -463,6 +463,7 @@ export function ReviewSettings({
           expectedVersion: profile.profile.version,
           routes: profile.profile.routes,
           limits: profile.profile.limits,
+          securityMethod: profile.profile.securityMethod,
           executionId,
         });
         if (isCurrent()) setPreparedRevision(null);

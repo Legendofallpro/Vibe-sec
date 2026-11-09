@@ -41,6 +41,25 @@ const wireSecurity = Schema.Struct({
   ),
 });
 const decodeWireSecurity = Schema.decodeUnknownSync(wireSecurity, { onExcessProperty: "error" });
+/**
+ * The strict dialect has no optional keys. Optional security proposal fields (cross-run reuse
+ * hints) are left out of the wire schema; the engine treats their absence conservatively.
+ */
+const dropOptional = (value: unknown): C.JsonObject => {
+  const node = object(value);
+  const result: Record<string, C.JsonObject[string]> = { ...node };
+  if (node.type === "object" && node.properties !== undefined) {
+    const required = new Set(Array.isArray(node.required) ? node.required : []);
+    result.properties = Object.fromEntries(
+      Object.entries(object(node.properties))
+        .filter(([key]) => required.has(key))
+        .map(([key, child]) => [key, dropOptional(child)]),
+    );
+  }
+  if (node.items !== undefined) result.items = dropOptional(node.items);
+  if (Array.isArray(node.anyOf)) result.anyOf = node.anyOf.map(dropOptional);
+  return result;
+};
 const decodeSecurity = Schema.decodeUnknownSync(C.SecurityProposal, { onExcessProperty: "error" });
 const toolDecoders = new Map(
   allTools.map((tool) => [
@@ -91,7 +110,7 @@ export const projectTool = (
     };
   }
   if (toolName === "security_propose")
-    root.properties = object(Tools.inputSchema(wireSecurity).properties);
+    root.properties = object(dropOptional(Tools.inputSchema(wireSecurity)).properties);
   if (toolName === "finding_submit") {
     const properties = object(root.properties);
     if (properties.semanticLocation !== undefined) {

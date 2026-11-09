@@ -256,6 +256,7 @@ const fixture = Effect.fn(function* (
           version: edit.expectedVersion + 1,
           routes: edit.routes,
           limits: edit.limits,
+          securityMethod: edit.securityMethod,
         };
         profiles.push(profile);
         settings = decodeSettings({
