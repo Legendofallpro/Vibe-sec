@@ -39,6 +39,9 @@
         "src/review/evaluation/reference/**",
         "src/review/evaluation/scripts/image/**",
         "src/review/evaluation/baseline/image/**",
+        // Security target fixtures are container inputs started by name; the live test
+        // registers their commands as strings and nothing imports reset.mjs.
+        "src/review/security/fixtures/**",
       ],
       // Keep the transitive Effect runtime pinned for standalone npm installs.
       // The Vite+ web build prerequisite.

@@ -1,0 +1,9 @@
+{
+  "synthetic": true,
+  "note": {
+    "id": "note-1",
+    "owner": "alice",
+    "body": "ok"
+  },
+  "actors": ["alice", "bob"]
+}
