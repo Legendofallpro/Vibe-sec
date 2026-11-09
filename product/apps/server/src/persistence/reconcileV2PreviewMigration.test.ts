@@ -46,6 +46,7 @@ describe("V2 preview upgrade", () => {
         [63, "ReviewTargets"],
         [64, "SecurityCoverage"],
         [65, "ReviewFindingProjection"],
+        [66, "SecurityCoverageReuse"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -134,6 +135,7 @@ describe("V2 preview upgrade", () => {
         [63, "ReviewTargets"],
         [64, "SecurityCoverage"],
         [65, "ReviewFindingProjection"],
+        [66, "SecurityCoverageReuse"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

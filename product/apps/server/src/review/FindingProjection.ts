@@ -36,6 +36,20 @@ const relevantInputs = (snapshot: C.SourceSnapshot) => ({
   configDigest: snapshot.configDigest,
   files: [...snapshot.files].sort((a, b) => a.path.localeCompare(b.path)),
 });
+/** M3.3 applicability comparison, shared with cross-run coverage reuse instead of re-derived. */
+export const assessSnapshotApplicability = (
+  original: C.SourceSnapshot,
+  target: C.SourceSnapshot,
+): F.FindingApplicability => {
+  if (
+    !original.requirementsDigest ||
+    !original.configDigest ||
+    !target.requirementsDigest ||
+    !target.configDigest
+  )
+    return "unknown";
+  return same(relevantInputs(original), relevantInputs(target)) ? "current" : "historical";
+};
 export class FindingProjection extends Context.Service<
   FindingProjection,
   {
@@ -77,16 +91,8 @@ const make = Effect.gen(function* () {
   ): Effect.fn.Return<F.FindingApplicability, C.ReviewError> {
     const original = yield* store.getSnapshot(originalId);
     const target = yield* store.getSnapshot(targetId);
-    if (
-      !original ||
-      !target ||
-      !original.requirementsDigest ||
-      !original.configDigest ||
-      !target.requirementsDigest ||
-      !target.configDigest
-    )
-      return "unknown";
-    return same(relevantInputs(original), relevantInputs(target)) ? "current" : "historical";
+    if (!original || !target) return "unknown";
+    return assessSnapshotApplicability(original, target);
   });
   const view = Effect.fnUntraced(function* (id: C.FindingId, targetId?: C.SnapshotId) {
     const rows = yield* sql<{
