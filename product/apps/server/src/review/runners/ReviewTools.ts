@@ -1,6 +1,6 @@
 import * as NodeCrypto from "node:crypto";
 import * as C from "@t3tools/contracts";
-import { Context, DateTime, Effect, Layer, Schema } from "effect";
+import { Context, DateTime, Effect, Layer, Option, Schema } from "effect";
 import * as Store from "../ReviewStore.ts";
 import * as Input from "../input/ModelInput.ts";
 import * as Runner from "./ReviewRunner.ts";
@@ -24,6 +24,8 @@ export {
   CheckSource,
   CheckProposal,
   toolDefinitions,
+  toolDefinitionsFor,
+  securityProposalDefinition,
   inputSchema,
 } from "./ReviewToolDefinitions.ts";
 
@@ -40,6 +42,18 @@ export class CheckDispatch extends Context.Service<
     readonly dispatch: (request: C.CheckRequest) => Effect.Effect<void, C.ReviewError>;
   }
 >()("t3/review/CheckDispatch") {}
+/** Present only for adapted profiles. It owns ledger and hypothesis writes for one task. */
+export class SecurityProposalPort extends Context.Service<
+  SecurityProposalPort,
+  {
+    readonly apply: (
+      proposal: C.SecurityProposal,
+    ) => Effect.Effect<
+      { readonly coverageUnitIds: ReadonlyArray<C.CoverageUnitId> },
+      C.ReviewError
+    >;
+  }
+>()("t3/review/ReviewTools/SecurityProposalPort") {}
 export class ReviewTools extends Context.Service<ReviewTools, Runner.ReviewToolPorts>()(
   "t3/review/ReviewTools",
 ) {}
@@ -263,177 +277,208 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
   }
   return artifact;
 });
-const make = Effect.gen(function* () {
-  const store = yield* Store.ReviewStore;
-  const input = yield* Input.ModelInput;
-  const checks = yield* CheckDispatch;
-  const register = Effect.fnUntraced(function* (
-    task: C.RoleTask,
-    snapshotId: C.SnapshotId,
-    kind: string,
-    id: string,
-    content: C.JsonObject,
-  ) {
-    const artifact: Store.StoredArtifact = {
-      id: decodeArtifactId(id),
-      reviewId: task.reviewId,
-      snapshotId,
-      kind,
-      content,
-      digest: NodeCrypto.createHash("sha256").update(JSON.stringify(content)).digest("hex"),
-    };
-    yield* store.putArtifact(artifact);
-    return artifact.id;
-  });
-  const invoke = Effect.fn("ReviewTools.invoke")(function* (
-    name: string,
-    args: C.JsonObject,
-    task: C.RoleTask,
-  ) {
-    if (Buffer.byteLength(JSON.stringify(args)) > 256 * 1024) return yield* denied();
-    const job = yield* Runner.authorize(store, task);
-    const requirementIds = (values: ReadonlyArray<string>) =>
-      values.every((id) => job.input.requirements.some((requirement) => requirement.id === id));
-    switch (name) {
-      case "snapshot.read": {
-        const proposal = yield* Runner.decode(ReadProposal, args);
-        if (!Runner.safePath(proposal.path)) return yield* denied();
-        return yield* input.source(
-          task,
-          proposal.snapshot === "task" ? task.snapshotId : job.baseSnapshotId,
-          proposal.path,
-        );
-      }
-      case "snapshot.search": {
-        const proposal = yield* Runner.decode(SearchProposal, args);
-        return yield* input.search(
-          task,
-          proposal.snapshot === "task" ? task.snapshotId : job.baseSnapshotId,
-          proposal.query,
-        );
-      }
-      case "finding.submit": {
-        const proposal = yield* Runner.decode(FindingProposal, args);
-        yield* input.assertSafeOutput(task, "candidate", Runner.json(proposal));
-        if (!Runner.safePath(proposal.path) || !requirementIds(proposal.requirementIds))
-          return yield* denied();
-        const snapshot = yield* store.getSnapshot(task.snapshotId);
-        if (!snapshot?.files.some((file) => file.path === proposal.path)) return yield* denied();
-        for (const id of proposal.sourceArtifactIds) {
-          const artifact = yield* store.getArtifact(id);
-          if (
-            !artifact ||
-            artifact.kind !== "source" ||
-            ![task.snapshotId, job.baseSnapshotId].includes(artifact.snapshotId) ||
-            (artifact.reviewId !== null && artifact.reviewId !== task.reviewId)
-          )
-            return yield* denied();
+const make = (proposalPort: Option.Option<SecurityProposalPort["Service"]>) =>
+  Effect.gen(function* () {
+    const store = yield* Store.ReviewStore;
+    const input = yield* Input.ModelInput;
+    const checks = yield* CheckDispatch;
+    const register = Effect.fnUntraced(function* (
+      task: C.RoleTask,
+      snapshotId: C.SnapshotId,
+      kind: string,
+      id: string,
+      content: C.JsonObject,
+    ) {
+      const artifact: Store.StoredArtifact = {
+        id: decodeArtifactId(id),
+        reviewId: task.reviewId,
+        snapshotId,
+        kind,
+        content,
+        digest: NodeCrypto.createHash("sha256").update(JSON.stringify(content)).digest("hex"),
+      };
+      yield* store.putArtifact(artifact);
+      return artifact.id;
+    });
+    const invoke = Effect.fn("ReviewTools.invoke")(function* (
+      name: string,
+      args: C.JsonObject,
+      task: C.RoleTask,
+    ) {
+      if (Buffer.byteLength(JSON.stringify(args)) > 256 * 1024) return yield* denied();
+      const job = yield* Runner.authorize(store, task);
+      const requirementIds = (values: ReadonlyArray<string>) =>
+        values.every((id) => job.input.requirements.some((requirement) => requirement.id === id));
+      switch (name) {
+        case "snapshot.read": {
+          const proposal = yield* Runner.decode(ReadProposal, args);
+          if (!Runner.safePath(proposal.path)) return yield* denied();
+          return yield* input.source(
+            task,
+            proposal.snapshot === "task" ? task.snapshotId : job.baseSnapshotId,
+            proposal.path,
+          );
         }
-        const candidate = yield* Runner.decode(C.Candidate, {
-          id: NodeCrypto.randomUUID(),
-          ...proposal,
-        });
-        yield* input.retain(
-          task,
-          Effect.gen(function* () {
-            yield* store.putCandidate(task.reviewId, candidate);
-            yield* store.appendNext(task.reviewId, {
-              type: "candidate.submitted",
-              handler: "information",
-              at: DateTime.formatIso(yield* DateTime.now),
-              payload: {
-                taskId: task.id,
-                snapshotId: task.snapshotId,
-                findingId: candidate.id,
-                candidateDigest: Result.digest(Result.canonicalJson(candidate)),
-              },
-            });
-          }),
-        );
-        return yield* input.projectResult(task, "candidate", Runner.json(candidate));
-      }
-      case "check.request": {
-        const proposal = yield* Runner.decode(CheckProposal, args);
-        yield* input.assertSafeOutput(task, "check-request", Runner.json(proposal));
-        yield* input.requireRequirements(task, proposal.assertionRequirementIds);
-        const focus = yield* readTaskFocus(store, task);
-        if (
-          !focus ||
-          !["investigation", "challenge"].includes(task.role) ||
-          focus.findingIds.length !== 1
-        )
-          return yield* denied();
-        if (!requirementIds(proposal.assertionRequirementIds)) return yield* denied();
-        const snapshotId = proposal.snapshot === "task" ? task.snapshotId : job.baseSnapshotId;
-        const validateSource = Effect.fnUntraced(function* (
-          value: typeof CheckSource.Type,
-          kind: "check-source" | "check-variant",
-        ) {
-          if ("artifactId" in value) {
-            const artifact = yield* store.getArtifact(value.artifactId);
+        case "snapshot.search": {
+          const proposal = yield* Runner.decode(SearchProposal, args);
+          return yield* input.search(
+            task,
+            proposal.snapshot === "task" ? task.snapshotId : job.baseSnapshotId,
+            proposal.query,
+          );
+        }
+        case "finding.submit": {
+          const proposal = yield* Runner.decode(FindingProposal, args);
+          yield* input.assertSafeOutput(task, "candidate", Runner.json(proposal));
+          if (!Runner.safePath(proposal.path) || !requirementIds(proposal.requirementIds))
+            return yield* denied();
+          const snapshot = yield* store.getSnapshot(task.snapshotId);
+          if (!snapshot?.files.some((file) => file.path === proposal.path)) return yield* denied();
+          for (const id of proposal.sourceArtifactIds) {
+            const artifact = yield* store.getArtifact(id);
             if (
-              !task.contextArtifactIds.includes(value.artifactId) ||
               !artifact ||
-              artifact.reviewId !== task.reviewId ||
-              artifact.snapshotId !== snapshotId ||
-              artifact.kind !== kind
+              artifact.kind !== "source" ||
+              ![task.snapshotId, job.baseSnapshotId].includes(artifact.snapshotId) ||
+              (artifact.reviewId !== null && artifact.reviewId !== task.reviewId)
             )
               return yield* denied();
-            const content = yield* Runner.decode(
-              Schema.Struct({
-                path: ReadProposal.fields.path,
-                text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(65536)),
-              }),
-              artifact.content,
-            );
-            if (!validCheckContent(content)) return yield* denied();
-            return { id: artifact.id, write: Effect.void };
           }
-          if (!validCheckContent(value)) return yield* denied();
-          const id = decodeArtifactId(`${kind}-${NodeCrypto.randomUUID()}`);
-          return {
-            id,
-            write: register(task, snapshotId, kind, id, Runner.json(value)).pipe(Effect.asVoid),
-          };
-        });
-        const source = yield* validateSource(proposal.source, "check-source");
-        const variant = proposal.variant
-          ? yield* validateSource(proposal.variant, "check-variant")
-          : null;
-        const request = yield* Runner.decode(C.CheckRequest, {
-          taskId: task.id,
-          snapshotId,
-          checkId: NodeCrypto.randomUUID(),
-          sourceArtifactId: source.id,
-          variantArtifactId: variant?.id ?? null,
-          assertionRequirementIds: proposal.assertionRequirementIds,
-          profile: proposal.profile,
-          targetId: null,
-        });
-        yield* input.retain(
-          task,
-          Effect.gen(function* () {
-            yield* source.write;
-            if (variant) yield* variant.write;
-            yield* register(
-              task,
-              snapshotId,
-              "check-request",
-              `check-request-${request.checkId}`,
-              Runner.json(request),
+          const candidate = yield* Runner.decode(C.Candidate, {
+            id: NodeCrypto.randomUUID(),
+            ...proposal,
+          });
+          yield* input.retain(
+            task,
+            Effect.gen(function* () {
+              yield* store.putCandidate(task.reviewId, candidate);
+              yield* store.appendNext(task.reviewId, {
+                type: "candidate.submitted",
+                handler: "information",
+                at: DateTime.formatIso(yield* DateTime.now),
+                payload: {
+                  taskId: task.id,
+                  snapshotId: task.snapshotId,
+                  findingId: candidate.id,
+                  candidateDigest: Result.digest(Result.canonicalJson(candidate)),
+                },
+              });
+            }),
+          );
+          return yield* input.projectResult(task, "candidate", Runner.json(candidate));
+        }
+        case "check.request": {
+          const proposal = yield* Runner.decode(CheckProposal, args);
+          yield* input.assertSafeOutput(task, "check-request", Runner.json(proposal));
+          yield* input.requireRequirements(task, proposal.assertionRequirementIds);
+          const focus = yield* readTaskFocus(store, task);
+          if (
+            !focus ||
+            !["investigation", "challenge"].includes(task.role) ||
+            focus.findingIds.length !== 1
+          )
+            return yield* denied();
+          if (!requirementIds(proposal.assertionRequirementIds)) return yield* denied();
+          const snapshotId = proposal.snapshot === "task" ? task.snapshotId : job.baseSnapshotId;
+          const validateSource = Effect.fnUntraced(function* (
+            value: typeof CheckSource.Type,
+            kind: "check-source" | "check-variant",
+          ) {
+            if ("artifactId" in value) {
+              const artifact = yield* store.getArtifact(value.artifactId);
+              if (
+                !task.contextArtifactIds.includes(value.artifactId) ||
+                !artifact ||
+                artifact.reviewId !== task.reviewId ||
+                artifact.snapshotId !== snapshotId ||
+                artifact.kind !== kind
+              )
+                return yield* denied();
+              const content = yield* Runner.decode(
+                Schema.Struct({
+                  path: ReadProposal.fields.path,
+                  text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(65536)),
+                }),
+                artifact.content,
+              );
+              if (!validCheckContent(content)) return yield* denied();
+              return { id: artifact.id, write: Effect.void };
+            }
+            if (!validCheckContent(value)) return yield* denied();
+            const id = decodeArtifactId(`${kind}-${NodeCrypto.randomUUID()}`);
+            return {
+              id,
+              write: register(task, snapshotId, kind, id, Runner.json(value)).pipe(Effect.asVoid),
+            };
+          });
+          const source = yield* validateSource(proposal.source, "check-source");
+          const variant = proposal.variant
+            ? yield* validateSource(proposal.variant, "check-variant")
+            : null;
+          const request = yield* Runner.decode(C.CheckRequest, {
+            taskId: task.id,
+            snapshotId,
+            checkId: NodeCrypto.randomUUID(),
+            sourceArtifactId: source.id,
+            variantArtifactId: variant?.id ?? null,
+            assertionRequirementIds: proposal.assertionRequirementIds,
+            profile: proposal.profile,
+            targetId: null,
+          });
+          yield* input.retain(
+            task,
+            Effect.gen(function* () {
+              yield* source.write;
+              if (variant) yield* variant.write;
+              yield* register(
+                task,
+                snapshotId,
+                "check-request",
+                `check-request-${request.checkId}`,
+                Runner.json(request),
+              );
+              yield* store.registerCheckIntent(task, request);
+            }),
+          );
+          // External execution is outside the local transaction and needs current authority again.
+          yield* input.assertSafeOutput(task, "check-request", Runner.json(proposal));
+          yield* checks.dispatch(request);
+          return yield* input.projectResult(task, "check-request", Runner.json(request));
+        }
+        case "security.propose": {
+          if (Option.isNone(proposalPort)) return yield* denied();
+          if (
+            !["discovery", "investigation", "challenge"].includes(task.role) ||
+            !task.contextArtifactIds.some((id) => String(id).startsWith("security-guidance-"))
+          )
+            return yield* denied();
+          const rawHypotheses = yield* Runner.decode(
+            Schema.Struct({
+              coverageUpdates: Schema.Array(Schema.Unknown),
+              hypotheses: Schema.Array(Schema.Unknown),
+            }),
+            args,
+          );
+          for (const hypothesis of rawHypotheses.hypotheses)
+            yield* Runner.decode(C.SecurityHypothesis, hypothesis).pipe(
+              Effect.mapError(() =>
+                Runner.error(
+                  "SECURITY_HYPOTHESIS_INVALID",
+                  "A hypothesis is missing its actor, resource or violated rule.",
+                ),
+              ),
             );
-            yield* store.registerCheckIntent(task, request);
-          }),
-        );
-        // External execution is outside the local transaction and needs current authority again.
-        yield* input.assertSafeOutput(task, "check-request", Runner.json(proposal));
-        yield* checks.dispatch(request);
-        return yield* input.projectResult(task, "check-request", Runner.json(request));
+          const proposal = yield* Runner.decode(C.SecurityProposal, args);
+          yield* input.assertSafeOutput(task, "security-proposal", Runner.json(proposal));
+          const applied = yield* proposalPort.value.apply(proposal);
+          return Runner.json(applied);
+        }
+        default:
+          return yield* denied();
       }
-      default:
-        return yield* denied();
-    }
+    });
+    return ReviewTools.of({ invoke });
   });
-  return ReviewTools.of({ invoke });
-});
-export const layer = Layer.effect(ReviewTools, make);
+export const layer = Layer.effect(ReviewTools, make(Option.none()));
+export const layerWithSecurityProposal = (proposalPort: SecurityProposalPort["Service"]) =>
+  Layer.effect(ReviewTools, make(Option.some(proposalPort)));

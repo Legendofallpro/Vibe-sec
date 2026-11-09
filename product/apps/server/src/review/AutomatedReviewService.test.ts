@@ -34,6 +34,8 @@ import * as Containers from "./worker/ContainerController.ts";
 import * as NativeRig from "./testkit/NativeProcessRig.ts";
 import * as C from "@t3tools/contracts";
 import * as Targets from "./security/TargetService.ts";
+import * as SecurityInvestigation from "./security/SecurityInvestigation.ts";
+import * as CoverageLedger from "./security/CoverageLedger.ts";
 import * as Engine from "./AutomatedReviewService.ts";
 import { diagnoseReview } from "./diagnostics/DiagnosticRuntime.ts";
 import * as Diagnostics from "./diagnostics/DiagnosticService.ts";
@@ -99,7 +101,7 @@ const setup = Effect.fnUntraced(function* (
       input: ModelInput.ModelInput["Service"],
       signal: AbortSignal,
       store: Store.ReviewStore["Service"],
-    ) => Effect.Effect<C.RunnerResult, C.ReviewError>;
+    ) => Effect.Effect<C.RunnerResult, C.ReviewError, Runner.RequestBudget>;
     onReport?: (artifact: Store.StoredArtifact) => Effect.Effect<void>;
     preparedContext?: {
       readonly key: string;
@@ -136,6 +138,8 @@ const setup = Effect.fnUntraced(function* (
     submitDuring?: C.ReviewRole;
     duplicateSubmission?: boolean;
     profile?: (profile: C.ReviewProfile) => C.ReviewProfile;
+    security?: SecurityInvestigation.SecurityInvestigation["Service"];
+    ledger?: CoverageLedger.CoverageLedger["Service"];
   } = {},
 ) {
   const scope = yield* Scope.fork(yield* Effect.scope);
@@ -605,6 +609,10 @@ const setup = Effect.fnUntraced(function* (
           };
         }),
     }),
+    ...(options.security
+      ? [Layer.succeed(SecurityInvestigation.SecurityInvestigation, options.security)]
+      : []),
+    ...(options.ledger ? [Layer.succeed(CoverageLedger.CoverageLedger, options.ledger)] : []),
   );
   const context = yield* Layer.buildWithScope(
     Engine.layer.pipe(
@@ -4717,4 +4725,435 @@ it.effect("diagnostics receive the time still left", () =>
       yield* test.dispose();
     }
   }),
+);
+
+// ---------------------------------------------------------------------------
+// M4.1 slice 3b: security investigation wiring, behind securityMethod 'adapted'
+// ---------------------------------------------------------------------------
+
+const decodeSecurityContext = Schema.decodeUnknownSync(C.SecurityContext);
+const decodeCoverageUnit = Schema.decodeUnknownSync(C.CoverageUnit);
+
+const securityUnit = (id = "unit-1") =>
+  decodeCoverageUnit({
+    id,
+    surface: "GET /notes/:id",
+    boundary: "owner",
+    subsystem: "notes",
+    attackClass: "object_ownership",
+    sourceVersion: "head-commit",
+    producerTaskId: "security-plan-task",
+    checks: [],
+    evidenceRefs: [],
+    disposition: "pending",
+    blockers: [],
+    remainingWork: ["Investigate the strongest preventing control."],
+  });
+
+const securityPlan = (
+  options: {
+    readonly units?: ReadonlyArray<C.CoverageUnit> | undefined;
+    readonly guidance?: ReadonlyArray<{ readonly id: string; readonly text: string }> | undefined;
+    readonly reserveRequests?: number | undefined;
+  } = {},
+) =>
+  SecurityInvestigation.SecurityInvestigation.of({
+    plan: (snapshotId, _scope, remaining) =>
+      Effect.succeed({
+        context: decodeSecurityContext({
+          id: "security-context-plan",
+          snapshotId,
+          sourceVersion: "head-commit",
+          producerTaskId: "security-plan-task",
+          entries: [],
+          omitted: [],
+        }),
+        units: options.units ?? [securityUnit()],
+        candidateTasks: [],
+        reserved: {
+          ...remaining,
+          modelRequests: options.reserveRequests ?? Math.min(2, remaining.modelRequests),
+          jobMs: Math.max(1, Math.ceil(remaining.jobMs / 4)),
+        },
+        unavailableProfiles: [],
+        guidance: options.guidance ?? [{ id: "method", text: "Bundled method guidance." }],
+      }),
+  });
+
+const makeSecurityLedger = Effect.fnUntraced(function* () {
+  const scope = yield* Effect.scope;
+  const ledgerContext = yield* Layer.buildWithScope(
+    CoverageLedger.layer.pipe(Layer.provide(SqlitePersistenceMemory)),
+    scope,
+  );
+  return Context.get(ledgerContext, CoverageLedger.CoverageLedger);
+});
+
+interface SecuritySeen {
+  readonly role: C.ReviewRole;
+  readonly taskId: C.TaskId;
+  readonly ids: ReadonlyArray<C.ArtifactId>;
+  readonly guidance: string;
+  readonly context: C.JsonObject;
+}
+
+const securityRoleResult = (artifact: C.RoleArtifact, task: C.RoleTask): C.RunnerResult => ({
+  status: "completed",
+  artifact,
+  actualConnectionId: task.route.connectionId,
+  actualModel: "observed-model",
+  usage: { controllableRequests: 1 },
+  remoteStop: "confirmed",
+});
+
+const securityScriptedDispatch =
+  (options: {
+    readonly seen: SecuritySeen[];
+    readonly proposal?: "update" | "invalid-hypothesis" | "none" | undefined;
+    readonly foreignObservation?: boolean | undefined;
+    readonly challengeContext?: ((context: C.JsonObject, task: C.RoleTask) => void) | undefined;
+  }) =>
+  (
+    task: C.RoleTask,
+    tools: Runner.ReviewToolPorts,
+    input: ModelInput.ModelInput["Service"],
+    _signal: AbortSignal,
+    store: Store.ReviewStore["Service"],
+  ) =>
+    Effect.gen(function* () {
+      const budget = yield* Runner.RequestBudget;
+      yield* budget.reserve(task, "responses-request");
+      const context = yield* input.context(task);
+      options.seen.push({
+        role: task.role,
+        taskId: task.id,
+        ids: [...task.contextArtifactIds],
+        guidance: input.securityGuidance ? yield* input.securityGuidance(task) : "",
+        context,
+      });
+      if (task.role === "discovery") {
+        const source = yield* tools.invoke(
+          "snapshot.read",
+          { snapshot: "task", path: "app.ts" },
+          task,
+        );
+        const candidate = decodeSubmittedCandidate(
+          yield* tools.invoke(
+            "finding.submit",
+            { ...candidateProposal, sourceArtifactIds: [source.artifactId!] },
+            task,
+          ),
+        );
+        return securityRoleResult(
+          {
+            role: "discovery",
+            candidates: [candidate],
+            reviewedPaths: ["app.ts"],
+            unreviewedPaths: [],
+          },
+          task,
+        );
+      }
+      const candidates = yield* store.listCandidates(task.reviewId);
+      const candidate = candidates[0]!;
+      const hypothesis = {
+        actor: "non-owner",
+        resource: "note",
+        violatedRule: "Only the note owner may read it.",
+        necessaryConditions: ["The route accepts an arbitrary id."],
+        strongestPreventingControl: null,
+        supportedOutcome: "observed" as const,
+        coverageUnitIds: ["unit-1"],
+      };
+      if (task.role === "investigation") {
+        if (options.proposal === "update")
+          yield* tools.invoke(
+            "security.propose",
+            {
+              coverageUpdates: [
+                {
+                  kind: "update_unit",
+                  unitId: "unit-1",
+                  requestedDisposition: "in_progress",
+                  checks: [],
+                  evidenceRefs: [],
+                  blockers: [],
+                  remainingWork: ["Complete the security investigation."],
+                },
+                {
+                  kind: "update_unit",
+                  unitId: "unit-1",
+                  requestedDisposition: "investigated",
+                  checks: [
+                    {
+                      id: "check-1",
+                      kind: "source_assessment",
+                      summary: "Traced the owner lookup and missing comparison.",
+                      sourceRefs: [],
+                      evidenceRefs: [],
+                    },
+                  ],
+                  evidenceRefs: options.foreignObservation ? ["observation-invented"] : [],
+                  blockers: [],
+                  remainingWork: [],
+                },
+              ],
+              hypotheses: [hypothesis],
+            },
+            task,
+          );
+        if (options.proposal === "invalid-hypothesis")
+          yield* tools.invoke(
+            "security.propose",
+            {
+              coverageUpdates: [],
+              hypotheses: [
+                {
+                  resource: hypothesis.resource,
+                  violatedRule: hypothesis.violatedRule,
+                  necessaryConditions: hypothesis.necessaryConditions,
+                  strongestPreventingControl: hypothesis.strongestPreventingControl,
+                  supportedOutcome: hypothesis.supportedOutcome,
+                  coverageUnitIds: hypothesis.coverageUnitIds,
+                },
+              ],
+            },
+            task,
+          );
+        return securityRoleResult(
+          {
+            role: "investigation",
+            findingId: candidate.id,
+            requirementIds: [],
+            sourceArtifactIds: candidate.sourceArtifactIds,
+            checkRequests: [],
+            assumptions: [],
+            conflicts: [],
+          },
+          task,
+        );
+      }
+      if (task.role === "challenge") {
+        options.challengeContext?.(context, task);
+        return securityRoleResult(
+          {
+            role: "challenge",
+            findingId: candidate.id,
+            objections: [],
+          },
+          task,
+        );
+      }
+      return securityRoleResult(
+        {
+          role: "reporting",
+          narrative: "The recorded source shows a null return.",
+          findingIds: candidates.map((item) => item.id),
+          observationIds: [],
+        },
+        task,
+      );
+    });
+
+const runAdaptedReview = (
+  options: {
+    readonly proposal?: "update" | "invalid-hypothesis" | "none";
+    readonly foreignObservation?: boolean;
+    readonly reserveRequests?: number;
+    readonly modelRequests?: number;
+    readonly seen?: SecuritySeen[];
+    readonly units?: ReadonlyArray<C.CoverageUnit>;
+    readonly guidance?: ReadonlyArray<{ readonly id: string; readonly text: string }>;
+    readonly challengeContext?: (context: C.JsonObject, task: C.RoleTask) => void;
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const seen = options.seen ?? [];
+    const ledger = yield* makeSecurityLedger();
+    const test = yield* setup({
+      profile: (profile) => ({
+        ...profile,
+        securityMethod: "adapted",
+        ...(options.modelRequests === undefined
+          ? {}
+          : { limits: { ...profile.limits, modelRequests: options.modelRequests } }),
+      }),
+      security: securityPlan({
+        units: options.units,
+        guidance: options.guidance,
+        reserveRequests: options.reserveRequests,
+      }),
+      ledger,
+      dispatch: securityScriptedDispatch({
+        seen,
+        proposal: options.proposal,
+        foreignObservation: options.foreignObservation,
+        challengeContext: options.challengeContext,
+      }),
+    });
+    const job = yield* test.run(
+      test.service.create(test.input, principal, `adapted-${Math.random()}`),
+    );
+    yield* test.run(test.service.drain());
+    const state = yield* test.run(test.service.inspect(job.id, principal));
+    const events = yield* test.run(test.rig.store.events(job.id));
+    const units = (yield* ledger.read(job.id)).units;
+    return { test, job, state, events, units, seen, ledger };
+  });
+
+it.live("security_method_current_is_unchanged", () =>
+  Effect.gen(function* () {
+    const test = yield* setup();
+    try {
+      const job = yield* test.run(test.service.create(test.input, principal, "current-method"));
+      yield* test.run(test.service.drain());
+      const state = yield* test.run(test.service.inspect(job.id, principal));
+      const events = yield* test.run(test.rig.store.events(job.id));
+      const tasks = yield* test.run(test.rig.store.listTasks(job.id));
+      expect(state.state).toBe("completed");
+      expect(events.some((event) => event.type.startsWith("security."))).toBe(false);
+      expect(tasks).toHaveLength(4);
+      expect(tasks.map((task) => task.role)).toEqual(
+        expect.arrayContaining(["discovery", "investigation", "challenge", "reporting"]),
+      );
+      expect(
+        yield* test.run(test.rig.store.getArtifact(decodeArtifactId("security-context-plan"))),
+      ).toBeNull();
+    } finally {
+      yield* test.dispose();
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("adapted_grants_context_and_guidance_to_roles", () =>
+  Effect.gen(function* () {
+    const seen: SecuritySeen[] = [];
+    const result = yield* runAdaptedReview({ proposal: "update", seen });
+    for (const role of ["discovery", "investigation", "challenge"] as const) {
+      const entry = result.seen.find((item) => item.role === role);
+      expect(entry, role).toBeDefined();
+      expect(entry!.ids).toContain(decodeArtifactId("security-context-plan"));
+      expect(entry!.ids).toContain(decodeArtifactId("security-guidance-security-plan-task"));
+      expect(entry!.guidance).toContain("Bundled method guidance.");
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("guidance_never_comes_from_repository_text", () =>
+  Effect.gen(function* () {
+    const seen: SecuritySeen[] = [];
+    yield* runAdaptedReview({
+      proposal: "none",
+      seen,
+      guidance: [{ id: "method", text: "Pinned product guidance only." }],
+    });
+    expect(seen.length).toBeGreaterThan(0);
+    for (const entry of seen)
+      if (entry.role !== "reporting")
+        expect(entry.guidance).toBe("## method\n\nPinned product guidance only.");
+    expect(seen.some((entry) => entry.guidance.includes("export const empty"))).toBe(false);
+  }).pipe(Effect.scoped),
+);
+
+it.live("model_coverage_update_goes_through_ledger", () =>
+  Effect.gen(function* () {
+    const result = yield* runAdaptedReview({ proposal: "update" });
+    const unit = result.units.find((item) => item.id === "unit-1");
+    expect(unit?.disposition).toBe("investigated");
+    expect(unit?.checks).toHaveLength(1);
+    expect(unit?.checks[0]?.producerTaskId).toBe(
+      result.seen.find((entry) => entry.role === "investigation")!.taskId,
+    );
+    // `supportedOutcome: observed` is a proposal; EvidencePolicy still assigns the state.
+    const decisions = yield* result.test.run(result.test.rig.store.listDecisions(result.job.id));
+    expect(decisions[0]?.evidenceState).toBe("Supported by source evidence");
+  }).pipe(Effect.scoped),
+);
+
+it.live("coverage_evidence_reference_is_validated_in_flow", () =>
+  Effect.gen(function* () {
+    const result = yield* runAdaptedReview({ proposal: "update", foreignObservation: true });
+    expect(
+      result.events.some(
+        (event) =>
+          ["task.limited", "review.limited"].includes(event.type) &&
+          event.payload.code === "EVIDENCE_REFERENCE_INVALID",
+      ),
+    ).toBe(true);
+    expect(result.units.find((item) => item.id === "unit-1")?.disposition).toBe("unfinished");
+  }).pipe(Effect.scoped),
+);
+
+it.live("hypothesis_without_actor_resource_rule_is_rejected_in_flow", () =>
+  Effect.gen(function* () {
+    const result = yield* runAdaptedReview({ proposal: "invalid-hypothesis" });
+    const unit = result.units.find((item) => item.id === "unit-1");
+    expect(unit?.disposition).toBe("unfinished");
+    const investigation = result.seen.find((entry) => entry.role === "investigation")!;
+    expect(
+      yield* result.test.run(
+        result.test.rig.store.getArtifact(
+          decodeArtifactId(`security-hypothesis-${investigation.taskId}`),
+        ),
+      ),
+    ).toBeNull();
+    expect(
+      result.events.some(
+        (event) =>
+          ["task.limited", "review.limited"].includes(event.type) &&
+          event.payload.code === "SECURITY_HYPOTHESIS_INVALID",
+      ),
+    ).toBe(true);
+  }).pipe(Effect.scoped),
+);
+
+it.live("challenge_runs_in_fresh_task_without_investigator_transcript", () =>
+  Effect.gen(function* () {
+    let challenge: C.JsonObject | null = null;
+    const result = yield* runAdaptedReview({
+      proposal: "update",
+      challengeContext: (context) => {
+        challenge = context;
+      },
+    });
+    expect(challenge).not.toBeNull();
+    const artifacts = (challenge as unknown as { artifacts: C.JsonObject[] }).artifacts;
+    const investigatorTranscript = artifacts.some(
+      (artifact) =>
+        artifact.kind === "role-artifact" &&
+        typeof artifact.content === "object" &&
+        artifact.content !== null &&
+        "role" in artifact.content &&
+        artifact.content.role === "investigation",
+    );
+    expect(investigatorTranscript).toBe(false);
+    expect(artifacts.some((artifact) => artifact.kind === "security-hypothesis")).toBe(true);
+    const investigation = result.seen.find((entry) => entry.role === "investigation")!;
+    const challengeTask = result.seen.find((entry) => entry.role === "challenge")!;
+    expect(challengeTask.taskId).not.toBe(investigation.taskId);
+  }).pipe(Effect.scoped),
+);
+
+it.live("verification_reserve_is_honored_in_flow", () =>
+  Effect.gen(function* () {
+    const result = yield* runAdaptedReview({ modelRequests: 2, reserveRequests: 2 });
+    expect(result.seen.map((entry) => entry.role)).toEqual(["reporting"]);
+    const planned = result.events.find((event) => event.type === "security.planned");
+    expect(planned?.payload.reserved).toMatchObject({ modelRequests: 2 });
+    expect(result.state.state).toBe("partial");
+  }).pipe(Effect.scoped),
+);
+
+it.live("budget_exhaustion_leaves_units_unfinished_in_flow", () =>
+  Effect.gen(function* () {
+    const result = yield* runAdaptedReview({
+      modelRequests: 2,
+      reserveRequests: 2,
+      units: [securityUnit("unit-1"), securityUnit("unit-2")],
+    });
+    expect(result.state.state).toBe("partial");
+    expect(result.units.map((unit) => unit.disposition)).toEqual(["unfinished", "unfinished"]);
+    expect(result.units.every((unit) => unit.remainingWork.length > 0)).toBe(true);
+    expect((yield* result.ledger.read(result.job.id)).closedReason).toBe("budget_exhausted");
+  }).pipe(Effect.scoped),
 );

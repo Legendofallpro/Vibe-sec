@@ -23,6 +23,9 @@ import * as Result from "./worker/VitestResult.ts";
 import * as Input from "./input/ModelInput.ts";
 import * as PreparationStore from "./input/SecretPreparationStore.ts";
 import * as Preparation from "./input/SecretPreparation.ts";
+import * as SecurityInvestigationService from "./security/SecurityInvestigation.ts";
+import * as CoverageLedgerService from "./security/CoverageLedger.ts";
+import * as EvidenceReferences from "./security/EvidenceReferences.ts";
 import type { InputChildSink } from "./input/ScannerProcess.ts";
 
 export class Profiles extends Context.Service<
@@ -67,6 +70,15 @@ export interface FrozenExecution {
     limits: C.ReviewLimits,
   ) => Effect.Effect<{ readonly partial: boolean }, C.ReviewError>;
 }
+/** Engine-held M4.1 plan state. It never becomes a model-selected value. */
+interface SecurityPlanState {
+  readonly contextId: C.ArtifactId;
+  readonly coverageId: C.ArtifactId;
+  readonly guidanceId: C.ArtifactId | null;
+  readonly reserved: C.ReviewLimits;
+  readonly unitCount: number;
+}
+
 /** Selection must freeze settings/runtime and resolve an original saved identity on recovery. */
 export class ExecutionSelection extends Context.Service<
   ExecutionSelection,
@@ -216,6 +228,12 @@ const make = Effect.gen(function* () {
   const execution = yield* ExecutionSelection;
   const evidence = yield* Policy.EvidencePolicy;
   const renderer = yield* Reports.ReportRenderer;
+  // M4.1 wiring is optional at this bound: current profiles never touch either service, while an
+  // adapted profile without a planner is recorded as limited instead of silently changing method.
+  const securityInvestigation = yield* Effect.serviceOption(
+    SecurityInvestigationService.SecurityInvestigation,
+  );
+  const coverageLedger = yield* Effect.serviceOption(CoverageLedgerService.CoverageLedger);
   const rootsFor = (job: C.ReviewJob) =>
     Effect.all([store.getSnapshot(job.snapshotId), store.getSnapshot(job.baseSnapshotId)]).pipe(
       Effect.map((values) => values.flatMap((value) => (value ? [value.root] : []))),
@@ -283,6 +301,7 @@ const make = Effect.gen(function* () {
     job: C.ReviewJob,
     findingIds: ReadonlyArray<C.FindingId>,
     role: C.ReviewRole,
+    security: SecurityPlanState | null,
   ) {
     const grants: C.ArtifactId[] = [];
     for (const candidate of yield* store.listCandidates(job.id))
@@ -294,13 +313,31 @@ const make = Effect.gen(function* () {
       if (focus?.findingIds.some((id) => findingIds.includes(id)) || task.role === "discovery")
         applicableTasks.push(task.id);
     }
+    if (security && ["discovery", "investigation", "challenge"].includes(role))
+      grants.push(
+        security.contextId,
+        security.coverageId,
+        ...(security.guidanceId === null ? [] : [security.guidanceId]),
+      );
+    // Challenge receives the hypothesis, granted context and recorded evidence, never the
+    // investigator's transcript. Current profiles keep the original grant behavior.
+    if (security && role === "challenge")
+      for (const task of tasks) {
+        const focus = yield* Tools.readTaskFocus(store, task);
+        if (!focus?.findingIds.some((id) => findingIds.includes(id))) continue;
+        const hypothesis = artifactId(`security-hypothesis-${task.id}`);
+        if (yield* store.getArtifact(hypothesis)) grants.push(hypothesis);
+      }
     for (const event of yield* store.events(job.id)) {
       if (
         event.type === "task.completed" &&
         applicableTasks.includes(event.payload.taskId as C.TaskId) &&
         typeof event.payload.artifactId === "string"
-      )
+      ) {
+        const producer = tasks.find((task) => task.id === event.payload.taskId);
+        if (security && role === "challenge" && producer?.role === "investigation") continue;
         grants.push(artifactId(event.payload.artifactId));
+      }
       if (
         role === "investigation" &&
         event.type === "diagnostic.leads" &&
@@ -399,6 +436,124 @@ const make = Effect.gen(function* () {
       resultArtifactId: outcome.success.resultArtifactId,
     });
   });
+  const planSecurity = Effect.fnUntraced(function* (job: C.ReviewJob) {
+    if (Option.isNone(securityInvestigation) || Option.isNone(coverageLedger))
+      return yield* error(
+        "SECURITY_PLAN_UNAVAILABLE",
+        "The adapted security method has no registered planner.",
+      );
+    const snapshot = yield* store.getSnapshot(job.snapshotId);
+    if (!snapshot) return yield* error("NOT_FOUND", "The accepted snapshot is missing.");
+    const scope = snapshot.files
+      .map((file) => file.path)
+      .filter((path) => !job.input.exclusions.includes(path));
+    const available = yield* remaining(job, undefined, false);
+    const plan = yield* securityInvestigation.value.plan(job.snapshotId, scope, available);
+    const contextContent = Runner.json(plan.context);
+    yield* store.putArtifact({
+      id: plan.context.id,
+      reviewId: job.id,
+      snapshotId: job.snapshotId,
+      kind: "security-context",
+      content: contextContent,
+      digest: Result.digest(Result.canonicalJson(contextContent)),
+    });
+    const coverageId = artifactId(`security-coverage-${plan.context.producerTaskId}`);
+    const coverageContent = Runner.json({ units: plan.units });
+    yield* store.putArtifact({
+      id: coverageId,
+      reviewId: job.id,
+      snapshotId: job.snapshotId,
+      kind: "coverage-view",
+      content: coverageContent,
+      digest: Result.digest(Result.canonicalJson(coverageContent)),
+    });
+    let guidanceId: C.ArtifactId | null = null;
+    if (plan.guidance.length > 0) {
+      guidanceId = artifactId(`security-guidance-${plan.context.producerTaskId}`);
+      const guidanceContent = Runner.json({ entries: plan.guidance });
+      yield* store.putArtifact({
+        id: guidanceId,
+        reviewId: job.id,
+        snapshotId: job.snapshotId,
+        kind: "security-guidance",
+        content: guidanceContent,
+        digest: Result.digest(Result.canonicalJson(guidanceContent)),
+      });
+    }
+    const ledger = yield* coverageLedger.value.read(job.id);
+    for (const unit of plan.units) {
+      if (ledger.units.some((existing) => existing.id === unit.id)) continue;
+      yield* coverageLedger.value.propose(job.id, plan.context.producerTaskId, {
+        kind: "add_unit",
+        unit: {
+          id: unit.id,
+          surface: unit.surface,
+          boundary: unit.boundary,
+          subsystem: unit.subsystem,
+          attackClass: unit.attackClass,
+          sourceVersion: unit.sourceVersion,
+          blockers: unit.blockers,
+          remainingWork: unit.remainingWork,
+        },
+      });
+    }
+    const state: SecurityPlanState = {
+      contextId: plan.context.id,
+      coverageId,
+      guidanceId,
+      reserved: plan.reserved,
+      unitCount: plan.units.length,
+    };
+    yield* record(
+      job,
+      "security.planned",
+      Runner.json({
+        contextId: state.contextId,
+        coverageId: state.coverageId,
+        guidanceId: state.guidanceId,
+        reserved: state.reserved,
+        unitCount: state.unitCount,
+        guidance: plan.guidance.map((entry) => entry.id),
+        unavailableProfiles: plan.unavailableProfiles,
+      }),
+    );
+    return state;
+  });
+  const applySecurityProposal = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    task: C.RoleTask,
+    proposal: C.SecurityProposal,
+  ) {
+    if (Option.isNone(coverageLedger))
+      return yield* error(
+        "SECURITY_LEDGER_UNAVAILABLE",
+        "The adapted security method has no registered ledger.",
+      );
+    const coverageUnitIds: C.CoverageUnitId[] = [];
+    for (const update of proposal.coverageUpdates) {
+      const refs =
+        update.kind === "update_unit"
+          ? [...update.evidenceRefs, ...update.checks.flatMap((check) => check.evidenceRefs)]
+          : [];
+      if (refs.length > 0) yield* EvidenceReferences.validate(refs, job.id, null);
+      const unit = yield* coverageLedger.value.propose(job.id, task.id, update);
+      coverageUnitIds.push(unit.id);
+    }
+    for (const hypothesis of proposal.hypotheses) {
+      // A missing actor, resource or violated rule was already rejected by the proposal schema.
+      const content = Runner.json(hypothesis);
+      yield* store.putArtifact({
+        id: artifactId(`security-hypothesis-${task.id}`),
+        reviewId: job.id,
+        snapshotId: job.snapshotId,
+        kind: "security-hypothesis",
+        content,
+        digest: Result.digest(Result.canonicalJson(content)),
+      });
+    }
+    return { coverageUnitIds };
+  });
   const runTask = Effect.fnUntraced(function* (
     job: C.ReviewJob,
     frozen: FrozenExecution,
@@ -407,6 +562,7 @@ const make = Effect.gen(function* () {
     findingIds: ReadonlyArray<C.FindingId>,
     purpose: "initial" | "repair" | "fallback",
     route: C.RouteAssignment,
+    security: SecurityPlanState | null,
     repairDeadline?: number,
   ) {
     const limits = yield* remaining(job);
@@ -422,7 +578,7 @@ const make = Effect.gen(function* () {
       snapshotId: job.snapshotId,
       route,
       remaining: limits,
-      contextArtifactIds: yield* contextGrants(job, findingIds, role),
+      contextArtifactIds: yield* contextGrants(job, findingIds, role, security),
     });
     yield* store.putTask(task);
     yield* Tools.bindTaskFocus(store, task, findingIds);
@@ -604,8 +760,17 @@ const make = Effect.gen(function* () {
       Effect.provideService(Source.SourceAccess, source),
       Effect.provideService(Preparation.SecretPreparation, frozen.secretPreparation),
     );
+    const toolsLayer =
+      security && Option.isSome(coverageLedger)
+        ? Tools.layerWithSecurityProposal({
+            apply: (proposal) =>
+              applySecurityProposal(job, task, proposal).pipe(
+                Effect.provideService(Store.ReviewStore, store),
+              ),
+          })
+        : Tools.layer;
     const tools = yield* Tools.ReviewTools.pipe(
-      Effect.provide(Tools.layer),
+      Effect.provide(toolsLayer),
       Effect.provideService(Store.ReviewStore, store),
       Effect.provideService(Input.ModelInput, input),
       Effect.provideService(Tools.CheckDispatch, {
@@ -995,9 +1160,10 @@ const make = Effect.gen(function* () {
     signal: AbortSignal,
     role: C.ReviewRole,
     findingIds: ReadonlyArray<C.FindingId>,
+    security: SecurityPlanState | null,
   ) {
     const route = job.profile.routes[role];
-    let outcome = yield* runTask(job, frozen, signal, role, findingIds, "initial", route);
+    let outcome = yield* runTask(job, frozen, signal, role, findingIds, "initial", route, security);
     if (
       !outcome.stop &&
       outcome.failure?.code === "DISPATCHED_INVALID_OUTPUT" &&
@@ -1013,6 +1179,7 @@ const make = Effect.gen(function* () {
         findingIds,
         "repair",
         route,
+        security,
         outcome.deadline,
       );
     else if (
@@ -1032,6 +1199,7 @@ const make = Effect.gen(function* () {
         findingIds,
         "fallback",
         { ...route.fallback, fallback: null },
+        security,
         outcome.deadline,
       );
     return outcome;
@@ -1049,6 +1217,8 @@ const make = Effect.gen(function* () {
     let partial = false;
     let stopped = false;
     let interrupted = false;
+    let security: SecurityPlanState | null = null;
+    let securityBudgetExhausted = false;
     const attemptRole = Effect.fnUntraced(function* (
       role: C.ReviewRole,
       findingIds: ReadonlyArray<C.FindingId>,
@@ -1057,11 +1227,40 @@ const make = Effect.gen(function* () {
         partial = true;
         return;
       }
-      const outcome = yield* runRole(job, frozen, controller.signal, role, findingIds).pipe(
-        Effect.result,
-      );
+      if (security && ["discovery", "investigation"].includes(role)) {
+        // Challenge and reporting consume the reserved capacity; exploration stops before it.
+        const available = yield* remaining(job, undefined, false).pipe(Effect.result);
+        if (
+          available._tag === "Failure" ||
+          available.success.modelRequests <= security.reserved.modelRequests ||
+          available.success.jobMs <= security.reserved.jobMs
+        ) {
+          securityBudgetExhausted = true;
+          partial = true;
+          yield* record(job, "review.limited", {
+            role,
+            code: "SECURITY_RESERVE_HELD",
+            reason: "Exploratory security work stopped at the verification reserve.",
+          });
+          return;
+        }
+      }
+      const outcome = yield* runRole(
+        job,
+        frozen,
+        controller.signal,
+        role,
+        findingIds,
+        security,
+      ).pipe(Effect.result);
       if (outcome._tag === "Failure") {
         partial = true;
+        if (
+          security &&
+          ["discovery", "investigation"].includes(role) &&
+          ["REQUEST_LIMIT", "TIME_LIMIT", "DISPATCHED_TIME_LIMIT"].includes(outcome.failure.code)
+        )
+          securityBudgetExhausted = true;
         if (active.get(job.id)?.nativeSettlementFailed) {
           stopped = true;
           interrupted = true;
@@ -1136,6 +1335,17 @@ const make = Effect.gen(function* () {
             });
           }
         }
+      }
+      if (job.profile.securityMethod === "adapted") {
+        const planned = yield* planSecurity(job).pipe(Effect.result);
+        if (planned._tag === "Failure") {
+          securityBudgetExhausted = true;
+          partial = true;
+          yield* record(job, "review.limited", {
+            code: planned.failure.code,
+            reason: planned.failure.message,
+          });
+        } else security = planned.success;
       }
       yield* attemptRole("discovery", []);
       yield* foldPreparation;
@@ -1225,6 +1435,23 @@ const make = Effect.gen(function* () {
             code: "LATE_CANDIDATE",
             reason:
               "Backend-registered candidate is missing required investigation, challenge, decision and reporting work.",
+          });
+        }
+      }
+      if (security && Option.isSome(coverageLedger)) {
+        // Backend closure records the real reason. Any still-open unit becomes unfinished work and
+        // remains visible; exhaustion cannot masquerade as completed coverage.
+        const reason = controller.signal.aborted
+          ? "cancelled"
+          : securityBudgetExhausted
+            ? "budget_exhausted"
+            : "complete";
+        const closed = yield* coverageLedger.value.close(job.id, reason).pipe(Effect.result);
+        if (closed._tag === "Failure") {
+          partial = true;
+          yield* record(job, "review.limited", {
+            code: closed.failure.code,
+            reason: closed.failure.message,
           });
         }
       }

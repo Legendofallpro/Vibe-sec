@@ -164,3 +164,37 @@ it("DeepSeek omits only the reviewed optional semantic anchor from strict findin
     }),
   ).toThrow();
 });
+
+it("DeepSeek projects the adapted security proposal tool and decodes its arguments", () => {
+  const tool = Tools.toolDefinitionsFor(true).find((entry) => entry.name === "security_propose")!;
+  const projected = DeepSeek.projectTool(tool.name, Tools.inputSchema(tool.schema));
+  expect(JSON.stringify(projected.wireSchema)).not.toContain('"null"');
+  const hypothesis = {
+    actor: "bob",
+    resource: "note-1",
+    violatedRule: "only the owner reads a note",
+    necessaryConditions: [],
+    supportedOutcome: "unresolved",
+    coverageUnitIds: [],
+  };
+  const mapped = DeepSeek.mapToolArguments("security_propose", {
+    coverageUpdates: [],
+    hypotheses: [
+      { ...hypothesis, strongestPreventingControl: { mode: "none" } },
+      {
+        ...hypothesis,
+        strongestPreventingControl: { mode: "control", summary: "owner check", sourceRefs: [] },
+      },
+    ],
+  });
+  expect(mapped.hypotheses).toEqual([
+    { ...hypothesis, strongestPreventingControl: null },
+    { ...hypothesis, strongestPreventingControl: { summary: "owner check", sourceRefs: [] } },
+  ]);
+  expect(() =>
+    DeepSeek.mapToolArguments("security_propose", {
+      coverageUpdates: [],
+      hypotheses: [{ ...hypothesis, actor: " ", strongestPreventingControl: { mode: "none" } }],
+    }),
+  ).toThrow();
+});

@@ -41,6 +41,17 @@ export const CheckProposal = Schema.Struct({
 });
 export type CheckProposal = typeof CheckProposal.Type;
 
+/** Adapted security reviews add one structured proposal tool; current reviews never see it. */
+export const securityProposalDefinition = {
+  name: "security_propose",
+  engineName: "security.propose",
+  description:
+    "Propose coverage updates and security hypotheses for backend validation. Never claim an evidence state or an observation.",
+  schema: C.SecurityProposal,
+} as const;
+export const toolDefinitionsFor = (security: boolean) =>
+  security ? [...toolDefinitions, securityProposalDefinition] : toolDefinitions;
+
 export const toolDefinitions = [
   {
     name: "snapshot_read",

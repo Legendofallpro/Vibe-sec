@@ -38,6 +38,9 @@ export class ModelInput extends Context.Service<
       actual: string,
     ) => Effect.Effect<void, C.ReviewError>;
     readonly context: (task: C.RoleTask) => Effect.Effect<C.JsonObject, C.ReviewError>;
+    /** Bundled security guidance granted to this task, joined for instruction text. Optional so
+     * existing test and legacy input ports keep their exact contract; production supplies it. */
+    readonly securityGuidance?: (task: C.RoleTask) => Effect.Effect<string, C.ReviewError>;
     readonly source: (
       task: C.RoleTask,
       id: C.SnapshotId,
@@ -59,7 +62,7 @@ export class ModelInput extends Context.Service<
     ) => Effect.Effect<C.JsonObject, C.ReviewError>;
     readonly assertSafeOutput: (
       task: C.RoleTask,
-      kind: "candidate" | "check-request" | "role-artifact",
+      kind: "candidate" | "check-request" | "role-artifact" | "security-proposal",
       value: C.JsonObject,
     ) => Effect.Effect<void, C.ReviewError>;
     readonly requireRequirements: (
@@ -98,6 +101,14 @@ export interface TaskContext {
     readonly content: C.JsonObject;
   }>;
 }
+const securityGuidanceContent = Schema.Struct({
+  entries: Schema.Array(
+    Schema.Struct({
+      id: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
+      text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(65536)),
+    }),
+  ),
+});
 const sourceContent = Schema.Union([
   Schema.Struct({ path, text: Schema.String }),
   Schema.Struct({ path, encoding: Schema.Literal("base64"), data: Schema.String }),
@@ -357,6 +368,22 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
               }
               break;
             }
+            case "security-guidance":
+            case "security-hypothesis": {
+              if (artifact.digest !== Result.digest(Result.canonicalJson(artifact.content)))
+                return yield* denied();
+              if (Buffer.byteLength(Result.canonicalJson(artifact.content)) > 65536)
+                return yield* denied();
+              content = Runner.json(
+                yield* Runner.decode(
+                  artifact.kind === "security-guidance"
+                    ? securityGuidanceContent
+                    : C.SecurityHypothesis,
+                  artifact.content,
+                ),
+              );
+              break;
+            }
             case "diagnostic-leads": {
               // Leads are granted context, not findings. Unknown extra fields are rejected.
               if (artifact.digest !== Result.digest(Result.canonicalJson(artifact.content)))
@@ -588,6 +615,12 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
               artifact.content,
             );
             break;
+          case "security-guidance":
+            value = yield* Runner.decode(securityGuidanceContent, artifact.content);
+            break;
+          case "security-hypothesis":
+            value = yield* Runner.decode(C.SecurityHypothesis, artifact.content);
+            break;
           case "diagnostic-leads":
             // The closed projection masks every string. Leads stay leads.
             value = yield* Runner.decode(
@@ -756,6 +789,26 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
           artifacts,
         });
       });
+      const securityGuidance = Effect.fnUntraced(function* () {
+        const job = yield* check(bound);
+        const sections: string[] = [];
+        for (const id of bound.contextArtifactIds) {
+          if (!String(id).startsWith("security-guidance-")) continue;
+          const artifact = yield* store.getArtifact(id);
+          if (
+            !artifact ||
+            artifact.reviewId !== bound.reviewId ||
+            artifact.snapshotId !== bound.snapshotId ||
+            artifact.kind !== "security-guidance" ||
+            artifact.digest !== Result.digest(Result.canonicalJson(artifact.content))
+          )
+            return yield* denied();
+          const guidance = yield* Runner.decode(securityGuidanceContent, artifact.content);
+          for (const entry of guidance.entries) sections.push(`## ${entry.id}\n\n${entry.text}`);
+        }
+        if (job.profile.securityMethod !== "adapted" && sections.length > 0) return yield* denied();
+        return sections.join("\n\n");
+      });
       const requireRequirements = Effect.fnUntraced(function* (ids: ReadonlyArray<string>) {
         const job = yield* check(bound);
         for (const id of ids) {
@@ -800,6 +853,7 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
         registerSelected: (task, id, actual) =>
           checked(task, preparation.registerSelected(task, id, actual)),
         context: (task) => checked(task, context(), "context"),
+        securityGuidance: (task) => checked(task, securityGuidance(), "context"),
         source: (task, id, path) => checked(task, readView(id, path), "read"),
         search: (task, id, query) =>
           checked(
