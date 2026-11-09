@@ -13,6 +13,7 @@ import type { HttpClient, HttpMethod } from "effect/unstable/http";
 import { AtomRegistry } from "effect/unstable/reactivity";
 
 type Api = Effect.Success<ReturnType<typeof makeEnvironmentHttpApiGroupClient<"reviews">>>;
+type MonitorApi = Effect.Success<ReturnType<typeof makeEnvironmentHttpApiGroupClient<"monitors">>>;
 const authorizationServices = Effect.all({
   signer: Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner),
   remoteAuthorization: Effect.serviceOption(RemoteEnvironmentAuthorization),
@@ -123,6 +124,26 @@ export class ReviewClient {
       }),
     );
   }
+  private monitorRequest<A, E>(
+    method: HttpMethod.HttpMethod,
+    path: string,
+    operation: (client: MonitorApi, headers: EnvironmentHttpAuthHeaders) => Effect.Effect<A, E>,
+  ) {
+    return this.send((prepared) =>
+      Effect.gen(function* () {
+        const services = yield* authorizationServices;
+        return yield* executeAuthenticatedEnvironmentHttpRequest({
+          prepared,
+          ...services,
+          method,
+          group: "monitors",
+          timeoutMs: 60000,
+          url: (base) => environmentEndpointUrl(base, path),
+          request: ({ client, headers }) => operation(client, headers),
+        });
+      }),
+    );
+  }
   create(input: C.CreateReviewInput, idempotencyKey: string) {
     return this.request("POST", "/api/v1/reviews", (client, headers) =>
       client.create({ headers, payload: { input, idempotencyKey } }),
@@ -152,6 +173,45 @@ export class ReviewClient {
       "GET",
       `/api/v1/reviews/${encodeURIComponent(reviewId)}/findings`,
       (client, headers) => client.findings({ headers, params: { reviewId } }),
+    );
+  }
+  findingViews(repositoryId: string) {
+    return this.request("GET", "/api/v1/review-findings", (client, headers) =>
+      client.findingViews({ headers, query: { repositoryId } }),
+    );
+  }
+  listMonitors(repositoryId?: string) {
+    return this.monitorRequest("GET", "/api/v1/review-monitors", (client, headers) =>
+      client.listMonitors({
+        headers,
+        query: repositoryId === undefined ? {} : { repositoryId },
+      }),
+    );
+  }
+  createMonitor(config: C.MonitorConfig) {
+    return this.monitorRequest("POST", "/api/v1/review-monitors", (client, headers) =>
+      client.createMonitor({ headers, payload: config }),
+    );
+  }
+  pauseMonitor(monitorId: C.MonitorId) {
+    return this.monitorRequest(
+      "POST",
+      `/api/v1/review-monitors/${encodeURIComponent(monitorId)}/pause`,
+      (client, headers) => client.pauseMonitor({ headers, params: { monitorId } }),
+    );
+  }
+  resumeMonitor(monitorId: C.MonitorId) {
+    return this.monitorRequest(
+      "POST",
+      `/api/v1/review-monitors/${encodeURIComponent(monitorId)}/resume`,
+      (client, headers) => client.resumeMonitor({ headers, params: { monitorId } }),
+    );
+  }
+  removeMonitor(monitorId: C.MonitorId) {
+    return this.monitorRequest(
+      "DELETE",
+      `/api/v1/review-monitors/${encodeURIComponent(monitorId)}`,
+      (client, headers) => client.removeMonitor({ headers, params: { monitorId } }),
     );
   }
   coverage(reviewId: C.ReviewId) {

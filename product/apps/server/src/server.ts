@@ -185,6 +185,7 @@ import * as ReviewMessages from "./review/runners/AnthropicMessagesRunner.ts";
 import * as ReviewChat from "./review/runners/ChatCompletionsRunner.ts";
 import * as ReviewNative from "./review/runners/ClaudeReviewRunner.ts";
 import { deepSecurityHttpApiLayer, reviewHttpApiLayer } from "./review/http.ts";
+import * as FindingProjection from "./review/FindingProjection.ts";
 import { monitorHttpApiLayer } from "./review/automatic/http.ts";
 
 // MCP handoff thread IDs include escaped provenance and can exceed find-my-way's
@@ -659,7 +660,7 @@ const reviewActiveProjectsLayer = Layer.effect(
     });
   }),
 ).pipe(Layer.provide(ProjectStore.layer));
-const automatedReviewLayerLive = ReviewApplication.layer.pipe(
+const automatedReviewBaseLayer = ReviewApplication.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       reviewActiveProjectsLayer,
@@ -675,6 +676,11 @@ const automatedReviewLayerLive = ReviewApplication.layer.pipe(
       ReviewNative.nodeProcessLayer,
     ),
   ),
+);
+// Read-only insight into recorded finding identities, sharing the recovered review store.
+const automatedReviewLayerLive = Layer.merge(
+  automatedReviewBaseLayer,
+  FindingProjection.layer.pipe(Layer.provide(automatedReviewBaseLayer)),
 );
 
 const makeRoutesLayer = Layer.mergeAll(

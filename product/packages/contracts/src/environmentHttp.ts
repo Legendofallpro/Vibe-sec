@@ -18,6 +18,7 @@ import * as HttpServerRespondable from "effect/unstable/http/HttpServerRespondab
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
 import * as Review from "./review/contracts.ts";
 import * as ReviewConfiguration from "./review/configuration.ts";
+import * as Freshness from "./review/freshness.ts";
 import * as Monitors from "./review/monitors.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
@@ -965,6 +966,13 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
     }),
   )
   .add(
+    HttpApiEndpoint.get("findingViews", "/api/v1/review-findings", {
+      ...reviewEndpointOptions,
+      query: Schema.Struct({ repositoryId: Schema.String }),
+      success: Schema.Array(Freshness.FindingView),
+    }),
+  )
+  .add(
     HttpApiEndpoint.get("events", "/api/v1/reviews/:reviewId/events", {
       ...reviewEndpointOptions,
       headers: Schema.Struct({
@@ -1188,6 +1196,13 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
 
 const monitorParams = Schema.Struct({ monitorId: Review.MonitorId });
 class EnvironmentMonitorHttpApi extends HttpApiGroup.make("monitors")
+  .add(
+    HttpApiEndpoint.get("listMonitors", "/api/v1/review-monitors", {
+      ...reviewEndpointOptions,
+      query: Schema.Struct({ repositoryId: Schema.optionalKey(Schema.String) }),
+      success: Schema.Array(Monitors.MonitorRecord),
+    }),
+  )
   .add(
     HttpApiEndpoint.post("createMonitor", "/api/v1/review-monitors", {
       ...reviewEndpointOptions,

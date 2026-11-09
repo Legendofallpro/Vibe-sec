@@ -18,6 +18,7 @@ import {
   GitBranchIcon,
   HardDriveIcon,
   PanelsTopLeftIcon,
+  ScanSearchIcon,
   KeyboardIcon,
   Link2Icon,
   PaletteIcon,
@@ -83,6 +84,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/keybindings": KeyboardIcon,
   "/settings/snap-shot": SnapShotIcon,
   "/settings/providers": BotIcon,
+  "/settings/review-monitors": ScanSearchIcon,
   "/settings/integrations": BlocksIcon,
   "/settings/scheduled-tasks": CalendarClockIcon,
   "/settings/source-control": GitBranchIcon,
@@ -124,6 +126,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const hasResults = results.length > 0;
 
   useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect -- Clamp the highlighted result after the filtered list shrinks.
     setActiveResultIndex((index) => Math.min(index, Math.max(results.length - 1, 0)));
   }, [results.length]);
 

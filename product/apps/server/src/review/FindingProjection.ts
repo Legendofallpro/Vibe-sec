@@ -58,6 +58,9 @@ export class FindingProjection extends Context.Service<
       snapshotId: C.SnapshotId,
       observations: ReadonlyArray<C.ObservationId>,
     ) => Effect.Effect<ReadonlyArray<F.FindingView>, C.ReviewError>;
+    readonly list: (
+      repositoryId: string,
+    ) => Effect.Effect<ReadonlyArray<F.FindingView>, C.ReviewError>;
     readonly assessApplicability: (
       findingId: C.FindingId,
       snapshotId: C.SnapshotId,
@@ -161,6 +164,12 @@ const make = Effect.gen(function* () {
   });
   const append = (id: C.FindingId, key: string, entry: typeof Entry.Type) =>
     sql`INSERT INTO review_finding_history (finding_id, entry_key, body) VALUES (${id}, ${key}, ${Result.canonicalJson(entry)})`;
+  const list = Effect.fn("FindingProjection.list")(function* (repositoryId: string) {
+    const rows = yield* sql<{
+      id: string;
+    }>`SELECT id FROM review_finding_identities WHERE repository_id = ${repositoryId} ORDER BY id`;
+    return yield* Effect.forEach(rows, (row) => view(findingId(row.id)));
+  }, Effect.mapError(denied));
   const apply = Effect.fn("FindingProjection.apply")(function* (
     reviewId: C.ReviewId,
     snapshotId: C.SnapshotId,
@@ -263,6 +272,6 @@ const make = Effect.gen(function* () {
       yield* append(id, `dismissal-${NodeCrypto.randomUUID()}`, { kind: "dismissal", dismissed });
     return yield* view(id);
   }, transaction);
-  return FindingProjection.of({ apply, assessApplicability, correct, setDismissed });
+  return FindingProjection.of({ apply, list, assessApplicability, correct, setDismissed });
 });
 export const layer = Layer.effect(FindingProjection, make);
