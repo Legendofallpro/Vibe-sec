@@ -917,6 +917,7 @@ const make = Effect.gen(function* () {
     route: C.RouteAssignment,
     security: SecurityPlanState | null,
     repairDeadline?: number,
+    repairReason?: string,
   ) {
     const limits = yield* remaining(job);
     if (repairDeadline !== undefined) {
@@ -932,6 +933,8 @@ const make = Effect.gen(function* () {
       route,
       remaining: limits,
       contextArtifactIds: yield* contextGrants(job, findingIds, role, security),
+      focusedFindingIds: [...findingIds],
+      ...(repairReason === undefined ? {} : { repairReason }),
     });
     yield* store.putTask(task);
     yield* Tools.bindTaskFocus(store, task, findingIds);
@@ -1534,6 +1537,8 @@ const make = Effect.gen(function* () {
         route,
         security,
         outcome.deadline,
+        // Fixed validator text only; rejected model output never reaches the repair instruction.
+        outcome.failure.message,
       );
     else if (
       outcome.failure &&

@@ -83,7 +83,12 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
   if (!job || !savedTask || Result.canonicalJson(savedTask) !== Result.canonicalJson(task))
     return yield* Runner.error("INVALID_OUTPUT", "The output task is not registered.");
   const artifact = yield* Runner.decode(C.RoleArtifact, value).pipe(
-    Effect.mapError(() => Runner.error("INVALID_OUTPUT", "The role output is invalid.")),
+    Effect.mapError(() =>
+      Runner.error(
+        "INVALID_OUTPUT",
+        "The role output does not match the required RoleArtifact schema.",
+      ),
+    ),
   );
   const focus = yield* readTaskFocus(store, task);
   // Legacy tasks retain their original validation. New engine tasks always persist explicit focus.
@@ -140,7 +145,7 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
     )
       return yield* Runner.error(
         "INVALID_OUTPUT",
-        "Candidates must be registered before final output.",
+        "Each discovery candidate must exactly match one returned by finding.submit for this task.",
       );
     const snapshot = yield* store.getSnapshot(job.snapshotId);
     if (
@@ -167,7 +172,7 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
     if (!focus.findingIds.includes(artifact.findingId))
       return yield* Runner.error(
         "INVALID_OUTPUT",
-        "The finding is outside the recorded task focus.",
+        "The output findingId must equal the focused finding id recorded for this task.",
       );
     if (artifact.role === "investigation") {
       yield* requireSources(artifact.sourceArtifactIds);
@@ -214,7 +219,7 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
         )
           return yield* Runner.error(
             "INVALID_OUTPUT",
-            "The interpretation does not describe the focused claim.",
+            "The semanticAssessment must restate the focused candidate's claim, conditions, and expected text exactly.",
           );
         yield* requireSources(assessment.sourceArtifactIds);
         const validateNamedCase = Effect.fnUntraced(function* (check: C.SemanticCheck) {

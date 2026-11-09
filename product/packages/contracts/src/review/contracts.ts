@@ -361,6 +361,12 @@ export const RoleTask = Schema.Struct({
   route: RouteAssignment,
   remaining: ReviewLimits,
   contextArtifactIds: Schema.Array(ArtifactId),
+  /** Engine-recorded focus, echoed to the runner for role instructions. Validation reads the artifact. */
+  focusedFindingIds: Schema.optionalKey(Schema.Array(FindingId).check(Schema.isMaxLength(64))),
+  /** The fixed validator reason from a rejected attempt. Engine text only, never model output. */
+  repairReason: Schema.optionalKey(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8192)),
+  ),
 });
 const judgmentText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8192));
 export const SemanticCheck = Schema.Struct({

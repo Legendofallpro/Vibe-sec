@@ -52,6 +52,7 @@ import * as Store from "./ReviewStore.ts";
 import * as Source from "./SourceAccess.ts";
 import * as Snapshots from "./SnapshotService.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
+import * as RoleInstructions from "./runners/RoleInstructions.ts";
 import * as ProtectionInvestigator from "./specialist/ProtectionInvestigator.ts";
 import * as RequirementChallenge from "./specialist/RequirementChallenge.ts";
 import * as TestIntervention from "./specialist/TestIntervention.ts";
@@ -216,6 +217,8 @@ const setup = Effect.fnUntraced(function* (
       | "completed-unknown"
       | "unreviewed"
       | "forged-native";
+    /** Fail the first attempt for one role with this fixed validator reason, then repair normally. */
+    recordedMistake?: { readonly role: C.ReviewRole; readonly reason: string };
     onFinalValidation?: (task: C.RoleTask) => Effect.Effect<void>;
     onFinalCandidateValidation?: () => Effect.Effect<void>;
     onDirectAdmission?: () => Effect.Effect<void>;
@@ -481,6 +484,8 @@ const setup = Effect.fnUntraced(function* (
     }).pipe(Effect.provide(preparationContext));
   let captures = 0;
   let calls = 0;
+  const repairTasks: C.RoleTask[] = [];
+  const repairInstructions: Array<{ readonly task: C.RoleTask; readonly text: string }> = [];
   const sourceService: Source.SourceAccess["Service"] = {
     read: (snapshotId, path) =>
       Effect.gen(function* () {
@@ -679,6 +684,19 @@ const setup = Effect.fnUntraced(function* (
             returnedTask = task;
             return result;
           }
+          if (task.repairReason !== undefined) {
+            repairTasks.push(task);
+            repairInstructions.push({
+              task,
+              text: RoleInstructions.buildRoleInstructions(task),
+            });
+          }
+          if (
+            options.recordedMistake &&
+            task.role === options.recordedMistake.role &&
+            task.repairReason === undefined
+          )
+            return yield* Runner.error("DISPATCHED_INVALID_OUTPUT", options.recordedMistake.reason);
           const budget = yield* Runner.RequestBudget;
           const rounds =
             ["repair", "repair-once"].includes(options.behavior ?? "") && calls === 1 ? 23 : 1;
@@ -913,6 +931,8 @@ const setup = Effect.fnUntraced(function* (
     reuse: reuseService ?? null,
     captures: () => captures,
     calls: () => calls,
+    repairTasks: () => repairTasks,
+    repairInstructions: () => repairInstructions,
     run: <A, E, R>(operation: Effect.Effect<A, E, R>) => operation.pipe(Effect.provide(context)),
     dispose: () => Scope.close(scope, Exit.void),
   };
@@ -3485,6 +3505,47 @@ describe("automated review engine", () => {
         yield* test.dispose();
       }
     }).pipe(Effect.scoped),
+  );
+  it.effect.each([
+    [
+      "discovery",
+      "Each discovery candidate must exactly match one returned by finding.submit for this task.",
+    ],
+    [
+      "investigation",
+      "The output findingId must equal the focused finding id recorded for this task.",
+    ],
+    [
+      "challenge",
+      "The semanticAssessment must restate the focused candidate's claim, conditions, and expected text exactly.",
+    ],
+  ] as const)(
+    "engine repair for %s carries the fixed validator reason and completes",
+    ([role, reason]) =>
+      Effect.gen(function* () {
+        const test = yield* setup({ recordedMistake: { role, reason } });
+        try {
+          const job = yield* test.run(
+            test.service.create(test.input, principal, `repair-reason-${role}`),
+          );
+          yield* test.run(test.service.drain());
+          expect(test.repairTasks()).toHaveLength(1);
+          const repair = test.repairTasks()[0]!;
+          expect(repair.role).toBe(role);
+          expect(repair.repairReason).toBe(reason);
+          expect(test.repairInstructions()[0]?.text).toContain(reason);
+          expect(
+            (yield* test.run(test.rig.store.events(job.id))).some(
+              (event) => event.type === "task.completed" && event.payload.taskId === repair.id,
+            ),
+          ).toBe(true);
+          expect((yield* test.run(test.service.inspect(job.id, principal))).state).toBe(
+            "completed",
+          );
+        } finally {
+          yield* test.dispose();
+        }
+      }).pipe(Effect.scoped),
   );
   it.live("request_cannot_raise_profile_limits", () =>
     Effect.gen(function* () {
