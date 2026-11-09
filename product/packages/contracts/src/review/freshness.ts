@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 import { FindingDecision, FindingId, ObservationId, ReviewId, SnapshotId } from "./contracts.ts";
+import { ProtectionAssessment } from "./specialist.ts";
 
 export const FindingApplicability = Schema.Literals(["current", "historical", "unknown"]);
 export type FindingApplicability = typeof FindingApplicability.Type;
@@ -19,6 +20,8 @@ export const FindingView = Schema.Struct({
   applicability: FindingApplicability,
   currentObservationIds: Schema.Array(ObservationId),
   currentDecision: Schema.NullOr(FindingDecision),
+  /** Specialist protection evidence is optional for older servers and non-specialist findings. */
+  protection: Schema.optionalKey(ProtectionAssessment),
 });
 export type FindingView = typeof FindingView.Type;
 /** evidenceDigest describes normalized supporting content, excluding run/observation IDs. */
