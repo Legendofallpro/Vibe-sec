@@ -1,0 +1,306 @@
+/**
+ * Synthetic source and pure bootstrap guards for the opt-in end-to-end review test.
+ *
+ * The repository is built from fixed text with only local Git operations. It never
+ * touches the network, the developer's configured user identity, or a global hook.
+ */
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+
+export const E2E_FLAG = "T3_REVIEW_E2E_LIVE";
+export const FREE_MODEL_FLAG = "T3_OPENCODE_PROBE_FREE_MODEL";
+export const ROOT_FLAG = "T3_REVIEW_E2E_ROOT";
+export const WORKER_IMAGE = "REVIEW_WORKER_IMAGE";
+export const DOCKER_HOST = "REVIEW_DOCKER_HOST";
+export const DOCKER_PATH = "REVIEW_DOCKER_PATH";
+
+/** The pinned local OpenCode 2.1.4 installation; no environment override is accepted. */
+export const BINARY_PATH = "/opt/homebrew/bin/opencode";
+export const NATIVE_REALPATH = "/opt/homebrew/lib/node_modules/@opencode/cli/bin/opencode.exe";
+export const NATIVE_SHA256 = "d8a65dd253dbea759ae0dd829792ff219b40178c7decffea822430a4d1ccadb3";
+export const OPENCODE_VERSION = "2.1.4";
+
+/** Absolute scratch parent inside this checkout. Run roots must be absent children of it. */
+export const SCRATCH_PARENT = NodeURL.fileURLToPath(
+  new NodeURL.URL("../../../../../.superpowers/sdd/t3-review-e2e-runs", import.meta.url),
+);
+
+export interface FreeModelFixture {
+  readonly providerID: string;
+  readonly id: string;
+  readonly name: string;
+}
+
+/** Explicit fixtures only; never iterate these as fallback candidates. */
+export const GLM_FIXTURE: FreeModelFixture = Object.freeze({
+  providerID: "opencode",
+  id: "glm-5.3-flash-free",
+  name: "GLM-5.3-Flash Free",
+});
+export const DEEPSEEK_FIXTURE: FreeModelFixture = Object.freeze({
+  providerID: "opencode",
+  id: "deepseek-v4.1-flash-free",
+  name: "DeepSeek V4.1 Flash Free",
+});
+export const OPENROUTER_FIXTURE: FreeModelFixture = Object.freeze({
+  providerID: "openrouter",
+  id: "nvidia/nemotron-3-super-120b-a12b:free",
+  name: "Nemotron 3 Super (free)",
+});
+export const FLINT_FIXTURE: FreeModelFixture = Object.freeze({
+  providerID: "openrouter",
+  id: "recursive/flint-v1.0:free",
+  name: "Flint (free)",
+});
+const FIXTURES = [GLM_FIXTURE, DEEPSEEK_FIXTURE, OPENROUTER_FIXTURE, FLINT_FIXTURE] as const;
+export const fixtureModel = (fixture: FreeModelFixture) => `${fixture.providerID}/${fixture.id}`;
+
+export interface CatalogEntry {
+  readonly providerID: string;
+  readonly id: string;
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly status: string;
+  readonly capabilities: { readonly tools: boolean };
+  readonly cost: ReadonlyArray<{
+    readonly input: number;
+    readonly output: number;
+    readonly cache: { readonly read: number; readonly write: number };
+  }>;
+}
+
+export class E2EBootstrapError extends Error {
+  readonly code: string;
+
+  constructor(code: string) {
+    super(code);
+    this.name = "E2EBootstrapError";
+    this.code = code;
+  }
+}
+
+const refuse = (code: string): never => {
+  throw new E2EBootstrapError(code);
+};
+
+export interface E2EBootstrap {
+  readonly root: string;
+  readonly binaryPath: string;
+  readonly fixture: FreeModelFixture;
+  readonly imageId: string;
+  readonly dockerPath: string;
+  readonly dockerHost: string;
+}
+
+/** Decode the opt-in before any filesystem, service, process or listener acquisition. */
+export const decodeBootstrap = (
+  environment: Readonly<Record<string, string | undefined>>,
+): E2EBootstrap | undefined => {
+  const flag = environment[E2E_FLAG];
+  if (flag === undefined) return undefined;
+  if (flag !== "1") return refuse("INVALID_E2E_LIVE_OPT_IN");
+  const selected = environment[FREE_MODEL_FLAG];
+  const fixture =
+    selected === undefined ? GLM_FIXTURE : FIXTURES.find((entry) => entry.id === selected);
+  if (fixture === undefined) return refuse("INVALID_FREE_MODEL");
+  const root = environment[ROOT_FLAG];
+  if (
+    !root ||
+    !root.startsWith(`${SCRATCH_PARENT}/`) ||
+    !/^run-[A-Za-z0-9_-]{1,80}$/.test(root.slice(SCRATCH_PARENT.length + 1))
+  )
+    return refuse("INVALID_RUN_ROOT");
+  const imageId = environment[WORKER_IMAGE];
+  if (!imageId || !/^sha256:[a-f0-9]{64}$/.test(imageId)) return refuse("INVALID_WORKER_IMAGE");
+  const dockerPath = environment[DOCKER_PATH] ?? "/usr/local/bin/docker";
+  if (!dockerPath.startsWith("/") || /[\r\n\0]/.test(dockerPath))
+    return refuse("INVALID_DOCKER_PATH");
+  const dockerHost = environment[DOCKER_HOST] ?? "unix:///var/run/docker.sock";
+  if (!dockerHost.startsWith("unix:///") || /[\r\n\0]/.test(dockerHost))
+    return refuse("INVALID_DOCKER_HOST");
+  if (
+    Object.keys(environment).some(
+      (key) => key.startsWith("T3_REVIEW_E2E_") && ![E2E_FLAG, ROOT_FLAG].includes(key),
+    ) ||
+    Object.keys(environment).some((key) => key.startsWith("T3_OPENCODE_MODEL_"))
+  )
+    return refuse("UNSUPPORTED_BOOTSTRAP");
+  return { root, binaryPath: BINARY_PATH, fixture, imageId, dockerPath, dockerHost };
+};
+
+/** A free-looking name is insufficient: every declared token/cache tier must be zero. */
+export const selectFreeModel = <T extends CatalogEntry>(
+  models: ReadonlyArray<T>,
+  fixture: FreeModelFixture,
+): T => {
+  const matches = models.filter((model) => model.name === fixture.name);
+  const model = matches[0];
+  if (
+    matches.length !== 1 ||
+    !model ||
+    !model.enabled ||
+    !["alpha", "beta", "active"].includes(model.status) ||
+    !model.capabilities.tools ||
+    model.cost.length === 0 ||
+    !model.cost.every((cost) =>
+      [cost.input, cost.output, cost.cache.read, cost.cache.write].every(
+        (price) => Number.isFinite(price) && price === 0,
+      ),
+    ) ||
+    model.providerID !== fixture.providerID ||
+    model.id !== fixture.id
+  )
+    return refuse("FREE_TOOL_MODEL_UNAVAILABLE");
+  return model;
+};
+
+const BASE_SERVER_SOURCE = (exportCheck: boolean) => `import { createServer } from "node:http";
+
+const NOTES = new Map([
+  ["note-1", { owner: "alice", text: "alice private note" }],
+  ["note-2", { owner: "bob", text: "bob private note" }],
+]);
+const TOKENS = new Map([
+  ["alice-token", "alice"],
+  ["bob-token", "bob"],
+]);
+
+const app = {
+  routes: [],
+  get(path, handler) {
+    this.routes.push({ method: "GET", path, handler });
+  },
+};
+
+const viewer = (request) =>
+  TOKENS.get((request.headers.authorization ?? "").replace(/^Bearer /, "")) ?? null;
+
+const send = (response, status, body) => {
+  response.writeHead(status, { "content-type": "text/plain; charset=utf-8" });
+  response.end(body);
+};
+
+const routeParams = (pattern, url) => {
+  const patternParts = pattern.split("/").filter(Boolean);
+  const urlParts = (url ?? "").split("?")[0].split("/").filter(Boolean);
+  if (patternParts.length !== urlParts.length) return null;
+  const params = {};
+  for (let index = 0; index < patternParts.length; index++) {
+    const expected = patternParts[index];
+    const actual = urlParts[index];
+    if (expected.startsWith(":")) {
+      params[expected.slice(1)] = decodeURIComponent(actual);
+    } else if (expected !== actual) {
+      return null;
+    }
+  }
+  return params;
+};
+
+app.get("/notes/:id", (request, response, params) => {
+  const note = NOTES.get(params.id);
+  const user = viewer(request);
+  if (!note || user === null) return send(response, 404, "not found");
+  if (note.owner !== user) return send(response, 403, "denied");
+  return send(response, 200, note.text);
+});
+
+app.get("/notes/:id/export", (request, response, params) => {
+  const note = NOTES.get(params.id);
+  const user = viewer(request);
+  if (!note || user === null) return send(response, 404, "not found");
+${exportCheck ? '  if (note.owner !== user) return send(response, 403, "denied");\n' : ""}  return send(response, 200, \`export:\${note.text}\`);
+});
+
+const server = createServer((request, response) => {
+  for (const route of app.routes) {
+    if (route.method !== request.method) continue;
+    const params = routeParams(route.path, request.url);
+    if (params !== null) return route.handler(request, response, params);
+  }
+  send(response, 404, "not found");
+});
+
+server.listen(Number(process.env.PORT ?? 8080), "127.0.0.1");
+`;
+
+const PACKAGE_SOURCE = `${JSON.stringify(
+  { name: "e2e-http-target", private: true, type: "module", version: "0.0.0" },
+  null,
+  2,
+)}\n`;
+
+const GIT_ENVIRONMENT = {
+  ...process.env,
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_ALLOW_PROTOCOL: "",
+  GIT_TERMINAL_PROMPT: "0",
+  LC_ALL: "C",
+  TZ: "UTC",
+  GIT_AUTHOR_NAME: "E2E Review Fixture",
+  GIT_AUTHOR_EMAIL: "e2e-review@example.invalid",
+  GIT_COMMITTER_NAME: "E2E Review Fixture",
+  GIT_COMMITTER_EMAIL: "e2e-review@example.invalid",
+} as const;
+
+export interface ThrowawayRepository {
+  readonly root: string;
+  readonly baseCommit: string;
+  readonly headCommit: string;
+  readonly vulnerablePath: string;
+  readonly changedPaths: ReadonlyArray<string>;
+  readonly vulnerableDiff: string;
+}
+
+const git = (root: string, args: ReadonlyArray<string>): string =>
+  NodeChildProcess.execFileSync(
+    "/usr/bin/git",
+    ["--no-pager", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args],
+    { cwd: root, env: GIT_ENVIRONMENT, encoding: "utf8" },
+  );
+
+const commit = (root: string, message: string): string => {
+  git(root, ["add", "--all"]);
+  git(root, ["commit", "-q", "-m", message]);
+  return git(root, ["rev-parse", "HEAD"]).trim();
+};
+
+/**
+ * Create a two-commit synthetic repository. The base requires ownership on both
+ * routes; the second commit removes only the export route's check. No network is used.
+ */
+export const buildThrowawayRepository = (root: string): ThrowawayRepository => {
+  NodeFS.rmSync(root, { recursive: true, force: true });
+  NodeFS.mkdirSync(root, { recursive: true, mode: 0o700 });
+  NodeFS.writeFileSync(NodePath.join(root, "package.json"), PACKAGE_SOURCE, { mode: 0o600 });
+  NodeFS.writeFileSync(NodePath.join(root, "server.mjs"), BASE_SERVER_SOURCE(true), {
+    mode: 0o600,
+  });
+  git(root, ["init", "-q"]);
+  const baseCommit = commit(root, "base: ownership checks on note routes");
+  NodeFS.writeFileSync(NodePath.join(root, "server.mjs"), BASE_SERVER_SOURCE(false), {
+    mode: 0o600,
+  });
+  const headCommit = commit(root, "remove ownership check from the export route");
+  const count = Number(git(root, ["rev-list", "--count", "HEAD"]).trim());
+  if (count !== 2) throw new E2EBootstrapError("REPOSITORY_COMMIT_COUNT");
+  const changedPaths = git(root, ["diff", "--name-only", baseCommit, headCommit])
+    .toString()
+    .split("\n")
+    .filter(Boolean);
+  const vulnerableDiff = git(root, ["diff", "--no-ext-diff", baseCommit, headCommit]);
+  return {
+    root,
+    baseCommit,
+    headCommit,
+    vulnerablePath: "server.mjs",
+    changedPaths,
+    vulnerableDiff,
+  };
+};
+
+export const OWNERSHIP_CHECK_LINE =
+  '  if (note.owner !== user) return send(response, 403, "denied");';
