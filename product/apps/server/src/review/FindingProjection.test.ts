@@ -256,6 +256,66 @@ it.effect("uncertain semantic matches stay separate and related", () =>
     expect(second.relatedFindingIds).toContain(first.id);
   }).pipe(Effect.provide(testLayer)),
 );
+it.effect("shared_semantic_location_links_without_requirement_overlap", () =>
+  Effect.gen(function* () {
+    const r = yield* setup();
+    const firstEntry = yield* r.publish("first", r.snapshot("first"), {
+      requirementIds: ["requirement-a"],
+    });
+    const first = (yield* r.apply(firstEntry))[0]!;
+    const secondEntry = yield* r.publish("second", r.snapshot("second"), {
+      requirementIds: ["requirement-b"],
+    });
+    const second = (yield* r.apply(secondEntry))[0]!;
+    expect(second.id).not.toBe(first.id);
+    expect(second.relatedFindingIds).toContain(first.id);
+    expect((yield* r.apply(firstEntry))[0]!.relatedFindingIds).toContain(second.id);
+  }).pipe(Effect.provide(testLayer)),
+);
+it.effect("null_semantic_location_does_not_link_on_anchor", () =>
+  Effect.gen(function* () {
+    const r = yield* setup();
+    const firstEntry = yield* r.publish("first", r.snapshot("first"), {
+      semanticLocation: null,
+      requirementIds: ["requirement-a"],
+    });
+    const first = (yield* r.apply(firstEntry))[0]!;
+    const secondEntry = yield* r.publish("second", r.snapshot("second"), {
+      semanticLocation: null,
+      requirementIds: ["requirement-b"],
+    });
+    const second = (yield* r.apply(secondEntry))[0]!;
+    expect(second.id).not.toBe(first.id);
+    expect(second.relatedFindingIds).not.toContain(first.id);
+    expect((yield* r.apply(firstEntry))[0]!.relatedFindingIds).not.toContain(second.id);
+  }).pipe(Effect.provide(testLayer)),
+);
+it.effect("anchor_link_does_not_merge_identity", () =>
+  Effect.gen(function* () {
+    const r = yield* setup();
+    const first = (yield* r.apply(
+      yield* r.publish(
+        "first",
+        r.snapshot("first"),
+        { requirementIds: ["requirement-a"] },
+        "Inconclusive",
+      ),
+    ))[0]!;
+    const second = (yield* r.apply(
+      yield* r.publish(
+        "second",
+        r.snapshot("second"),
+        { requirementIds: ["requirement-b"] },
+        "Contradicted",
+      ),
+    ))[0]!;
+    expect(second.id).not.toBe(first.id);
+    expect(second.revisions).toHaveLength(1);
+    expect(second.revisions[0]!.decision.evidenceState).toBe("Contradicted");
+    expect(second.applicability).toBe("current");
+    expect(second.relatedFindingIds).toContain(first.id);
+  }).pipe(Effect.provide(testLayer)),
+);
 
 it.effect("a late historical completion preserves the applicable decision", () =>
   Effect.gen(function* () {

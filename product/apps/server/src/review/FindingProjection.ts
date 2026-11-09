@@ -130,14 +130,18 @@ const make = Effect.gen(function* () {
     }>`SELECT id, body FROM review_finding_identities WHERE repository_id = ${rows[0].repository_id} AND id <> ${id} ORDER BY id`;
     for (const other of others) {
       const candidate = yield* parseIdentity(other.body);
-      if (
+      // A shared semantic anchor links findings without requiring requirement overlap.
+      // The query already scopes candidates to this repository.
+      const sharesAnchor =
+        identity.semanticLocation !== null &&
+        candidate.semanticLocation === identity.semanticLocation;
+      const sharesPathAndRequirement =
         candidate.path === identity.path &&
         (candidate.requirementIds.some((requirement) =>
           identity.requirementIds.includes(requirement),
         ) ||
-          same(candidate.requirementIds, identity.requirementIds))
-      )
-        relatedFindingIds.push(findingId(other.id));
+          same(candidate.requirementIds, identity.requirementIds));
+      if (sharesAnchor || sharesPathAndRequirement) relatedFindingIds.push(findingId(other.id));
     }
     return {
       id,
