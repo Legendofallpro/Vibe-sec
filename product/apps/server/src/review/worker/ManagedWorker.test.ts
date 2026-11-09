@@ -16,6 +16,7 @@ import * as Containers from "./ContainerController.ts";
 import * as Preparation from "./DependencyPreparation.ts";
 import * as Result from "./VitestResult.ts";
 import * as Intervention from "../specialist/TestIntervention.ts";
+import * as Mutants from "../specialist/Mutants.ts";
 import * as Tools from "../runners/ReviewTools.ts";
 
 const decodeRoleTask = Schema.decodeUnknownSync(C.RoleTask);
@@ -468,6 +469,82 @@ describe("managed worker", () => {
       const request = await register({ productionVariantArtifactId: variant });
       await expect(f.run(request)).rejects.toThrow();
       expect(f.provisionCount()).toBe(0);
+    } finally {
+      await f.dispose();
+    }
+  });
+  it("production_mutant_is_derived_from_recorded_text", async () => {
+    const baseProduction =
+      "export const cancel = (actor, booking) => {\n  if (actor.id !== booking.ownerId) return false;\n  return true;\n};\n";
+    const f = await fixture(
+      phase(rawReport()),
+      {},
+      {
+        packageFiles: {
+          "package.json": JSON.stringify({ name: "synthetic", engines: { node: "^24.0.0" } }),
+          "package-lock.json": JSON.stringify({
+            name: "synthetic",
+            lockfileVersion: 3,
+            packages: {},
+          }),
+          "src/app.ts": baseProduction,
+        },
+        basePackageFiles: {
+          "package.json": JSON.stringify({ name: "synthetic", engines: { node: "^24.0.0" } }),
+          "package-lock.json": JSON.stringify({
+            name: "synthetic",
+            lockfileVersion: 3,
+            packages: {},
+          }),
+          "src/app.ts": baseProduction,
+        },
+      },
+    );
+    const register = async (extra: Partial<C.CheckRequest>) => {
+      const checkId = NodeCrypto.randomUUID();
+      const request = decodeCheckRequest({ ...f.request, checkId, ...extra });
+      await f.rig.run(
+        f.rig.store.putArtifact({
+          id: decodeArtifactId(`check-request-${checkId}`),
+          reviewId: f.job.id,
+          snapshotId: f.snapshot.id,
+          kind: "check-request",
+          content: decodeJsonObject(request),
+          digest: hash(JSON.stringify(request)),
+        }),
+      );
+      return request;
+    };
+    try {
+      const [mutant] = Mutants.generate({ path: "src/app.ts", text: baseProduction });
+      expect(mutant).toBeDefined();
+      const variant = await f.putProductionVariant(["src/app.ts"], {
+        mutations: [
+          {
+            path: "src/app.ts",
+            operator: mutant!.operator,
+            line: mutant!.line,
+            fileDigest: mutant!.digest,
+          },
+        ],
+      });
+      const observation = await f.run(await register({ productionVariantArtifactId: variant }));
+      expect(observation.outcome).toBe("completed");
+      expect((await f.result(observation)).production?.[0]?.contentDigest).toBe(mutant!.digest);
+      // A digest that does not match the engine-derived text is not accepted.
+      const tampered = await f.putProductionVariant(["src/app.ts"], {
+        mutations: [
+          {
+            path: "src/app.ts",
+            operator: mutant!.operator,
+            line: mutant!.line,
+            fileDigest: "0".repeat(64),
+          },
+        ],
+      });
+      await expect(
+        f.run(await register({ productionVariantArtifactId: tampered })),
+      ).rejects.toThrow();
     } finally {
       await f.dispose();
     }

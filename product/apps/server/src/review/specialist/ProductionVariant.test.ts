@@ -5,13 +5,14 @@ import { Effect, Schema } from "effect";
 import * as Store from "../ReviewStore.ts";
 import * as Result from "../worker/VitestResult.ts";
 import { makeReviewRig } from "../testkit/ReviewRig.ts";
-import * as Intervention from "./TestIntervention.ts";
 import * as ProductionVariant from "./ProductionVariant.ts";
+import * as Intervention from "./TestIntervention.ts";
 
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const decodeSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot);
 const decodeSnapshotId = Schema.decodeUnknownSync(C.SnapshotId);
 const decodeJob = Schema.decodeUnknownSync(C.ReviewJob);
+const decodeCandidate = Schema.decodeUnknownSync(C.Candidate);
 const decodeJsonObject = Schema.decodeUnknownSync(C.JsonObject);
 const decodeProductionVariant = Schema.decodeUnknownSync(C.ProductionVariant);
 const decodeManagedTestVariant = Schema.decodeUnknownSync(C.ManagedTestVariant);
@@ -20,6 +21,11 @@ const currentSnapshotId = decodeSnapshotId("current");
 const baseProduction = "export const cancel = (actor) => actor.id === 'owner';\n";
 const currentProduction =
   "export const cancel = (actor, appointment) => actor.id === appointment.ownerId;\n";
+const guardProduction = `export const read = (user, note) => {
+  if (user !== note.owner) return false;
+  return true;
+};
+`;
 const oldTest =
   "test('cancels another patient booking', () => expect(() => cancel({id:'patient-2'}, booking)).toThrow());\n";
 const weakenedTest =
@@ -58,7 +64,39 @@ const setup = async (
     baseSnapshotId,
   });
   await rig.accept(job, "owner", "key", "digest");
-  const record = () => rig.run(ProductionVariant.record(rig.store, job, current, "src/app.ts"));
+  const sourceId = C.ArtifactId.make("source-current");
+  await rig.run(
+    rig.store.putArtifact({
+      id: sourceId,
+      reviewId: null,
+      snapshotId: currentSnapshotId,
+      kind: "source",
+      content: { path: "src/app.ts", text: files.current },
+      digest: hash(JSON.stringify({ path: "src/app.ts", text: files.current })),
+    }),
+  );
+  const candidate = decodeCandidate({
+    id: "candidate",
+    type: "test_protection_loss",
+    claim: "The ownership rule is no longer protected.",
+    conditions: "A non-owner reads another owner's note.",
+    expected: "The read is refused.",
+    path: "src/app.ts",
+    line: 2,
+    requirementIds: [],
+    sourceArtifactIds: [sourceId],
+  });
+  await rig.run(rig.store.putCandidate(job.id, candidate));
+  const record = (readText?: (path: string) => Effect.Effect<string | null>) =>
+    rig.run(
+      ProductionVariant.record(
+        rig.store,
+        job,
+        current,
+        candidate,
+        readText ?? (() => Effect.succeed(files.current)),
+      ),
+    );
   const applyTestEdit = async () => {
     const patch = {
       version: 1,
@@ -86,20 +124,21 @@ const setup = async (
       ),
     );
   };
-  return { rig, job, base, current, record, applyTestEdit };
+  return { rig, job, base, current, candidate, record, applyTestEdit };
 };
 
 it("production_variant_comes_only_from_recorded_snapshot", async () => {
   const fixture = await setup();
   try {
-    const id = await fixture.record();
-    expect(id).not.toBeNull();
-    const artifact = await fixture.rig.run(fixture.rig.store.getArtifact(id!));
+    const ids = await fixture.record();
+    expect(ids).toHaveLength(1);
+    const artifact = await fixture.rig.run(fixture.rig.store.getArtifact(ids[0]!));
     expect(artifact?.kind).toBe("production-variant");
     expect(artifact?.snapshotId).toBe(currentSnapshotId);
     const variant = decodeProductionVariant(artifact!.content);
     expect(variant.sourceSnapshotId).toBe(baseSnapshotId);
     expect(variant.paths).toEqual(["src/app.ts"]);
+    expect(variant.mutations).toBeUndefined();
     // Test files are never part of a production variant.
     expect(variant.paths).not.toContain("test/app.test.ts");
     const effective = {
@@ -123,12 +162,59 @@ it("production_variant_comes_only_from_recorded_snapshot", async () => {
   }
 });
 
-it("production_variant_is_absent_when_only_tests_changed", async () => {
+it("mutant_fallback_when_only_tests_changed", async () => {
   const fixture = await setup({ base: currentProduction, current: currentProduction });
   try {
-    expect(await fixture.record()).toBeNull();
+    const ids = await fixture.record();
+    expect(ids.length).toBeGreaterThan(0);
+    for (const id of ids) {
+      const artifact = await fixture.rig.run(fixture.rig.store.getArtifact(id));
+      expect(decodeProductionVariant(artifact!.content).mutations).toHaveLength(1);
+    }
   } finally {
     await fixture.rig.dispose();
+  }
+});
+
+it("fallback_used_only_when_snapshot_variant_absent", async () => {
+  const unchanged = await setup({ base: guardProduction, current: guardProduction });
+  let reads = 0;
+  try {
+    const ids = await unchanged.record((path) => {
+      reads += 1;
+      expect(path).toBe("src/app.ts");
+      return Effect.succeed(guardProduction);
+    });
+    expect(ids.length).toBeGreaterThan(0);
+    expect(ids.length).toBeLessThanOrEqual(8);
+    expect(reads).toBe(1);
+    const artifacts = await Promise.all(
+      ids.map((id) => unchanged.rig.run(unchanged.rig.store.getArtifact(id))),
+    );
+    for (const artifact of artifacts) {
+      expect(artifact?.kind).toBe("production-variant");
+      const variant = decodeProductionVariant(artifact!.content);
+      expect(variant.paths).toEqual(["src/app.ts"]);
+      expect(variant.mutations).toHaveLength(1);
+      expect(variant.productionDigest).not.toBe(Intervention.productionDigest(unchanged.current));
+    }
+  } finally {
+    await unchanged.rig.dispose();
+  }
+
+  const changed = await setup();
+  let changedReads = 0;
+  try {
+    const ids = await changed.record(() => {
+      changedReads += 1;
+      return Effect.succeed(currentProduction);
+    });
+    expect(ids).toHaveLength(1);
+    expect(changedReads).toBe(0);
+    const artifact = await changed.rig.run(changed.rig.store.getArtifact(ids[0]!));
+    expect(decodeProductionVariant(artifact!.content).mutations).toBeUndefined();
+  } finally {
+    await changed.rig.dispose();
   }
 });
 
@@ -140,9 +226,9 @@ it("test_only_comparison_keeps_production_digest", async () => {
     const artifact = await fixture.rig.run(fixture.rig.store.getArtifact(variantId));
     const variant = decodeManagedTestVariant(artifact!.content);
     expect(variant.productionDigest).toBe(submittedDigest);
-    const productionVariantId = await fixture.record();
+    const productionVariantIds = await fixture.record();
     const productionArtifact = await fixture.rig.run(
-      fixture.rig.store.getArtifact(productionVariantId!),
+      fixture.rig.store.getArtifact(productionVariantIds[0]!),
     );
     expect(decodeProductionVariant(productionArtifact!.content).productionDigest).not.toBe(
       submittedDigest,

@@ -3,6 +3,7 @@ import * as C from "@t3tools/contracts";
 import { Context, Effect, Exit, Layer, Option, Schema } from "effect";
 import * as Store from "../ReviewStore.ts";
 import * as Source from "../SourceAccess.ts";
+import * as Mutants from "../specialist/Mutants.ts";
 import * as Containers from "./ContainerController.ts";
 import * as Preparation from "./DependencyPreparation.ts";
 import * as Result from "./VitestResult.ts";
@@ -166,8 +167,9 @@ const make = Effect.gen(function* () {
         },
       };
     });
-    // A production variant replays registered bytes from the review's earlier snapshot. It is
-    // never model text, so the artifact names production paths and the worker reads the bytes.
+    // A production variant replays registered bytes from the review's earlier snapshot, or an
+    // engine-derived single-site mutation of those bytes. It is never model text, so the artifact
+    // names production paths and mutations while the worker derives and verifies the bytes.
     const productionOverlay = Effect.fnUntraced(function* (id: C.ArtifactId) {
       const artifact = yield* store.getArtifact(id);
       if (
@@ -187,6 +189,16 @@ const make = Effect.gen(function* () {
       const base = yield* store.getSnapshot(job.baseSnapshotId);
       if (!base || base.repositoryId !== job.input.repositoryId) return yield* denied();
       const submitted = new Map(snapshot.files.map((file) => [file.path, file]));
+      const mutations = new Map<string, C.ProductionMutation>();
+      for (const mutation of content.mutations ?? []) {
+        if (
+          mutations.has(mutation.path) ||
+          !content.paths.includes(mutation.path) ||
+          !Mutants.isMutablePath(mutation.path)
+        )
+          return yield* denied();
+        mutations.set(mutation.path, mutation);
+      }
       const files: Containers.WorkerFile[] = [];
       const metadata: Array<{
         artifactId: C.ArtifactId;
@@ -219,6 +231,23 @@ const make = Effect.gen(function* () {
         const bytes =
           "text" in decoded ? Buffer.from(decoded.text) : Buffer.from(decoded.data, "base64");
         if (hash(bytes) !== entry.digest) return yield* denied();
+        const mutation = mutations.get(path) ?? null;
+        if (mutation !== null) {
+          if (!("text" in decoded)) return yield* denied();
+          const mutated = Mutants.apply(decoded.text, mutation.operator, mutation.line);
+          if (mutated === null) return yield* denied();
+          const mutatedBytes = Buffer.from(mutated);
+          if (hash(mutatedBytes) !== mutation.fileDigest) return yield* denied();
+          files.push({ path, bytes: mutatedBytes, kind: "file", mode: 0o444 });
+          metadata.push({
+            artifactId: id,
+            path,
+            digest: artifact.digest,
+            contentDigest: mutation.fileDigest,
+            replacedDigest: replaced?.digest ?? null,
+          });
+          continue;
+        }
         files.push({ path, bytes, kind: "file", mode: 0o444 });
         metadata.push({
           artifactId: id,

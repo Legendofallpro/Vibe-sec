@@ -63,6 +63,11 @@ import {
   OPENCODE_VERSION,
   OPENROUTER_FIXTURE,
   ROOT_FLAG,
+  SCENARIO_FLAG,
+  SCENARIO_PRODUCTION_PATH,
+  SCENARIO_REQUIREMENT_PATH,
+  SCENARIO_TEST_PATH,
+  SCENARIOS,
   SCRATCH_PARENT,
   buildThrowawayRepository,
   decodeBootstrap,
@@ -70,6 +75,8 @@ import {
   selectFreeModel,
   selectGoModel,
 } from "./EndToEndReviewFixture.ts";
+import * as ProtectionInvestigator from "./specialist/ProtectionInvestigator.ts";
+import * as TestIntervention from "./specialist/TestIntervention.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 
 const PROFILE_ID = "opencode-2-review-v1";
@@ -80,6 +87,12 @@ const CONTINUATION_KEY = "e2e-review-continuation";
 const OWNER_SESSION_ID = Schema.decodeUnknownSync(C.AuthSessionId)("e2e-review-owner");
 const decodeReviewPrincipal = Schema.decodeUnknownSync(C.ReviewPrincipal);
 const decodeReviewConfigurationId = Schema.decodeUnknownSync(C.ReviewConfigurationId);
+const decodeProtectionAssessment = Schema.decodeUnknownEffect(C.ProtectionAssessment, {
+  onExcessProperty: "error",
+});
+const decodeManagedTestVariant = Schema.decodeUnknownEffect(C.ManagedTestVariant, {
+  onExcessProperty: "error",
+});
 const ENCODED = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const SAFE_CONFIG = {
   warming: false,
@@ -413,6 +426,13 @@ describe("end-to-end live bootstrap", () => {
       ).toEqual(fixture);
     }
     expect(decodeBootstrap(valid)?.fixture).toEqual(GLM_FIXTURE);
+    expect(decodeBootstrap(valid)?.scenario).toBe("ownership");
+    for (const scenario of SCENARIOS)
+      expect(decodeBootstrap({ ...valid, [SCENARIO_FLAG]: scenario })?.scenario).toBe(scenario);
+    for (const value of ["", "Ownership", "protection", "current_defect", "current-defect\n"])
+      expect(() => decodeBootstrap({ ...valid, [SCENARIO_FLAG]: value })).toThrow(
+        "INVALID_E2E_SCENARIO",
+      );
   });
 });
 
@@ -450,6 +470,84 @@ describe("end-to-end throwaway repository", () => {
       await NodeFSP.rm(directory, { recursive: true, force: true });
     }
   });
+
+  it("protection-only changes only the test and keeps the production file identical", async () => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-e2e-repo-"));
+    try {
+      const repository = buildThrowawayRepository(directory, "protection-only");
+      expect(repository.scenario).toBe("protection-only");
+      expect(repository.changedPaths).toEqual([SCENARIO_TEST_PATH]);
+      expect(repository.requirement).toMatchObject({ id: "R1", path: SCENARIO_REQUIREMENT_PATH });
+      expect(repository.vulnerableDiff).toContain("-  expect(readNote(");
+      expect(repository.vulnerableDiff).toContain("status: 403");
+      expect(
+        NodeChildProcess.execFileSync("/usr/bin/git", ["rev-list", "--count", "HEAD"], {
+          cwd: directory,
+          encoding: "utf8",
+        }).trim(),
+      ).toBe("2");
+      const baseProduction = NodeChildProcess.execFileSync(
+        "/usr/bin/git",
+        ["show", `${repository.baseCommit}:${SCENARIO_PRODUCTION_PATH}`],
+        { cwd: directory, encoding: "utf8" },
+      );
+      const headProduction = NodeChildProcess.execFileSync(
+        "/usr/bin/git",
+        ["show", `${repository.headCommit}:${SCENARIO_PRODUCTION_PATH}`],
+        { cwd: directory, encoding: "utf8" },
+      );
+      expect(headProduction).toBe(baseProduction);
+      expect(baseProduction).toContain("note.owner !== user");
+      const baseTest = NodeChildProcess.execFileSync(
+        "/usr/bin/git",
+        ["show", `${repository.baseCommit}:${SCENARIO_TEST_PATH}`],
+        { cwd: directory, encoding: "utf8" },
+      );
+      const headTest = NodeChildProcess.execFileSync(
+        "/usr/bin/git",
+        ["show", `${repository.headCommit}:${SCENARIO_TEST_PATH}`],
+        { cwd: directory, encoding: "utf8" },
+      );
+      expect(baseTest).toContain("status: 403");
+      expect(headTest).not.toContain("status: 403");
+      expect(headTest).toContain("toHaveProperty");
+    } finally {
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("current-defect removes the production check and weakens the test", async () => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-e2e-repo-"));
+    try {
+      const repository = buildThrowawayRepository(directory, "current-defect");
+      expect(repository.scenario).toBe("current-defect");
+      expect(repository.changedPaths).toEqual([SCENARIO_PRODUCTION_PATH, SCENARIO_TEST_PATH]);
+      expect(repository.requirement).toMatchObject({ id: "R1", path: SCENARIO_REQUIREMENT_PATH });
+      const removed = repository.vulnerableDiff.split("\n").filter((line) => line.startsWith("-"));
+      expect(removed.some((line) => line.includes("note.owner !== user"))).toBe(true);
+      expect(removed.some((line) => line.includes("status: 403"))).toBe(true);
+      const baseProduction = NodeChildProcess.execFileSync(
+        "/usr/bin/git",
+        ["show", `${repository.baseCommit}:${SCENARIO_PRODUCTION_PATH}`],
+        { cwd: directory, encoding: "utf8" },
+      );
+      const headProduction = NodeChildProcess.execFileSync(
+        "/usr/bin/git",
+        ["show", `${repository.headCommit}:${SCENARIO_PRODUCTION_PATH}`],
+        { cwd: directory, encoding: "utf8" },
+      );
+      expect(baseProduction).toContain("note.owner !== user");
+      expect(headProduction).not.toContain("note.owner !== user");
+      const headTest = NodeChildProcess.execFileSync(
+        "/usr/bin/git",
+        ["show", `${repository.headCommit}:${SCENARIO_TEST_PATH}`],
+        { cwd: directory, encoding: "utf8" },
+      );
+      expect(headTest).not.toContain("status: 403");
+    } finally {
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live review", () => {
@@ -466,7 +564,7 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
             ),
           );
           const repositoryRoot = NodePath.join(bootstrap.root, "repository");
-          const repository = buildThrowawayRepository(repositoryRoot);
+          const repository = buildThrowawayRepository(repositoryRoot, bootstrap.scenario);
           const repositoryPhysical = NodeFS.realpathSync(repositoryRoot);
 
           const server = yield* makeOpenCodeServer(bootstrap);
@@ -528,6 +626,29 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
               capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
             }),
           );
+          // A requirement is only continuing when its complete registered document is identical
+          // at the base and submitted commits; the scenario keeps requirements.json unchanged.
+          if (repository.requirement)
+            yield* asOwner(
+              settings.saveSource({
+                repositoryId: registered.id,
+                sourceId: decodeReviewConfigurationId(repository.requirement.source),
+                expectedVersion: 0,
+                path: repository.requirement.path,
+              }),
+            );
+          const requirements =
+            repository.requirement === null
+              ? []
+              : [
+                  {
+                    id: repository.requirement.id,
+                    source: repository.requirement.source,
+                    revision: repository.headCommit,
+                    digest: sha256(repository.requirement.text),
+                    text: repository.requirement.text,
+                  },
+                ];
           const connection = yield* asOwner(
             settings.saveConnection({
               kind: "t3-provider",
@@ -614,7 +735,7 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
                   },
                   profileId: profile.id,
                   profileVersion: profile.version,
-                  requirements: [],
+                  requirements,
                   exclusions: [],
                   limits: null,
                   targetProfileId: null,
@@ -656,6 +777,97 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
                   return yield* Effect.fail(
                     new Error(`E2E_EVIDENCE_WITHOUT_OBSERVATION: ${label} ${decision.findingId}`),
                   );
+              }
+              const protectionAssessments: Array<{
+                findingId: string;
+                kind: C.ProtectionKind;
+                limitations: ReadonlyArray<string>;
+                interventionCount: number;
+              }> = [];
+              if (bootstrap.scenario !== "ownership") {
+                const candidates = yield* store.listCandidates(job.id);
+                const protectionCandidates = candidates.filter(
+                  (candidate) => candidate.type === "test_protection_loss",
+                );
+                if (protectionCandidates.length === 0)
+                  return yield* Effect.fail(new Error(`E2E_NO_PROTECTION_CANDIDATE: ${label}`));
+                const submittedSnapshot = yield* store.getSnapshot(job.snapshotId);
+                if (!submittedSnapshot)
+                  return yield* Effect.fail(new Error(`E2E_SUBMITTED_SNAPSHOT_MISSING: ${label}`));
+                const submittedProductionDigest =
+                  TestIntervention.productionDigest(submittedSnapshot);
+                const expectedKind: C.ProtectionKind =
+                  bootstrap.scenario === "current-defect" ? "current_defect" : "protection_only";
+                for (const candidate of protectionCandidates) {
+                  const artifact = yield* store.getArtifact(
+                    ProtectionInvestigator.assessmentArtifactId(job.id, candidate.id),
+                  );
+                  if (!artifact || artifact.kind !== "protection-assessment")
+                    return yield* Effect.fail(
+                      new Error(`E2E_PROTECTION_ASSESSMENT_MISSING: ${label} ${candidate.id}`),
+                    );
+                  const assessment = yield* decodeProtectionAssessment(artifact.content).pipe(
+                    Effect.mapError(
+                      () =>
+                        new Error(`E2E_PROTECTION_ASSESSMENT_INVALID: ${label} ${candidate.id}`),
+                    ),
+                  );
+                  if (
+                    assessment.kind !== expectedKind &&
+                    !(assessment.kind === "inconclusive" && assessment.limitations.length > 0)
+                  )
+                    return yield* Effect.fail(
+                      new Error(
+                        `E2E_PROTECTION_KIND_UNSUPPORTED: ${label} ${candidate.id} ${assessment.kind}`,
+                      ),
+                    );
+                  if (
+                    !events.some(
+                      (event) =>
+                        event.type === "finding.protection" &&
+                        event.payload.findingId === candidate.id &&
+                        event.payload.kind === assessment.kind,
+                    )
+                  )
+                    return yield* Effect.fail(
+                      new Error(`E2E_PROTECTION_EVENT_MISSING: ${label} ${candidate.id}`),
+                    );
+                  if (
+                    assessment.kind === expectedKind &&
+                    (assessment.observationIds.length === 0 ||
+                      assessment.interventionArtifactIds.length === 0)
+                  )
+                    return yield* Effect.fail(
+                      new Error(`E2E_PROTECTION_EVIDENCE_MISSING: ${label} ${candidate.id}`),
+                    );
+                  // Test-only comparisons must keep the submitted production digest; only the
+                  // test overlay may differ from the reviewed source.
+                  for (const interventionId of assessment.interventionArtifactIds) {
+                    const intervention = yield* store.getArtifact(interventionId);
+                    if (!intervention || intervention.kind !== "test-intervention")
+                      return yield* Effect.fail(
+                        new Error(`E2E_TEST_INTERVENTION_MISSING: ${label} ${interventionId}`),
+                      );
+                    const variant = yield* decodeManagedTestVariant(intervention.content).pipe(
+                      Effect.mapError(
+                        () =>
+                          new Error(`E2E_TEST_INTERVENTION_INVALID: ${label} ${interventionId}`),
+                      ),
+                    );
+                    if (variant.productionDigest !== submittedProductionDigest)
+                      return yield* Effect.fail(
+                        new Error(
+                          `E2E_TEST_INTERVENTION_PRODUCTION_DRIFT: ${label} ${interventionId}`,
+                        ),
+                      );
+                  }
+                  protectionAssessments.push({
+                    findingId: String(candidate.id),
+                    kind: assessment.kind,
+                    limitations: [...assessment.limitations],
+                    interventionCount: assessment.interventionArtifactIds.length,
+                  });
+                }
               }
               const jsonExport = yield* engine.export(job.id, principal, "json");
               const markdownExport = yield* engine.export(job.id, principal, "markdown");
@@ -728,6 +940,7 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
                 modelRequests: events.filter((event) => event.type === "model.request-reserved")
                   .length,
                 findings: reportFindings,
+                protection: protectionAssessments,
                 limitations: [
                   ...new Set([
                     ...report.limitations,
@@ -762,9 +975,18 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
             },
             repository: {
               root: repositoryPhysical,
+              scenario: repository.scenario,
               baseCommit: repository.baseCommit,
               headCommit: repository.headCommit,
               changedPaths: repository.changedPaths,
+              requirement:
+                repository.requirement === null
+                  ? null
+                  : {
+                      id: repository.requirement.id,
+                      source: repository.requirement.source,
+                      path: repository.requirement.path,
+                    },
             },
             runs: [current, adapted],
           };

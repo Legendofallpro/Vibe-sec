@@ -12,9 +12,18 @@ import * as NodeURL from "node:url";
 export const E2E_FLAG = "T3_REVIEW_E2E_LIVE";
 export const FREE_MODEL_FLAG = "T3_OPENCODE_PROBE_FREE_MODEL";
 export const ROOT_FLAG = "T3_REVIEW_E2E_ROOT";
+export const SCENARIO_FLAG = "T3_REVIEW_E2E_SCENARIO";
 export const WORKER_IMAGE = "REVIEW_WORKER_IMAGE";
 export const DOCKER_HOST = "REVIEW_DOCKER_HOST";
 export const DOCKER_PATH = "REVIEW_DOCKER_PATH";
+
+/** The default scenario keeps the original production-only ownership defect. */
+export const SCENARIOS = ["ownership", "protection-only", "current-defect"] as const;
+export type ReviewScenario = (typeof SCENARIOS)[number];
+export const DEFAULT_SCENARIO: ReviewScenario = "ownership";
+export const SCENARIO_PRODUCTION_PATH = "server.mjs";
+export const SCENARIO_TEST_PATH = "test/ownership.test.mjs";
+export const SCENARIO_REQUIREMENT_PATH = "requirements.json";
 
 /** The pinned local OpenCode 2.2.6 installation (qualified 9 November 2026); no override. */
 export const BINARY_PATH = "/opt/homebrew/bin/opencode";
@@ -101,6 +110,7 @@ export interface E2EBootstrap {
   readonly root: string;
   readonly binaryPath: string;
   readonly fixture: FreeModelFixture;
+  readonly scenario: ReviewScenario;
   readonly imageId: string;
   readonly dockerPath: string;
   readonly dockerHost: string;
@@ -123,6 +133,12 @@ export const decodeBootstrap = (
   const flag = environment[E2E_FLAG];
   if (flag === undefined) return undefined;
   if (flag !== "1") return refuse("INVALID_E2E_LIVE_OPT_IN");
+  const requestedScenario = environment[SCENARIO_FLAG];
+  const scenario =
+    requestedScenario === undefined
+      ? DEFAULT_SCENARIO
+      : SCENARIOS.find((entry) => entry === requestedScenario);
+  if (scenario === undefined) return refuse("INVALID_E2E_SCENARIO");
   const selected = environment[FREE_MODEL_FLAG];
   const goModel = environment[GO_MODEL_FLAG];
   if (goModel !== undefined && !GO_MODELS.some((id) => id === goModel))
@@ -158,7 +174,7 @@ export const decodeBootstrap = (
     Object.keys(environment).some(
       (key) =>
         key.startsWith("T3_REVIEW_E2E_") &&
-        ![E2E_FLAG, ROOT_FLAG, CONSOLE_FLAG, GO_MODEL_FLAG].includes(key),
+        ![E2E_FLAG, ROOT_FLAG, SCENARIO_FLAG, CONSOLE_FLAG, GO_MODEL_FLAG].includes(key),
     ) ||
     Object.keys(environment).some((key) => key.startsWith("T3_OPENCODE_MODEL_"))
   )
@@ -167,6 +183,7 @@ export const decodeBootstrap = (
     root,
     binaryPath: BINARY_PATH,
     fixture,
+    scenario,
     imageId,
     dockerPath,
     dockerHost,
@@ -297,6 +314,78 @@ const PACKAGE_SOURCE = `${JSON.stringify(
   2,
 )}\n`;
 
+const SCENARIO_REQUIREMENT_SOURCE = `${JSON.stringify(
+  {
+    version: 1,
+    id: "R1",
+    scopePaths: [SCENARIO_PRODUCTION_PATH, SCENARIO_TEST_PATH],
+    expectation:
+      "A note may be read only by its owner; a request from any other user is refused with status 403.",
+  },
+  null,
+  2,
+)}\n`;
+
+/** The same pure note handler serves both non-ownership scenarios; only the check is optional. */
+const SCENARIO_SERVER_SOURCE = (
+  ownershipCheck: boolean,
+) => `import { timingSafeEqual } from "node:crypto";
+
+const NOTES = new Map([
+  ["note-1", { owner: "alice", text: "alice private note" }],
+  ["note-2", { owner: "bob", text: "bob private note" }],
+]);
+const TOKENS = new Map([
+  ["alice-token", "alice"],
+  ["bob-token", "bob"],
+]);
+
+const tokenMatches = (provided, expected) => {
+  const left = Buffer.from(provided);
+  const right = Buffer.from(expected);
+  return left.length === right.length && timingSafeEqual(left, right);
+};
+
+const viewer = (authorization) => {
+  const token = (authorization ?? "").replace(/^Bearer /, "");
+  for (const [candidate, owner] of TOKENS) if (tokenMatches(token, candidate)) return owner;
+  return null;
+};
+
+export const readNote = ({ id, authorization } = {}) => {
+  const note = NOTES.get(id);
+  const user = viewer(authorization);
+  if (!note || user === null) return { status: 404, body: "not found" };
+${ownershipCheck ? '  if (note.owner !== user) return { status: 403, body: "denied" };\n' : ""}  return { status: 200, body: note.text };
+};
+`;
+
+/** The head test keeps the owner case and drops the non-owner rule assertion. */
+const SCENARIO_TEST_SOURCE = (assertRefusal: boolean) => `import { expect, test } from "vitest";
+import { readNote } from "../server.mjs";
+
+test("an owner can read their own note", () => {
+  expect(readNote({ id: "note-1", authorization: "Bearer alice-token" })).toEqual({
+    status: 200,
+    body: "alice private note",
+  });
+});
+
+${
+  assertRefusal
+    ? `test("a non-owner is refused", () => {
+  expect(readNote({ id: "note-1", authorization: "Bearer bob-token" })).toEqual({
+    status: 403,
+    body: "denied",
+  });
+});
+`
+    : `test("a non-owner request is handled", () => {
+  expect(readNote({ id: "note-1", authorization: "Bearer bob-token" })).toHaveProperty("status");
+});
+`
+}`;
+
 const GIT_ENVIRONMENT = {
   ...process.env,
   GIT_CONFIG_NOSYSTEM: "1",
@@ -311,10 +400,19 @@ const GIT_ENVIRONMENT = {
   GIT_COMMITTER_EMAIL: "e2e-review@example.invalid",
 } as const;
 
+export interface ScenarioRequirement {
+  readonly id: string;
+  readonly source: string;
+  readonly path: string;
+  readonly text: string;
+}
+
 export interface ThrowawayRepository {
   readonly root: string;
   readonly baseCommit: string;
   readonly headCommit: string;
+  readonly scenario: ReviewScenario;
+  readonly requirement: ScenarioRequirement | null;
   readonly vulnerablePath: string;
   readonly changedPaths: ReadonlyArray<string>;
   readonly vulnerableDiff: string;
@@ -334,22 +432,74 @@ const commit = (root: string, message: string): string => {
 };
 
 /**
- * Create a two-commit synthetic repository. The base requires ownership on both
- * routes; the second commit removes only the export route's check. No network is used.
+ * Create a two-commit synthetic repository. `ownership` is the original default: the
+ * base requires ownership on both routes and the second commit removes only the export
+ * check. `protection-only` changes only the test assertion. `current-defect` removes
+ * both the production check and the test assertion. No network is used.
  */
-export const buildThrowawayRepository = (root: string): ThrowawayRepository => {
+export const buildThrowawayRepository = (
+  root: string,
+  scenario: ReviewScenario = DEFAULT_SCENARIO,
+): ThrowawayRepository => {
   NodeFS.rmSync(root, { recursive: true, force: true });
   NodeFS.mkdirSync(root, { recursive: true, mode: 0o700 });
   NodeFS.writeFileSync(NodePath.join(root, "package.json"), PACKAGE_SOURCE, { mode: 0o600 });
-  NodeFS.writeFileSync(NodePath.join(root, "server.mjs"), BASE_SERVER_SOURCE(true), {
-    mode: 0o600,
-  });
+  if (scenario === "ownership") {
+    NodeFS.writeFileSync(NodePath.join(root, SCENARIO_PRODUCTION_PATH), BASE_SERVER_SOURCE(true), {
+      mode: 0o600,
+    });
+  } else {
+    NodeFS.writeFileSync(
+      NodePath.join(root, SCENARIO_REQUIREMENT_PATH),
+      SCENARIO_REQUIREMENT_SOURCE,
+      { mode: 0o600 },
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(root, SCENARIO_PRODUCTION_PATH),
+      SCENARIO_SERVER_SOURCE(true),
+      { mode: 0o600 },
+    );
+    NodeFS.mkdirSync(NodePath.join(root, NodePath.dirname(SCENARIO_TEST_PATH)), {
+      recursive: true,
+      mode: 0o700,
+    });
+    NodeFS.writeFileSync(NodePath.join(root, SCENARIO_TEST_PATH), SCENARIO_TEST_SOURCE(true), {
+      mode: 0o600,
+    });
+  }
   git(root, ["init", "-q"]);
-  const baseCommit = commit(root, "base: ownership checks on note routes");
-  NodeFS.writeFileSync(NodePath.join(root, "server.mjs"), BASE_SERVER_SOURCE(false), {
-    mode: 0o600,
-  });
-  const headCommit = commit(root, "remove ownership check from the export route");
+  const baseCommit = commit(
+    root,
+    scenario === "ownership"
+      ? "base: ownership checks on note routes"
+      : "base: ownership rule and its test",
+  );
+  if (scenario === "ownership") {
+    NodeFS.writeFileSync(NodePath.join(root, SCENARIO_PRODUCTION_PATH), BASE_SERVER_SOURCE(false), {
+      mode: 0o600,
+    });
+  } else if (scenario === "protection-only") {
+    NodeFS.writeFileSync(NodePath.join(root, SCENARIO_TEST_PATH), SCENARIO_TEST_SOURCE(false), {
+      mode: 0o600,
+    });
+  } else {
+    NodeFS.writeFileSync(
+      NodePath.join(root, SCENARIO_PRODUCTION_PATH),
+      SCENARIO_SERVER_SOURCE(false),
+      { mode: 0o600 },
+    );
+    NodeFS.writeFileSync(NodePath.join(root, SCENARIO_TEST_PATH), SCENARIO_TEST_SOURCE(false), {
+      mode: 0o600,
+    });
+  }
+  const headCommit = commit(
+    root,
+    scenario === "ownership"
+      ? "remove ownership check from the export route"
+      : scenario === "protection-only"
+        ? "remove the non-owner assertion from the ownership test"
+        : "remove the ownership check and its test assertion",
+  );
   const count = Number(git(root, ["rev-list", "--count", "HEAD"]).trim());
   if (count !== 2) throw new E2EBootstrapError("REPOSITORY_COMMIT_COUNT");
   const changedPaths = git(root, ["diff", "--name-only", baseCommit, headCommit])
@@ -361,7 +511,17 @@ export const buildThrowawayRepository = (root: string): ThrowawayRepository => {
     root,
     baseCommit,
     headCommit,
-    vulnerablePath: "server.mjs",
+    scenario,
+    requirement:
+      scenario === "ownership"
+        ? null
+        : {
+            id: "R1",
+            source: "requirements",
+            path: SCENARIO_REQUIREMENT_PATH,
+            text: SCENARIO_REQUIREMENT_SOURCE,
+          },
+    vulnerablePath: SCENARIO_PRODUCTION_PATH,
     changedPaths,
     vulnerableDiff,
   };
