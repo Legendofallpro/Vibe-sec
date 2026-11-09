@@ -238,7 +238,26 @@ export const selectFreeModel = <T extends CatalogEntry>(
   return model;
 };
 
-const BASE_SERVER_SOURCE = (exportCheck: boolean) => `import { createServer } from "node:http";
+/** Every file the demo/live fixtures write. Contents are pure strings so both callers agree. */
+export interface ScenarioFile {
+  readonly path: string;
+  readonly content: string;
+}
+
+/** The base commit and the change that the reviewed head commit applies. */
+export interface ScenarioDefinition {
+  readonly scenario: ReviewScenario;
+  readonly baseFiles: ReadonlyArray<ScenarioFile>;
+  readonly changedFiles: ReadonlyArray<ScenarioFile>;
+  readonly baseMessage: string;
+  readonly headMessage: string;
+  readonly requirement: ScenarioRequirement | null;
+  readonly vulnerablePath: string;
+}
+
+export const BASE_SERVER_SOURCE = (
+  exportCheck: boolean,
+) => `import { createServer } from "node:http";
 
 const NOTES = new Map([
   ["note-1", { owner: "alice", text: "alice private note" }],
@@ -308,13 +327,13 @@ const server = createServer((request, response) => {
 server.listen(Number(process.env.PORT ?? 8080), "127.0.0.1");
 `;
 
-const PACKAGE_SOURCE = `${JSON.stringify(
+export const SCENARIO_PACKAGE_SOURCE = `${JSON.stringify(
   { name: "e2e-http-target", private: true, type: "module", version: "0.0.0" },
   null,
   2,
 )}\n`;
 
-const SCENARIO_REQUIREMENT_SOURCE = `${JSON.stringify(
+export const SCENARIO_REQUIREMENT_SOURCE = `${JSON.stringify(
   {
     version: 1,
     id: "R1",
@@ -327,7 +346,7 @@ const SCENARIO_REQUIREMENT_SOURCE = `${JSON.stringify(
 )}\n`;
 
 /** The same pure note handler serves both non-ownership scenarios; only the check is optional. */
-const SCENARIO_SERVER_SOURCE = (
+export const SCENARIO_SERVER_SOURCE = (
   ownershipCheck: boolean,
 ) => `import { timingSafeEqual } from "node:crypto";
 
@@ -361,7 +380,9 @@ ${ownershipCheck ? '  if (note.owner !== user) return { status: 403, body: "deni
 `;
 
 /** The head test keeps the owner case and drops the non-owner rule assertion. */
-const SCENARIO_TEST_SOURCE = (assertRefusal: boolean) => `import { expect, test } from "vitest";
+export const SCENARIO_TEST_SOURCE = (
+  assertRefusal: boolean,
+) => `import { expect, test } from "vitest";
 import { readNote } from "../server.mjs";
 
 test("an owner can read their own note", () => {
@@ -386,6 +407,65 @@ ${
 `
 }`;
 
+export const FIXTURE_AUTHOR_NAME = "E2E Review Fixture";
+export const FIXTURE_AUTHOR_EMAIL = "e2e-review@example.invalid";
+/** Fixed timestamps make the two commits reproducible across runs. */
+export const FIXTURE_BASE_DATE = "2026-01-01T00:00:00Z";
+export const FIXTURE_HEAD_DATE = "2026-01-02T00:00:00Z";
+
+/**
+ * The single source for both fixture writers: the live test writes these files and commits them,
+ * and the demo script does the same into a directory the presenter opens in T3 Code.
+ */
+export const scenarioDefinition = (scenario: ReviewScenario): ScenarioDefinition => {
+  const packageFile: ScenarioFile = {
+    path: "package.json",
+    content: SCENARIO_PACKAGE_SOURCE,
+  };
+  if (scenario === "ownership") {
+    return {
+      scenario,
+      baseFiles: [
+        packageFile,
+        { path: SCENARIO_PRODUCTION_PATH, content: BASE_SERVER_SOURCE(true) },
+      ],
+      changedFiles: [{ path: SCENARIO_PRODUCTION_PATH, content: BASE_SERVER_SOURCE(false) }],
+      baseMessage: "base: ownership checks on note routes",
+      headMessage: "remove ownership check from the export route",
+      requirement: null,
+      vulnerablePath: SCENARIO_PRODUCTION_PATH,
+    };
+  }
+  return {
+    scenario,
+    baseFiles: [
+      packageFile,
+      { path: SCENARIO_REQUIREMENT_PATH, content: SCENARIO_REQUIREMENT_SOURCE },
+      { path: SCENARIO_PRODUCTION_PATH, content: SCENARIO_SERVER_SOURCE(true) },
+      { path: SCENARIO_TEST_PATH, content: SCENARIO_TEST_SOURCE(true) },
+    ],
+    changedFiles:
+      scenario === "protection-only"
+        ? [{ path: SCENARIO_TEST_PATH, content: SCENARIO_TEST_SOURCE(false) }]
+        : [
+            { path: SCENARIO_PRODUCTION_PATH, content: SCENARIO_SERVER_SOURCE(false) },
+            { path: SCENARIO_TEST_PATH, content: SCENARIO_TEST_SOURCE(false) },
+          ],
+    baseMessage: "base: ownership rule and its test",
+    headMessage:
+      scenario === "protection-only"
+        ? "remove the non-owner assertion from the ownership test"
+        : "remove the ownership check and its test assertion",
+    requirement: {
+      id: "R1",
+      source: "requirements",
+      path: SCENARIO_REQUIREMENT_PATH,
+      text: SCENARIO_REQUIREMENT_SOURCE,
+    },
+    vulnerablePath: SCENARIO_PRODUCTION_PATH,
+  };
+};
+
 const GIT_ENVIRONMENT = {
   ...process.env,
   GIT_CONFIG_NOSYSTEM: "1",
@@ -394,10 +474,10 @@ const GIT_ENVIRONMENT = {
   GIT_TERMINAL_PROMPT: "0",
   LC_ALL: "C",
   TZ: "UTC",
-  GIT_AUTHOR_NAME: "E2E Review Fixture",
-  GIT_AUTHOR_EMAIL: "e2e-review@example.invalid",
-  GIT_COMMITTER_NAME: "E2E Review Fixture",
-  GIT_COMMITTER_EMAIL: "e2e-review@example.invalid",
+  GIT_AUTHOR_NAME: FIXTURE_AUTHOR_NAME,
+  GIT_AUTHOR_EMAIL: FIXTURE_AUTHOR_EMAIL,
+  GIT_COMMITTER_NAME: FIXTURE_AUTHOR_NAME,
+  GIT_COMMITTER_EMAIL: FIXTURE_AUTHOR_EMAIL,
 } as const;
 
 export interface ScenarioRequirement {
@@ -418,17 +498,29 @@ export interface ThrowawayRepository {
   readonly vulnerableDiff: string;
 }
 
-const git = (root: string, args: ReadonlyArray<string>): string =>
+const git = (root: string, args: ReadonlyArray<string>, date?: string): string =>
   NodeChildProcess.execFileSync(
     "/usr/bin/git",
     ["--no-pager", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args],
-    { cwd: root, env: GIT_ENVIRONMENT, encoding: "utf8" },
+    {
+      cwd: root,
+      env: date
+        ? { ...GIT_ENVIRONMENT, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }
+        : GIT_ENVIRONMENT,
+      encoding: "utf8",
+    },
   );
 
-const commit = (root: string, message: string): string => {
+const commit = (root: string, message: string, date: string): string => {
   git(root, ["add", "--all"]);
-  git(root, ["commit", "-q", "-m", message]);
+  git(root, ["commit", "-q", "-m", message], date);
   return git(root, ["rev-parse", "HEAD"]).trim();
+};
+
+const writeScenarioFile = (root: string, file: ScenarioFile): void => {
+  const target = NodePath.join(root, file.path);
+  NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true, mode: 0o700 });
+  NodeFS.writeFileSync(target, file.content, { mode: 0o600 });
 };
 
 /**
@@ -441,65 +533,14 @@ export const buildThrowawayRepository = (
   root: string,
   scenario: ReviewScenario = DEFAULT_SCENARIO,
 ): ThrowawayRepository => {
+  const definition = scenarioDefinition(scenario);
   NodeFS.rmSync(root, { recursive: true, force: true });
   NodeFS.mkdirSync(root, { recursive: true, mode: 0o700 });
-  NodeFS.writeFileSync(NodePath.join(root, "package.json"), PACKAGE_SOURCE, { mode: 0o600 });
-  if (scenario === "ownership") {
-    NodeFS.writeFileSync(NodePath.join(root, SCENARIO_PRODUCTION_PATH), BASE_SERVER_SOURCE(true), {
-      mode: 0o600,
-    });
-  } else {
-    NodeFS.writeFileSync(
-      NodePath.join(root, SCENARIO_REQUIREMENT_PATH),
-      SCENARIO_REQUIREMENT_SOURCE,
-      { mode: 0o600 },
-    );
-    NodeFS.writeFileSync(
-      NodePath.join(root, SCENARIO_PRODUCTION_PATH),
-      SCENARIO_SERVER_SOURCE(true),
-      { mode: 0o600 },
-    );
-    NodeFS.mkdirSync(NodePath.join(root, NodePath.dirname(SCENARIO_TEST_PATH)), {
-      recursive: true,
-      mode: 0o700,
-    });
-    NodeFS.writeFileSync(NodePath.join(root, SCENARIO_TEST_PATH), SCENARIO_TEST_SOURCE(true), {
-      mode: 0o600,
-    });
-  }
+  for (const file of definition.baseFiles) writeScenarioFile(root, file);
   git(root, ["init", "-q"]);
-  const baseCommit = commit(
-    root,
-    scenario === "ownership"
-      ? "base: ownership checks on note routes"
-      : "base: ownership rule and its test",
-  );
-  if (scenario === "ownership") {
-    NodeFS.writeFileSync(NodePath.join(root, SCENARIO_PRODUCTION_PATH), BASE_SERVER_SOURCE(false), {
-      mode: 0o600,
-    });
-  } else if (scenario === "protection-only") {
-    NodeFS.writeFileSync(NodePath.join(root, SCENARIO_TEST_PATH), SCENARIO_TEST_SOURCE(false), {
-      mode: 0o600,
-    });
-  } else {
-    NodeFS.writeFileSync(
-      NodePath.join(root, SCENARIO_PRODUCTION_PATH),
-      SCENARIO_SERVER_SOURCE(false),
-      { mode: 0o600 },
-    );
-    NodeFS.writeFileSync(NodePath.join(root, SCENARIO_TEST_PATH), SCENARIO_TEST_SOURCE(false), {
-      mode: 0o600,
-    });
-  }
-  const headCommit = commit(
-    root,
-    scenario === "ownership"
-      ? "remove ownership check from the export route"
-      : scenario === "protection-only"
-        ? "remove the non-owner assertion from the ownership test"
-        : "remove the ownership check and its test assertion",
-  );
+  const baseCommit = commit(root, definition.baseMessage, FIXTURE_BASE_DATE);
+  for (const file of definition.changedFiles) writeScenarioFile(root, file);
+  const headCommit = commit(root, definition.headMessage, FIXTURE_HEAD_DATE);
   const count = Number(git(root, ["rev-list", "--count", "HEAD"]).trim());
   if (count !== 2) throw new E2EBootstrapError("REPOSITORY_COMMIT_COUNT");
   const changedPaths = git(root, ["diff", "--name-only", baseCommit, headCommit])
@@ -512,16 +553,8 @@ export const buildThrowawayRepository = (
     baseCommit,
     headCommit,
     scenario,
-    requirement:
-      scenario === "ownership"
-        ? null
-        : {
-            id: "R1",
-            source: "requirements",
-            path: SCENARIO_REQUIREMENT_PATH,
-            text: SCENARIO_REQUIREMENT_SOURCE,
-          },
-    vulnerablePath: SCENARIO_PRODUCTION_PATH,
+    requirement: definition.requirement,
+    vulnerablePath: definition.vulnerablePath,
     changedPaths,
     vulnerableDiff,
   };
