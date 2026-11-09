@@ -111,6 +111,10 @@ clean. Read the report's limitations before explaining a result.
 
 ## Recovery
 
+- **Checks end in setup failure.** Executable checks need a root `package.json` and exactly one
+  `package-lock.json` or `pnpm-lock.yaml`. The generated fixtures include a lockfile; another
+  repository without one gets source-only evidence.
+
 - **Model invalid or incomplete output.** Retry the review once. Confirm the exact
   model ID and OpenCode Go session, then save a new profile version with
   `opencode-go/deepseek-v4-pro` if `deepseek-v4.1-flash` keeps failing validation.

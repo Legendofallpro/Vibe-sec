@@ -333,6 +333,19 @@ export const SCENARIO_PACKAGE_SOURCE = `${JSON.stringify(
   2,
 )}\n`;
 
+/** Managed checks need exactly one lockfile; this project has no dependencies to lock. */
+export const SCENARIO_LOCK_SOURCE = `${JSON.stringify(
+  {
+    name: "e2e-http-target",
+    version: "0.0.0",
+    lockfileVersion: 3,
+    requires: true,
+    packages: { "": { name: "e2e-http-target", version: "0.0.0" } },
+  },
+  null,
+  2,
+)}\n`;
+
 export const SCENARIO_REQUIREMENT_SOURCE = `${JSON.stringify(
   {
     version: 1,
@@ -422,11 +435,13 @@ export const scenarioDefinition = (scenario: ReviewScenario): ScenarioDefinition
     path: "package.json",
     content: SCENARIO_PACKAGE_SOURCE,
   };
+  const lockFile: ScenarioFile = { path: "package-lock.json", content: SCENARIO_LOCK_SOURCE };
   if (scenario === "ownership") {
     return {
       scenario,
       baseFiles: [
         packageFile,
+        lockFile,
         { path: SCENARIO_PRODUCTION_PATH, content: BASE_SERVER_SOURCE(true) },
       ],
       changedFiles: [{ path: SCENARIO_PRODUCTION_PATH, content: BASE_SERVER_SOURCE(false) }],
@@ -440,6 +455,7 @@ export const scenarioDefinition = (scenario: ReviewScenario): ScenarioDefinition
     scenario,
     baseFiles: [
       packageFile,
+      lockFile,
       { path: SCENARIO_REQUIREMENT_PATH, content: SCENARIO_REQUIREMENT_SOURCE },
       { path: SCENARIO_PRODUCTION_PATH, content: SCENARIO_SERVER_SOURCE(true) },
       { path: SCENARIO_TEST_PATH, content: SCENARIO_TEST_SOURCE(true) },
