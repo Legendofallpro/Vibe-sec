@@ -23,6 +23,9 @@ import * as Result from "./worker/VitestResult.ts";
 import * as Input from "./input/ModelInput.ts";
 import * as PreparationStore from "./input/SecretPreparationStore.ts";
 import * as Preparation from "./input/SecretPreparation.ts";
+import * as ProtectionInvestigator from "./specialist/ProtectionInvestigator.ts";
+import * as RequirementChallenge from "./specialist/RequirementChallenge.ts";
+import * as TestIntervention from "./specialist/TestIntervention.ts";
 import * as SecurityInvestigationService from "./security/SecurityInvestigation.ts";
 import * as CoverageLedgerService from "./security/CoverageLedger.ts";
 import * as CoverageReuseService from "./security/CoverageReuse.ts";
@@ -159,6 +162,20 @@ const isTargetProfileId = Schema.is(C.TargetProfileId);
 const id = Schema.decodeUnknownSync(C.ReviewId);
 const artifactId = Schema.decodeUnknownSync(C.ArtifactId);
 const taskId = Schema.decodeUnknownSync(C.TaskId);
+const CheckContent = Schema.Struct({
+  path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024)),
+  text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(65536)),
+});
+const decodeCheckContent = Schema.decodeUnknownEffect(CheckContent, { onExcessProperty: "error" });
+const decodeManagedTestVariant = Schema.decodeUnknownEffect(C.ManagedTestVariant, {
+  onExcessProperty: "error",
+});
+const decodeCheckRequest = Schema.decodeUnknownEffect(C.CheckRequest, {
+  onExcessProperty: "error",
+});
+const decodeReportedTests = Schema.decodeUnknownEffect(Result.TestDetails, {
+  onExcessProperty: "error",
+});
 /** Public reads retain recorded facts, while removing backend-only metadata and known secrets. */
 const publicValue = (value: unknown, roots: ReadonlyArray<string>): unknown => {
   if (typeof value === "string")
@@ -229,6 +246,16 @@ const make = Effect.gen(function* () {
   const execution = yield* ExecutionSelection;
   const evidence = yield* Policy.EvidencePolicy;
   const renderer = yield* Reports.ReportRenderer;
+  // Specialist wiring is optional so reviews without protection candidates keep the original flow.
+  const protectionInvestigator = yield* Effect.serviceOption(
+    ProtectionInvestigator.ProtectionInvestigator,
+  );
+  const suppliedProtectionWorker = yield* Effect.serviceOption(
+    ProtectionInvestigator.ProtectionWorker,
+  );
+  const suppliedRecordedEdits = yield* Effect.serviceOption(
+    ProtectionInvestigator.RecordedTestEdits,
+  );
   // M4.1 wiring is optional at this bound: current profiles never touch either service, while an
   // adapted profile without a planner is recorded as limited instead of silently changing method.
   const securityInvestigation = yield* Effect.serviceOption(
@@ -438,6 +465,275 @@ const make = Effect.gen(function* () {
       resultArtifactId: outcome.success.resultArtifactId,
     });
   });
+  const writeProtectionCheckArtifact = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    kind: "check-source" | "check-variant",
+    content: typeof CheckContent.Type,
+  ) {
+    const serialized = JSON.stringify({ path: content.path, text: content.text });
+    const artifact = artifactId(`protection-${kind}-${job.id}-${Result.digest(serialized)}`);
+    const existing = yield* store.getArtifact(artifact);
+    if (existing) {
+      if (
+        existing.kind !== kind ||
+        existing.reviewId !== job.id ||
+        existing.snapshotId !== job.snapshotId
+      )
+        return yield* error("CHECK_DENIED", "The protection check artifact is already bound.");
+      return artifact;
+    }
+    yield* store.putArtifact({
+      id: artifact,
+      reviewId: job.id,
+      snapshotId: job.snapshotId,
+      kind,
+      content: Runner.json(content),
+      digest: Result.digest(serialized),
+    });
+    return artifact;
+  });
+  /** Recorded test edits come from checks the investigation already registered, never model prose. */
+  const recordedTestEdits = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    candidate: C.Candidate,
+    snapshotId: C.SnapshotId,
+  ) {
+    const snapshot = yield* store.getSnapshot(snapshotId);
+    if (!snapshot) return [];
+    const productionDigest = TestIntervention.productionDigest(snapshot);
+    const edits: ProtectionInvestigator.RecordedTestEdit[] = [];
+    const seen = new Set<string>();
+    for (const event of yield* store.events(job.id)) {
+      if (event.type !== "check.requested" || !Array.isArray(event.payload.findingIds)) continue;
+      if (event.payload.findingIds[0] !== candidate.id) continue;
+      const checkId = typeof event.payload.checkId === "string" ? event.payload.checkId : "";
+      if (!checkId || seen.has(checkId)) continue;
+      seen.add(checkId);
+      const saved = yield* store.getArtifact(artifactId(`check-request-${checkId}`));
+      if (!saved || saved.kind !== "check-request") continue;
+      const request = yield* decodeCheckRequest(saved.content).pipe(Effect.option);
+      if (Option.isNone(request) || request.value.variantArtifactId === null) continue;
+      if (request.value.snapshotId !== snapshotId) continue;
+      const variant = yield* store.getArtifact(request.value.variantArtifactId);
+      if (!variant || variant.kind !== "check-variant" || variant.snapshotId !== snapshotId)
+        continue;
+      const changed = yield* decodeCheckContent(variant.content).pipe(Effect.option);
+      if (Option.isNone(changed) || !TestIntervention.isTestPath(changed.value.path)) continue;
+      const source = yield* store.getArtifact(request.value.sourceArtifactId);
+      if (!source || source.kind !== "check-source" || source.snapshotId !== snapshotId) continue;
+      const sourceContent = yield* decodeCheckContent(source.content).pipe(Effect.option);
+      if (Option.isNone(sourceContent) || !TestIntervention.isTestPath(sourceContent.value.path))
+        continue;
+      const patch = {
+        version: 1 as const,
+        productionDigest,
+        changes: [{ path: changed.value.path, text: changed.value.text }],
+      };
+      const patchId = artifactId(`protection-test-intervention-patch-${job.id}-${checkId}`);
+      yield* store.putArtifact({
+        id: patchId,
+        reviewId: job.id,
+        snapshotId,
+        kind: "test-intervention-patch",
+        content: Runner.json(patch),
+        digest: Result.digest(Result.canonicalJson(patch)),
+      });
+      edits.push({
+        patchArtifactId: patchId,
+        testArtifactId: request.value.sourceArtifactId,
+        witnessArtifactId: request.value.sourceArtifactId,
+        productionVariantArtifactId: null,
+      });
+    }
+    return edits;
+  });
+  const runProtectionCheck = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    frozen: FrozenExecution,
+    task: C.RoleTask,
+    input: ProtectionInvestigator.ProtectionCheck,
+    signal: AbortSignal,
+  ) {
+    // The managed worker executes test-only overlays. A production variant needs a different
+    // isolation contract; report that limit instead of treating it as observed protection loss.
+    if (input.productionVariantArtifactId !== null)
+      return yield* error(
+        "PROTECTION_VARIANT_UNAVAILABLE",
+        "A managed production variant is unavailable; protection-only loss is not established.",
+      );
+    const snapshot = yield* store.getSnapshot(job.snapshotId);
+    const savedSource = yield* store.getArtifact(input.testArtifactId);
+    if (
+      !snapshot ||
+      !savedSource ||
+      savedSource.reviewId !== job.id ||
+      savedSource.snapshotId !== job.snapshotId
+    )
+      return yield* error("CHECK_DENIED", "The protection test source is not registered.");
+    const savedContent = yield* decodeCheckContent(savedSource.content).pipe(
+      Effect.mapError(() => error("CHECK_DENIED", "The protection test source is invalid.")),
+    );
+    let sourceContent = savedContent;
+    let variantArtifactId: C.ArtifactId | null = null;
+    if (input.interventionArtifactId !== null) {
+      const intervention = yield* store.getArtifact(input.interventionArtifactId);
+      if (
+        !intervention ||
+        intervention.kind !== "test-intervention" ||
+        intervention.reviewId !== job.id ||
+        intervention.snapshotId !== job.snapshotId
+      )
+        return yield* error("CHECK_DENIED", "The recorded test intervention is not registered.");
+      const variant = yield* decodeManagedTestVariant(intervention.content).pipe(
+        Effect.mapError(() => error("CHECK_DENIED", "The recorded test intervention is invalid.")),
+      );
+      if (variant.changes.length !== 1)
+        return yield* error(
+          "PROTECTION_INTERVENTION_UNAVAILABLE",
+          "A multi-file recorded test edit cannot be represented by one managed test overlay.",
+        );
+      const change =
+        variant.changes.find((item) => item.path !== savedContent.path) ?? variant.changes[0]!;
+      if (change.path === savedContent.path) sourceContent = change;
+      else variantArtifactId = yield* writeProtectionCheckArtifact(job, "check-variant", change);
+    }
+    const sourceArtifactId = yield* writeProtectionCheckArtifact(
+      job,
+      "check-source",
+      sourceContent,
+    );
+    const request = {
+      taskId: task.id,
+      snapshotId: job.snapshotId,
+      checkId: input.checkId,
+      sourceArtifactId,
+      variantArtifactId,
+      assertionRequirementIds: [...input.assertionRequirementIds],
+      profile: "vitest" as const,
+      targetId: null,
+    };
+    const registered = yield* decodeCheckRequest(request).pipe(
+      Effect.mapError(() => error("CHECK_DENIED", "The protection check request is invalid.")),
+    );
+    const canonical = {
+      taskId: registered.taskId,
+      snapshotId: registered.snapshotId,
+      checkId: registered.checkId,
+      sourceArtifactId: registered.sourceArtifactId,
+      variantArtifactId: registered.variantArtifactId,
+      assertionRequirementIds: registered.assertionRequirementIds,
+      profile: registered.profile,
+      targetId: registered.targetId,
+    };
+    yield* store.putArtifact({
+      id: artifactId(`check-request-${registered.checkId}`),
+      reviewId: job.id,
+      snapshotId: job.snapshotId,
+      kind: "check-request",
+      content: Runner.json(registered),
+      digest: Result.digest(JSON.stringify(canonical)),
+    });
+    yield* store.registerCheckIntent(task, registered);
+    yield* runCheck(job, frozen, signal, registered);
+    const observation = (yield* store.listObservations(job.id)).find(
+      (item) => item.request.checkId === registered.checkId,
+    );
+    if (!observation)
+      return yield* error("CHECK_DENIED", "The protection check produced no observation.");
+    const resultArtifact =
+      observation.resultArtifactId === null
+        ? null
+        : yield* store.getArtifact(observation.resultArtifactId);
+    if (
+      !resultArtifact ||
+      resultArtifact.kind !== "check-result" ||
+      resultArtifact.reviewId !== job.id
+    )
+      return yield* error("WORKER_RESULT", "The protection check result is not recorded.");
+    const tests = yield* decodeReportedTests(resultArtifact.content.tests).pipe(
+      Effect.mapError(() => error("WORKER_RESULT", "The protection check result is invalid.")),
+    );
+    return {
+      observation,
+      tests,
+      productionDigest: TestIntervention.productionDigest(snapshot),
+    } satisfies ProtectionInvestigator.ProtectionObservation;
+  });
+  const investigateProtection = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    frozen: FrozenExecution,
+    task: C.RoleTask | null,
+    candidate: C.Candidate,
+  ) {
+    if (candidate.type !== "test_protection_loss" || Option.isNone(protectionInvestigator))
+      return null;
+    const unavailable = (code: string, message: string): C.ProtectionAssessment => ({
+      kind: "inconclusive",
+      scenario: "Bounded protection investigation unavailable",
+      requirementIds: [...candidate.requirementIds],
+      observationIds: [],
+      interventionArtifactIds: [],
+      limitations: [code, message],
+    });
+    let assessment: C.ProtectionAssessment;
+    if (task === null) {
+      assessment = unavailable(
+        "PROTECTION_TASK_UNAVAILABLE",
+        "No recorded investigation task can carry the protection checks.",
+      );
+    } else {
+      const available = yield* remaining(job, task, false).pipe(Effect.result);
+      if (available._tag === "Failure") {
+        assessment = unavailable(
+          available.failure.code,
+          "The remaining review limits prevent a bounded protection investigation.",
+        );
+      } else {
+        const worker = Option.isSome(suppliedProtectionWorker)
+          ? suppliedProtectionWorker.value
+          : {
+              run: (input, _limits, signal) => runProtectionCheck(job, frozen, task, input, signal),
+            };
+        const edits = Option.isSome(suppliedRecordedEdits)
+          ? suppliedRecordedEdits.value
+          : { list: (candidate, snapshotId) => recordedTestEdits(job, candidate, snapshotId) };
+        const result = yield* protectionInvestigator.value
+          .investigate(candidate, job.snapshotId, available.success)
+          .pipe(
+            Effect.provideService(ProtectionInvestigator.ProtectionWorker, worker),
+            Effect.provideService(ProtectionInvestigator.RecordedTestEdits, edits),
+            Effect.provideService(RequirementChallenge.ProtectionReview, {
+              reviewId: job.id,
+              taskId: task.id,
+            }),
+            Effect.result,
+          );
+        assessment =
+          result._tag === "Success"
+            ? result.success
+            : unavailable(
+                result.failure.code,
+                "The bounded protection investigation could not complete.",
+              );
+      }
+    }
+    const assessmentId = ProtectionInvestigator.assessmentArtifactId(job.id, candidate.id);
+    yield* store.putArtifact({
+      id: assessmentId,
+      reviewId: job.id,
+      snapshotId: job.snapshotId,
+      kind: "protection-assessment",
+      content: Runner.json(assessment),
+      digest: Result.digest(Result.canonicalJson(assessment)),
+    });
+    yield* record(job, "finding.protection", {
+      findingId: candidate.id,
+      kind: assessment.kind,
+      assessmentArtifactId: String(assessmentId),
+    });
+    return assessment;
+  });
+
   const reuseSecurityCoverage = Effect.fnUntraced(function* (job: C.ReviewJob) {
     if (Option.isNone(coverageLedger) || Option.isNone(coverageReuse)) return null;
     // The store query records the decision; it is not inferred from list order or the current run.
@@ -1448,6 +1744,16 @@ const make = Effect.gen(function* () {
         yield* foldPreparation;
         yield* attemptRole("challenge", [candidate.id]);
         yield* foldPreparation;
+        // A protection candidate reuses its investigation task and recorded check sources, so the
+        // specialist runs under the same limits and the ordinary check dispatch.
+        let protectionTask: C.RoleTask | null = null;
+        for (const task of yield* store.listTasks(job.id)) {
+          if (task.role !== "investigation") continue;
+          const focus = yield* Tools.readTaskFocus(store, task);
+          if (focus?.findingIds.length === 1 && focus.findingIds[0] === candidate.id)
+            protectionTask = task;
+        }
+        yield* investigateProtection(job, frozen, protectionTask, candidate);
         const observations = yield* store.listObservations(job.id);
         const relevant: C.ObservationId[] = [];
         for (const observation of observations) {

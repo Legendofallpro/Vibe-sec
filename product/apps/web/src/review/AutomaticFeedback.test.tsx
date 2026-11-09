@@ -153,3 +153,32 @@ it("dismissal_is_distinct_from_resolved", async () => {
     await act(async () => root.unmount());
   }
 });
+
+it("protection_evidence_is_shown_with_the_finding", async () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    const protectedView = decode({
+      ...view("finding-protected", "current"),
+      protection: {
+        kind: "protection_only",
+        scenario: "cancels another patient booking",
+        requirementIds: ["R1"],
+        observationIds: ["observation-1"],
+        interventionArtifactIds: ["test-intervention-1"],
+        limitations: ["One small observed intervention is not a claim of global minimality."],
+      },
+    });
+    await act(async () =>
+      root.render(<AutomaticFeedback repositoryId="registered-repo" findings={[protectedView]} />),
+    );
+    const evidence = container.querySelector('section[aria-label="Protection evidence"]')!;
+    expect(evidence.textContent).toContain("Protection-only loss");
+    expect(evidence.textContent).toContain("cancels another patient booking");
+    expect(evidence.textContent).toContain("observation-1");
+    expect(evidence.textContent).toContain("test-intervention-1");
+    expect(evidence.textContent).toContain("not a global minimality proof");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});

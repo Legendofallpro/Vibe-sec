@@ -4,6 +4,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as C from "@t3tools/contracts";
 import * as Store from "./ReviewStore.ts";
 import * as Projection from "./FindingProjection.ts";
+import * as Protection from "./specialist/ProtectionInvestigator.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 const decodeSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot);
@@ -13,6 +14,7 @@ const decodeTask = Schema.decodeUnknownSync(C.RoleTask);
 const decodeObservation = Schema.decodeUnknownSync(C.CheckObservation);
 const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
 const decodeSnapshotId = Schema.decodeUnknownSync(C.SnapshotId);
+const decodeJsonObject = Schema.decodeUnknownSync(C.JsonObject);
 const testLayer = Projection.layer.pipe(
   Layer.provideMerge(Store.layer),
   Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
@@ -400,5 +402,29 @@ it.effect("missing recorded input digests cannot establish applicability", () =>
     expect(view!.applicability).toBe("unknown");
     expect(view!.currentObservationIds).toEqual([]);
     expect(view!.currentDecision).toBeNull();
+  }).pipe(Effect.provide(testLayer)),
+);
+it.effect("recorded_protection_assessment_is_attached_to_the_applicable_revision", () =>
+  Effect.gen(function* () {
+    const r = yield* setup();
+    const entry = yield* r.publish("protection");
+    const assessment = {
+      kind: "protection_only",
+      scenario: "Observed loss of test protection",
+      requirementIds: ["R1"],
+      observationIds: [entry.observation.id],
+      interventionArtifactIds: ["test-intervention-1"],
+      limitations: ["One small recorded comparison is not a claim of global minimality."],
+    };
+    yield* r.store.putArtifact({
+      id: Protection.assessmentArtifactId(entry.job.id, entry.candidate.id),
+      reviewId: entry.job.id,
+      snapshotId: entry.snap.id,
+      kind: "protection-assessment",
+      content: decodeJsonObject(assessment),
+      digest: "fixture",
+    });
+    const [view] = yield* r.apply(entry);
+    expect(view!.protection).toEqual(assessment);
   }).pipe(Effect.provide(testLayer)),
 );

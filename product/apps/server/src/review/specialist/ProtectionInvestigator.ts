@@ -6,6 +6,10 @@ import * as Result from "../worker/VitestResult.ts";
 import * as Challenge from "./RequirementChallenge.ts";
 import * as Intervention from "./TestIntervention.ts";
 
+/** Recorded assessment identity shared by the engine writer and the finding projection reader. */
+export const assessmentArtifactId = (reviewId: C.ReviewId, findingId: C.FindingId) =>
+  C.ArtifactId.make(`protection-assessment-${reviewId}-${findingId}`);
+
 /** One bounded comparison. Production variants are explicit so test-only edits stay test-only. */
 export interface ProtectionCheck {
   readonly taskId: C.TaskId;
@@ -59,7 +63,11 @@ export class ProtectionInvestigator extends Context.Service<
       candidate: C.Candidate,
       snapshotId: C.SnapshotId,
       remaining: C.ReviewLimits,
-    ) => Effect.Effect<C.ProtectionAssessment, C.ReviewError>;
+    ) => Effect.Effect<
+      C.ProtectionAssessment,
+      C.ReviewError,
+      ProtectionWorker | RecordedTestEdits | Challenge.ProtectionReview
+    >;
   }
 >()("t3/review/specialist/ProtectionInvestigator") {}
 
@@ -98,15 +106,17 @@ const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
   const interventions = yield* Intervention.TestIntervention;
   const challenge = yield* Challenge.RequirementChallenge;
-  const worker = yield* ProtectionWorker;
-  const edits = yield* RecordedTestEdits;
-  const { reviewId, taskId } = yield* Challenge.ProtectionReview;
 
   const investigate = Effect.fn("ProtectionInvestigator.investigate")(function* (
     rawCandidate: C.Candidate,
     rawSnapshotId: C.SnapshotId,
     rawRemaining: C.ReviewLimits,
   ) {
+    // Per-review context and backend execution adapters are supplied by the engine for the
+    // candidate under investigation; one constructed service can serve every review.
+    const worker = yield* ProtectionWorker;
+    const edits = yield* RecordedTestEdits;
+    const { reviewId, taskId } = yield* Challenge.ProtectionReview;
     const candidate = yield* decodeCandidate(rawCandidate).pipe(Effect.mapError(denied));
     const snapshotId = yield* decodeSnapshotId(rawSnapshotId).pipe(Effect.mapError(denied));
     const remaining = yield* decodeLimits(rawRemaining).pipe(Effect.mapError(denied));

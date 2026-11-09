@@ -52,12 +52,18 @@ import * as Store from "./ReviewStore.ts";
 import * as Source from "./SourceAccess.ts";
 import * as Snapshots from "./SnapshotService.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
+import * as ProtectionInvestigator from "./specialist/ProtectionInvestigator.ts";
+import * as RequirementChallenge from "./specialist/RequirementChallenge.ts";
+import * as TestIntervention from "./specialist/TestIntervention.ts";
+import * as Result from "./worker/VitestResult.ts";
 import * as Worker from "./worker/ManagedWorker.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 
 const decodeFixtureSnapshotId = Schema.decodeUnknownSync(C.SnapshotId);
 const decodeFixtureJsonObject = Schema.decodeUnknownSync(C.JsonObject);
 const decodeFixtureObservationId = Schema.decodeUnknownSync(C.ObservationId);
+const decodeFixtureCheckObservation = Schema.decodeUnknownSync(C.CheckObservation);
+const decodeFixtureProtectionAssessment = Schema.decodeUnknownSync(C.ProtectionAssessment);
 
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const decodeNativeMcpReply = Schema.decodeUnknownEffect(
@@ -92,6 +98,94 @@ const candidateProposal = {
   line: 1,
   requirementIds: [],
 };
+const decodeCheckSourceContent = Schema.decodeUnknownSync(
+  Schema.Struct({ path: Schema.String, text: Schema.String }),
+);
+const protectionRequirement = {
+  id: "R1",
+  source: "owner",
+  revision: "1",
+  text: "Return an array for empty input.",
+  digest: hash("Return an array for empty input."),
+};
+const continuingApplicability = Schema.decodeUnknownSync(Policy.RequirementApplicability)({
+  state: "continuing",
+  reason: "The same scoped fixture obligation is published at both captured commits.",
+  base: {
+    snapshotId: "base-captured",
+    sourceArtifactId: "requirement-base",
+    path: "requirements.json",
+    fileDigest: "a".repeat(64),
+    revision: "base-commit",
+    scopePaths: ["app.ts"],
+  },
+  submitted: {
+    snapshotId: "head-captured",
+    sourceArtifactId: "requirement-head",
+    path: "requirements.json",
+    fileDigest: "a".repeat(64),
+    revision: "head-commit",
+    scopePaths: ["app.ts"],
+  },
+});
+const continuingVerification: Policy.RequirementVerification["Service"] = {
+  verify: () => Effect.succeed(continuingApplicability),
+};
+/** Synthetic managed worker for the protection flow: recorded variants pass, recorded edits fail. */
+const protectionFixtureWorker = (
+  store: Store.ReviewStore["Service"],
+): Worker.ManagedWorker["Service"] => ({
+  run: (request) =>
+    Effect.gen(function* () {
+      const registration = yield* store.getArtifact(
+        C.ArtifactId.make(`check-request-${request.checkId}`),
+      );
+      if (!registration || registration.reviewId === null)
+        return yield* Runner.error("FIXTURE_CHECK", "The check registration is missing.");
+      const saved = yield* store.getArtifact(request.sourceArtifactId);
+      if (!saved) return yield* Runner.error("FIXTURE_CHECK", "The check source is missing.");
+      const source = decodeCheckSourceContent(saved.content);
+      const failed = request.variantArtifactId === null;
+      const tests: Result.TestDetails = {
+        executed: 1,
+        passed: failed ? 0 : 1,
+        failed: failed ? 1 : 0,
+        setupErrors: [],
+        runtimeErrors: [],
+        emptySelection: false,
+        tests: [
+          {
+            file: source.path,
+            name: "empty",
+            status: failed ? "failed" : "passed",
+            durationMs: 1,
+            failureMessages: failed ? ["expected []"] : [],
+          },
+        ],
+      };
+      const resultArtifactId = C.ArtifactId.make(`check-result-${request.checkId}`);
+      const content = decodeFixtureJsonObject({ tests });
+      yield* store.putArtifact({
+        id: resultArtifactId,
+        reviewId: registration.reviewId,
+        snapshotId: request.snapshotId,
+        kind: "check-result",
+        content,
+        digest: NodeCrypto.createHash("sha256").update(JSON.stringify(content)).digest("hex"),
+      });
+      const observation = decodeFixtureCheckObservation({
+        id: `observation-${request.checkId}`,
+        request,
+        outcome: "completed",
+        exitCode: failed ? 1 : 0,
+        resultArtifactId,
+        environmentDigest: "fixture-environment",
+        truncated: false,
+      });
+      yield* store.putObservation(registration.reviewId, observation);
+      return observation;
+    }),
+});
 const setup = Effect.fnUntraced(function* (
   options: {
     targetRepositoryId?: string;
@@ -148,6 +242,22 @@ const setup = Effect.fnUntraced(function* (
     productionSecurity?: boolean;
     sourceText?: string;
     requirements?: ReadonlyArray<C.RequirementRef>;
+    candidateType?: C.Candidate["type"];
+    candidateRequirementIds?: ReadonlyArray<string>;
+    requirementVerification?: Policy.RequirementVerification["Service"];
+    investigationVariant?: boolean;
+    workerMode?: "protection";
+    protectionTestPath?: string;
+    protection?:
+      | true
+      | {
+          readonly worker?: ProtectionInvestigator.ProtectionWorker["Service"];
+          readonly edits?:
+            | ProtectionInvestigator.RecordedTestEdits["Service"]
+            | ((
+                store: Store.ReviewStore["Service"],
+              ) => ProtectionInvestigator.RecordedTestEdits["Service"]);
+        };
   } = {},
 ) {
   const scope = yield* Scope.fork(yield* Effect.scope);
@@ -227,6 +337,16 @@ const setup = Effect.fnUntraced(function* (
           mode: 0o100644,
           kind: "file",
         },
+        ...(options.protectionTestPath
+          ? [
+              {
+                path: options.protectionTestPath,
+                digest: hash("test('old', () => expect(true).toBe(true));\n"),
+                mode: 0o100644,
+                kind: "file" as const,
+              },
+            ]
+          : []),
       ],
     }),
   );
@@ -448,6 +568,32 @@ const setup = Effect.fnUntraced(function* (
   const securityService = options.security ?? production?.security;
   const ledgerService = options.ledger ?? production?.ledger;
   const reuseService = options.reuse ?? production?.reuse;
+  const requirementVerificationLayer: Layer.Layer<
+    Policy.RequirementVerification,
+    never,
+    Store.ReviewStore
+  > = options.requirementVerification
+    ? Layer.succeed(Policy.RequirementVerification, options.requirementVerification)
+    : Policy.requirementVerificationLayer;
+  const protectionEdits =
+    options.protection && typeof options.protection === "object"
+      ? typeof options.protection.edits === "function"
+        ? options.protection.edits(store)
+        : (options.protection.edits ?? null)
+      : null;
+  const reviewStoreLayer = Layer.succeed(Store.ReviewStore, store);
+  const specialistProtectionLayer = options.protection
+    ? ProtectionInvestigator.layer.pipe(
+        Layer.provide(
+          RequirementChallenge.layer.pipe(
+            Layer.provide(requirementVerificationLayer.pipe(Layer.provide(reviewStoreLayer))),
+            Layer.provide(reviewStoreLayer),
+          ),
+        ),
+        Layer.provide(TestIntervention.layer.pipe(Layer.provide(reviewStoreLayer))),
+        Layer.provide(reviewStoreLayer),
+      )
+    : Layer.empty;
   const external = Layer.mergeAll(
     Layer.succeed(Store.ReviewStore, store),
     Layer.succeed(CapabilityStore.ReviewCapabilityStore, capabilityStore),
@@ -471,9 +617,15 @@ const setup = Effect.fnUntraced(function* (
       },
     }),
     Layer.succeed(Policy.RegisteredRequirementSources, { resolve: () => Effect.succeed(null) }),
-    Layer.succeed(Worker.ManagedWorker, {
-      run: () => Effect.fail(Runner.error("WORKER_UNAVAILABLE", "No check was requested.")),
-    }),
+    Layer.succeed(
+      Worker.ManagedWorker,
+      options.worker ??
+        (options.workerMode === "protection"
+          ? protectionFixtureWorker(store)
+          : {
+              run: () => Effect.fail(Runner.error("WORKER_UNAVAILABLE", "No check was requested.")),
+            }),
+    ),
     Layer.succeed(Engine.ExecutionSelection, {
       select: (job) =>
         Effect.gen(function* () {
@@ -506,9 +658,14 @@ const setup = Effect.fnUntraced(function* (
             secretPreparation: session,
             ...(diagnose ? { diagnose } : {}),
             identity: "isolated-immutable-v1",
-            worker: options.worker ?? {
-              run: () => Effect.fail(Runner.error("WORKER_UNAVAILABLE", "No check was requested.")),
-            },
+            worker:
+              options.worker ??
+              (options.workerMode === "protection"
+                ? protectionFixtureWorker(store)
+                : {
+                    run: () =>
+                      Effect.fail(Runner.error("WORKER_UNAVAILABLE", "No check was requested.")),
+                  }),
           };
         }),
     }),
@@ -548,6 +705,8 @@ const setup = Effect.fnUntraced(function* (
               "finding.submit",
               {
                 ...candidateProposal,
+                type: options.candidateType ?? "production_defect",
+                requirementIds: options.candidateRequirementIds ?? candidateProposal.requirementIds,
                 claim: options.duplicateSubmission
                   ? candidateProposal.claim
                   : "A newly discovered branch violates the obligation.",
@@ -569,6 +728,9 @@ const setup = Effect.fnUntraced(function* (
                   "finding.submit",
                   {
                     ...candidateProposal,
+                    type: options.candidateType ?? "production_defect",
+                    requirementIds:
+                      options.candidateRequirementIds ?? candidateProposal.requirementIds,
                     sourceArtifactIds: [decodeArtifactId(source.artifactId)],
                   },
                   task,
@@ -606,6 +768,24 @@ const setup = Effect.fnUntraced(function* (
               break;
             }
             case "investigation":
+              if (options.investigationVariant)
+                yield* tools.invoke(
+                  "check.request",
+                  {
+                    snapshot: "task",
+                    source: {
+                      path: "test/app.test.ts",
+                      text: "test('empty', () => expect(empty()).toEqual([])); // CURRENT_TEST\n",
+                    },
+                    variant: {
+                      path: "test/app.test.ts",
+                      text: "test('empty', () => expect(empty()).toEqual([])); // OLD_TEST\n",
+                    },
+                    assertionRequirementIds: [],
+                    profile: "vitest",
+                  },
+                  task,
+                );
               if (options.behavior === "check")
                 yield* tools.invoke(
                   "check.request",
@@ -624,7 +804,7 @@ const setup = Effect.fnUntraced(function* (
               artifact = {
                 role: "investigation",
                 findingId: candidates[0]!.id,
-                requirementIds: [],
+                requirementIds: [...(options.candidateRequirementIds ?? [])],
                 sourceArtifactIds: candidates[0]!.sourceArtifactIds,
                 checkRequests: [],
                 assumptions: [],
@@ -681,6 +861,13 @@ const setup = Effect.fnUntraced(function* (
       : []),
     ...(ledgerService ? [Layer.succeed(CoverageLedger.CoverageLedger, ledgerService)] : []),
     ...(reuseService ? [Layer.succeed(CoverageReuse.CoverageReuse, reuseService)] : []),
+    specialistProtectionLayer,
+    ...(typeof options.protection === "object" && options.protection.worker
+      ? [Layer.succeed(ProtectionInvestigator.ProtectionWorker, options.protection.worker)]
+      : []),
+    ...(protectionEdits
+      ? [Layer.succeed(ProtectionInvestigator.RecordedTestEdits, protectionEdits)]
+      : []),
   );
   const context = yield* Layer.buildWithScope(
     Engine.layer.pipe(
@@ -709,7 +896,7 @@ const setup = Effect.fnUntraced(function* (
       Layer.provideMerge(Reports.layer),
       Layer.provideMerge(Layer.succeedContext(preparationContext)),
       Layer.provideMerge(Policy.layer),
-      Layer.provideMerge(Policy.requirementVerificationLayer),
+      Layer.provideMerge(requirementVerificationLayer),
       Layer.provideMerge(external),
     ),
     scope,
@@ -3054,6 +3241,221 @@ describe("automated review engine", () => {
         const replay = yield* test.run(test.service.create(test.input, principal, "discovery"));
         expect(replay.id).toBe(accepted.id);
         expect(test.captures()).toBe(1);
+      } finally {
+        yield* test.dispose();
+      }
+    }).pipe(Effect.scoped),
+  );
+  it.live("protection_loss_candidate_runs_specialist_in_flow", () =>
+    Effect.gen(function* () {
+      const test = yield* setup({
+        candidateType: "test_protection_loss",
+        candidateRequirementIds: ["R1"],
+        requirements: [protectionRequirement],
+        requirementVerification: continuingVerification,
+        investigationVariant: true,
+        protectionTestPath: "test/app.test.ts",
+        workerMode: "protection",
+        protection: true,
+      });
+      try {
+        const job = yield* test.run(test.service.create(test.input, principal, "protection-flow"));
+        yield* test.run(test.service.drain());
+        const candidate = (yield* test.run(test.rig.store.listCandidates(job.id)))[0]!;
+        const artifact = yield* test.run(
+          test.rig.store.getArtifact(
+            ProtectionInvestigator.assessmentArtifactId(job.id, candidate.id),
+          ),
+        );
+        expect(artifact?.kind).toBe("protection-assessment");
+        const assessment = decodeFixtureProtectionAssessment(artifact!.content);
+        expect(assessment.kind).toBe("current_defect");
+        expect(assessment.observationIds).toHaveLength(1);
+        expect(assessment.interventionArtifactIds).toHaveLength(1);
+        expect(assessment.limitations.join(" ")).toContain("minimality");
+        const events = yield* test.run(test.rig.store.events(job.id));
+        expect(events.filter((event) => event.type === "check.requested").length).toBeGreaterThan(
+          1,
+        );
+        expect(
+          events.some(
+            (event) =>
+              event.type === "finding.protection" && event.payload.kind === "current_defect",
+          ),
+        ).toBe(true);
+      } finally {
+        yield* test.dispose();
+      }
+    }).pipe(Effect.scoped),
+  );
+  it.live("specialist_respects_remaining_review_limits", () =>
+    Effect.gen(function* () {
+      const seen: C.ReviewLimits[] = [];
+      const worker: ProtectionInvestigator.ProtectionWorker["Service"] = {
+        run: (input, remaining) =>
+          Effect.sync(() => {
+            seen.push(remaining);
+            return {
+              observation: decodeFixtureCheckObservation({
+                id: `observation-${input.checkId}`,
+                request: {
+                  taskId: input.taskId,
+                  snapshotId: input.snapshotId,
+                  checkId: input.checkId,
+                  sourceArtifactId: input.testArtifactId,
+                  variantArtifactId: input.interventionArtifactId,
+                  assertionRequirementIds: input.assertionRequirementIds,
+                  profile: "vitest",
+                  targetId: null,
+                },
+                outcome: "setup_failed",
+                exitCode: null,
+                resultArtifactId: null,
+                environmentDigest: "fixture-environment",
+                truncated: false,
+              }),
+              tests: Result.emptyDetails(),
+              productionDigest: "fixture-production-digest",
+            } satisfies ProtectionInvestigator.ProtectionObservation;
+          }),
+      };
+      const holder: {
+        store: Store.ReviewStore["Service"] | null;
+        reviewId: C.ReviewId | null;
+      } = { store: null, reviewId: null };
+      const edits: ProtectionInvestigator.RecordedTestEdits["Service"] = {
+        list: (_candidate, snapshotId) =>
+          Effect.gen(function* () {
+            const store = holder.store;
+            const reviewId = holder.reviewId;
+            if (!store || !reviewId) return [];
+            const snapshot = yield* store.getSnapshot(snapshotId);
+            if (!snapshot) return [];
+            const productionDigest = TestIntervention.productionDigest(snapshot);
+            const recorded: ProtectionInvestigator.RecordedTestEdit[] = [];
+            for (let index = 0; index < 20; index++) {
+              const patch = {
+                version: 1 as const,
+                productionDigest,
+                changes: [
+                  {
+                    path: "test/app.test.ts",
+                    text: `test('old ${index}', () => expect(${index}).toBe(true));\n`,
+                  },
+                ],
+              };
+              const patchId = C.ArtifactId.make(`fixture-protection-patch-${reviewId}-${index}`);
+              yield* store.putArtifact({
+                id: patchId,
+                reviewId,
+                snapshotId,
+                kind: "test-intervention-patch",
+                content: decodeFixtureJsonObject(patch),
+                digest: Result.digest(Result.canonicalJson(patch)),
+              });
+              recorded.push({
+                patchArtifactId: patchId,
+                testArtifactId: C.ArtifactId.make("fixture-test-source"),
+                witnessArtifactId: null,
+                productionVariantArtifactId: null,
+              });
+            }
+            return recorded;
+          }),
+      };
+      const test = yield* setup({
+        candidateType: "test_protection_loss",
+        candidateRequirementIds: ["R1"],
+        requirements: [protectionRequirement],
+        requirementVerification: continuingVerification,
+        protectionTestPath: "test/app.test.ts",
+        protection: { worker, edits },
+      });
+      holder.store = test.rig.store;
+      try {
+        const job = yield* test.run(
+          test.service.create(test.input, principal, "protection-limits"),
+        );
+        holder.reviewId = job.id;
+        yield* test.run(test.service.drain());
+        expect(seen.length).toBe(8);
+        expect(seen.every((limits) => limits.interventionsPerCandidate <= 8)).toBe(true);
+        expect(seen.every((limits) => limits.jobMs <= test.profile.limits.jobMs)).toBe(true);
+        const candidate = (yield* test.run(test.rig.store.listCandidates(job.id)))[0]!;
+        const artifact = yield* test.run(
+          test.rig.store.getArtifact(
+            ProtectionInvestigator.assessmentArtifactId(job.id, candidate.id),
+          ),
+        );
+        const assessment = decodeFixtureProtectionAssessment(artifact!.content);
+        expect(assessment.kind).toBe("inconclusive");
+      } finally {
+        yield* test.dispose();
+      }
+    }).pipe(Effect.scoped),
+  );
+  it.live("specialist_exhaustion_is_inconclusive_with_limitation", () =>
+    Effect.gen(function* () {
+      const test = yield* setup({
+        candidateType: "test_protection_loss",
+        candidateRequirementIds: ["R1"],
+        requirements: [protectionRequirement],
+        requirementVerification: continuingVerification,
+        investigationVariant: true,
+        protectionTestPath: "test/app.test.ts",
+        workerMode: "protection",
+        protection: true,
+        profile: (base) => ({
+          ...base,
+          limits: { ...base.limits, interventionsPerCandidate: 1 },
+        }),
+      });
+      try {
+        const job = yield* test.run(
+          test.service.create(test.input, principal, "protection-exhausted"),
+        );
+        yield* test.run(test.service.drain());
+        const candidate = (yield* test.run(test.rig.store.listCandidates(job.id)))[0]!;
+        const artifact = yield* test.run(
+          test.rig.store.getArtifact(
+            ProtectionInvestigator.assessmentArtifactId(job.id, candidate.id),
+          ),
+        );
+        const assessment = decodeFixtureProtectionAssessment(artifact!.content);
+        expect(assessment.kind).toBe("inconclusive");
+        expect(assessment.limitations.join(" ")).toContain("intervention limit is exhausted");
+        const events = yield* test.run(test.rig.store.events(job.id));
+        expect(events.filter((event) => event.type === "check.requested")).toHaveLength(1);
+      } finally {
+        yield* test.dispose();
+      }
+    }).pipe(Effect.scoped),
+  );
+  it.live("reviews_without_protection_candidates_are_unchanged", () =>
+    Effect.gen(function* () {
+      const test = yield* setup({
+        protection: {
+          worker: { run: () => Effect.die("The specialist must not run.") },
+          edits: { list: () => Effect.die("The specialist must not list edits.") },
+        },
+      });
+      try {
+        const job = yield* test.run(test.service.create(test.input, principal, "no-protection"));
+        yield* test.run(test.service.drain());
+        const candidate = (yield* test.run(test.rig.store.listCandidates(job.id)))[0]!;
+        expect(
+          yield* test.run(
+            test.rig.store.getArtifact(
+              ProtectionInvestigator.assessmentArtifactId(job.id, candidate.id),
+            ),
+          ),
+        ).toBeNull();
+        const events = yield* test.run(test.rig.store.events(job.id));
+        expect(events.some((event) => event.type === "finding.protection")).toBe(false);
+        expect(events.some((event) => event.type === "check.requested")).toBe(false);
+        expect((yield* test.run(test.rig.store.listDecisions(job.id)))[0]).toMatchObject({
+          evidenceState: "Supported by source evidence",
+        });
       } finally {
         yield* test.dispose();
       }

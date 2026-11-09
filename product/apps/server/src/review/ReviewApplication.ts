@@ -34,6 +34,9 @@ import * as CoverageReuse from "./security/CoverageReuse.ts";
 import * as InvestigationInputSource from "./security/InvestigationInputSource.ts";
 import * as Guidance from "./security/Guidance.ts";
 import * as ReviewMcpHost from "./runners/ReviewMcpHost.ts";
+import * as ProtectionInvestigator from "./specialist/ProtectionInvestigator.ts";
+import * as RequirementChallenge from "./specialist/RequirementChallenge.ts";
+import * as TestIntervention from "./specialist/TestIntervention.ts";
 import * as MonitorService from "./automatic/MonitorService.ts";
 import * as ReviewScheduler from "./automatic/ReviewScheduler.ts";
 import * as InputWatcher from "./automatic/InputWatcher.ts";
@@ -296,6 +299,14 @@ const securityInvestigationLayer = SecurityInvestigation.layer.pipe(
   Layer.provide(Guidance.layer),
   Layer.provide(recoveredStoreLayer),
 );
+// The specialist's review context and managed-check adapter are supplied per candidate by the
+// engine; this layer owns only the durable store and requirement/challenge reasoning.
+const protectionInvestigationLayer = ProtectionInvestigator.layer.pipe(
+  Layer.provide(RequirementChallenge.layer),
+  Layer.provide(TestIntervention.layer),
+  Layer.provide(Policy.requirementVerificationLayer),
+  Layer.provide(recoveredStoreLayer),
+);
 
 const engineLayer = Engine.layer.pipe(
   Layer.provide(targetSettingsLayer),
@@ -306,6 +317,7 @@ const engineLayer = Engine.layer.pipe(
   Layer.provide(secretPreparationStoreLayer),
   Layer.provide(enginePortsLayer),
   Layer.provide(Policy.layer.pipe(Layer.provide(Policy.requirementVerificationLayer))),
+  Layer.provide(protectionInvestigationLayer),
   Layer.provide(
     Reports.layer.pipe(
       Layer.provide(Configuration.layer),

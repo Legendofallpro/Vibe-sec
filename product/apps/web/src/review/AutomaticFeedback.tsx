@@ -1,4 +1,5 @@
 import type * as C from "@t3tools/contracts";
+import { ProtectionEvidence } from "./ProtectionEvidence";
 
 const applicabilityLabel: Record<C.FindingApplicability, string> = {
   current: "Current",
@@ -81,14 +82,15 @@ function FindingEntry({ finding }: { finding: C.FindingView }) {
         {finding.revisions.length} recorded{" "}
         {finding.revisions.length === 1 ? "revision" : "revisions"}
       </p>
-      {corrections.map((reason, index) => (
-        <p key={`${index}:${reason}`} aria-label="Correction">
+      {corrections.map((reason) => (
+        <p key={reason} aria-label="Correction">
           Correction: {reason}
         </p>
       ))}
       {finding.relatedFindingIds.length > 0 && (
         <p>Related findings: {finding.relatedFindingIds.join(", ")}</p>
       )}
+      {finding.protection && <ProtectionEvidence protection={finding.protection} />}
     </li>
   );
 }
