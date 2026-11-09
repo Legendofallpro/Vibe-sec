@@ -32,6 +32,7 @@ export class InvestigationInputs extends Context.Service<
     readonly load: (
       snapshotId: C.SnapshotId,
       scope: ReadonlyArray<string>,
+      reviewId: C.ReviewId,
     ) => Effect.Effect<
       {
         readonly task: C.RoleTask;
@@ -50,6 +51,7 @@ export class SecurityInvestigation extends Context.Service<
       snapshotId: C.SnapshotId,
       scope: ReadonlyArray<string>,
       remaining: C.ReviewLimits,
+      reviewId: C.ReviewId,
     ) => Effect.Effect<InvestigationPlan, C.ReviewError>;
   }
 >()("t3/review/security/SecurityInvestigation") {}
@@ -73,13 +75,14 @@ const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
   const guidance = yield* Guidance.Guidance;
   return SecurityInvestigation.of({
-    plan: (snapshotId, scope, remaining) =>
+    plan: (snapshotId, scope, remaining, reviewId) =>
       Effect.gen(function* () {
         yield* decodeLimits(remaining);
         yield* decodeSnapshotId(snapshotId);
-        const loaded = yield* inputs.load(snapshotId, scope);
+        const loaded = yield* inputs.load(snapshotId, scope, reviewId);
         const task = yield* decodeTask(loaded.task);
         const job = yield* Runner.authorize(store, task);
+        if (job.id !== reviewId) return yield* invalid();
         if (
           Object.entries(remaining).some(
             ([key, value]) => value > task.remaining[key as keyof C.ReviewLimits],
@@ -88,9 +91,10 @@ const make = Effect.gen(function* () {
           return yield* invalid();
         const context = yield* decodeContext(loaded.context);
         const snapshot = yield* store.getSnapshot(snapshotId);
+        const sourceVersion = snapshot?.headCommit ?? snapshot?.id;
         if (
           !snapshot ||
-          context.sourceVersion !== snapshot.headCommit ||
+          context.sourceVersion !== sourceVersion ||
           scope.some(
             (path) => !Runner.safePath(path) || !snapshot.files.some((file) => file.path === path),
           ) ||

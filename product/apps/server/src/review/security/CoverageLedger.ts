@@ -8,6 +8,9 @@ const HistoryEvent = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("proposal"), taskId: C.TaskId, unit: C.CoverageUnit }),
   Schema.Struct({ kind: Schema.Literal("unfinished"), reason: CloseReason, unit: C.CoverageUnit }),
   Schema.Struct({ kind: Schema.Literal("closed"), reason: CloseReason }),
+  // A carried unit was adopted from a prior review. It is not a model proposal and keeps its
+  // recorded conclusion, checks and evidence even though this review produced none of them.
+  Schema.Struct({ kind: Schema.Literal("carried"), taskId: C.TaskId, unit: C.CoverageUnit }),
 ]);
 type HistoryEvent = typeof HistoryEvent.Type;
 interface HistoryEntry {
@@ -34,6 +37,12 @@ export class CoverageLedger extends Context.Service<
       reason: CloseReason,
     ) => Effect.Effect<void, C.ReviewError>;
     readonly read: (reviewId: C.ReviewId) => Effect.Effect<CoverageView, C.ReviewError>;
+    /** Adopt units assessed by cross-review reuse. Backend-only, idempotent by unit id. */
+    readonly seed: (
+      reviewId: C.ReviewId,
+      taskId: C.TaskId,
+      units: ReadonlyArray<C.CoverageUnit>,
+    ) => Effect.Effect<void, C.ReviewError>;
   }
 >()("t3/review/security/CoverageLedger") {}
 
@@ -60,6 +69,7 @@ const mapError = (cause: unknown) => (isReviewError(cause) ? cause : fail("STORA
 const decodeReview = Schema.decodeEffect(C.ReviewId);
 const decodeTask = Schema.decodeEffect(C.TaskId);
 const decodeProposal = Schema.decodeEffect(C.CoverageUpdateProposal);
+const decodeUnit = Schema.decodeUnknownEffect(C.CoverageUnit);
 const decodeReason = Schema.decodeEffect(CloseReason);
 const encode = Schema.encodeSync(Schema.fromJsonString(HistoryEvent));
 const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(HistoryEvent), {
@@ -120,6 +130,9 @@ const make = Effect.gen(function* () {
           )
             return yield* fail("MALFORMED_HISTORY");
           closingReason = event.reason;
+        } else if (event.kind === "carried") {
+          if (closingReason !== null || previous !== undefined)
+            return yield* fail("MALFORMED_HISTORY");
         } else {
           if (
             closingReason !== null ||
@@ -280,7 +293,34 @@ const make = Effect.gen(function* () {
 
   const read: CoverageLedger["Service"]["read"] = (reviewId) =>
     load(reviewId).pipe(Effect.mapError(mapError));
-  return CoverageLedger.of({ propose, close, read });
+
+  const seed: CoverageLedger["Service"]["seed"] = (reviewId, taskId, input) =>
+    Effect.gen(function* () {
+      yield* decodeReview(reviewId).pipe(Effect.mapError(() => fail("INVALID_REVIEW")));
+      const producerTaskId = yield* decodeTask(taskId).pipe(
+        Effect.mapError(() => fail("INVALID_TASK")),
+      );
+      const units = yield* Effect.forEach(input, (unit) =>
+        decodeUnit(unit).pipe(Effect.mapError(() => fail("INVALID_UNIT"))),
+      );
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const state = yield* load(reviewId);
+          if (state.closedReason !== null) return yield* fail("CLOSED");
+          const existing = new Set(state.units.map((unit) => unit.id));
+          for (const unit of units) {
+            if (existing.has(unit.id)) continue;
+            yield* append(reviewId, {
+              kind: "carried",
+              taskId: producerTaskId,
+              unit: { ...unit, producerTaskId },
+            });
+            existing.add(unit.id);
+          }
+        }),
+      );
+    }).pipe(Effect.mapError(mapError));
+  return CoverageLedger.of({ propose, close, read, seed });
 });
 
 export const layer = Layer.effect(CoverageLedger, make);

@@ -28,6 +28,11 @@ import * as DeepAttempts from "./security/deep/DeepSecurityAttemptStore.ts";
 import * as TargetSettings from "./security/TargetProfileSettingsService.ts";
 import * as DeepHandoff from "./security/deep/DeepSecurityHandoff.ts";
 import * as DeepStartup from "./security/deep/DeepSecurityStartup.ts";
+import * as SecurityInvestigation from "./security/SecurityInvestigation.ts";
+import * as CoverageLedger from "./security/CoverageLedger.ts";
+import * as CoverageReuse from "./security/CoverageReuse.ts";
+import * as InvestigationInputSource from "./security/InvestigationInputSource.ts";
+import * as Guidance from "./security/Guidance.ts";
 import * as ReviewMcpHost from "./runners/ReviewMcpHost.ts";
 
 const unavailable = (code: string) =>
@@ -270,11 +275,31 @@ const enginePortsLayer = Layer.mergeAll(
   snapshotLayer,
   sourceLayer,
 );
+// Production M4.1c binding: the planner reads engine-owned inputs, and reuse is a recorded
+// cross-review decision rather than a model or repository claim.
+const coverageLedgerLayer = CoverageLedger.layer;
+const coverageReuseLayer = CoverageReuse.layer.pipe(
+  Layer.provide(coverageLedgerLayer),
+  Layer.provide(recoveredStoreLayer),
+);
+const investigationInputsLayer = InvestigationInputSource.layer.pipe(
+  Layer.provide(coverageReuseLayer),
+  Layer.provide(sourceLayer),
+  Layer.provide(recoveredStoreLayer),
+);
+const securityInvestigationLayer = SecurityInvestigation.layer.pipe(
+  Layer.provide(investigationInputsLayer),
+  Layer.provide(Guidance.layer),
+  Layer.provide(recoveredStoreLayer),
+);
 
 /** One memoized graph owns engine/store/configuration/authority and aggregate execution capacity. */
 export const layer = Layer.mergeAll(
   Engine.layer.pipe(
     Layer.provide(targetSettingsLayer),
+    Layer.provide(securityInvestigationLayer),
+    Layer.provide(coverageLedgerLayer),
+    Layer.provide(coverageReuseLayer),
     Layer.provide(Configuration.layer),
     Layer.provide(secretPreparationStoreLayer),
     Layer.provide(enginePortsLayer),

@@ -150,7 +150,7 @@ const run = (remaining = limits, extra: Record<string, unknown> = {}, surfaces =
     });
     yield* store.putTask(task);
     const planner = yield* Investigation.SecurityInvestigation;
-    const plan = yield* planner.plan(task.snapshotId, ["routes.ts"], remaining);
+    const plan = yield* planner.plan(task.snapshotId, ["routes.ts"], remaining, task.reviewId);
     const record = yield* store.getArtifact(C.ArtifactId.make(`security-plan-${task.id}`));
     return { plan, record };
   }).pipe(

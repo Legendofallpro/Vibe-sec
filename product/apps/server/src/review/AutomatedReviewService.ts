@@ -25,6 +25,7 @@ import * as PreparationStore from "./input/SecretPreparationStore.ts";
 import * as Preparation from "./input/SecretPreparation.ts";
 import * as SecurityInvestigationService from "./security/SecurityInvestigation.ts";
 import * as CoverageLedgerService from "./security/CoverageLedger.ts";
+import * as CoverageReuseService from "./security/CoverageReuse.ts";
 import * as EvidenceReferences from "./security/EvidenceReferences.ts";
 import type { InputChildSink } from "./input/ScannerProcess.ts";
 
@@ -234,6 +235,7 @@ const make = Effect.gen(function* () {
     SecurityInvestigationService.SecurityInvestigation,
   );
   const coverageLedger = yield* Effect.serviceOption(CoverageLedgerService.CoverageLedger);
+  const coverageReuse = yield* Effect.serviceOption(CoverageReuseService.CoverageReuse);
   const rootsFor = (job: C.ReviewJob) =>
     Effect.all([store.getSnapshot(job.snapshotId), store.getSnapshot(job.baseSnapshotId)]).pipe(
       Effect.map((values) => values.flatMap((value) => (value ? [value.root] : []))),
@@ -436,6 +438,55 @@ const make = Effect.gen(function* () {
       resultArtifactId: outcome.success.resultArtifactId,
     });
   });
+  const reuseSecurityCoverage = Effect.fnUntraced(function* (job: C.ReviewJob) {
+    if (Option.isNone(coverageLedger) || Option.isNone(coverageReuse)) return null;
+    // The store query records the decision; it is not inferred from list order or the current run.
+    const previous = yield* store.findPreviousCompletedReview(job.input.repositoryId, job.id);
+    if (!previous) return null;
+    const result = yield* coverageReuse.value.carryForward(previous.id, job.snapshotId);
+    const state = yield* coverageLedger.value.read(previous.id);
+    const taskId = C.TaskId.make(`${job.id}-security-reuse`);
+    const reused = new Set(result.reused);
+    const reopened = new Set(result.reopened);
+    const carried = new Set(result.carriedBlocked);
+    const units: C.CoverageUnit[] = [];
+    for (const unit of state.units) {
+      const isReused = reused.has(unit.id);
+      const isReopened = reopened.has(unit.id);
+      const isCarried = carried.has(unit.id);
+      if (!isReused && !isReopened && !isCarried) continue;
+      units.push({
+        ...unit,
+        producerTaskId: taskId,
+        disposition: isReopened ? "pending" : unit.disposition,
+        checks: isReopened ? [] : unit.checks,
+        // Reopened evidence stays recorded in the reuse result as historical, never current.
+        evidenceRefs: isReopened ? [] : unit.evidenceRefs,
+        claims: isReopened ? [] : (unit.claims ?? []),
+        blockers: [...unit.blockers],
+        remainingWork: [...unit.remainingWork],
+      });
+    }
+    yield* coverageLedger.value.seed(job.id, taskId, units);
+    yield* record(
+      job,
+      "security.reused",
+      Runner.json({
+        previousReviewId: previous.id,
+        reused: result.reused,
+        reopened: result.reopened,
+        carriedBlocked: result.carriedBlocked,
+        historical: result.historical,
+        seeded: units.map((unit) => ({
+          id: unit.id,
+          disposition: unit.disposition,
+          evidenceRefs: unit.evidenceRefs,
+          blockers: unit.blockers,
+        })),
+      }),
+    );
+    return result;
+  });
   const planSecurity = Effect.fnUntraced(function* (job: C.ReviewJob) {
     if (Option.isNone(securityInvestigation) || Option.isNone(coverageLedger))
       return yield* error(
@@ -448,7 +499,7 @@ const make = Effect.gen(function* () {
       .map((file) => file.path)
       .filter((path) => !job.input.exclusions.includes(path));
     const available = yield* remaining(job, undefined, false);
-    const plan = yield* securityInvestigation.value.plan(job.snapshotId, scope, available);
+    const plan = yield* securityInvestigation.value.plan(job.snapshotId, scope, available, job.id);
     const contextContent = Runner.json(plan.context);
     yield* store.putArtifact({
       id: plan.context.id,
@@ -457,16 +508,6 @@ const make = Effect.gen(function* () {
       kind: "security-context",
       content: contextContent,
       digest: Result.digest(Result.canonicalJson(contextContent)),
-    });
-    const coverageId = artifactId(`security-coverage-${plan.context.producerTaskId}`);
-    const coverageContent = Runner.json({ units: plan.units });
-    yield* store.putArtifact({
-      id: coverageId,
-      reviewId: job.id,
-      snapshotId: job.snapshotId,
-      kind: "coverage-view",
-      content: coverageContent,
-      digest: Result.digest(Result.canonicalJson(coverageContent)),
     });
     let guidanceId: C.ArtifactId | null = null;
     if (plan.guidance.length > 0) {
@@ -498,12 +539,28 @@ const make = Effect.gen(function* () {
         },
       });
     }
+    // The planning view reflects adopted units too, so a reuse keeps its conclusion visible
+    // instead of reverting to a pending plan on the model's side.
+    const coverageUnits = (yield* coverageLedger.value.read(job.id)).units;
+    const coverageContent = Runner.json({ units: coverageUnits });
+    const coverageDigest = Result.digest(Result.canonicalJson(coverageContent));
+    const coverageId = artifactId(
+      `security-coverage-current-${plan.context.producerTaskId}-${coverageDigest.slice(0, 16)}`,
+    );
+    yield* store.putArtifact({
+      id: coverageId,
+      reviewId: job.id,
+      snapshotId: job.snapshotId,
+      kind: "coverage-view",
+      content: coverageContent,
+      digest: coverageDigest,
+    });
     const state: SecurityPlanState = {
       contextId: plan.context.id,
       coverageId,
       guidanceId,
       reserved: plan.reserved,
-      unitCount: plan.units.length,
+      unitCount: coverageUnits.length,
     };
     yield* record(
       job,
@@ -1337,6 +1394,14 @@ const make = Effect.gen(function* () {
         }
       }
       if (job.profile.securityMethod === "adapted") {
+        const reused = yield* reuseSecurityCoverage(job).pipe(Effect.result);
+        if (reused._tag === "Failure") {
+          partial = true;
+          yield* record(job, "review.limited", {
+            code: reused.failure.code,
+            reason: reused.failure.message,
+          });
+        }
         const planned = yield* planSecurity(job).pipe(Effect.result);
         if (planned._tag === "Failure") {
           securityBudgetExhausted = true;

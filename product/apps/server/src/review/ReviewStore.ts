@@ -446,6 +446,11 @@ export class ReviewStore extends Context.Service<
       request: C.CheckRequest,
     ) => Effect.Effect<C.ReviewEvent, C.ReviewError>;
     readonly get: (id: C.ReviewId) => Effect.Effect<C.ReviewJob | null, C.ReviewError>;
+    /** Most recent completed review for a repository; reuse never guesses from list ordering. */
+    readonly findPreviousCompletedReview: (
+      repositoryId: string,
+      excludeReviewId: C.ReviewId,
+    ) => Effect.Effect<C.ReviewJob | null, C.ReviewError>;
     readonly updateJob: (
       id: C.ReviewId,
       changes: { readonly state?: C.ReviewState; readonly cancellationReason?: string | null },
@@ -563,6 +568,7 @@ const parse = <S extends Schema.Top & { readonly DecodingServices: never }>(
     try: () => JSON.parse(body) as unknown,
     catch: () => error("persistence", "Invalid persisted review record."),
   }).pipe(Effect.flatMap((value) => decode(schema, value)));
+const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
 
 /** A server-owned absolute cutoff may tighten, but never extend, the original duration. */
 export const taskDeadline = (
@@ -608,6 +614,15 @@ const make = Effect.gen(function* () {
   });
   const get = (id: C.ReviewId) =>
     read("review_jobs", id, C.ReviewJob).pipe(Effect.mapError(mapError));
+  const findPreviousCompletedReview = Effect.fn("ReviewStore.findPreviousCompletedReview")(
+    function* (repositoryId: string, excludeReviewId: C.ReviewId) {
+      const rows = yield* sql<{
+        body: string;
+      }>`SELECT body FROM review_jobs WHERE repository_id = ${repositoryId} AND state = 'completed' AND id <> ${excludeReviewId} ORDER BY rowid DESC LIMIT 1`;
+      return rows[0] ? yield* parse(C.ReviewJob, rows[0].body) : null;
+    },
+    Effect.mapError(mapError),
+  );
   const requireJob = Effect.fnUntraced(function* (id: C.ReviewId) {
     const job = yield* get(id);
     if (!job) return yield* error("not_found", "Review does not exist.");
@@ -984,7 +999,7 @@ const make = Effect.gen(function* () {
     }>`SELECT review_id FROM review_candidates WHERE id = ${findingId}`;
     if (owner[0]?.review_id !== job.id)
       return yield* error("ownership", "The focused candidate belongs to another review.");
-    const requestId = Schema.decodeUnknownSync(C.ArtifactId)(`check-request-${request.checkId}`);
+    const requestId = decodeArtifactId(`check-request-${request.checkId}`);
     const registration = yield* read("review_artifacts", requestId, StoredArtifact);
     if (
       !registration ||
@@ -2273,6 +2288,7 @@ const make = Effect.gen(function* () {
     accept,
     findReceipt,
     get,
+    findPreviousCompletedReview,
     updateJob,
     recoverInterrupted,
     putSnapshot,

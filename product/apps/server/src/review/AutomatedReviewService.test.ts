@@ -20,6 +20,7 @@ import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Fiber from "effect/Fiber";
+import { FileSystem } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
@@ -36,6 +37,9 @@ import * as C from "@t3tools/contracts";
 import * as Targets from "./security/TargetService.ts";
 import * as SecurityInvestigation from "./security/SecurityInvestigation.ts";
 import * as CoverageLedger from "./security/CoverageLedger.ts";
+import * as CoverageReuse from "./security/CoverageReuse.ts";
+import * as InvestigationInputSource from "./security/InvestigationInputSource.ts";
+import * as Guidance from "./security/Guidance.ts";
 import * as Engine from "./AutomatedReviewService.ts";
 import { diagnoseReview } from "./diagnostics/DiagnosticRuntime.ts";
 import * as Diagnostics from "./diagnostics/DiagnosticService.ts";
@@ -140,6 +144,10 @@ const setup = Effect.fnUntraced(function* (
     profile?: (profile: C.ReviewProfile) => C.ReviewProfile;
     security?: SecurityInvestigation.SecurityInvestigation["Service"];
     ledger?: CoverageLedger.CoverageLedger["Service"];
+    reuse?: CoverageReuse.CoverageReuse["Service"];
+    productionSecurity?: boolean;
+    sourceText?: string;
+    requirements?: ReadonlyArray<C.RequirementRef>;
   } = {},
 ) {
   const scope = yield* Scope.fork(yield* Effect.scope);
@@ -187,8 +195,11 @@ const setup = Effect.fnUntraced(function* (
             },
           ],
         }
-      : {}),
+      : options.requirements
+        ? { requirements: options.requirements }
+        : {}),
   });
+  const sourceText = options.sourceText ?? "export const empty = () => null;\n";
   const snapshots = ["base-captured", "head-captured"].map((id) =>
     decodeSourceSnapshot({
       ...rig.snapshot(),
@@ -212,7 +223,7 @@ const setup = Effect.fnUntraced(function* (
           path:
             options.sourceFilename ??
             (options.preparedContext ? `${options.preparedContext.key}.ts` : "app.ts"),
-          digest: hash("export const empty = () => null;\n"),
+          digest: hash(sourceText),
           mode: 0o100644,
           kind: "file",
         },
@@ -350,6 +361,93 @@ const setup = Effect.fnUntraced(function* (
     }).pipe(Effect.provide(preparationContext));
   let captures = 0;
   let calls = 0;
+  const sourceService: Source.SourceAccess["Service"] = {
+    read: (snapshotId, path) =>
+      Effect.gen(function* () {
+        const content = { path, text: sourceText };
+        const artifact = {
+          id: decodeArtifactId(`source-${snapshotId}`),
+          reviewId: null,
+          snapshotId,
+          kind: "source",
+          content,
+          digest: hash(JSON.stringify(content)),
+        };
+        yield* rig.store.putArtifact(artifact);
+        return artifact;
+      }),
+    search: (snapshotId, query) =>
+      Effect.gen(function* () {
+        const content = options.preparedContext
+          ? { path: "binary.dat", encoding: "base64", data: options.preparedContext.binary }
+          : { query, matches: [] };
+        const artifact = {
+          id: decodeArtifactId(`search-${snapshotId}-${hash(query)}`),
+          reviewId: null,
+          snapshotId,
+          kind: "source",
+          content,
+          digest: hash(JSON.stringify(content)),
+        };
+        yield* rig.store.putArtifact(artifact);
+        return artifact;
+      }),
+  };
+  const production = options.productionSecurity
+    ? yield* Effect.gen(function* () {
+        const guidanceFileSystem = Layer.succeed(
+          FileSystem.FileSystem,
+          FileSystem.makeNoop({
+            readFileString: (path) => Effect.sync(() => NodeFS.readFileSync(path, "utf8")),
+            stat: (path) =>
+              Effect.sync(
+                () => ({ size: NodeFS.statSync(path).size }) as unknown as FileSystem.File.Info,
+              ),
+          }),
+        );
+        const base = yield* Layer.buildWithScope(
+          Layer.mergeAll(
+            CoverageLedger.layer,
+            CoverageReuse.layer.pipe(Layer.provide(CoverageLedger.layer)),
+            Guidance.layer,
+          ).pipe(
+            Layer.provide(Layer.succeed(Store.ReviewStore, store)),
+            Layer.provide(guidanceFileSystem),
+            Layer.provide(SqlitePersistenceMemory),
+          ),
+          scope,
+        );
+        const ledger = Context.get(base, CoverageLedger.CoverageLedger);
+        const reuse = Context.get(base, CoverageReuse.CoverageReuse);
+        const guidance = Context.get(base, Guidance.Guidance);
+        const inputs = yield* Layer.buildWithScope(
+          InvestigationInputSource.layer.pipe(
+            Layer.provide(Layer.succeed(CoverageReuse.CoverageReuse, reuse)),
+            Layer.provide(Layer.succeed(Store.ReviewStore, store)),
+            Layer.provide(Layer.succeed(Source.SourceAccess, sourceService)),
+          ),
+          scope,
+        ).pipe(
+          Effect.map((context) => Context.get(context, SecurityInvestigation.InvestigationInputs)),
+        );
+        const security = yield* Layer.buildWithScope(
+          SecurityInvestigation.layer.pipe(
+            Layer.provide(Layer.succeed(SecurityInvestigation.InvestigationInputs, inputs)),
+            Layer.provide(Layer.succeed(Guidance.Guidance, guidance)),
+            Layer.provide(Layer.succeed(Store.ReviewStore, store)),
+          ),
+          scope,
+        ).pipe(
+          Effect.map((context) =>
+            Context.get(context, SecurityInvestigation.SecurityInvestigation),
+          ),
+        );
+        return { ledger, reuse, security };
+      })
+    : null;
+  const securityService = options.security ?? production?.security;
+  const ledgerService = options.ledger ?? production?.ledger;
+  const reuseService = options.reuse ?? production?.reuse;
   const external = Layer.mergeAll(
     Layer.succeed(Store.ReviewStore, store),
     Layer.succeed(CapabilityStore.ReviewCapabilityStore, capabilityStore),
@@ -414,38 +512,7 @@ const setup = Effect.fnUntraced(function* (
           };
         }),
     }),
-    Layer.succeed(Source.SourceAccess, {
-      read: (snapshotId, path) =>
-        Effect.gen(function* () {
-          const content = { path, text: "export const empty = () => null;\n" };
-          const artifact = {
-            id: decodeArtifactId(`source-${snapshotId}`),
-            reviewId: null,
-            snapshotId,
-            kind: "source",
-            content,
-            digest: hash(JSON.stringify(content)),
-          };
-          yield* rig.store.putArtifact(artifact);
-          return artifact;
-        }),
-      search: (snapshotId, query) =>
-        Effect.gen(function* () {
-          const content = options.preparedContext
-            ? { path: "binary.dat", encoding: "base64", data: options.preparedContext.binary }
-            : { query, matches: [] };
-          const artifact = {
-            id: decodeArtifactId(`search-${snapshotId}-${hash(query)}`),
-            reviewId: null,
-            snapshotId,
-            kind: "source",
-            content,
-            digest: hash(JSON.stringify(content)),
-          };
-          yield* rig.store.putArtifact(artifact);
-          return artifact;
-        }),
-    }),
+    Layer.succeed(Source.SourceAccess, sourceService),
     Layer.succeed(Engine.RunnerDispatch, {
       run: (task, tools, signal, input) =>
         Effect.gen(function* () {
@@ -609,10 +676,11 @@ const setup = Effect.fnUntraced(function* (
           };
         }),
     }),
-    ...(options.security
-      ? [Layer.succeed(SecurityInvestigation.SecurityInvestigation, options.security)]
+    ...(securityService
+      ? [Layer.succeed(SecurityInvestigation.SecurityInvestigation, securityService)]
       : []),
-    ...(options.ledger ? [Layer.succeed(CoverageLedger.CoverageLedger, options.ledger)] : []),
+    ...(ledgerService ? [Layer.succeed(CoverageLedger.CoverageLedger, ledgerService)] : []),
+    ...(reuseService ? [Layer.succeed(CoverageReuse.CoverageReuse, reuseService)] : []),
   );
   const context = yield* Layer.buildWithScope(
     Engine.layer.pipe(
@@ -653,6 +721,9 @@ const setup = Effect.fnUntraced(function* (
     service,
     input,
     profile,
+    snapshots,
+    ledger: ledgerService ?? null,
+    reuse: reuseService ?? null,
     captures: () => captures,
     calls: () => calls,
     run: <A, E, R>(operation: Effect.Effect<A, E, R>) => operation.pipe(Effect.provide(context)),
@@ -4811,6 +4882,8 @@ const securityScriptedDispatch =
     readonly seen: SecuritySeen[];
     readonly proposal?: "update" | "invalid-hypothesis" | "none" | undefined;
     readonly foreignObservation?: boolean | undefined;
+    readonly unitId?: string | undefined;
+    readonly path?: string | undefined;
     readonly challengeContext?: ((context: C.JsonObject, task: C.RoleTask) => void) | undefined;
   }) =>
   (
@@ -4832,15 +4905,16 @@ const securityScriptedDispatch =
         context,
       });
       if (task.role === "discovery") {
+        const sourcePath = options.path ?? "app.ts";
         const source = yield* tools.invoke(
           "snapshot.read",
-          { snapshot: "task", path: "app.ts" },
+          { snapshot: "task", path: sourcePath },
           task,
         );
         const candidate = decodeSubmittedCandidate(
           yield* tools.invoke(
             "finding.submit",
-            { ...candidateProposal, sourceArtifactIds: [source.artifactId!] },
+            { ...candidateProposal, path: sourcePath, sourceArtifactIds: [source.artifactId!] },
             task,
           ),
         );
@@ -4848,7 +4922,7 @@ const securityScriptedDispatch =
           {
             role: "discovery",
             candidates: [candidate],
-            reviewedPaths: ["app.ts"],
+            reviewedPaths: [sourcePath],
             unreviewedPaths: [],
           },
           task,
@@ -4856,6 +4930,7 @@ const securityScriptedDispatch =
       }
       const candidates = yield* store.listCandidates(task.reviewId);
       const candidate = candidates[0]!;
+      const unitId = options.unitId ?? "unit-1";
       const hypothesis = {
         actor: "non-owner",
         resource: "note",
@@ -4863,7 +4938,7 @@ const securityScriptedDispatch =
         necessaryConditions: ["The route accepts an arbitrary id."],
         strongestPreventingControl: null,
         supportedOutcome: "observed" as const,
-        coverageUnitIds: ["unit-1"],
+        coverageUnitIds: [unitId],
       };
       if (task.role === "investigation") {
         if (options.proposal === "update")
@@ -4873,7 +4948,7 @@ const securityScriptedDispatch =
               coverageUpdates: [
                 {
                   kind: "update_unit",
-                  unitId: "unit-1",
+                  unitId,
                   requestedDisposition: "in_progress",
                   checks: [],
                   evidenceRefs: [],
@@ -4882,7 +4957,7 @@ const securityScriptedDispatch =
                 },
                 {
                   kind: "update_unit",
-                  unitId: "unit-1",
+                  unitId,
                   requestedDisposition: "investigated",
                   checks: [
                     {
@@ -4999,6 +5074,142 @@ const runAdaptedReview = (
     const events = yield* test.run(test.rig.store.events(job.id));
     const units = (yield* ledger.read(job.id)).units;
     return { test, job, state, events, units, seen, ledger };
+  });
+
+const decodeReviewJob = Schema.decodeUnknownSync(C.ReviewJob);
+const routeSource = [
+  "export const register = (app) => {",
+  '  app.get("/notes/:id", (request, response) => {',
+  "    response.json({ id: request.params.id });",
+  "  });",
+  "};",
+  "",
+].join("\n");
+const routeSurface = {
+  surface: "GET /notes/:id",
+  boundary: "owner",
+  subsystem: "notes",
+  attackClass: "object_ownership" as const,
+};
+const routeUnitIdentity = () => {
+  const key = CoverageReuse.investigationUnitKey(routeSurface);
+  return { key, id: C.CoverageUnitId.make(key) };
+};
+const previousTask = C.TaskId.make("previous-security-plan");
+
+type ProductionTest = {
+  readonly rig: {
+    readonly store: Store.ReviewStore["Service"];
+    readonly job: () => C.ReviewJob;
+  };
+  readonly snapshots: ReadonlyArray<C.SourceSnapshot>;
+  readonly ledger: CoverageLedger.CoverageLedger["Service"] | null;
+};
+
+const seedPreviousReview = (
+  test: ProductionTest,
+  snapshot: C.SourceSnapshot,
+  disposition: "investigated" | "blocked" = "investigated",
+  evidenceRefs: ReadonlyArray<C.ObservationId> = [],
+) =>
+  Effect.gen(function* () {
+    const ledger = test.ledger;
+    if (!ledger) return yield* Effect.die("Production security ledger is unavailable.");
+    yield* test.rig.store.putSnapshot(snapshot);
+    const job = decodeReviewJob({
+      ...test.rig.job(),
+      id: "review-previous",
+      state: "queued",
+      snapshotId: snapshot.id,
+      baseSnapshotId: snapshot.id,
+    });
+    yield* test.rig.store.accept(job, "owner", "previous-key", "previous-digest");
+    yield* test.rig.store.updateJob(job.id, { state: "completed" });
+    const { id, key } = routeUnitIdentity();
+    yield* ledger.propose(job.id, previousTask, {
+      kind: "add_unit",
+      unit: {
+        id,
+        key,
+        ...routeSurface,
+        sourceVersion: snapshot.headCommit ?? snapshot.id,
+        blockers: [],
+        remainingWork: ["Investigate the strongest preventing control."],
+      },
+    });
+    if (disposition === "investigated") {
+      yield* ledger.propose(job.id, previousTask, {
+        kind: "update_unit",
+        unitId: id,
+        requestedDisposition: "in_progress",
+        checks: [],
+        evidenceRefs: [],
+        blockers: [],
+        remainingWork: ["Complete the security investigation."],
+      });
+      yield* ledger.propose(job.id, previousTask, {
+        kind: "update_unit",
+        unitId: id,
+        requestedDisposition: "investigated",
+        checks: [
+          {
+            id: "previous-check",
+            kind: "source_assessment",
+            summary: "The previous review traced the owner lookup.",
+            sourceRefs: [],
+            evidenceRefs: [],
+          },
+        ],
+        evidenceRefs,
+        blockers: [],
+        remainingWork: [],
+      });
+    } else {
+      yield* ledger.propose(job.id, previousTask, {
+        kind: "update_unit",
+        unitId: id,
+        requestedDisposition: "blocked",
+        checks: [],
+        evidenceRefs: [],
+        blockers: ["The prepared target was unavailable."],
+        remainingWork: ["Retry once the target is available."],
+      });
+    }
+  });
+
+const runProductionReview = (
+  options: {
+    readonly proposal?: "update" | "none";
+    readonly seen?: SecuritySeen[];
+    readonly requirements?: ReadonlyArray<C.RequirementRef>;
+    readonly seed?: (test: ProductionTest) => Effect.Effect<void, C.ReviewError>;
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const seen = options.seen ?? [];
+    const test = yield* setup({
+      productionSecurity: true,
+      sourceText: routeSource,
+      sourceFilename: "routes.ts",
+      ...(options.requirements === undefined ? {} : { requirements: options.requirements }),
+      profile: (profile) => ({ ...profile, securityMethod: "adapted" }),
+      dispatch: securityScriptedDispatch({
+        seen,
+        proposal: options.proposal ?? "none",
+        unitId: routeUnitIdentity().id,
+        path: "routes.ts",
+      }),
+    });
+    if (options.seed) yield* options.seed(test);
+    const job = yield* test.run(
+      test.service.create(test.input, principal, `production-security-${Math.random()}`),
+    );
+    yield* test.run(test.service.drain());
+    const state = yield* test.run(test.service.inspect(job.id, principal));
+    const events = yield* test.run(test.rig.store.events(job.id));
+    if (!test.ledger) return yield* Effect.die("Production security ledger is unavailable.");
+    const units = (yield* test.ledger.read(job.id)).units;
+    return { test, job, state, events, units, seen };
   });
 
 it.live("security_method_current_is_unchanged", () =>
@@ -5155,5 +5366,156 @@ it.live("budget_exhaustion_leaves_units_unfinished_in_flow", () =>
     expect(result.units.map((unit) => unit.disposition)).toEqual(["unfinished", "unfinished"]);
     expect(result.units.every((unit) => unit.remainingWork.length > 0)).toBe(true);
     expect((yield* result.ledger.read(result.job.id)).closedReason).toBe("budget_exhausted");
+  }).pipe(Effect.scoped),
+);
+
+it.live("adapted_plans_with_production_inputs", () =>
+  Effect.gen(function* () {
+    const requirement = {
+      id: "requirement-notes",
+      source: "owner",
+      revision: "1",
+      text: "Only owners may read notes.",
+      digest: hash("Only owners may read notes."),
+    };
+    const result = yield* runProductionReview({
+      proposal: "update",
+      requirements: [requirement],
+    });
+    expect(
+      result.events.some(
+        (event) =>
+          event.type === "review.limited" && event.payload.code === "SECURITY_PLAN_UNAVAILABLE",
+      ),
+    ).toBe(false);
+    const planned = result.events.find((event) => event.type === "security.planned");
+    expect(planned).toBeDefined();
+    const context = yield* result.test.run(
+      result.test.rig.store.getArtifact(decodeArtifactId(planned!.payload.contextId as string)),
+    );
+    expect(context).not.toBeNull();
+    const securityContext = decodeSecurityContext(context!.content);
+    expect(securityContext.entries.map((entry) => entry.summary)).toContain("GET /notes/:id");
+    expect(
+      securityContext.entries.some(
+        (entry) => entry.kind === "protected_resource" && entry.basis === "assumption",
+      ),
+    ).toBe(true);
+    expect(result.units.map((unit) => unit.id)).toContain(routeUnitIdentity().id);
+    expect(result.units[0]?.disposition).toBe("investigated");
+  }).pipe(Effect.scoped),
+);
+
+it.live("adapted_without_previous_review_starts_fresh", () =>
+  Effect.gen(function* () {
+    const result = yield* runProductionReview();
+    expect(result.events.some((event) => event.type === "security.reused")).toBe(false);
+    expect(result.units).toHaveLength(1);
+    expect(result.units[0]?.disposition).toBe("unfinished");
+    expect(result.units[0]?.checks).toEqual([]);
+  }).pipe(Effect.scoped),
+);
+
+it.live("adapted_reuses_unchanged_units_from_previous_review", () =>
+  Effect.gen(function* () {
+    const { id } = routeUnitIdentity();
+    const result = yield* runProductionReview({
+      seed: (test) => seedPreviousReview(test, test.snapshots[1]!),
+    });
+    const reused = result.events.find((event) => event.type === "security.reused");
+    expect(reused).toBeDefined();
+    expect(reused!.payload.reused as ReadonlyArray<string>).toContain(id);
+    expect(result.units.find((unit) => unit.id === id)?.disposition).toBe("investigated");
+  }).pipe(Effect.scoped),
+);
+
+it.live("reopened_unit_is_pending_and_evidence_historical", () =>
+  Effect.gen(function* () {
+    const { id } = routeUnitIdentity();
+    const observation = decodeFixtureObservationId("observation-old");
+    const result = yield* runProductionReview({
+      seed: (test) =>
+        Effect.gen(function* () {
+          const base = test.snapshots[1]!;
+          const previous = decodeSourceSnapshot({
+            ...base,
+            id: "previous-reviewed-snapshot",
+            files: base.files.map((file) =>
+              file.path === "routes.ts" ? { ...file, digest: hash("previous source") } : file,
+            ),
+          });
+          yield* seedPreviousReview(test, previous, "investigated", [observation]);
+        }),
+    });
+    const reused = result.events.find((event) => event.type === "security.reused");
+    expect(reused).toBeDefined();
+    const payload = reused!.payload as {
+      reopened: ReadonlyArray<string>;
+      historical: ReadonlyArray<string>;
+      seeded: ReadonlyArray<{
+        id: string;
+        disposition: string;
+        evidenceRefs: ReadonlyArray<string>;
+      }>;
+    };
+    expect(payload.reopened).toContain(id);
+    expect(payload.historical).toContain(observation);
+    const seeded = payload.seeded.find((unit) => unit.id === id);
+    expect(seeded?.disposition).toBe("pending");
+    expect(seeded?.evidenceRefs).toEqual([]);
+    expect(result.units.find((unit) => unit.id === id)?.disposition).toBe("unfinished");
+  }).pipe(Effect.scoped),
+);
+
+it.live("blocked_prior_unit_stays_visible_on_reuse", () =>
+  Effect.gen(function* () {
+    const { id } = routeUnitIdentity();
+    const result = yield* runProductionReview({
+      seed: (test) => seedPreviousReview(test, test.snapshots[1]!, "blocked"),
+    });
+    const reused = result.events.find((event) => event.type === "security.reused");
+    expect(reused).toBeDefined();
+    const payload = reused!.payload as {
+      carriedBlocked: ReadonlyArray<string>;
+      seeded: ReadonlyArray<{ id: string; disposition: string; blockers: ReadonlyArray<string> }>;
+    };
+    expect(payload.carriedBlocked).toContain(id);
+    const seeded = payload.seeded.find((unit) => unit.id === id);
+    expect(seeded?.disposition).toBe("blocked");
+    expect(seeded?.blockers).toContain("The prepared target was unavailable.");
+    const unit = result.units.find((entry) => entry.id === id);
+    expect(unit).toBeDefined();
+    expect(unit?.disposition).not.toBe("investigated");
+    expect(unit?.blockers).toContain("The prepared target was unavailable.");
+  }).pipe(Effect.scoped),
+);
+
+it.live("current_profile_never_calls_reuse", () =>
+  Effect.gen(function* () {
+    const calls: string[] = [];
+    const reuse = CoverageReuse.CoverageReuse.of({
+      carryForward: () =>
+        Effect.sync(() => calls.push("carryForward")).pipe(
+          Effect.as({
+            reused: [] as ReadonlyArray<C.CoverageUnitId>,
+            reopened: [] as ReadonlyArray<C.CoverageUnitId>,
+            carriedBlocked: [] as ReadonlyArray<C.CoverageUnitId>,
+            historical: [] as ReadonlyArray<C.ObservationId>,
+          }),
+        ),
+      retained: () => Effect.sync(() => calls.push("retained")).pipe(Effect.as([])),
+    });
+    const ledger = yield* makeSecurityLedger();
+    const test = yield* setup({
+      profile: (profile) => ({ ...profile, securityMethod: "current" }),
+      ledger,
+      reuse,
+      sourceText: routeSource,
+      sourceFilename: "routes.ts",
+    });
+    yield* seedPreviousReview(test, test.snapshots[1]!);
+    yield* test.run(test.service.create(test.input, principal, "current-no-reuse"));
+    yield* test.run(test.service.drain());
+    expect(calls).toEqual([]);
   }).pipe(Effect.scoped),
 );
