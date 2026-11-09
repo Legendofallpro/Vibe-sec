@@ -15,11 +15,13 @@ import * as Worker from "./ManagedWorker.ts";
 import * as Containers from "./ContainerController.ts";
 import * as Preparation from "./DependencyPreparation.ts";
 import * as Result from "./VitestResult.ts";
+import * as Intervention from "../specialist/TestIntervention.ts";
 import * as Tools from "../runners/ReviewTools.ts";
 
 const decodeRoleTask = Schema.decodeUnknownSync(C.RoleTask);
 const decodeCheckRequest = Schema.decodeUnknownSync(C.CheckRequest);
 const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
+const decodeSnapshotId = Schema.decodeUnknownSync(C.SnapshotId);
 const decodeJsonObject = Schema.decodeUnknownSync(C.JsonObject);
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const output = (text = "", truncated = false) => ({
@@ -101,6 +103,7 @@ const fixture = async (
     missingCompletion?: boolean;
     sourceText?: string;
     packageFiles?: Readonly<Record<string, string>>;
+    basePackageFiles?: Readonly<Record<string, string>>;
     preparationSettings?: Preparation.PreparationSettings;
     containerLayer?: Layer.Layer<
       Containers.ContainerController,
@@ -136,7 +139,32 @@ const fixture = async (
     })),
   };
   await rig.run(rig.store.putSnapshot(snapshot));
-  const job = rig.job();
+  const baseTexts = options.basePackageFiles ?? texts;
+  const baseRoot = options.basePackageFiles
+    ? await NodeFSP.realpath(
+        await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "managed-worker-base-")),
+      )
+    : root;
+  if (options.basePackageFiles)
+    for (const [path, text] of Object.entries(baseTexts)) {
+      await NodeFSP.mkdir(NodePath.dirname(NodePath.join(baseRoot, path)), { recursive: true });
+      await NodeFSP.writeFile(NodePath.join(baseRoot, path), text);
+    }
+  const baseSnapshot = {
+    ...snapshot,
+    id: options.basePackageFiles ? decodeSnapshotId("base-snapshot") : snapshot.id,
+    root: baseRoot,
+    files: Object.entries(baseTexts).map(([path, text]) => ({
+      path,
+      digest: hash(text),
+      mode: 33188,
+      kind: "file" as const,
+    })),
+  };
+  if (options.basePackageFiles) await rig.run(rig.store.putSnapshot(baseSnapshot));
+  const job = options.basePackageFiles
+    ? { ...rig.job(), baseSnapshotId: baseSnapshot.id }
+    : rig.job();
   await rig.accept(job, "principal", "key", "digest");
   const task = decodeRoleTask({
     id: "worker-task",
@@ -279,13 +307,53 @@ const fixture = async (
         Effect.provide(layer),
       ),
     );
+  const productionDigestFor = (paths: ReadonlyArray<string>) => {
+    const effective = new Map(snapshot.files.map((file) => [file.path, file]));
+    const recorded = new Map(baseSnapshot.files.map((file) => [file.path, file]));
+    for (const path of paths) {
+      const entry = recorded.get(path);
+      if (entry) effective.set(path, entry);
+    }
+    return Intervention.productionDigest({
+      ...snapshot,
+      files: [...effective.values()].sort((first, second) => first.path.localeCompare(second.path)),
+    });
+  };
+  const putProductionVariant = async (
+    paths: ReadonlyArray<string>,
+    overrides: Readonly<Record<string, unknown>> = {},
+  ) => {
+    const content = {
+      version: 1,
+      sourceSnapshotId: baseSnapshot.id,
+      productionDigest: productionDigestFor(paths),
+      paths,
+      ...overrides,
+    };
+    const id = decodeArtifactId(`production-variant-${NodeCrypto.randomUUID()}`);
+    await rig.run(
+      rig.store.putArtifact({
+        id,
+        reviewId: job.id,
+        snapshotId: snapshot.id,
+        kind: "production-variant",
+        content: decodeJsonObject(content),
+        digest: hash(Result.canonicalJson(content)),
+      }),
+    );
+    return id;
+  };
   return {
     rig,
     root,
+    baseRoot,
+    baseSnapshot,
+    snapshot,
     job,
     request,
     run,
     controller,
+    putProductionVariant,
     provisionCount: () => provisionCount,
     stopCount: () => stopCount,
     result: async (observation: C.CheckObservation) =>
@@ -295,6 +363,7 @@ const fixture = async (
     dispose: async () => {
       await rig.dispose();
       await NodeFSP.rm(root, { force: true, recursive: true });
+      if (baseRoot !== root) await NodeFSP.rm(baseRoot, { force: true, recursive: true });
     },
   };
 };
@@ -345,6 +414,175 @@ describe("managed worker", () => {
       ])
         await expect(f.run(request)).rejects.toThrow();
       expect(f.provisionCount()).toBe(0);
+    } finally {
+      await f.dispose();
+    }
+  });
+  it("model_cannot_supply_production_content", async () => {
+    const currentProduction = "export const cancel = () => false;\n";
+    const baseProduction = "export const cancel = () => true;\n";
+    const f = await fixture(
+      phase(rawReport()),
+      {},
+      {
+        packageFiles: {
+          "package.json": JSON.stringify({ name: "synthetic", engines: { node: "^24.0.0" } }),
+          "package-lock.json": JSON.stringify({
+            name: "synthetic",
+            lockfileVersion: 3,
+            packages: {},
+          }),
+          "src/app.ts": currentProduction,
+        },
+        basePackageFiles: {
+          "package.json": JSON.stringify({ name: "synthetic", engines: { node: "^24.0.0" } }),
+          "package-lock.json": JSON.stringify({
+            name: "synthetic",
+            lockfileVersion: 3,
+            packages: {},
+          }),
+          "src/app.ts": baseProduction,
+        },
+      },
+    );
+    const register = async (extra: Partial<C.CheckRequest>) => {
+      const checkId = NodeCrypto.randomUUID();
+      const request = decodeCheckRequest({ ...f.request, checkId, ...extra });
+      await f.rig.run(
+        f.rig.store.putArtifact({
+          id: decodeArtifactId(`check-request-${checkId}`),
+          reviewId: f.job.id,
+          snapshotId: f.snapshot.id,
+          kind: "check-request",
+          content: decodeJsonObject(request),
+          digest: hash(JSON.stringify(request)),
+        }),
+      );
+      return request;
+    };
+    try {
+      // A production variant names recorded paths only; arbitrary model-written bytes are invalid.
+      const variant = await f.putProductionVariant(["src/app.ts"], {
+        text: "export const cancel = () => false; // model supplied production",
+      });
+      const request = await register({ productionVariantArtifactId: variant });
+      await expect(f.run(request)).rejects.toThrow();
+      expect(f.provisionCount()).toBe(0);
+    } finally {
+      await f.dispose();
+    }
+  });
+  it("variant_cannot_mix_test_and_production_paths", async () => {
+    const f = await fixture(
+      phase(rawReport()),
+      {},
+      {
+        packageFiles: {
+          "package.json": JSON.stringify({ name: "synthetic", engines: { node: "^24.0.0" } }),
+          "package-lock.json": JSON.stringify({
+            name: "synthetic",
+            lockfileVersion: 3,
+            packages: {},
+          }),
+          "src/app.ts": "export const cancel = () => false;\n",
+          "test/app.test.ts": "test('cancels', () => expect(true).toBe(true));\n",
+        },
+        basePackageFiles: {
+          "package.json": JSON.stringify({ name: "synthetic", engines: { node: "^24.0.0" } }),
+          "package-lock.json": JSON.stringify({
+            name: "synthetic",
+            lockfileVersion: 3,
+            packages: {},
+          }),
+          "src/app.ts": "export const cancel = () => true;\n",
+          "test/app.test.ts": "test('cancels', () => expect(true).toBe(true));\n",
+        },
+      },
+    );
+    const register = async (extra: Partial<C.CheckRequest>) => {
+      const checkId = NodeCrypto.randomUUID();
+      const request = decodeCheckRequest({ ...f.request, checkId, ...extra });
+      await f.rig.run(
+        f.rig.store.putArtifact({
+          id: decodeArtifactId(`check-request-${checkId}`),
+          reviewId: f.job.id,
+          snapshotId: f.snapshot.id,
+          kind: "check-request",
+          content: decodeJsonObject(request),
+          digest: hash(JSON.stringify(request)),
+        }),
+      );
+      return request;
+    };
+    try {
+      const valid = await f.putProductionVariant(["src/app.ts"]);
+      expect((await f.run(await register({ productionVariantArtifactId: valid }))).outcome).toBe(
+        "completed",
+      );
+      expect(f.provisionCount()).toBe(1);
+      const mixed = await f.putProductionVariant(["src/app.ts", "test/app.test.ts"]);
+      await expect(f.run(await register({ productionVariantArtifactId: mixed }))).rejects.toThrow();
+      expect(f.provisionCount()).toBe(1);
+    } finally {
+      await f.dispose();
+    }
+  });
+  it("production_variant_respects_limits_and_slots", async () => {
+    const f = await fixture(
+      phase(rawReport()),
+      {},
+      {
+        packageFiles: {
+          "package.json": JSON.stringify({ name: "synthetic", engines: { node: "^24.0.0" } }),
+          "package-lock.json": JSON.stringify({
+            name: "synthetic",
+            lockfileVersion: 3,
+            packages: {},
+          }),
+          "src/app.ts": "export const cancel = () => false;\n",
+        },
+        basePackageFiles: {
+          "package.json": JSON.stringify({ name: "synthetic", engines: { node: "^24.0.0" } }),
+          "package-lock.json": JSON.stringify({
+            name: "synthetic",
+            lockfileVersion: 3,
+            packages: {},
+          }),
+          "src/app.ts": "export const cancel = () => true;\n",
+        },
+      },
+    );
+    const register = async (extra: Partial<C.CheckRequest>) => {
+      const checkId = NodeCrypto.randomUUID();
+      const request = decodeCheckRequest({ ...f.request, checkId, ...extra });
+      await f.rig.run(
+        f.rig.store.putArtifact({
+          id: decodeArtifactId(`check-request-${checkId}`),
+          reviewId: f.job.id,
+          snapshotId: f.snapshot.id,
+          kind: "check-request",
+          content: decodeJsonObject(request),
+          digest: hash(JSON.stringify(request)),
+        }),
+      );
+      return request;
+    };
+    try {
+      const variant = await f.putProductionVariant(["src/app.ts"]);
+      const completed = await f.run(await register({ productionVariantArtifactId: variant }));
+      expect(completed.outcome).toBe("completed");
+      // The variant uses the same two-slot preparation/check lifecycle as any managed check.
+      expect(f.provisionCount()).toBe(1);
+      expect(f.stopCount()).toBe(2);
+      const controller = new AbortController();
+      controller.abort();
+      const cancelled = await f.run(
+        await register({ productionVariantArtifactId: variant }),
+        f.job.profile.limits,
+        controller.signal,
+      );
+      expect(cancelled.outcome).toBe("cancelled");
+      expect(f.provisionCount()).toBe(1);
     } finally {
       await f.dispose();
     }
