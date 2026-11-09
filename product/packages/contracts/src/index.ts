@@ -68,5 +68,6 @@ export * from "./review/inputPreparation.ts";
 
 export * from "./review/capabilities.ts";
 export * from "./review/deepSecurity.ts";
+export * from "./review/targets.ts";
 export * from "./review/security.ts";
 export * from "./review/freshness.ts";

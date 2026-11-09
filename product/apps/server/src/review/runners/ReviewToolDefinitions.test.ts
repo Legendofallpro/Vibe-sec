@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it } from "@effect/vitest";
 import { Schema } from "effect";
 import * as Definitions from "./ReviewToolDefinitions.ts";
 

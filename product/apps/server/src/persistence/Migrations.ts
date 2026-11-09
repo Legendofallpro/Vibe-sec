@@ -76,6 +76,7 @@ import Migration0059 from "./Migrations/059_ReviewConnectionCapabilities.ts";
 import Migration0060 from "./Migrations/060_ReviewAttemptCapabilities.ts";
 import Migration0061 from "./Migrations/061_ReviewDeepSecurityAttempts.ts";
 import Migration0062 from "./Migrations/062_ReviewDeepSecuritySettings.ts";
+import Migration0063 from "./Migrations/063_ReviewTargets.ts";
 import Migration0064 from "./Migrations/064_SecurityCoverage.ts";
 import Migration0065 from "./Migrations/065_ReviewFindingProjection.ts";
 
@@ -154,8 +155,8 @@ export const migrationEntries = [
   [60, "ReviewAttemptCapabilities", Migration0060],
   [61, "ReviewDeepSecurityAttempts", Migration0061],
   [62, "ReviewDeepSecuritySettings", Migration0062],
+  [63, "ReviewTargets", Migration0063],
   [64, "SecurityCoverage", Migration0064],
-  // 063 is reserved by the parallel M4.2 target milestone.
   [65, "ReviewFindingProjection", Migration0065],
 ] as const;
 

@@ -18,6 +18,7 @@ it.effect(
         [60, "ReviewAttemptCapabilities"],
         [61, "ReviewDeepSecurityAttempts"],
         [62, "ReviewDeepSecuritySettings"],
+        [63, "ReviewTargets"],
         [64, "SecurityCoverage"],
         [65, "ReviewFindingProjection"],
       ]);

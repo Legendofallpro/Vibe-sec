@@ -85,7 +85,7 @@ const fs = (oversize = false) =>
               ? "x".repeat(65537)
               : String(path).split("/").at(-1)!,
         ),
-      stat: () => Effect.succeed({ size: 1 } as FileSystem.File.Info),
+      stat: () => Effect.succeed({ size: 1 } as unknown as FileSystem.File.Info),
     }),
   );
 const run = (remaining = limits, extra: Record<string, unknown> = {}, surfaces = [surface]) => {

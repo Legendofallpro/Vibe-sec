@@ -41,6 +41,7 @@ it.layer(NodeSqliteClient.layer({ filename: ":memory:" }))("058 upgrade", (it) =
         [60, "ReviewAttemptCapabilities"],
         [61, "ReviewDeepSecurityAttempts"],
         [62, "ReviewDeepSecuritySettings"],
+        [63, "ReviewTargets"],
         [64, "SecurityCoverage"],
         [65, "ReviewFindingProjection"],
       ]);

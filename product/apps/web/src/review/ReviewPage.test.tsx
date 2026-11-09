@@ -1666,3 +1666,32 @@ it.live.each([false, true])(
       });
     }).pipe(Effect.scoped),
 );
+
+it.live("create_retains_the_optional_target_profile_selection", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture();
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => root.render(<ReviewPage client={transport.client} />));
+        const form = container.querySelector<HTMLFormElement>('form[aria-label="Create review"]')!;
+        fill(form, "repositoryId", "registered-repo");
+        fill(form, "profileId", "saved-profile");
+        fill(form, "baseRef", "main");
+        fill(form, "headRef", "feature");
+        expect((form.elements.namedItem("targetProfileId") as HTMLInputElement).value).toBe("");
+        fill(form, "targetProfileId", "saved-http");
+        await act(async () =>
+          form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(),
+        );
+        await waitForText(container, "Review review-wire");
+        expect(transport.getJob()?.input.targetProfileId).toBe("saved-http");
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);

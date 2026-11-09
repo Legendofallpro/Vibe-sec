@@ -8,6 +8,7 @@ import * as Auth from "../auth/EnvironmentAuth.ts";
 import * as Engine from "./AutomatedReviewService.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Settings from "./ReviewSettingsService.ts";
+import * as TargetSettings from "./security/TargetProfileSettingsService.ts";
 import * as Store from "./ReviewStore.ts";
 import * as AttemptStore from "./security/deep/DeepSecurityAttemptStore.ts";
 import { handoffsFromEvents } from "./security/deep/DeepSecurityHandoff.ts";
@@ -128,6 +129,22 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
     const reviews = yield* Engine.AutomatedReviewService;
     const authority = yield* Authority.ReviewAuthority;
     const settings = yield* Settings.ReviewSettingsService;
+    const targetSettings = yield* Effect.serviceOption(TargetSettings.TargetProfileSettingsService);
+    const withTargets = <A, R>(
+      operation: (
+        service: TargetSettings.TargetProfileSettingsService["Service"],
+      ) => Effect.Effect<A, C.ReviewError, R>,
+    ) =>
+      Option.isSome(targetSettings)
+        ? operation(targetSettings.value)
+        : Effect.fail(
+            new C.ReviewError({
+              code: "TARGET_DENIED",
+              message: "Target settings are unavailable.",
+              field: null,
+              retry: "none",
+            }),
+          );
     const auth = yield* Auth.EnvironmentAuth;
     const streamError = (code: string) =>
       new C.ReviewError({
@@ -312,6 +329,19 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
                 reviews.export(params.reviewId, principal, query.format, query.projection),
               ),
             ),
+        ),
+      )
+      .handle("targetProfiles", ({ query }) =>
+        read(withTargets((service) => service.list(query.repositoryId))),
+      )
+      .handle("saveTargetProfile", ({ payload }) =>
+        ownerWrite(withTargets((service) => service.save(payload))),
+      )
+      .handle("removeTargetProfile", ({ payload }) =>
+        ownerWrite(
+          withTargets((service) => service.remove(payload.repositoryId, payload.profileId)).pipe(
+            Effect.as(ok),
+          ),
         ),
       )
       .handle("settings", ({ query }) => read(settings.status(query.projection)))

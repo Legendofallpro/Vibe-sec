@@ -39,7 +39,7 @@ const setup = Effect.fnUntraced(function* () {
   const publish = Effect.fnUntraced(function* (
     name: string,
     snap = snapshot(name),
-    changes: Partial<C.Candidate> = {},
+    changes: { readonly [K in keyof C.Candidate]?: C.Candidate[K] | undefined } = {},
     state: C.EvidenceState = "Supported by source evidence",
   ) {
     yield* store.putSnapshot(snap);
@@ -50,7 +50,7 @@ const setup = Effect.fnUntraced(function* () {
       baseSnapshotId: snap.id,
     };
     yield* store.accept(job, "principal", name, name);
-    const raw = {
+    const raw: Record<string, unknown> = {
       id: `candidate-${name}`,
       type: "production_defect",
       claim: "A model title",

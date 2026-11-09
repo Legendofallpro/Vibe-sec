@@ -976,6 +976,7 @@ it.live.each([
           : PreparationRig.execution;
         yield* configuration.putExecution(execution);
         const profile = yield* settings.saveProfile({
+          securityMethod: "current",
           id: C.ProfileId.make("shared-manager-profile"),
           expectedVersion: 0,
           executionId: PreparationRig.execution.id,
@@ -3004,6 +3005,7 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
             fallback: { connectionId: fallback.id, model: "vendor/fallback", options: {} },
           };
           const edit = {
+            securityMethod: "current" as const,
             id: C.ProfileId.make("retained-profile"),
             expectedVersion: 0,
             executionId,

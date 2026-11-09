@@ -283,6 +283,21 @@ export class ReviewClient {
       (client, headers) => client.retireRepository({ headers, params: { id } }),
     );
   }
+  targetProfiles(repositoryId: string) {
+    return this.request("GET", "/api/reviews/settings/targets", (client, headers) =>
+      client.targetProfiles({ headers, query: { repositoryId } }),
+    );
+  }
+  saveTargetProfile(payload: C.TargetProfileRegistration) {
+    return this.request("POST", "/api/reviews/settings/targets", (client, headers) =>
+      client.saveTargetProfile({ headers, payload }),
+    );
+  }
+  removeTargetProfile(repositoryId: string, profileId: string) {
+    return this.request("POST", "/api/reviews/settings/targets/remove", (client, headers) =>
+      client.removeTargetProfile({ headers, payload: { repositoryId, profileId } }),
+    );
+  }
   saveSource(payload: C.ReviewSourceEdit) {
     return this.request("POST", "/api/reviews/settings/sources", (client, headers) =>
       client.saveSource({ headers, payload }),

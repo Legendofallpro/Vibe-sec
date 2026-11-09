@@ -1,6 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeUtil from "node:util";
 import * as C from "@t3tools/contracts";
+import * as Targets from "./security/TargetService.ts";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -141,6 +142,7 @@ const strict = <S extends Schema.Top & { readonly DecodingServices: never }>(
   Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" })(value).pipe(
     Effect.mapError(() => error("INVALID_INPUT", "The review input is invalid.")),
   );
+const isTargetProfileId = Schema.is(C.TargetProfileId);
 const id = Schema.decodeUnknownSync(C.ReviewId);
 const artifactId = Schema.decodeUnknownSync(C.ArtifactId);
 const taskId = Schema.decodeUnknownSync(C.TaskId);
@@ -206,6 +208,7 @@ const make = Effect.gen(function* () {
   const configuration = yield* Effect.serviceOption(Configuration.ReviewConfigurationStore);
   const snapshots = yield* Snapshots.SnapshotService;
   const profiles = yield* Profiles;
+  const targetRegistry = yield* Effect.serviceOption(Targets.TargetRegistry);
   const source = yield* Source.SourceAccess;
   const registeredSources = yield* Policy.RegisteredRequirementSources;
   const dispatch = yield* RunnerDispatch;
@@ -1537,6 +1540,13 @@ const make = Effect.gen(function* () {
       const original = yield* store.get(receipt.reviewId);
       if (!original) return yield* error("NOT_FOUND", "The accepted review is missing.");
       return yield* publicJob(original);
+    }
+    if (input.targetProfileId !== null) {
+      if (!isTargetProfileId(input.targetProfileId) || Option.isNone(targetRegistry))
+        return yield* Targets.targetError();
+      const target = yield* targetRegistry.value.get(input.targetProfileId);
+      if (target.profile.id !== input.targetProfileId || target.repositoryId !== input.repositoryId)
+        return yield* Targets.targetError();
     }
     const profile = yield* strict(
       C.ReviewProfile,
