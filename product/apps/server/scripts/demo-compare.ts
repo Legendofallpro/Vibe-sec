@@ -146,6 +146,9 @@ const code = (value: string): string => `\`${value}\``;
 
 /** Counts list items when the model used a list, otherwise non-empty paragraphs. */
 export const countPlainClaims = (output: string): number => {
+  // Models usually number their issues as headings ("### 1. ..."); bullet lines are details.
+  const headings = output.split(/\r?\n/).filter((line) => /^#{1,6}\s+\d+[.)]\s+\S/.test(line));
+  if (headings.length > 0) return headings.length;
   const items = output.split(/\r?\n/).filter((line) => /^\s*(?:[-*+]|\d+[.)])\s+\S/.test(line));
   if (items.length > 0) return items.length;
   return output

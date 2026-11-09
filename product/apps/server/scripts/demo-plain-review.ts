@@ -184,6 +184,7 @@ export const fenceFor = (text: string): string => {
 export const buildPlainReviewPrompt = (input: PlainReviewPromptInput): string => {
   const sections: Array<string> = [
     "Review this change for security and correctness bugs. For each issue give file, line, severity, and explanation.",
+    "The diff and the full text of every changed file are below; review from them without reading the repository.",
     "",
     `Base ref: ${input.baseRef}`,
     `Head ref: ${input.headRef}`,
@@ -308,8 +309,9 @@ export const runPlainReview = async (
   const startedMs = now();
   const result = await launcher({
     command: options.binary ?? DEFAULT_BINARY,
-    // The read-only plan agent cannot edit the fixture; archived keeps the run out of session lists.
-    args: ["run", "--agent", "plan", "--archived", "--model", model],
+    // A standalone server runs in the fixture repository (the background service may not); the
+    // read-only plan agent cannot edit it, and archived keeps the run out of session lists.
+    args: ["run", "--standalone", "--agent", "plan", "--archived", "--model", model],
     cwd: repo,
     stdin: prompt,
     timeoutMs,

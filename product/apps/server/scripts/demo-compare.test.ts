@@ -88,6 +88,11 @@ describe("demo comparison", () => {
   it("counts list items, then paragraphs, without inventing claims", () => {
     expect(countPlainClaims("1. first\n2. second\n- third")).toBe(3);
     expect(countPlainClaims("Only paragraph.\n\nSecond paragraph.")).toBe(2);
+    expect(
+      countPlainClaims(
+        "## Review\n\n### 1. `a.ts:3` — Critical\n- detail\n- detail\n\n### 2. `b.ts:9` — High\n- detail",
+      ),
+    ).toBe(2);
     expect(countPlainClaims("")).toBe(0);
   });
 });

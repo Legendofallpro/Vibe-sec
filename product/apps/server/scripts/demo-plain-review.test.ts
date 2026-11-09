@@ -106,7 +106,7 @@ describe("plain demo review run", () => {
     expect(launches).toHaveLength(1);
     expect(launches[0]).toMatchObject({
       command: "opencode",
-      args: ["run", "--agent", "plan", "--archived", "--model", "test/model"],
+      args: ["run", "--standalone", "--agent", "plan", "--archived", "--model", "test/model"],
       cwd: "/tmp/fake-repo",
       timeoutMs: DEFAULT_TIMEOUT_MS,
       outputLimit: DEFAULT_OUTPUT_LIMIT,
