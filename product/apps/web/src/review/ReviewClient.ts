@@ -14,6 +14,9 @@ import { AtomRegistry } from "effect/unstable/reactivity";
 
 type Api = Effect.Success<ReturnType<typeof makeEnvironmentHttpApiGroupClient<"reviews">>>;
 type MonitorApi = Effect.Success<ReturnType<typeof makeEnvironmentHttpApiGroupClient<"monitors">>>;
+type DeepSecurityApi = Effect.Success<
+  ReturnType<typeof makeEnvironmentHttpApiGroupClient<"deepSecurity">>
+>;
 const authorizationServices = Effect.all({
   signer: Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner),
   remoteAuthorization: Effect.serviceOption(RemoteEnvironmentAuthorization),
@@ -144,6 +147,29 @@ export class ReviewClient {
       }),
     );
   }
+  private deepSecurityRequest<A, E>(
+    method: HttpMethod.HttpMethod,
+    path: string,
+    operation: (
+      client: DeepSecurityApi,
+      headers: EnvironmentHttpAuthHeaders,
+    ) => Effect.Effect<A, E>,
+  ) {
+    return this.send((prepared) =>
+      Effect.gen(function* () {
+        const services = yield* authorizationServices;
+        return yield* executeAuthenticatedEnvironmentHttpRequest({
+          prepared,
+          ...services,
+          method,
+          group: "deepSecurity",
+          timeoutMs: 60000,
+          url: (base) => environmentEndpointUrl(base, path),
+          request: ({ client, headers }) => operation(client, headers),
+        });
+      }),
+    );
+  }
   create(input: C.CreateReviewInput, idempotencyKey: string) {
     return this.request("POST", "/api/v1/reviews", (client, headers) =>
       client.create({ headers, payload: { input, idempotencyKey } }),
@@ -219,6 +245,13 @@ export class ReviewClient {
       "GET",
       `/api/v1/reviews/${encodeURIComponent(reviewId)}/coverage`,
       (client, headers) => client.coverage({ headers, params: { reviewId } }),
+    );
+  }
+  deepSecurity(reviewId: C.ReviewId) {
+    return this.deepSecurityRequest(
+      "GET",
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/deep-security`,
+      (client, headers) => client.deepSecurityJob({ headers, params: { reviewId } }),
     );
   }
   replay(reviewId: C.ReviewId, afterSequence: number) {

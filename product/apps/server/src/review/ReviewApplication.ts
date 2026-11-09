@@ -323,6 +323,7 @@ const engineLayer = Engine.layer.pipe(
       Layer.provide(Configuration.layer),
       Layer.provide(capabilityStoreLayer),
       Layer.provide(secretPreparationStoreLayer),
+      Layer.provideMerge(DeepAttempts.layer),
     ),
   ),
   Layer.provide(recoveredStoreLayer),

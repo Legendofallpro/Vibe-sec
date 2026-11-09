@@ -57,6 +57,45 @@ export const DeepSecurityAttemptPhase = Schema.Literals([
 ]);
 export type DeepSecurityAttemptPhase = typeof DeepSecurityAttemptPhase.Type;
 
+/**
+ * What the GUI may say about one attempt. It is derived from the attempt's own phase and the
+ * source review's cancellation; it never raises or lowers the source review's state.
+ */
+export const DeepSecurityAttemptState = Schema.Literals([
+  "waiting",
+  "uncertain start",
+  "running",
+  "partial",
+  "cancelled",
+  "unresolved cleanup",
+  "completed",
+]);
+export type DeepSecurityAttemptState = typeof DeepSecurityAttemptState.Type;
+
+/** A recorded attempt that is not yet confirmed complete keeps the review partial. */
+export const deepSecurityStageIncomplete = (state: DeepSecurityAttemptState) =>
+  state !== "completed";
+
+export const deepSecurityAttemptState = (input: {
+  readonly phase: DeepSecurityAttemptPhase;
+  readonly capacityReleased: boolean;
+  /** True when no external flow identity exists yet, so a start may or may not have happened. */
+  readonly startUncertain: boolean;
+  readonly reviewCancelled: boolean;
+}): DeepSecurityAttemptState => {
+  if (input.phase === "finished") return input.capacityReleased ? "completed" : "partial";
+  if (input.phase === "quarantined") return "unresolved cleanup";
+  if (input.reviewCancelled) return "cancelled";
+  if (input.phase === "planned") return "waiting";
+  if (input.phase === "creating") return "uncertain start";
+  if (input.phase === "running") return "running";
+  if (input.phase === "uncertain") return input.startUncertain ? "uncertain start" : "partial";
+  return "partial";
+};
+
+export const DeepSecurityAvailability = Schema.Literals(["disabled", "unavailable", "ready"]);
+export type DeepSecurityAvailability = typeof DeepSecurityAvailability.Type;
+
 export const DeepSecurityAttemptStatus = Schema.Struct({
   attemptId: DeepSecurityAttemptId,
   phase: DeepSecurityAttemptPhase,
@@ -179,12 +218,14 @@ export type DeepSecuritySettingsStatus = typeof DeepSecuritySettingsStatus.Type;
 export const DeepSecurityJobAttempt = Schema.Struct({
   attemptId: DeepSecurityAttemptId,
   phase: DeepSecurityAttemptPhase,
+  state: DeepSecurityAttemptState,
   capacityReleased: Schema.Boolean,
   startedAt: NonNegativeInt,
 });
 
 export const DeepSecurityJobView = Schema.Struct({
   reviewId: ReviewId,
+  availability: DeepSecurityAvailability,
   attempts: Schema.Array(DeepSecurityJobAttempt),
   handoffs: Schema.Array(DeepSecurityHandoff),
 });

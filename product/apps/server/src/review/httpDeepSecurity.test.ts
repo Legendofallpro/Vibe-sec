@@ -246,10 +246,106 @@ it.live("lists a job's attempts and unverified leads only with the job's read gr
       expect(view.attempts.map((attempt) => [attempt.attemptId, attempt.phase])).toEqual([
         ["attempt-1", "planned"],
       ]);
+      expect(view.attempts[0]?.state).toBe("waiting");
+      expect(view.availability).toBe("disabled");
       expect(view.handoffs[0]).toMatchObject({ outcome: "leads", activeState: "Inconclusive" });
       expect(view.handoffs[0]?.leads[0]?.status).toBe("unverified");
       expect(JSON.stringify(view)).not.toContain("marker");
       expect((yield* fixture.send("GET", path, fixture.reviewOnly.token)).status).toBe(403);
+    } finally {
+      yield* Effect.promise(() => rig.dispose());
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("public_dto_has_no_endpoint_or_path", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup;
+    const rig = yield* Effect.promise(() => makeReviewRig());
+    try {
+      const configuration = yield* fixture.run(Configuration.ReviewConfigurationStore);
+      const store = yield* fixture.run(Store.ReviewStore);
+      const attempts = yield* fixture.run(AttemptStore.DeepSecurityAttemptStore);
+      const settings = yield* fixture.run(DeepSettings.DeepSecuritySettingsService);
+      yield* fixture.run(
+        settings.save({ enabled: true, baseUrl: "http://deep.test:8080", token: TOKEN }),
+      );
+      yield* fixture.run(
+        configuration.putRepository(
+          decodeRepository({
+            id: "repo",
+            projectId: "project",
+            version: 1,
+            projectPath: "/fixture/project",
+            root: "/fixture/project",
+            untrackedPaths: [],
+            capture: { settlingMs: 750, maximumCoalescingMs: 5000, retries: 3 },
+          }),
+        ),
+      );
+      yield* fixture.run(store.putSnapshot(rig.snapshot()));
+      const job = yield* fixture.run(store.accept(rig.job(), "principal", "key", "digest"));
+      yield* fixture.run(
+        attempts.begin(
+          decodeRequest({
+            attemptId: "attempt-1",
+            marker: "vibesec-attempt:attempt-1",
+            reviewId: job.id,
+            snapshotId: job.snapshotId,
+            targetId: "target-1",
+            scope: {
+              kind: "authorization",
+              targetUrl: "http://target:3000",
+              actorIds: ["alice", "bob"],
+              question: "Can a non-owner read another user's note?",
+            },
+            budgets: {
+              deadlineMs: 60_000,
+              outputBytes: 2048,
+              modelRequests: { mode: "unknown-internal" },
+            },
+          }),
+        ),
+      );
+      yield* fixture.run(
+        configuration.replaceGrants(fixture.owner.sessionId, [
+          { repositoryId: "repo", operations: ["read"] },
+        ]),
+      );
+      const response = yield* fixture.send(
+        "GET",
+        `/api/v1/reviews/${job.id}/deep-security`,
+        fixture.owner.token,
+      );
+      expect(response.status).toBe(200);
+      const text = yield* Effect.promise(() => response.text());
+      const parsed = JSON.parse(text);
+      expect(Object.keys(parsed).sort()).toEqual([
+        "attempts",
+        "availability",
+        "handoffs",
+        "reviewId",
+      ]);
+      expect(Object.keys(parsed.attempts[0]).sort()).toEqual([
+        "attemptId",
+        "capacityReleased",
+        "phase",
+        "startedAt",
+        "state",
+      ]);
+      expect(parsed.availability).toBe("ready");
+      for (const hidden of [
+        "deep.test",
+        TOKEN,
+        "baseUrl",
+        "flowRef",
+        "marker",
+        "targetUrl",
+        "http://target",
+        "/fixture",
+      ])
+        expect(text).not.toContain(hidden);
     } finally {
       yield* Effect.promise(() => rig.dispose());
       yield* Effect.promise(() => fixture.dispose());

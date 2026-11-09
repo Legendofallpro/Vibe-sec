@@ -73,6 +73,7 @@ const sampleJob = Schema.decodeUnknownSync(C.ReviewJob)({
   cancellationReason: null,
 });
 const decodeSavedProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
+const decodeDeepSecurity = Schema.decodeUnknownSync(C.DeepSecurityJobView);
 const decodeCreate = Schema.decodeUnknownSync(
   Schema.Struct({ input: C.CreateReviewInput, idempotencyKey: Schema.String }),
 );
@@ -121,6 +122,7 @@ const fixture = Effect.fn(function* (
     preparation?: C.SecretPreparationSummaryV1;
     securityMethod?: "current" | "adapted";
     coverage?: C.SecurityCoverageView;
+    deepSecurity?: C.DeepSecurityJobView | "error";
   } = {},
 ) {
   const calls: { url: URL; method: string; authorization: string | null; body: unknown }[] = [];
@@ -252,6 +254,14 @@ const fixture = Effect.fn(function* (
           unexaminedAttackClasses: ["resource_exhaustion"],
           closedReason: "complete",
           units: [],
+        };
+      } else if (url.pathname.endsWith("/deep-security")) {
+        if (options.deepSecurity === "error") throw new Error("Synthetic deep security failure");
+        response = options.deepSecurity ?? {
+          reviewId: C.ReviewId.make(url.pathname.split("/")[4]!),
+          availability: "disabled",
+          attempts: [],
+          handoffs: [],
         };
       } else if (url.pathname.endsWith("/findings")) {
         if (options.holdNextFindings && url.pathname.includes("/review-next/")) await nextFindings;
@@ -506,6 +516,55 @@ it.live("reconnect_recovers_missing_events_in_order_without_duplicates", () =>
       } finally {
         await act(async () => root.unmount());
         container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("deep_security_state_is_shown_separately_and_disabled_is_plain", () =>
+  Effect.gen(function* () {
+    const recorded = yield* fixture({
+      initialJob: true,
+      deepSecurity: decodeDeepSecurity({
+        reviewId: "review-wire",
+        availability: "ready",
+        attempts: [
+          {
+            attemptId: "attempt-1",
+            phase: "quarantined",
+            state: "unresolved cleanup",
+            capacityReleased: false,
+            startedAt: 1,
+          },
+        ],
+        handoffs: [],
+      }),
+    });
+    const disabled = yield* fixture({ initialJob: true });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(
+            <ReviewPage client={recorded.client} reviewId={C.ReviewId.make("review-wire")} />,
+          ),
+        );
+        await waitForText(container, "unresolved cleanup");
+        expect(container.textContent).toContain("review remains partial");
+        expect(recorded.calls.some((call) => call.url.pathname.endsWith("/deep-security"))).toBe(
+          true,
+        );
+        await act(async () =>
+          root.render(
+            <ReviewPage client={disabled.client} reviewId={C.ReviewId.make("review-wire")} />,
+          ),
+        );
+        await waitForText(container, "Deep security testing is off");
+        expect(container.textContent).toContain("no controls are shown");
+        expect(container.querySelector('[aria-label="Deep security"] button')).toBeNull();
+      } finally {
+        await act(async () => root.unmount());
       }
     });
   }).pipe(Effect.scoped),
