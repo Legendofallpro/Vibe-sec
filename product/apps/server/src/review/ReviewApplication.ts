@@ -34,6 +34,10 @@ import * as CoverageReuse from "./security/CoverageReuse.ts";
 import * as InvestigationInputSource from "./security/InvestigationInputSource.ts";
 import * as Guidance from "./security/Guidance.ts";
 import * as ReviewMcpHost from "./runners/ReviewMcpHost.ts";
+import * as MonitorService from "./automatic/MonitorService.ts";
+import * as ReviewScheduler from "./automatic/ReviewScheduler.ts";
+import * as InputWatcher from "./automatic/InputWatcher.ts";
+import * as WorkSelector from "./automatic/WorkSelector.ts";
 
 const unavailable = (code: string) =>
   new C.ReviewError({
@@ -293,26 +297,49 @@ const securityInvestigationLayer = SecurityInvestigation.layer.pipe(
   Layer.provide(recoveredStoreLayer),
 );
 
+const engineLayer = Engine.layer.pipe(
+  Layer.provide(targetSettingsLayer),
+  Layer.provide(securityInvestigationLayer),
+  Layer.provide(coverageLedgerLayer),
+  Layer.provide(coverageReuseLayer),
+  Layer.provide(Configuration.layer),
+  Layer.provide(secretPreparationStoreLayer),
+  Layer.provide(enginePortsLayer),
+  Layer.provide(Policy.layer.pipe(Layer.provide(Policy.requirementVerificationLayer))),
+  Layer.provide(
+    Reports.layer.pipe(
+      Layer.provide(Configuration.layer),
+      Layer.provide(capabilityStoreLayer),
+      Layer.provide(secretPreparationStoreLayer),
+    ),
+  ),
+  Layer.provide(recoveredStoreLayer),
+);
+const monitorRootsLayer = Layer.effect(
+  MonitorService.MonitorRoots,
+  Effect.gen(function* () {
+    const settings = yield* Settings.ReviewSettingsService;
+    return MonitorService.MonitorRoots.of({
+      get: (repositoryId) =>
+        Effect.gen(function* () {
+          const sources = yield* settings.sources();
+          return (yield* sources.get(repositoryId))?.root ?? null;
+        }),
+    });
+  }),
+).pipe(Layer.provide(settingsLayer));
+const monitorLayer = MonitorService.layer.pipe(
+  Layer.provideMerge(
+    ReviewScheduler.layer.pipe(Layer.provide(ReviewScheduler.automatedReviewDispatchLayer)),
+  ),
+  Layer.provide(monitorRootsLayer),
+  Layer.provide(InputWatcher.layer),
+  Layer.provide(WorkSelector.layer),
+  Layer.provide(snapshotLayer),
+);
+
 /** One memoized graph owns engine/store/configuration/authority and aggregate execution capacity. */
 export const layer = Layer.mergeAll(
-  Engine.layer.pipe(
-    Layer.provide(targetSettingsLayer),
-    Layer.provide(securityInvestigationLayer),
-    Layer.provide(coverageLedgerLayer),
-    Layer.provide(coverageReuseLayer),
-    Layer.provide(Configuration.layer),
-    Layer.provide(secretPreparationStoreLayer),
-    Layer.provide(enginePortsLayer),
-    Layer.provide(Policy.layer.pipe(Layer.provide(Policy.requirementVerificationLayer))),
-    Layer.provide(
-      Reports.layer.pipe(
-        Layer.provide(Configuration.layer),
-        Layer.provide(capabilityStoreLayer),
-        Layer.provide(secretPreparationStoreLayer),
-      ),
-    ),
-    Layer.provide(recoveredStoreLayer),
-  ),
   settingsLayer,
   targetSettingsLayer,
   capabilityLayer,
@@ -322,7 +349,12 @@ export const layer = Layer.mergeAll(
   recoveredStoreLayer,
   resolverLayer,
   Containers.capacityLayer,
+  monitorLayer,
   // Default off: the HTTP worker and its restart recovery are built only for an enabled setting.
   DeepStartup.layer,
   DeepHandoff.layer.pipe(Layer.provide(DeepAttempts.layer), Layer.provide(recoveredStoreLayer)),
-).pipe(Layer.provide(sourceLayer));
+).pipe(
+  // The monitor dispatcher and the HTTP surface share this one engine instance.
+  Layer.provideMerge(engineLayer),
+  Layer.provide(sourceLayer),
+);
