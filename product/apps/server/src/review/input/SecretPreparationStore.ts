@@ -874,8 +874,9 @@ const make = Effect.gen(function* () {
           return material(observation);
         }
         const history = yield* list(observation.reviewId);
-        const unique = new Map(history.map((entry) => [entry.materialId, entry.originalBytes]));
-        unique.set(observation.materialId, observation.originalBytes);
+        // Identical content under another origin is one retained unit; origins are provenance.
+        const unique = new Map(history.map((entry) => [entry.rawDigest, entry.originalBytes]));
+        unique.set(observation.rawDigest, observation.originalBytes);
         if (
           history.length >= 4096 ||
           unique.size > 256 ||

@@ -1410,11 +1410,18 @@ it.effect(
           Effect.gen(function* () {
             const count = scenario === "units" ? 257 : 65;
             const text = scenario === "units" ? "x" : "x".repeat(32768) + "\n" + "y".repeat(32767);
+            // Limits count distinct content, so each unit differs while keeping the same size.
+            const unitText = (index: number) =>
+              index === count - 1 && scenario === "bytes"
+                ? "z"
+                : scenario === "units"
+                  ? `x${index}`
+                  : text.slice(0, -6) + String(index).padStart(6, "0");
             const requirements = Array.from({ length: count }, (_, index) => ({
               ...job.input.requirements[0]!,
               id: `req-${index}`,
-              text: index === count - 1 && scenario === "bytes" ? "z" : text,
-              digest: hash(index === count - 1 && scenario === "bytes" ? "z" : text),
+              text: unitText(index),
+              digest: hash(unitText(index)),
             }));
             const seeded = yield* seedFor(text, "automatic", requirements);
             let calls = 0;
@@ -2777,12 +2784,19 @@ it.effect.each(["units", "bytes"] as const)(
       Effect.gen(function* () {
         const count = limit === "units" ? 128 : 32;
         const text = limit === "units" ? "x" : "x".repeat(32767) + "\n" + "y".repeat(32768);
+        // Limits count distinct content, so each unit differs while keeping the same size.
+        const unitText = (index: number) =>
+          limit === "units" ? `x${index}` : text.slice(0, -6) + String(index).padStart(6, "0");
+        const transientText = (index: number) =>
+          limit === "units"
+            ? `t${index}`
+            : text.slice(0, -7) + "t" + String(index).padStart(6, "0");
         const requirements = Array.from({ length: count }, (_, index) => ({
           id: `req-${index}`,
           source: "owner",
           revision: "1",
-          text,
-          digest: hash(text),
+          text: unitText(index),
+          digest: hash(unitText(index)),
         }));
         const seeded = yield* seedFor("", "automatic", requirements);
         let scans = 0;
@@ -2795,7 +2809,7 @@ it.effect.each(["units", "bytes"] as const)(
               const stored = yield* Session.materialFromString(
                 job.id,
                 { kind: "requirement", requirementIndex: index, field: "text" },
-                text,
+                unitText(index),
               );
               yield* session.prepare(stored, defaultWindow, new AbortController().signal, sink);
               const transient = yield* Session.materialFromString(
@@ -2805,7 +2819,7 @@ it.effect.each(["units", "bytes"] as const)(
                   taskId: task.id,
                   field: `candidate.${index % 64}.${index < 64 ? "claim" : "conditions"}`,
                 },
-                text,
+                transientText(index),
               );
               yield* session.prepare(transient, defaultWindow, new AbortController().signal, sink);
             }
@@ -2829,7 +2843,13 @@ it.effect.each(["units", "bytes"] as const)(
                 (sum, entry) => sum + entry.originalBytes,
                 0,
               ),
-            ).toBe(count * 2 * Buffer.byteLength(text));
+            ).toBe(
+              Array.from(
+                { length: count },
+                (_, index) =>
+                  Buffer.byteLength(unitText(index)) + Buffer.byteLength(transientText(index)),
+              ).reduce((sum, bytes) => sum + bytes, 0),
+            );
             yield* session.close();
           }),
           {
