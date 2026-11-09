@@ -109,6 +109,68 @@ Evidence labels describe the recorded evidence, not a security certificate. A
 partial review, an unavailable check, or zero findings does not mean the fixture is
 clean. Read the report's limitations before explaining a result.
 
+## Show the improvement
+
+Run the same model twice over the same change: once with a plain prompted review,
+once through Vibe-sec. Use the same fixture repository and the same base and head
+commits for both. `current-defect` is the clearest scenario for this comparison
+because it changes both the production check and its test.
+
+1. Generate the fixture and note its base and head commits:
+
+   ```sh
+   node apps/server/scripts/create-demo-fixtures.ts \
+     --out /tmp/vibe-sec-demo \
+     --scenario current-defect
+   ```
+
+2. Run the plain review:
+
+   ```sh
+   node apps/server/scripts/demo-plain-review.ts \
+     --repo /tmp/vibe-sec-demo/current-defect \
+     --base <base commit> \
+     --head <head commit> \
+     --model opencode-go/deepseek-v4.1-flash \
+     --out /tmp/vibe-sec-demo/plain-current-defect.json
+   ```
+
+   This records the model, prompt, timestamps, exit status, and verbatim output. It
+   executes nothing, so the comparison labels the output as unverified model claims.
+
+3. Run the Vibe-sec review with the opt-in live test. It writes `run-summary.json`
+   under the run root:
+
+   ```sh
+   T3_REVIEW_E2E_LIVE=1 \
+   T3_REVIEW_E2E_SCENARIO=current-defect \
+   T3_REVIEW_E2E_ROOT="$(cd .. && pwd)/.superpowers/sdd/t3-review-e2e-runs/run-demo-$(date +%Y%m%d%H%M%S)" \
+   T3_REVIEW_E2E_GO_MODEL=deepseek-v4.1-flash \
+   REVIEW_WORKER_IMAGE=sha256:<digest> \
+   pnpm exec vp test run apps/server/src/review/EndToEndReview.live.test.ts
+   ```
+
+   The fixture commits are deterministic, so the live test's repository has the same
+   base and head commits as the generated fixture.
+
+4. Render the comparison:
+
+   ```sh
+   node apps/server/scripts/demo-compare.ts \
+     --plain /tmp/vibe-sec-demo/plain-current-defect.json \
+     --vibesec ../.superpowers/sdd/t3-review-e2e-runs/run-demo-<timestamp>/run-summary.json \
+     --run adapted \
+     --out /tmp/vibe-sec-demo/comparison.md \
+     --html /tmp/vibe-sec-demo/comparison.html
+   ```
+
+   The Markdown is the left/right view for the presenter. The HTML file is
+   self-contained (inline CSS, no external assets) for a projector or a browser tab.
+   Every figure comes from the two records; a field the records do not contain is
+   shown as "not recorded". Call it "what this shows", not proof: a plain review has
+   no executed check, and a Vibe-sec finding is only as strong as its recorded
+   evidence state.
+
 ## Recovery
 
 - **Checks end in setup failure.** Executable checks need a root `package.json` and exactly one
