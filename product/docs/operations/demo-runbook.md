@@ -17,6 +17,9 @@ model.
 - An OpenCode Go sign-in in that OpenCode installation. Run `opencode auth login`
   and choose OpenCode Go. The exact model IDs are `opencode-go/deepseek-v4.1-flash`
   and `opencode-go/deepseek-v4-pro`.
+- Start the server with the qualification manifest from
+  [Review qualification](review-qualification.md) for the exact runtime, model and
+  all four roles.
 - A running Docker daemon. Build the worker image from this checkout and record
   its image ID:
 

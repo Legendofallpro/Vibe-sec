@@ -340,6 +340,9 @@ const make = Effect.gen(function* () {
   const instances = yield* Instances.ProviderInstanceRegistry;
   const hostEnvironment = yield* HostProcessEnvironment;
   const platform = yield* HostProcessPlatform;
+  const qualifications = yield* ProviderReview.ReviewQualifications;
+  const qualifiedRoute = (driver: C.ProviderDriverKind, reviewProfileId: string) =>
+    qualifications.some((entry) => entry.driver === driver && entry.profileId === reviewProfileId);
   const t3BindingUnavailable = () =>
     error(
       "T3_BINDING_UNAVAILABLE",
@@ -901,10 +904,16 @@ const make = Effect.gen(function* () {
                             "T3_REVIEW_PROFILE_UNSUPPORTED",
                             "The selected review profile is unsupported.",
                           )
-                        : availability(
-                            "T3_REVIEW_UNQUALIFIED",
-                            "Exact runtime generation, version, model and role support have not been qualified.",
-                          );
+                        : qualifiedRoute(current.success.driver, record.value.reviewProfileId)
+                          ? availability(
+                              "T3_REVIEW_QUALIFIED",
+                              "A startup qualification declares this route; dispatch rechecks the exact runtime, model and role.",
+                              "configured",
+                            )
+                          : availability(
+                              "T3_REVIEW_UNQUALIFIED",
+                              "Exact runtime generation, version, model and role support have not been qualified.",
+                            );
               return {
                 ...visible,
                 availability: state,
@@ -1019,6 +1028,9 @@ const make = Effect.gen(function* () {
           const selected = yield* Effect.result(
             t3Projection(instance.instanceId, "opencode-2-review-v1"),
           );
+          const qualified =
+            instance.driverKind === "opencode" &&
+            qualifiedRoute(instance.driverKind, "opencode-2-review-v1");
           return {
             providerInstanceId: instance.instanceId,
             driver: instance.driverKind,
@@ -1034,12 +1046,18 @@ const make = Effect.gen(function* () {
                         "T3_EXTERNAL_UNSUPPORTED",
                         "External provider servers are unavailable for review.",
                       )
-                    : availability(
-                        instance.driverKind === "opencode"
-                          ? "T3_REVIEW_UNQUALIFIED"
-                          : "T3_REVIEW_DRIVER_UNSUPPORTED",
-                        "Exact runtime generation, version, model and role support have not been qualified.",
-                      )
+                    : qualified
+                      ? availability(
+                          "T3_REVIEW_QUALIFIED",
+                          "A startup qualification declares this route; dispatch rechecks the exact runtime, model and role.",
+                          "configured",
+                        )
+                      : availability(
+                          instance.driverKind === "opencode"
+                            ? "T3_REVIEW_UNQUALIFIED"
+                            : "T3_REVIEW_DRIVER_UNSUPPORTED",
+                          "Exact runtime generation, version, model and role support have not been qualified.",
+                        )
                 : instance.enabled
                   ? availability(
                       "NATIVE_INSTANCE_DECLARED",

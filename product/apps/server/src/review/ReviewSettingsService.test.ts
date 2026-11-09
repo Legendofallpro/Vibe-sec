@@ -1798,6 +1798,64 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
         );
       }),
   );
+  it.effect("T3 status reports a matching startup qualification as configured", () =>
+    Effect.gen(function* () {
+      const rig = yield* fixture;
+      const instance = Object.create(rig.nativeInstance) as ProviderInstance;
+      const driver = C.ProviderDriverKind.make("opencode");
+      Object.defineProperties(instance, {
+        driverKind: { value: driver },
+        continuationIdentity: {
+          value: { driverKind: driver, continuationKey: "local-native-canary" },
+        },
+      });
+      rig.instances.set(rig.instanceId, instance);
+      yield* Effect.gen(function* () {
+        const settings = yield* Settings.ReviewSettingsService;
+        const serverSettings = yield* ServerSettings.ServerSettingsService;
+        yield* serverSettings.updateProviderInstance({
+          operation: "upsert",
+          instanceId: rig.instanceId,
+          instance: { driver, enabled: true, config: { serverUrl: "" } },
+        });
+        const saved = yield* settings.saveConnection({
+          kind: "t3-provider",
+          providerInstanceId: rig.instanceId,
+          reviewProfileId: "opencode-2-review-v1",
+          nativeContract: "native-trusted-host-v1",
+          label: "Qualified T3",
+        });
+        const status = yield* settings.status();
+        expect(status.connections.find((entry) => entry.id === saved.id)?.availability).toEqual({
+          status: "configured",
+          code: "T3_REVIEW_QUALIFIED",
+          message: expect.any(String),
+        });
+        expect(status.nativeInstances).toContainEqual({
+          providerInstanceId: rig.instanceId,
+          driver,
+          availability: expect.objectContaining({
+            status: "configured",
+            code: "T3_REVIEW_QUALIFIED",
+          }),
+        });
+        expect(rig.credentialAcquisitions()).toBe(0);
+      }).pipe(
+        Effect.provide(rig.layer),
+        Effect.provideService(ProviderReview.ReviewQualifications, [
+          {
+            driver,
+            runtimeVersion: "2.2.6",
+            model: "opencode-go/deepseek-v4.1-flash",
+            role: "discovery",
+            profileId: C.ReviewConfigurationId.make("opencode-2-review-v1"),
+            evidenceId: C.ReviewConfigurationId.make("manifest-qualification"),
+          },
+        ]),
+        Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+      );
+    }),
+  );
   it.effect(
     "T3 saves a private immutable instance binding without qualifying or accessing its account",
     () =>
