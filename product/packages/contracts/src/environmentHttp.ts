@@ -17,6 +17,7 @@ import * as HttpServerRespondable from "effect/unstable/http/HttpServerRespondab
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
 import * as Review from "./review/contracts.ts";
 import * as ReviewConfiguration from "./review/configuration.ts";
+import * as Monitors from "./review/monitors.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
 import {
@@ -1177,6 +1178,45 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
   )
   .middleware(EnvironmentAuthenticatedAuth) {}
 
+const monitorParams = Schema.Struct({ monitorId: Review.MonitorId });
+class EnvironmentMonitorHttpApi extends HttpApiGroup.make("monitors")
+  .add(
+    HttpApiEndpoint.post("createMonitor", "/api/v1/review-monitors", {
+      ...reviewEndpointOptions,
+      payload: Monitors.MonitorConfig,
+      success: Monitors.MonitorRecord,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("inspectMonitor", "/api/v1/review-monitors/:monitorId", {
+      ...reviewEndpointOptions,
+      params: monitorParams,
+      success: Monitors.MonitorRecord,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("pauseMonitor", "/api/v1/review-monitors/:monitorId/pause", {
+      ...reviewEndpointOptions,
+      params: monitorParams,
+      success: Monitors.MonitorRecord,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("resumeMonitor", "/api/v1/review-monitors/:monitorId/resume", {
+      ...reviewEndpointOptions,
+      params: monitorParams,
+      success: Monitors.MonitorRecord,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.delete("removeMonitor", "/api/v1/review-monitors/:monitorId", {
+      ...reviewEndpointOptions,
+      params: monitorParams,
+      success: successVoid,
+    }),
+  )
+  .middleware(EnvironmentAuthenticatedAuth) {}
+
 class EnvironmentDeepSecurityHttpApi extends HttpApiGroup.make("deepSecurity")
   .add(
     HttpApiEndpoint.get("deepSecurityStatus", "/api/reviews/settings/deep-security", {
@@ -1208,4 +1248,5 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentProjectsHttpApi)
   .add(EnvironmentConnectHttpApi)
   .add(EnvironmentReviewsHttpApi)
+  .add(EnvironmentMonitorHttpApi)
   .add(EnvironmentDeepSecurityHttpApi) {}

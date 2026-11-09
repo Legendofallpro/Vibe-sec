@@ -13,7 +13,7 @@ layer("055_OrchestrationV2", (it) => {
     Effect.sync(() => {
       assert.deepStrictEqual(
         migrationEntries.map(([id]) => id),
-        Array.from({ length: 56 }, (_, index) => index + 1),
+        Array.from({ length: 67 }, (_, index) => index + 1),
       );
     }),
   );
@@ -28,6 +28,17 @@ layer("055_OrchestrationV2", (it) => {
         [54, "ProjectionThreadsAutoSettleDisabledAt"],
         [55, "OrchestrationV2"],
         [56, "RemoveRedundantProjectionIndexes"],
+        [57, "ReviewFoundation"],
+        [58, "ReviewConfiguration"],
+        [59, "ReviewConnectionCapabilities"],
+        [60, "ReviewAttemptCapabilities"],
+        [61, "ReviewDeepSecurityAttempts"],
+        [62, "ReviewDeepSecuritySettings"],
+        [63, "ReviewTargets"],
+        [64, "SecurityCoverage"],
+        [65, "ReviewFindingProjection"],
+        [66, "SecurityCoverageReuse"],
+        [67, "ReviewMonitors"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
 
@@ -50,6 +61,17 @@ layer("055_OrchestrationV2", (it) => {
         { migration_id: 54, name: "ProjectionThreadsAutoSettleDisabledAt" },
         { migration_id: 55, name: "OrchestrationV2" },
         { migration_id: 56, name: "RemoveRedundantProjectionIndexes" },
+        { migration_id: 57, name: "ReviewFoundation" },
+        { migration_id: 58, name: "ReviewConfiguration" },
+        { migration_id: 59, name: "ReviewConnectionCapabilities" },
+        { migration_id: 60, name: "ReviewAttemptCapabilities" },
+        { migration_id: 61, name: "ReviewDeepSecurityAttempts" },
+        { migration_id: 62, name: "ReviewDeepSecuritySettings" },
+        { migration_id: 63, name: "ReviewTargets" },
+        { migration_id: 64, name: "SecurityCoverage" },
+        { migration_id: 65, name: "ReviewFindingProjection" },
+        { migration_id: 66, name: "SecurityCoverageReuse" },
+        { migration_id: 67, name: "ReviewMonitors" },
       ]);
 
       const tables = yield* sql<{ readonly name: string }>`

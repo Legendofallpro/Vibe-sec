@@ -80,6 +80,7 @@ import Migration0063 from "./Migrations/063_ReviewTargets.ts";
 import Migration0064 from "./Migrations/064_SecurityCoverage.ts";
 import Migration0065 from "./Migrations/065_ReviewFindingProjection.ts";
 import Migration0066 from "./Migrations/066_SecurityCoverageReuse.ts";
+import Migration0067 from "./Migrations/067_ReviewMonitors.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -160,6 +161,7 @@ export const migrationEntries = [
   [64, "SecurityCoverage", Migration0064],
   [65, "ReviewFindingProjection", Migration0065],
   [66, "SecurityCoverageReuse", Migration0066],
+  [67, "ReviewMonitors", Migration0067],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

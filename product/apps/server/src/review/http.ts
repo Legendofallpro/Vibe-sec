@@ -35,7 +35,7 @@ const messageByCode: Readonly<Record<string, string>> = {
   SOURCE_NOT_ACTIVATED: "An owner must activate review source storage in Settings.",
   CREDENTIAL_UNAVAILABLE: "An owner must check the selected connection credential in Settings.",
 };
-const failure = (cause: C.ReviewError) => {
+export const failure = (cause: C.ReviewError) => {
   const code = /^[A-Za-z0-9._-]{1,128}$/.test(cause.code) ? cause.code : "REVIEW_UNAVAILABLE";
   const forbidden = ["FORBIDDEN", "NOT_FOUND", "SOURCE_DENIED", "ORIGIN_DENIED"].includes(code);
   const field = publicField(cause.field)
@@ -57,14 +57,14 @@ const failure = (cause: C.ReviewError) => {
 };
 const connectionId = Schema.decodeUnknownSync(C.ConnectionId);
 const profileId = Schema.decodeUnknownSync(C.ProfileId);
-const privateResponse = HttpEffect.appendPreResponseHandler((_request, response) =>
+export const privateResponse = HttpEffect.appendPreResponseHandler((_request, response) =>
   Effect.succeed(
     HttpServerResponse.setHeaders(response, { "cache-control": "no-store", pragma: "no-cache" }),
   ),
 );
 
 /** Origin follows cookie transport, including cookie+Authorization and bearer sessions in cookies. */
-const cookieOriginGuard = Effect.gen(function* () {
+export const cookieOriginGuard = Effect.gen(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
   if (!request.headers.cookie) return;
   const config = yield* Config.ServerConfig;
@@ -104,7 +104,7 @@ const cookieOriginGuard = Effect.gen(function* () {
   }
 });
 
-const authenticatedAuthLayer = Layer.effect(
+export const authenticatedAuthLayer = Layer.effect(
   EnvironmentAuthenticatedAuth,
   Effect.map(
     EnvironmentAuthenticatedAuth,
@@ -113,13 +113,13 @@ const authenticatedAuthLayer = Layer.effect(
   ),
 );
 
-const mutation = <A, R>(operation: Effect.Effect<A, C.ReviewError, R>) =>
+export const mutation = <A, R>(operation: Effect.Effect<A, C.ReviewError, R>) =>
   privateResponse.pipe(
     Effect.andThen(cookieOriginGuard),
     Effect.andThen(operation),
     Effect.mapError(failure),
   );
-const read = <A, R>(operation: Effect.Effect<A, C.ReviewError, R>) =>
+export const read = <A, R>(operation: Effect.Effect<A, C.ReviewError, R>) =>
   privateResponse.pipe(Effect.andThen(operation), Effect.mapError(failure));
 
 export const reviewHttpApiLayer = HttpApiBuilder.group(

@@ -22,6 +22,7 @@ it.effect(
         [64, "SecurityCoverage"],
         [65, "ReviewFindingProjection"],
         [66, "SecurityCoverageReuse"],
+        [67, "ReviewMonitors"],
       ]);
       expect(
         (yield* sql<{ name: string }>`PRAGMA table_info(review_connection_capabilities)`).map(
