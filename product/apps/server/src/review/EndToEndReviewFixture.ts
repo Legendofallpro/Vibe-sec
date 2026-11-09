@@ -16,11 +16,11 @@ export const WORKER_IMAGE = "REVIEW_WORKER_IMAGE";
 export const DOCKER_HOST = "REVIEW_DOCKER_HOST";
 export const DOCKER_PATH = "REVIEW_DOCKER_PATH";
 
-/** The pinned local OpenCode 2.1.4 installation; no environment override is accepted. */
+/** The pinned local OpenCode 2.2.6 installation (qualified 9 November 2026); no override. */
 export const BINARY_PATH = "/opt/homebrew/bin/opencode";
 export const NATIVE_REALPATH = "/opt/homebrew/lib/node_modules/@opencode/cli/bin/opencode.exe";
-export const NATIVE_SHA256 = "d8a65dd253dbea759ae0dd829792ff219b40178c7decffea822430a4d1ccadb3";
-export const OPENCODE_VERSION = "2.1.4";
+export const NATIVE_SHA256 = "90e4d03597b03d2051b65b4d793467764e55bacd8e22bf4824479c7233ea0e15";
+export const OPENCODE_VERSION = "2.2.6";
 
 /** Absolute scratch parent inside this checkout. Run roots must be absent children of it. */
 export const SCRATCH_PARENT = NodeURL.fileURLToPath(
@@ -92,7 +92,16 @@ export interface E2EBootstrap {
   readonly imageId: string;
   readonly dockerPath: string;
   readonly dockerHost: string;
+  readonly consoleAccount: boolean;
 }
+
+/**
+ * Opt-in signed-in OpenCode account (anonymous free tiers are rate limited). The account
+ * database is a copied owner-only directory under the scratch parent, never a symlink.
+ */
+export const CONSOLE_FLAG = "T3_REVIEW_E2E_CONSOLE_ACCOUNT";
+export const CONSOLE_ROOT = `${SCRATCH_PARENT}/console-account-20261025`;
+export const CONSOLE_DB = `${CONSOLE_ROOT}/native-data/account.db`;
 
 /** Decode the opt-in before any filesystem, service, process or listener acquisition. */
 export const decodeBootstrap = (
@@ -120,14 +129,26 @@ export const decodeBootstrap = (
   const dockerHost = environment[DOCKER_HOST] ?? "unix:///var/run/docker.sock";
   if (!dockerHost.startsWith("unix:///") || /[\r\n\0]/.test(dockerHost))
     return refuse("INVALID_DOCKER_HOST");
+  const consoleFlag = environment[CONSOLE_FLAG];
+  if (consoleFlag !== undefined && consoleFlag !== "1")
+    return refuse("INVALID_CONSOLE_ACCOUNT_MODE");
   if (
     Object.keys(environment).some(
-      (key) => key.startsWith("T3_REVIEW_E2E_") && ![E2E_FLAG, ROOT_FLAG].includes(key),
+      (key) =>
+        key.startsWith("T3_REVIEW_E2E_") && ![E2E_FLAG, ROOT_FLAG, CONSOLE_FLAG].includes(key),
     ) ||
     Object.keys(environment).some((key) => key.startsWith("T3_OPENCODE_MODEL_"))
   )
     return refuse("UNSUPPORTED_BOOTSTRAP");
-  return { root, binaryPath: BINARY_PATH, fixture, imageId, dockerPath, dockerHost };
+  return {
+    root,
+    binaryPath: BINARY_PATH,
+    fixture,
+    imageId,
+    dockerPath,
+    dockerHost,
+    consoleAccount: consoleFlag === "1",
+  };
 };
 
 /** A free-looking name is insufficient: every declared token/cache tier must be zero. */

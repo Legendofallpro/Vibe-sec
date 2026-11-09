@@ -393,6 +393,8 @@ export const openCode2ReviewFixture = Effect.fnUntraced(function* (
       | "instructions"
       | "mcp";
     failAt?: string;
+    /** The first N tool-server listings report `pending`, as OpenCode 2.2 does mid-handshake. */
+    pendingMcpLists?: number;
     external?: boolean;
     version?: string;
     omitVariant?: boolean;
@@ -436,6 +438,7 @@ export const openCode2ReviewFixture = Effect.fnUntraced(function* (
   let sessionId = "ses_pending";
   let location = openCode2ReviewInput.location;
   let mcpName = "";
+  let mcpLists = 0;
   let selectedModel: unknown = { providerID: "opencode-go", id: "model", variant: "default" };
   let permissions: unknown = [];
   let instructionValue: unknown = "";
@@ -558,7 +561,14 @@ export const openCode2ReviewFixture = Effect.fnUntraced(function* (
           data: [
             {
               name: mcpName,
-              status: { status: options.mismatch === "mcp" ? "disabled" : "connected" },
+              status: {
+                status:
+                  mcpLists++ < (options.pendingMcpLists ?? 0)
+                    ? "pending"
+                    : options.mismatch === "mcp"
+                      ? "disabled"
+                      : "connected",
+              },
             },
             { name: "sibling", status: { status: "connected" } },
           ],

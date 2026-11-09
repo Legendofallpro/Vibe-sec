@@ -287,6 +287,22 @@ it.effect.each(["2.0.18", "2.1.4"])(
     }).pipe(Effect.scoped),
 );
 
+it.effect("review waits out a pending tool server and opens once it connects", () =>
+  Effect.gen(function* () {
+    const fixture = yield* reviewFixture({ version: "2.2.6", pendingMcpLists: 2 });
+    const opening = yield* Effect.exit(fixture.open).pipe(Effect.forkChild);
+    const created = () =>
+      fixture.requests.some(
+        (request) => request.method === "POST" && request.path === "/api/session",
+      );
+    yield* TestClock.adjust("50 millis");
+    assert.isFalse(created());
+    yield* TestClock.adjust("50 millis");
+    assert.isTrue(Exit.isSuccess(yield* Fiber.join(opening)));
+    assert.isTrue(created());
+  }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
 it.effect.each([
   "2.1.3",
   "2.1.5",

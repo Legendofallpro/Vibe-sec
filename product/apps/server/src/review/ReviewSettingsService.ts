@@ -1151,10 +1151,16 @@ export const registeredRepositoriesLayer = Layer.effect(
     return yield* (yield* ReviewSettingsService).sources();
   }),
 );
-export const registeredRequirementSourcesLayer = Layer.effect(
-  Evidence.RegisteredRequirementSources,
-  Effect.gen(function* () {
-    const settings = yield* ReviewSettingsService;
-    return Evidence.RegisteredRequirementSources.of({ resolve: settings.resolveRequirementSource });
-  }),
+// Suspended: EvidencePolicy and this module are in an import cycle (through the runner tools and
+// credential guard), so the service tag can still be undefined while this module is evaluated.
+export const registeredRequirementSourcesLayer = Layer.suspend(() =>
+  Layer.effect(
+    Evidence.RegisteredRequirementSources,
+    Effect.gen(function* () {
+      const settings = yield* ReviewSettingsService;
+      return Evidence.RegisteredRequirementSources.of({
+        resolve: settings.resolveRequirementSource,
+      });
+    }),
+  ),
 );

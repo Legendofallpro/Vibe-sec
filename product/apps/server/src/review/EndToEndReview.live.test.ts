@@ -19,7 +19,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as C from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import { Context, Effect, Exit, Layer, Option, Schema, Scope, Stream } from "effect";
+import { Context, Deferred, Effect, Exit, Layer, Option, Schema, Scope, Stream } from "effect";
 import { FetchHttpClient } from "effect/unstable/http";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Auth from "../auth/EnvironmentAuth.ts";
@@ -50,6 +50,8 @@ import * as ReviewNative from "./runners/ClaudeReviewRunner.ts";
 import * as ReviewResponses from "./runners/OpenAIResponsesRunner.ts";
 import {
   BINARY_PATH,
+  CONSOLE_DB,
+  CONSOLE_ROOT,
   DEEPSEEK_FIXTURE,
   E2E_FLAG,
   FLINT_FIXTURE,
@@ -108,6 +110,15 @@ const assertOwnedBootstrap = (bootstrap: ReturnType<typeof decodeBootstrap>) =>
         return refuse("BINARY_IDENTITY_MISMATCH");
       if (sha256(NodeFS.readFileSync(resolved)) !== NATIVE_SHA256)
         return refuse("BINARY_HASH_MISMATCH");
+      if (bootstrap.consoleAccount) {
+        for (const entry of [CONSOLE_ROOT, `${CONSOLE_ROOT}/native-data`, CONSOLE_DB]) {
+          const metadata = NodeFS.lstatSync(entry);
+          if (metadata.isSymbolicLink()) return refuse("CONSOLE_ACCOUNT_SYMLINK");
+        }
+        if ((NodeFS.statSync(CONSOLE_ROOT).mode & 0o077) !== 0)
+          return refuse("CONSOLE_ACCOUNT_NOT_OWNER_ONLY");
+        if (!NodeFS.statSync(CONSOLE_DB).isFile()) return refuse("CONSOLE_ACCOUNT_UNAVAILABLE");
+      }
       NodeFS.mkdirSync(bootstrap.root, { mode: 0o700 });
       if (NodeFS.realpathSync(bootstrap.root) !== bootstrap.root) return refuse("RUN_ROOT_SYMLINK");
       return bootstrap;
@@ -152,7 +163,9 @@ const makeOpenCodeServer = (bootstrap: NonNullable<ReturnType<typeof decodeBoots
         XDG_CONFIG_HOME: path.join(bootstrap.root, "native-xdg-config"),
         XDG_STATE_HOME: path.join(bootstrap.root, "native-state"),
         OPENCODE_CONFIG_DIR: path.join(bootstrap.root, "native-config"),
-        OPENCODE_DB: path.join(bootstrap.root, "native-data/account.db"),
+        OPENCODE_DB: bootstrap.consoleAccount
+          ? CONSOLE_DB
+          : path.join(bootstrap.root, "native-data/account.db"),
         TMPDIR: path.join(bootstrap.root, "tmp"),
         OPENCODE_CONFIG_CONTENT: ENCODED(SAFE_CONFIG),
         OPENCODE_DISABLE_PROJECT_CONFIG: "1",
@@ -238,31 +251,40 @@ const makeApplicationLayer = (input: {
       }),
   });
   const manager = Layer.mock(Manager.ProviderSessionManagerV2)({
+    // Mirrors OpenCode2Adapter's `borrow`: the server lease lives as long as the review scope,
+    // so a spawned server is not idle-stopped between open and the first prompt.
     openReview: (open) =>
-      input.server
-        .withConnection((connection) =>
-          Effect.gen(function* () {
-            const scope = yield* Scope.make();
-            const runtime = yield* OpenCode2Review.open(connection, open).pipe(
-              Effect.provideService(Scope.Scope, scope),
-              Effect.onError(() => Scope.close(scope, Exit.void)),
-            );
-            return {
-              ...runtime,
-              close: runtime.close.pipe(Effect.ensuring(Scope.close(scope, Exit.void))),
-            };
-          }),
-        )
-        .pipe(
-          Effect.mapError(
-            (cause) =>
-              new Manager.ProviderSessionOpenError({
-                instanceId: open.modelSelection.instanceId,
-                providerSessionId: open.providerSessionId,
-                cause,
-              }),
+      Effect.gen(function* () {
+        const scope = yield* Scope.make();
+        const lent = yield* Deferred.make<OpenCode2Server.OpenCode2Connection, unknown>();
+        yield* input.server
+          .withConnection((connection) =>
+            Deferred.succeed(lent, connection).pipe(Effect.andThen(Effect.never)),
+          )
+          .pipe(
+            Effect.catch((error) => Deferred.fail(lent, error)),
+            Effect.forkIn(scope),
+          );
+        const runtime = yield* Deferred.await(lent).pipe(
+          Effect.flatMap((connection) =>
+            OpenCode2Review.open(connection, open).pipe(Effect.provideService(Scope.Scope, scope)),
           ),
+          Effect.onError(() => Scope.close(scope, Exit.void)),
+        );
+        return {
+          ...runtime,
+          close: runtime.close.pipe(Effect.ensuring(Scope.close(scope, Exit.void))),
+        };
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new Manager.ProviderSessionOpenError({
+              instanceId: open.modelSelection.instanceId,
+              providerSessionId: open.providerSessionId,
+              cause,
+            }),
         ),
+      ),
   });
   const serverSettings = ServerSettings.layerTest({
     providerInstances: {

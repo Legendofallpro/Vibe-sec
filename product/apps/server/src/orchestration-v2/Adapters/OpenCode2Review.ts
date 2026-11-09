@@ -13,7 +13,7 @@ import {
   type ModelSelection,
   type ProviderInstanceId,
 } from "@t3tools/contracts";
-import { Context, Effect, Exit, Fiber, Queue, Schema, Stream } from "effect";
+import { Context, Effect, Exit, Fiber, Queue, Schedule, Schema, Stream } from "effect";
 import type * as Duration from "effect/Duration";
 import type * as Cause from "effect/Cause";
 import type { OpenCode2Connection } from "../../provider/opencode2/OpenCode2Server.ts";
@@ -388,7 +388,17 @@ export const open = Effect.fn("OpenCode2Review.open")(function* (
       }),
     }),
   );
-  const inventory = yield* bounded(client.mcp.list({ location }));
+  // 2.2 lists a just-added remote as `pending` until its handshake completes; earlier releases
+  // answered after connecting. Wait out only that state, then apply the exact check below.
+  const inventory = yield* client.mcp.list({ location }).pipe(
+    Effect.repeat({
+      until: (list) =>
+        list.data.every((entry) => entry.name !== name || entry.status.status !== "pending"),
+      schedule: Schedule.spaced("50 millis"),
+    }),
+    Effect.timeout("5 seconds"),
+    Effect.mapError(unavailable),
+  );
   const owned = inventory.data.filter((entry) => entry.name === name);
   yield* require(
     inventory.location.directory === input.location &&
