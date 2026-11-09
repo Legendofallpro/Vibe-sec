@@ -23,6 +23,7 @@ import * as Result from "./worker/VitestResult.ts";
 import * as Input from "./input/ModelInput.ts";
 import * as PreparationStore from "./input/SecretPreparationStore.ts";
 import * as Preparation from "./input/SecretPreparation.ts";
+import * as ProductionVariant from "./specialist/ProductionVariant.ts";
 import * as ProtectionInvestigator from "./specialist/ProtectionInvestigator.ts";
 import * as RequirementChallenge from "./specialist/RequirementChallenge.ts";
 import * as TestIntervention from "./specialist/TestIntervention.ts";
@@ -168,6 +169,9 @@ const CheckContent = Schema.Struct({
 });
 const decodeCheckContent = Schema.decodeUnknownEffect(CheckContent, { onExcessProperty: "error" });
 const decodeManagedTestVariant = Schema.decodeUnknownEffect(C.ManagedTestVariant, {
+  onExcessProperty: "error",
+});
+const decodeProductionVariant = Schema.decodeUnknownEffect(C.ProductionVariant, {
   onExcessProperty: "error",
 });
 const decodeCheckRequest = Schema.decodeUnknownEffect(C.CheckRequest, {
@@ -501,6 +505,13 @@ const make = Effect.gen(function* () {
     const snapshot = yield* store.getSnapshot(snapshotId);
     if (!snapshot) return [];
     const productionDigest = TestIntervention.productionDigest(snapshot);
+    // The violating variant is replayed from the recorded earlier snapshot, never from model text.
+    const productionVariantArtifactId = yield* ProductionVariant.record(
+      store,
+      job,
+      snapshot,
+      candidate.path,
+    );
     const edits: ProtectionInvestigator.RecordedTestEdit[] = [];
     const seen = new Set<string>();
     for (const event of yield* store.events(job.id)) {
@@ -538,11 +549,17 @@ const make = Effect.gen(function* () {
         content: Runner.json(patch),
         digest: Result.digest(Result.canonicalJson(patch)),
       });
+      // The recorded test edit is also the witness source that must detect the violating variant.
+      const witnessArtifactId = yield* writeProtectionCheckArtifact(
+        job,
+        "check-source",
+        changed.value,
+      );
       edits.push({
         patchArtifactId: patchId,
         testArtifactId: request.value.sourceArtifactId,
-        witnessArtifactId: request.value.sourceArtifactId,
-        productionVariantArtifactId: null,
+        witnessArtifactId,
+        productionVariantArtifactId,
       });
     }
     return edits;
@@ -554,14 +571,29 @@ const make = Effect.gen(function* () {
     input: ProtectionInvestigator.ProtectionCheck,
     signal: AbortSignal,
   ) {
-    // The managed worker executes test-only overlays. A production variant needs a different
-    // isolation contract; report that limit instead of treating it as observed protection loss.
-    if (input.productionVariantArtifactId !== null)
-      return yield* error(
-        "PROTECTION_VARIANT_UNAVAILABLE",
-        "A managed production variant is unavailable; protection-only loss is not established.",
-      );
     const snapshot = yield* store.getSnapshot(job.snapshotId);
+    let productionDigest = snapshot ? TestIntervention.productionDigest(snapshot) : "";
+    let productionVariantArtifactId: C.ArtifactId | null = null;
+    if (input.productionVariantArtifactId !== null) {
+      const production = yield* store.getArtifact(input.productionVariantArtifactId);
+      if (
+        !production ||
+        production.kind !== "production-variant" ||
+        production.reviewId !== job.id ||
+        production.snapshotId !== job.snapshotId
+      )
+        return yield* error("CHECK_DENIED", "The recorded production variant is not registered.");
+      const variant = yield* decodeProductionVariant(production.content).pipe(
+        Effect.mapError(() => error("CHECK_DENIED", "The recorded production variant is invalid.")),
+      );
+      if (
+        variant.sourceSnapshotId !== job.baseSnapshotId ||
+        production.digest !== Result.digest(Result.canonicalJson(variant))
+      )
+        return yield* error("CHECK_DENIED", "The recorded production variant is invalid.");
+      productionVariantArtifactId = input.productionVariantArtifactId;
+      productionDigest = variant.productionDigest;
+    }
     const savedSource = yield* store.getArtifact(input.testArtifactId);
     if (
       !snapshot ||
@@ -608,6 +640,7 @@ const make = Effect.gen(function* () {
       checkId: input.checkId,
       sourceArtifactId,
       variantArtifactId,
+      productionVariantArtifactId,
       assertionRequirementIds: [...input.assertionRequirementIds],
       profile: "vitest" as const,
       targetId: null,
@@ -624,6 +657,9 @@ const make = Effect.gen(function* () {
       assertionRequirementIds: registered.assertionRequirementIds,
       profile: registered.profile,
       targetId: registered.targetId,
+      ...(registered.productionVariantArtifactId
+        ? { productionVariantArtifactId: registered.productionVariantArtifactId }
+        : {}),
     };
     yield* store.putArtifact({
       id: artifactId(`check-request-${registered.checkId}`),
@@ -656,7 +692,7 @@ const make = Effect.gen(function* () {
     return {
       observation,
       tests,
-      productionDigest: TestIntervention.productionDigest(snapshot),
+      productionDigest,
     } satisfies ProtectionInvestigator.ProtectionObservation;
   });
   const investigateProtection = Effect.fnUntraced(function* (

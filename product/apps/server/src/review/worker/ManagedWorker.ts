@@ -63,6 +63,10 @@ const canonicalRequest = (request: C.CheckRequest) => ({
   assertionRequirementIds: request.assertionRequirementIds,
   profile: request.profile,
   targetId: request.targetId,
+  // Legacy registrations and model checks omit the field; keep their canonical digest unchanged.
+  ...(request.productionVariantArtifactId
+    ? { productionVariantArtifactId: request.productionVariantArtifactId }
+    : {}),
 });
 const sameRequest = (first: C.CheckRequest, second: C.CheckRequest) =>
   JSON.stringify(canonicalRequest(first)) === JSON.stringify(canonicalRequest(second));
@@ -162,13 +166,82 @@ const make = Effect.gen(function* () {
         },
       };
     });
+    // A production variant replays registered bytes from the review's earlier snapshot. It is
+    // never model text, so the artifact names production paths and the worker reads the bytes.
+    const productionOverlay = Effect.fnUntraced(function* (id: C.ArtifactId) {
+      const artifact = yield* store.getArtifact(id);
+      if (
+        !artifact ||
+        artifact.reviewId !== job.id ||
+        artifact.snapshotId !== snapshot.id ||
+        artifact.kind !== "production-variant"
+      )
+        return yield* denied();
+      const content = yield* strict(C.ProductionVariant, artifact.content);
+      if (
+        artifact.digest !== Result.digest(Result.canonicalJson(content)) ||
+        content.sourceSnapshotId !== job.baseSnapshotId ||
+        new Set(content.paths).size !== content.paths.length
+      )
+        return yield* denied();
+      const base = yield* store.getSnapshot(job.baseSnapshotId);
+      if (!base || base.repositoryId !== job.input.repositoryId) return yield* denied();
+      const submitted = new Map(snapshot.files.map((file) => [file.path, file]));
+      const files: Containers.WorkerFile[] = [];
+      const metadata: Array<{
+        artifactId: C.ArtifactId;
+        path: string;
+        digest: string;
+        contentDigest: string;
+        replacedDigest: string | null;
+      }> = [];
+      for (const path of content.paths) {
+        const entry = base.files.find((file) => file.path === path);
+        if (
+          !safePath(path) ||
+          reservedPath(path) ||
+          testPath(path) ||
+          !entry ||
+          entry.kind !== "file"
+        )
+          return yield* denied();
+        const replaced = submitted.get(path);
+        if (replaced && replaced.kind !== "file") return yield* denied();
+        const recorded = yield* source.read(base.id, path);
+        if (
+          recorded.reviewId !== null ||
+          recorded.snapshotId !== base.id ||
+          recorded.kind !== "source"
+        )
+          return yield* denied();
+        const decoded = yield* strict(sourceContent, recorded.content);
+        if (decoded.path !== path) return yield* denied();
+        const bytes =
+          "text" in decoded ? Buffer.from(decoded.text) : Buffer.from(decoded.data, "base64");
+        if (hash(bytes) !== entry.digest) return yield* denied();
+        files.push({ path, bytes, kind: "file", mode: 0o444 });
+        metadata.push({
+          artifactId: id,
+          path,
+          digest: artifact.digest,
+          contentDigest: entry.digest,
+          replacedDigest: replaced?.digest ?? null,
+        });
+      }
+      return { id, files, metadata };
+    });
     const checkSource = yield* overlay(request.sourceArtifactId, "check-source");
     const variant =
-      request.variantArtifactId === null
+      request.variantArtifactId === null || request.variantArtifactId === undefined
         ? null
         : yield* overlay(request.variantArtifactId, "check-variant");
     if (variant?.file.path === checkSource.file.path) return yield* denied();
-    return { request, job, task, snapshot, checkSource, variant };
+    const production =
+      request.productionVariantArtifactId === null ||
+      request.productionVariantArtifactId === undefined
+        ? null
+        : yield* productionOverlay(request.productionVariantArtifactId);
+    return { request, job, task, snapshot, checkSource, variant, production };
   });
   const materialize = Effect.fnUntraced(function* (
     snapshot: C.SourceSnapshot,
@@ -238,9 +311,19 @@ const make = Effect.gen(function* () {
     started: number,
   ) {
     const startedAt = new Date(started).toISOString();
-    const { request, job, snapshot, checkSource, variant } = bound;
+    const { request, job, snapshot, checkSource, variant, production } = bound;
     const snapshotDigest = hash(Result.canonicalJson(snapshot.files));
-    const overlaysDigest = Result.overlayDigest(checkSource.metadata, variant?.metadata ?? null);
+    const productionMetadata = production?.metadata ?? null;
+    const overlays = [
+      checkSource.file,
+      ...(variant ? [variant.file] : []),
+      ...(production?.files ?? []),
+    ];
+    const overlaysDigest = Result.overlayDigest(
+      checkSource.metadata,
+      variant?.metadata ?? null,
+      productionMetadata,
+    );
 
     const progress: {
       preparation: Result.PhaseArtifact | null;
@@ -262,14 +345,7 @@ const make = Effect.gen(function* () {
     else {
       const attempt = Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const files = yield* restore(
-            materialize(
-              snapshot,
-              [checkSource.file, ...(variant ? [variant.file] : [])],
-              signal,
-              started + budget,
-            ),
-          );
+          const files = yield* restore(materialize(snapshot, overlays, signal, started + budget));
           const plan = yield* restore(preparation.plan(snapshot.repositoryId, files));
           progress.plan = plan;
           if (timeLeft() === 0) {
@@ -279,7 +355,7 @@ const make = Effect.gen(function* () {
           const workspace = yield* restore(
             containers.provision(files, plan, {
               reviewId: job.id,
-              files: [checkSource.file, ...(variant ? [variant.file] : [])],
+              files: overlays,
               sourcePath: checkSource.file.path,
               signal,
               deadline: started + budget,
@@ -444,6 +520,7 @@ const make = Effect.gen(function* () {
           snapshotDigest,
           source: checkSource.metadata,
           variant: variant?.metadata ?? null,
+          production: productionMetadata,
           environment,
           environmentDigest,
           preparationPlan: progress.plan,
@@ -525,7 +602,9 @@ const make = Effect.gen(function* () {
             Result.canonicalJson(result.source) !==
               Result.canonicalJson(bound.checkSource.metadata) ||
             Result.canonicalJson(result.variant) !==
-              Result.canonicalJson(bound.variant?.metadata ?? null)
+              Result.canonicalJson(bound.variant?.metadata ?? null) ||
+            Result.canonicalJson(result.production ?? null) !==
+              Result.canonicalJson(bound.production?.metadata ?? null)
           )
             return yield* denied();
           // A crash after the immutable result write must not execute the same check again.

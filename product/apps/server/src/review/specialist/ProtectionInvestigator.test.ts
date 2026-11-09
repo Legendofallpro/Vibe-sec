@@ -137,12 +137,19 @@ const setup = async (options: FixtureOptions = {}) => {
         : null,
     });
   }
-  const counters = { calls: 0, interventions: new Set<string>() };
+  const counters = {
+    calls: 0,
+    interventions: new Set<string>(),
+    productionVariantCalls: 0,
+    submittedProductionCalls: 0,
+  };
   let sequence = 0;
   const worker: Investigator.ProtectionWorker["Service"] = {
     run: (input) =>
       Effect.sync(() => {
         counters.calls++;
+        if (input.productionVariantArtifactId) counters.productionVariantCalls++;
+        else counters.submittedProductionCalls++;
         if (input.interventionArtifactId) counters.interventions.add(input.interventionArtifactId);
         const key = `${input.testArtifactId}|${input.interventionArtifactId ?? "-"}|${input.productionVariantArtifactId ?? "-"}`;
         const status = options.scenarios?.[key] ?? "setup_failed";
@@ -258,6 +265,32 @@ it("production_correct_protection_loss_is_separate", async () => {
     expect(result.observationIds).toHaveLength(5);
     expect(result.interventionArtifactIds).toHaveLength(1);
     expect(result.limitations.join(" ")).toContain("minimality");
+  } finally {
+    await fixture.rig.dispose();
+  }
+});
+
+it("protection_only_established_with_negative_control", async () => {
+  const fixture = await setup({
+    candidateType: "test_protection_loss",
+    withProductionVariant: true,
+    scenarios: {
+      // Negative control: both checks pass on the unchanged submitted production.
+      "test-current|test-intervention-patch-0|-": "passed",
+      "test-witness|-|-": "passed",
+      // The witness detects the recorded violating production; the weakened check does not.
+      "test-witness|-|production-variant": "failed",
+      "test-current|-|production-variant": "passed",
+      "test-current|test-intervention-patch-0|production-variant": "failed",
+    },
+  });
+  try {
+    const result = await fixture.runInvestigation();
+    expect(result.kind).toBe("protection_only");
+    expect(result.observationIds).toHaveLength(5);
+    expect(fixture.counters.submittedProductionCalls).toBe(2);
+    expect(fixture.counters.productionVariantCalls).toBe(3);
+    expect(fixture.counters.calls).toBe(5);
   } finally {
     await fixture.rig.dispose();
   }

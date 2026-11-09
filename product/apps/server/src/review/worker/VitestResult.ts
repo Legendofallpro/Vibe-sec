@@ -119,6 +119,8 @@ export const ExecutionResultArtifact = Schema.Struct({
   snapshotDigest: sha256,
   source: Overlay,
   variant: Schema.NullOr(Overlay),
+  /** Recorded production files replayed as a variant; absent on legacy and test-only results. */
+  production: Schema.optionalKey(Schema.NullOr(Schema.Array(Overlay))),
   environment: Schema.NullOr(RuntimeEnvironment),
   environmentDigest: sha256,
   preparationPlan: Schema.NullOr(DependencyPlan),
@@ -180,10 +182,11 @@ export const digest = (value: string) =>
 export const overlayDigest = (
   source: ExecutionResultArtifact["source"],
   variant: ExecutionResultArtifact["variant"],
+  production: ExecutionResultArtifact["production"] = null,
 ) =>
   digest(
     canonicalJson(
-      [source, ...(variant ? [variant] : [])].map((overlay) => ({
+      [source, ...(variant ? [variant] : []), ...(production ?? [])].map((overlay) => ({
         path: overlay.path,
         kind: "file",
         mode: 0o444,
@@ -310,6 +313,11 @@ export const decodeArtifact = (raw: unknown): ExecutionResultArtifact => {
     artifact.request.snapshotId !== artifact.snapshotId ||
     artifact.request.sourceArtifactId !== artifact.source.artifactId ||
     artifact.request.variantArtifactId !== (artifact.variant?.artifactId ?? null) ||
+    (artifact.request.productionVariantArtifactId ?? null) !==
+      (artifact.production?.[0]?.artifactId ?? null) ||
+    (artifact.production ?? []).some(
+      (overlay) => overlay.artifactId !== artifact.request.productionVariantArtifactId,
+    ) ||
     artifact.environmentDigest !== environmentDigest(artifact.environment)
   )
     throw new Error("Execution details have inconsistent producing identity.");
@@ -352,12 +360,12 @@ export const decodeArtifact = (raw: unknown): ExecutionResultArtifact => {
       completionLimit(
         artifact.preparation,
         artifact.snapshotDigest,
-        overlayDigest(artifact.source, artifact.variant),
+        overlayDigest(artifact.source, artifact.variant, artifact.production ?? null),
       ) !== null ||
       completionLimit(
         artifact.check,
         artifact.snapshotDigest,
-        overlayDigest(artifact.source, artifact.variant),
+        overlayDigest(artifact.source, artifact.variant, artifact.production ?? null),
       ) !== null ||
       artifact.check.termination !== "exited" ||
       ![0, 1].includes(artifact.check.exitCode ?? -1) ||
