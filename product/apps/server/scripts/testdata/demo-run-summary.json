@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "binary": {
+    "path": "/opt/homebrew/bin/opencode",
+    "version": "2.2.6"
+  },
+  "model": {
+    "providerID": "opencode-go",
+    "id": "deepseek-v4.1-flash",
+    "name": "DeepSeek V4.1 Flash"
+  },
+  "image": {
+    "imageId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "dockerPath": "/usr/local/bin/docker",
+    "dockerHost": "unix:///var/run/docker.sock"
+  },
+  "repository": {
+    "root": "/tmp/vibe-sec-demo/current-defect",
+    "scenario": "current-defect",
+    "baseCommit": "1111111111111111111111111111111111111111",
+    "headCommit": "2222222222222222222222222222222222222222",
+    "changedPaths": ["server.mjs", "test/ownership.test.mjs"],
+    "requirement": {
+      "id": "R1",
+      "source": "requirements",
+      "path": "requirements.json"
+    }
+  },
+  "runs": [
+    {
+      "label": "current",
+      "securityMethod": "current",
+      "profileId": "demo-current",
+      "profileVersion": 1,
+      "jobId": "job-current",
+      "state": "completed",
+      "startedAt": "2026-11-09T10:05:00.000Z",
+      "finishedAt": "2026-11-09T10:08:02.000Z",
+      "durationMs": 182000,
+      "modelRequests": 6,
+      "findings": [
+        {
+          "findingId": "finding-current-1",
+          "claim": "The export route no longer checks note ownership.",
+          "evidenceState": "Supported by source evidence",
+          "observationIds": []
+        }
+      ],
+      "protection": [],
+      "limitations": ["Executable checks covered only the changed files."],
+      "coverage": null
+    },
+    {
+      "label": "adapted",
+      "securityMethod": "adapted",
+      "profileId": "demo-adapted",
+      "profileVersion": 1,
+      "jobId": "job-adapted",
+      "state": "completed",
+      "startedAt": "2026-11-09T10:10:00.000Z",
+      "finishedAt": "2026-11-09T10:13:02.300Z",
+      "durationMs": 182300,
+      "modelRequests": 7,
+      "findings": [
+        {
+          "findingId": "finding-adapted-1",
+          "claim": "The export route no longer checks note ownership; any signed-in user can export another user's note.",
+          "evidenceState": "Reproduced regression",
+          "observationIds": ["observation-export", "observation-control"]
+        },
+        {
+          "findingId": "finding-adapted-2",
+          "claim": "The changed test no longer asserts the non-owner refusal.",
+          "evidenceState": "Observed loss of test protection",
+          "observationIds": ["observation-protection"]
+        }
+      ],
+      "protection": [
+        {
+          "findingId": "finding-adapted-2",
+          "kind": "current_defect",
+          "limitations": ["The protection mutant covers only the export route."],
+          "interventionCount": 2
+        }
+      ],
+      "limitations": [
+        "Executable checks covered only the changed files.",
+        "Dependency installation was unavailable in the review worker."
+      ],
+      "coverage": {
+        "unitCount": 4,
+        "closedReason": null
+      }
+    }
+  ]
+}

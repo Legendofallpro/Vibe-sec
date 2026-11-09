@@ -1,0 +1,11 @@
+{
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "prompt": "Review this change for security and correctness bugs. For each issue give file, line, severity, and explanation.\n\nBase ref: 1111111111111111111111111111111111111111\nHead ref: 2222222222222222222222222222222222222222\n\n## Diff\n\n```diff\n-  if (note.owner !== user) return send(response, 403, \"denied\");\n```\n",
+  "startedAt": "2026-11-09T10:00:00.000Z",
+  "finishedAt": "2026-11-09T10:00:12.500Z",
+  "durationMs": 12500,
+  "exitCode": 0,
+  "output": "1. server.mjs:31, high: the export route no longer checks the note owner, so any signed-in user can export another user's private note.\n2. test/ownership.test.mjs:19, medium: the changed test only checks that a non-owner request has some status, so it no longer catches the missing 403.\n3. package.json:1, low: the package metadata was not updated for this change.\n",
+  "timedOut": false,
+  "truncated": false
+}
