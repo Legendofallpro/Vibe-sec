@@ -137,7 +137,9 @@ type PreparationUnavailableDetail =
   | "selection-digest-mismatch"
   | "qualified-host-mismatch"
   | "managed-availability-mismatch"
-  | "admission-not-running"
+  | "admission-job-not-running"
+  | "admission-dispatch-mismatch"
+  | "admission-task-ended"
   | "admission-deadline-invalid"
   | "span-limit"
   | "vocabulary-limit"
@@ -146,7 +148,8 @@ type PreparationUnavailableDetail =
   | "material-original-mismatch"
   | "admission-limit"
   | "scanner-run-failed"
-  | "prepared-after-admission-loss"
+  | "prepared-after-deadline"
+  | "prepared-after-abort"
   | "read-view-blocked"
   | "read-view-entry-invalid"
   | "read-view-expired"
@@ -686,11 +689,9 @@ const make = Effect.gen(function* () {
       const attempt = (yield* reviews.listAttempts(job.id)).find(
         (attempt) => attempt.id === dispatch?.payload.attemptId,
       );
+      if (closed || !current || current.state !== "running" || current.cancellationReason !== null)
+        return yield* error("admission-job-not-running");
       if (
-        closed ||
-        !current ||
-        current.state !== "running" ||
-        current.cancellationReason !== null ||
         !task ||
         task.snapshotId !== job.snapshotId ||
         !accepted ||
@@ -698,17 +699,20 @@ const make = Effect.gen(function* () {
         !attempt ||
         attempt.taskId !== task.id ||
         attempt.requestDigest !== hash(canonical(task)) ||
-        !["planned", "running"].includes(attempt.state) ||
         dispatch.payload.role !== task.role ||
         dispatch.payload.handler !== "dispatch" ||
-        dispatch.payload.intentId !== `task:${task.id}` ||
+        dispatch.payload.intentId !== `task:${task.id}`
+      )
+        return yield* error("admission-dispatch-mismatch");
+      if (
+        !["planned", "running"].includes(attempt.state) ||
         events.some(
           (event) =>
             ["task.completed", "task.failed", "task.cancelled"].includes(event.type) &&
             event.payload.taskId === task.id,
         )
       )
-        return yield* error("admission-not-running");
+        return yield* error("admission-task-ended");
       const jobDeadline = Date.parse(accepted.at) + limits.jobMs;
       const taskDeadline = Reviews.taskDeadline(task, dispatch, limits.taskMs);
       if (
@@ -1157,13 +1161,13 @@ const make = Effect.gen(function* () {
               },
               reason,
             );
-            if (
-              result.state === "prepared" &&
-              ((yield* Effect.result(admission(captured)))._tag === "Failure" ||
-                (yield* Clock.currentTimeMillis) >= deadline ||
-                signal.aborted)
-            )
-              return yield* error("prepared-after-admission-loss");
+            if (result.state === "prepared") {
+              // Keep the admission check's own fixed reason so a lost admission says why.
+              yield* admission(captured);
+              if ((yield* Clock.currentTimeMillis) >= deadline)
+                return yield* error("prepared-after-deadline");
+              if (signal.aborted) return yield* error("prepared-after-abort");
+            }
             if (result.state === "prepared") {
               const current = entries.get(material.id)!;
               entries.set(material.id, { ...current, usable: true });

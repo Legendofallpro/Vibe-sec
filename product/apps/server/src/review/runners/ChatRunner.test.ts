@@ -1460,7 +1460,7 @@ const roleArtifactSchemaMistakes = [
       semanticAssessment: { interpretation: "not-a-declared-literal" },
     },
     expected:
-      "The role output does not match the required RoleArtifact schema: invalid literal at semanticAssessment.interpretation",
+      "The role output does not match the required RoleArtifact schema: a value outside the allowed values or forms at semanticAssessment.interpretation (omit an optional field instead of sending null)",
   },
   {
     name: "a length or limit violation",

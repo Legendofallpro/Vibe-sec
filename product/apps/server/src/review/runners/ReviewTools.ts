@@ -91,7 +91,7 @@ const describeRoleArtifactIssue = (root: SchemaIssue.Issue): string => {
       case "InvalidType":
         return formatted.length === 0 ? "wrong type" : `wrong type${at}`;
       case "AnyOf":
-        return `invalid literal at ${formatted.length === 0 ? "role" : formatted}`;
+        return `a value outside the allowed values or forms at ${formatted.length === 0 ? "role" : formatted} (omit an optional field instead of sending null)`;
       case "Filter":
       case "InvalidValue":
         return formatted.length === 0
