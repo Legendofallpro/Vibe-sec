@@ -86,9 +86,29 @@ The report preserves the backend's evidence labels:
 
 Managed completion is separate from the model's interpretation of assertions, control inputs and oracle meaning. Model agreement does not prove a claim. Severity/impact estimates are also separate from evidence strength; missing assessments remain unknown. Read the recorded limitations before relying on any result.
 
+### Protection evidence
+
+A specialist finding can include a protection comparison. The kind is a bounded observation, not a global claim:
+
+- **Current defect**: a recorded test-only intervention exposed the same defect in the submitted production code.
+- **Protection-only loss**: the submitted production code is correct under the recorded scenario, but the changed checks no longer detect an independently established violating variant.
+- **Inconclusive**: no bounded intervention established either a current defect or a loss of test protection. This is not evidence that protection was retained.
+
+One recorded comparison is not a global minimality proof. Read its scenario, linked observations and limitations before relying on it.
+
 Use a recorded artifact ID to read evidence when this session has both **read** and **evidence** grants for that review's repository. JSON and Markdown exports require **read** and contain the same recorded sanitized report facts shown in the GUI. Source/model Markdown is rendered with raw HTML and unsafe links removed. Exporting or inspecting a report does not rerun models or checks.
 
 The HTTP API uses the same authenticated jobs and reports under `/api/v1/reviews`. Progress uses authenticated Server-Sent Events at `/:reviewId/events`; reconnect with the last accepted event ID in `Last-Event-ID` or the matching `afterSequence` cursor. A finite recorded replay is available at `/:reviewId/events/replay`. Restricted bearer tokens can call review endpoints with their explicit grants. A trusted primary or fallback requires `nativeContractIntent: "native-trusted-host-v1"` with the exact saved profile ID/version in Create. Tokens cannot administer native settings or supply host paths, launch options or runtime descriptors. Cookie mutations require an explicit same-origin or configured trusted development Origin; missing, invalid, null or unrelated origins are rejected, including requests that also carry an Authorization header. Review and one-time token responses are not HTTP cached. A disconnected or missing selected environment cannot fall back to another server.
+
+## Automatic review monitors
+
+Open **Settings → Review Monitors** to create a monitor for one registered repository, base ref and saved profile version. A monitor records later saved-file work; saving it does not start a review. Pause a monitor to stop its watcher and cancel pending work; paused monitors stay listed and can be resumed. Resuming captures the current inputs before considering new work. Remove deletes the monitor and its queued work. After a server restart, monitors return paused until you resume them.
+
+Automatic attempts appear in review history with their own evidence and limits. A monitor can miss work while it is paused or while the server is stopped; it is not a continuous guarantee.
+
+## Security coverage in adapted reviews
+
+An adapted review shows a **Security coverage** section grouped by recorded state: pending, in progress, investigated, blocked, unfinished and not applicable. It also lists blockers, remaining work and attack classes the method leaves unexamined. **Investigated** means only that an investigation was recorded for the unit. It does not mean the code is secure. Blocked and unfinished units stay visible and are never reported as covered.
 
 ## Deep security testing (preview)
 
