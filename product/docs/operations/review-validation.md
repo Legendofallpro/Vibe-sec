@@ -61,3 +61,25 @@ T3_OPENCODE_ZERO_MODEL_PREFLIGHT=1 pnpm exec vp test run apps/server/src/review/
 A live check that depends on a paid account, an unavailable key or a host runtime
 stays `unavailable` until a qualifying run exists. Do not infer provider support
 from mocks, synthetic fixtures or a saved connection.
+
+### End-to-end run on a paid OpenCode Go model
+
+OpenCode 2.2 keeps logins in its own database, and the end-to-end test runs OpenCode in
+isolated folders, so it cannot see your normal login. For a DeepSeek dry run, prepare a
+Go-only copy of your OpenCode database once, in the checkout's git-ignored run area:
+
+```sh
+P="$(git rev-parse --show-toplevel)/.superpowers/sdd/t3-review-e2e-runs/go-account"
+mkdir -p "$P" && chmod 700 "$P"
+sqlite3 -readonly ~/.local/share/opencode/opencode.db ".backup '$P/account.db'"
+chmod 600 "$P/account.db"
+for t in $(sqlite3 "$P/account.db" "select name from sqlite_master where type='table' and name not like 'sqlite_%' and name not in ('credential','migration');"); do
+  sqlite3 "$P/account.db" "delete from \"$t\";"
+done
+sqlite3 "$P/account.db" "delete from credential where integration_id != 'opencode-go'; vacuum;"
+```
+
+Then run from `product/` with `T3_REVIEW_E2E_GO_MODEL=deepseek-v4.1-flash` (or
+`deepseek-v4-pro`), plus `T3_REVIEW_E2E_LIVE=1`, an absent `T3_REVIEW_E2E_ROOT` under that run
+area, and `REVIEW_WORKER_IMAGE`. Each run uses a copy of the database and removes it afterwards.
+Paid runs are billed to the Go plan. Delete `go-account/` when you no longer need it.
