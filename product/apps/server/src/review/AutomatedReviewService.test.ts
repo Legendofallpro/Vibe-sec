@@ -3357,7 +3357,7 @@ describe("automated review engine", () => {
                 patchArtifactId: patchId,
                 testArtifactId: C.ArtifactId.make("fixture-test-source"),
                 witnessArtifactId: null,
-                productionVariantArtifactId: null,
+                productionVariantArtifactIds: [],
               });
             }
             return recorded;

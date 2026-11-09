@@ -506,11 +506,25 @@ const make = Effect.gen(function* () {
     if (!snapshot) return [];
     const productionDigest = TestIntervention.productionDigest(snapshot);
     // The violating variant is replayed from the recorded earlier snapshot, never from model text.
-    const productionVariantArtifactId = yield* ProductionVariant.record(
+    // When the diff still produced no violating variant, the engine derives bounded mutants of the
+    // production files the candidate's source refs name.
+    const productionVariantArtifactIds = yield* ProductionVariant.record(
       store,
       job,
       snapshot,
-      candidate.path,
+      candidate,
+      (path) =>
+        source.read(job.baseSnapshotId, path).pipe(
+          Effect.map((artifact) => {
+            const content = artifact.content;
+            return typeof content.path === "string" &&
+              content.path === path &&
+              typeof content.text === "string"
+              ? content.text
+              : null;
+          }),
+          Effect.orElseSucceed(() => null),
+        ),
     );
     const edits: ProtectionInvestigator.RecordedTestEdit[] = [];
     const seen = new Set<string>();
@@ -559,7 +573,7 @@ const make = Effect.gen(function* () {
         patchArtifactId: patchId,
         testArtifactId: request.value.sourceArtifactId,
         witnessArtifactId,
-        productionVariantArtifactId,
+        productionVariantArtifactIds,
       });
     }
     return edits;

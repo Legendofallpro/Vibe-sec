@@ -261,6 +261,17 @@ export const verifyObservation = Effect.fnUntraced(function* (
     )
       return yield* denied();
     const base = yield* ownedSnapshot(store, job, job.baseSnapshotId);
+    const mutations = new Map<string, C.ProductionMutation>();
+    for (const mutation of content.mutations ?? []) {
+      if (
+        mutations.has(mutation.path) ||
+        !content.paths.includes(mutation.path) ||
+        !safePath(mutation.path) ||
+        /\.(?:test|spec)\.(?:[cm]?[jt]sx?)$/.test(mutation.path)
+      )
+        return yield* denied();
+      mutations.set(mutation.path, mutation);
+    }
     const descriptors: Array<{
       artifactId: C.ArtifactId;
       path: string;
@@ -283,7 +294,7 @@ export const verifyObservation = Effect.fnUntraced(function* (
         artifactId: artifact.id,
         path,
         digest: artifact.digest,
-        contentDigest: entry.digest,
+        contentDigest: mutations.get(path)?.fileDigest ?? entry.digest,
         replacedDigest: replaced?.digest ?? null,
       });
     }

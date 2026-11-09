@@ -44,7 +44,7 @@ export interface RecordedTestEdit {
   readonly patchArtifactId: C.ArtifactId;
   readonly testArtifactId: C.ArtifactId;
   readonly witnessArtifactId: C.ArtifactId | null;
-  readonly productionVariantArtifactId: C.ArtifactId | null;
+  readonly productionVariantArtifactIds: ReadonlyArray<C.ArtifactId>;
 }
 export class RecordedTestEdits extends Context.Service<
   RecordedTestEdits,
@@ -168,13 +168,21 @@ const make = Effect.gen(function* () {
     const interventionArtifactIds: C.ArtifactId[] = [];
     // The caller owns cancellation and limits; this slice does not wire a live signal.
     const signal = yield* Effect.sync(() => new AbortController().signal);
+    let runs = 0;
+    // Every mutant comparison counts against the same bounded intervention budget.
+    const exhausted = () => {
+      if (runs < limit) return false;
+      limitations.push("The bounded production-variant comparison limit was reached.");
+      return true;
+    };
     const run = (
       edit: RecordedTestEdit,
       testArtifactId: C.ArtifactId,
       interventionArtifactId: C.ArtifactId | null,
       productionVariantArtifactId: C.ArtifactId | null,
-    ) =>
-      worker
+    ) => {
+      runs += 1;
+      return worker
         .run(
           {
             taskId,
@@ -189,7 +197,9 @@ const make = Effect.gen(function* () {
           signal,
         )
         .pipe(Effect.result);
+    };
     for (const edit of recorded) {
+      if (exhausted()) break;
       const variantId = yield* interventions.apply(snapshotId, edit.patchArtifactId);
       interventionArtifactIds.push(variantId);
       const variantArtifact = yield* store.getArtifact(variantId);
@@ -219,12 +229,13 @@ const make = Effect.gen(function* () {
         limitations.push(executionLimit(submitted.success));
         continue;
       }
-      if (!edit.productionVariantArtifactId || !edit.witnessArtifactId) {
+      if (edit.productionVariantArtifactIds.length === 0 || !edit.witnessArtifactId) {
         limitations.push(
           "A violating production variant is required to establish loss of test protection.",
         );
         continue;
       }
+      if (exhausted()) break;
       const witnessSubmitted = yield* run(edit, edit.witnessArtifactId, null, null);
       if (witnessSubmitted._tag === "Failure") {
         limitations.push(witnessSubmitted.failure.message);
@@ -244,77 +255,82 @@ const make = Effect.gen(function* () {
         limitations.push(executionLimit(witnessSubmitted.success));
         continue;
       }
-      const witnessVariant = yield* run(
-        edit,
-        edit.witnessArtifactId,
-        null,
-        edit.productionVariantArtifactId,
-      );
-      if (witnessVariant._tag === "Failure") {
-        limitations.push(witnessVariant.failure.message);
-        continue;
-      }
-      observationIds.push(witnessVariant.success.observation.id);
-      if (!failed(witnessVariant.success)) {
-        limitations.push(
-          "The production variant was not independently established as violating the requirement.",
+      for (const productionVariantArtifactId of edit.productionVariantArtifactIds) {
+        if (exhausted()) break;
+        const witnessVariant = yield* run(
+          edit,
+          edit.witnessArtifactId,
+          null,
+          productionVariantArtifactId,
         );
-        continue;
-      }
-      const variantDigest = witnessVariant.success.productionDigest;
-      const currentVariant = yield* run(
-        edit,
-        edit.testArtifactId,
-        null,
-        edit.productionVariantArtifactId,
-      );
-      if (currentVariant._tag === "Failure") {
-        limitations.push(currentVariant.failure.message);
-        continue;
-      }
-      observationIds.push(currentVariant.success.observation.id);
-      if (currentVariant.success.productionDigest !== variantDigest) {
-        limitations.push(
-          "The compared checks did not run against the same violating production variant.",
+        if (witnessVariant._tag === "Failure") {
+          limitations.push(witnessVariant.failure.message);
+          continue;
+        }
+        observationIds.push(witnessVariant.success.observation.id);
+        if (!failed(witnessVariant.success)) {
+          limitations.push(
+            `The production variant ${productionVariantArtifactId} was not killed by the submitted-before tests.`,
+          );
+          continue;
+        }
+        const variantDigest = witnessVariant.success.productionDigest;
+        if (exhausted()) break;
+        const currentVariant = yield* run(
+          edit,
+          edit.testArtifactId,
+          null,
+          productionVariantArtifactId,
         );
-        continue;
-      }
-      if (!passed(currentVariant.success)) {
-        limitations.push(
-          "The submitted checks still detect the violating production variant; protection is retained.",
+        if (currentVariant._tag === "Failure") {
+          limitations.push(currentVariant.failure.message);
+          continue;
+        }
+        observationIds.push(currentVariant.success.observation.id);
+        if (currentVariant.success.productionDigest !== variantDigest) {
+          limitations.push(
+            "The compared checks did not run against the same violating production variant.",
+          );
+          continue;
+        }
+        if (!passed(currentVariant.success)) {
+          limitations.push(
+            "The submitted checks still detect the violating production variant; protection is retained.",
+          );
+          continue;
+        }
+        if (exhausted()) break;
+        const interventionVariant = yield* run(
+          edit,
+          edit.testArtifactId,
+          variantId,
+          productionVariantArtifactId,
         );
-        continue;
-      }
-      const interventionVariant = yield* run(
-        edit,
-        edit.testArtifactId,
-        variantId,
-        edit.productionVariantArtifactId,
-      );
-      if (interventionVariant._tag === "Failure") {
-        limitations.push(interventionVariant.failure.message);
-        continue;
-      }
-      observationIds.push(interventionVariant.success.observation.id);
-      if (interventionVariant.success.productionDigest !== variantDigest) {
-        limitations.push(
-          "The compared checks did not run against the same violating production variant.",
+        if (interventionVariant._tag === "Failure") {
+          limitations.push(interventionVariant.failure.message);
+          continue;
+        }
+        observationIds.push(interventionVariant.success.observation.id);
+        if (interventionVariant.success.productionDigest !== variantDigest) {
+          limitations.push(
+            "The compared checks did not run against the same violating production variant.",
+          );
+          continue;
+        }
+        if (!failed(interventionVariant.success)) {
+          limitations.push(
+            "The recorded test edit does not detect the violating production variant.",
+          );
+          continue;
+        }
+        return finish(
+          "protection_only",
+          "Observed loss of test protection",
+          observationIds,
+          interventionArtifactIds,
+          ["One small recorded comparison is not a claim of global minimality."],
         );
-        continue;
       }
-      if (!failed(interventionVariant.success)) {
-        limitations.push(
-          "The recorded test edit does not detect the violating production variant.",
-        );
-        continue;
-      }
-      return finish(
-        "protection_only",
-        "Observed loss of test protection",
-        observationIds,
-        interventionArtifactIds,
-        ["One small recorded comparison is not a claim of global minimality."],
-      );
     }
     return finish(
       "inconclusive",

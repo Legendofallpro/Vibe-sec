@@ -25,9 +25,27 @@ export const ManagedTestVariant = Schema.Struct({
 });
 export type ManagedTestVariant = typeof ManagedTestVariant.Type;
 
+export const ProductionMutationOperator = Schema.Literals([
+  "remove_guard",
+  "negate_condition",
+  "flip_comparison",
+]);
+export type ProductionMutationOperator = typeof ProductionMutationOperator.Type;
+
+/** Engine-derived single-site edit replayed from recorded production text. */
+export const ProductionMutation = Schema.Struct({
+  path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024)),
+  operator: ProductionMutationOperator,
+  line: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  /** Digest of the mutated file text, never of model-written content. */
+  fileDigest: sha256,
+});
+export type ProductionMutation = typeof ProductionMutation.Type;
+
 /**
  * Controlled violating production variant used only to establish protection loss independently.
  * Paths are replayed from a recorded snapshot; model-written production bytes are never accepted.
+ * A mutant names an engine-derived single-site edit instead of the snapshot's recorded bytes.
  */
 export const ProductionVariant = Schema.Struct({
   version: Schema.Literal(1),
@@ -37,6 +55,9 @@ export const ProductionVariant = Schema.Struct({
   paths: Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024))).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(64),
+  ),
+  mutations: Schema.optionalKey(
+    Schema.Array(ProductionMutation).check(Schema.isMinLength(1), Schema.isMaxLength(8)),
   ),
 });
 export type ProductionVariant = typeof ProductionVariant.Type;

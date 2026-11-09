@@ -32,6 +32,7 @@ interface FixtureOptions {
   readonly candidateType?: C.Candidate["type"];
   readonly edits?: number;
   readonly withProductionVariant?: boolean;
+  readonly productionVariantIds?: ReadonlyArray<C.ArtifactId>;
   readonly scenarios?: Readonly<Record<string, Status>>;
   readonly applicability?: Policy.RequirementApplicability;
 }
@@ -110,6 +111,9 @@ const setup = async (options: FixtureOptions = {}) => {
   });
   await rig.run(rig.store.putCandidate(job.id, candidate));
   const submittedDigest = Intervention.productionDigest(snapshots[1]!);
+  const variants =
+    options.productionVariantIds ??
+    (options.withProductionVariant ? [C.ArtifactId.make("production-variant")] : []);
   const edits: Investigator.RecordedTestEdit[] = [];
   for (let index = 0; index < (options.edits ?? 1); index++) {
     const patchId = C.ArtifactId.make(`patch-${index}`);
@@ -131,10 +135,8 @@ const setup = async (options: FixtureOptions = {}) => {
     edits.push({
       patchArtifactId: patchId,
       testArtifactId: C.ArtifactId.make("test-current"),
-      witnessArtifactId: options.withProductionVariant ? C.ArtifactId.make("test-witness") : null,
-      productionVariantArtifactId: options.withProductionVariant
-        ? C.ArtifactId.make("production-variant")
-        : null,
+      witnessArtifactId: variants.length > 0 ? C.ArtifactId.make("test-witness") : null,
+      productionVariantArtifactIds: variants,
     });
   }
   const counters = {
@@ -291,6 +293,59 @@ it("protection_only_established_with_negative_control", async () => {
     expect(fixture.counters.submittedProductionCalls).toBe(2);
     expect(fixture.counters.productionVariantCalls).toBe(3);
     expect(fixture.counters.calls).toBe(5);
+  } finally {
+    await fixture.rig.dispose();
+  }
+});
+
+it("protection_only_established_with_mutant_and_negative_control", async () => {
+  const first = C.ArtifactId.make("mutant-one");
+  const second = C.ArtifactId.make("mutant-two");
+  const fixture = await setup({
+    candidateType: "test_protection_loss",
+    productionVariantIds: [first, second],
+    scenarios: {
+      // The unmodified production passes the submitted-before and weakened head checks.
+      "test-current|test-intervention-patch-0|-": "passed",
+      "test-witness|-|-": "passed",
+      // The first mutant survives the base tests; the second is killed by them.
+      "test-witness|-|mutant-one": "passed",
+      "test-witness|-|mutant-two": "failed",
+      "test-current|-|mutant-two": "passed",
+      "test-current|test-intervention-patch-0|mutant-two": "failed",
+    },
+  });
+  try {
+    const result = await fixture.runInvestigation();
+    expect(result.kind).toBe("protection_only");
+    expect(result.observationIds).toHaveLength(6);
+    expect(fixture.counters.submittedProductionCalls).toBe(2);
+    expect(fixture.counters.productionVariantCalls).toBe(4);
+    expect(fixture.counters.calls).toBe(6);
+    expect(result.limitations.join(" ")).toContain("not killed by the submitted-before tests");
+  } finally {
+    await fixture.rig.dispose();
+  }
+});
+
+it("mutant_not_killed_by_base_tests_is_rejected", async () => {
+  const fixture = await setup({
+    candidateType: "test_protection_loss",
+    productionVariantIds: [C.ArtifactId.make("surviving-mutant")],
+    scenarios: {
+      "test-current|test-intervention-patch-0|-": "passed",
+      "test-witness|-|-": "passed",
+      // The submitted-before test passes on the mutant, so it does not violate the rule.
+      "test-witness|-|surviving-mutant": "passed",
+    },
+  });
+  try {
+    const result = await fixture.runInvestigation();
+    expect(result.kind).toBe("inconclusive");
+    expect(result.kind).not.toBe("protection_only");
+    expect(result.observationIds).toHaveLength(3);
+    expect(fixture.counters.calls).toBe(3);
+    expect(result.limitations.join(" ")).toContain("not killed by the submitted-before tests");
   } finally {
     await fixture.rig.dispose();
   }

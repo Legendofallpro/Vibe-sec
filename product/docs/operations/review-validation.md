@@ -85,7 +85,9 @@ area, and `REVIEW_WORKER_IMAGE`. Each run uses a copy of the database and remove
 Paid runs are billed to the Go plan. Delete `go-account/` when you no longer need it.
 
 `T3_REVIEW_E2E_SCENARIO` selects the throwaway repository: `ownership` (default),
-`protection-only`, or `current-defect`. `protection-only` changes only the test, so the
-engine has no recorded production variant to replay and records an explicit inconclusive
-protection assessment with that limitation rather than a silent pass. `current-defect`
-removes both the production check and the test assertion.
+`protection-only`, or `current-defect`. `protection-only` changes only the test, so the engine
+derives deterministic single-site mutants of the production file named by the finding's source
+refs and replays them to establish the violation independently. If no mutant is killed by the
+submitted-before tests, it records an explicit inconclusive protection assessment with that
+limitation rather than a silent pass. `current-defect` removes both the production check and the
+test assertion.

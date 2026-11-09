@@ -2,6 +2,7 @@ import * as C from "@t3tools/contracts";
 import { Effect, Schema } from "effect";
 import * as Store from "../ReviewStore.ts";
 import * as Result from "../worker/VitestResult.ts";
+import * as Mutants from "./Mutants.ts";
 import * as Intervention from "./TestIntervention.ts";
 
 /** Bounded set of recorded production paths replayed as one violating variant. */
@@ -35,49 +36,35 @@ export const effectiveProductionFiles = (
   return [...effective.values()].sort((first, second) => first.path.localeCompare(second.path));
 };
 
-/**
- * Record the earlier snapshot's changed production files as a variant of the submitted snapshot.
- * Nothing here is model-authored: every path and byte is read from registered snapshots later.
- */
-export const record = Effect.fn("ProductionVariant.record")(function* (
+const sourcePath = (content: C.JsonObject) =>
+  typeof content.path === "string" && typeof content.text === "string" ? content.path : null;
+
+/** Production paths named by the focused finding's readable source refs, candidate path first. */
+const sourcePaths = Effect.fnUntraced(function* (
+  store: Store.ReviewStore["Service"],
+  candidate: C.Candidate,
+) {
+  const paths: string[] = [];
+  for (const id of candidate.sourceArtifactIds) {
+    const artifact = yield* store.getArtifact(id);
+    if (!artifact || artifact.kind !== "source") continue;
+    const path = sourcePath(artifact.content);
+    if (path !== null) paths.push(path);
+  }
+  // A candidate without readable source refs still names its own production path.
+  if (paths.length === 0) paths.push(candidate.path);
+  const unique = [...new Set(paths)].sort((first, second) => first.localeCompare(second));
+  return candidate.path && unique.includes(candidate.path)
+    ? [candidate.path, ...unique.filter((path) => path !== candidate.path)]
+    : unique;
+});
+
+const register = Effect.fnUntraced(function* (
   store: Store.ReviewStore["Service"],
   job: C.ReviewJob,
   submitted: C.SourceSnapshot,
-  candidatePath: string,
+  content: C.ProductionVariant,
 ) {
-  const base = yield* store.getSnapshot(job.baseSnapshotId);
-  if (!base || base.repositoryId !== job.input.repositoryId)
-    return yield* denied("The recorded base snapshot is unavailable for this review.");
-  const submittedPaths = new Map(submitted.files.map((file) => [file.path, file]));
-  const changed = base.files
-    .filter((file) => {
-      if (file.kind !== "file" || Intervention.isTestPath(file.path)) return false;
-      const current = submittedPaths.get(file.path);
-      // Replacing a submitted symlink would leave the job layout type ambiguous.
-      if (current && current.kind !== "file") return false;
-      return (
-        !current ||
-        current.digest !== file.digest ||
-        current.mode !== file.mode ||
-        current.kind !== file.kind
-      );
-    })
-    .map((file) => file.path)
-    .sort((first, second) => first.localeCompare(second));
-  // The candidate's own production file is the scenario under investigation; keep it first.
-  const ordered = changed.includes(candidatePath)
-    ? [candidatePath, ...changed.filter((path) => path !== candidatePath)]
-    : changed;
-  const paths = ordered.slice(0, MAX_PRODUCTION_VARIANT_FILES);
-  if (paths.length === 0) return null;
-  const files = effectiveProductionFiles(submitted, base, paths);
-  const productionDigest = Intervention.productionDigest({ ...submitted, files });
-  const content: C.ProductionVariant = {
-    version: 1,
-    sourceSnapshotId: base.id,
-    productionDigest,
-    paths,
-  };
   const digest = Result.digest(Result.canonicalJson(content));
   const id = productionVariantArtifactId(job.id, digest);
   const existing = yield* store.getArtifact(id);
@@ -100,4 +87,87 @@ export const record = Effect.fn("ProductionVariant.record")(function* (
     digest,
   });
   return id;
+});
+
+/**
+ * Record the earlier snapshot's changed production files as a variant of the submitted snapshot.
+ * When production did not change, derive a bounded set of deterministic single-site mutants of
+ * the production files the focused finding's source refs name. Nothing here is model-authored:
+ * paths and bytes come from registered snapshots, and mutations are engine-owned edits.
+ */
+export const record = Effect.fn("ProductionVariant.record")(function* (
+  store: Store.ReviewStore["Service"],
+  job: C.ReviewJob,
+  submitted: C.SourceSnapshot,
+  candidate: C.Candidate,
+  readText: (path: string) => Effect.Effect<string | null> = () => Effect.succeed(null),
+) {
+  const base = yield* store.getSnapshot(job.baseSnapshotId);
+  if (!base || base.repositoryId !== job.input.repositoryId)
+    return yield* denied("The recorded base snapshot is unavailable for this review.");
+  const submittedPaths = new Map(submitted.files.map((file) => [file.path, file]));
+  const changed = base.files
+    .filter((file) => {
+      if (file.kind !== "file" || Intervention.isTestPath(file.path)) return false;
+      const current = submittedPaths.get(file.path);
+      // Replacing a submitted symlink would leave the job layout type ambiguous.
+      if (current && current.kind !== "file") return false;
+      return (
+        !current ||
+        current.digest !== file.digest ||
+        current.mode !== file.mode ||
+        current.kind !== file.kind
+      );
+    })
+    .map((file) => file.path)
+    .sort((first, second) => first.localeCompare(second));
+  // The candidate's own production file is the scenario under investigation; keep it first.
+  const ordered = changed.includes(candidate.path)
+    ? [candidate.path, ...changed.filter((path) => path !== candidate.path)]
+    : changed;
+  const paths = ordered.slice(0, MAX_PRODUCTION_VARIANT_FILES);
+  if (paths.length > 0) {
+    const files = effectiveProductionFiles(submitted, base, paths);
+    return [
+      yield* register(store, job, submitted, {
+        version: 1,
+        sourceSnapshotId: base.id,
+        productionDigest: Intervention.productionDigest({ ...submitted, files }),
+        paths,
+      }),
+    ];
+  }
+  const recorded = new Map(base.files.map((file) => [file.path, file]));
+  const ids: C.ArtifactId[] = [];
+  for (const path of yield* sourcePaths(store, candidate)) {
+    if (ids.length >= Mutants.MAX_MUTANTS) break;
+    if (Intervention.isTestPath(path) || !Mutants.isMutablePath(path)) continue;
+    const entry = recorded.get(path);
+    const current = submittedPaths.get(path);
+    if (!entry || entry.kind !== "file" || !current || current.kind !== "file") continue;
+    const text = yield* readText(path);
+    if (text === null) continue;
+    for (const mutant of Mutants.generate({ path, text })) {
+      if (ids.length >= Mutants.MAX_MUTANTS) break;
+      const effective = new Map(submitted.files.map((file) => [file.path, file]));
+      effective.set(path, { ...entry, digest: mutant.digest });
+      ids.push(
+        yield* register(store, job, submitted, {
+          version: 1,
+          sourceSnapshotId: base.id,
+          productionDigest: Intervention.productionDigest({
+            ...submitted,
+            files: [...effective.values()].sort((first, second) =>
+              first.path.localeCompare(second.path),
+            ),
+          }),
+          paths: [path],
+          mutations: [
+            { path, operator: mutant.operator, line: mutant.line, fileDigest: mutant.digest },
+          ],
+        }),
+      );
+    }
+  }
+  return ids;
 });
