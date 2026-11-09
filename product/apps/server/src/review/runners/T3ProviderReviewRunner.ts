@@ -318,7 +318,10 @@ const make = Effect.gen(function* () {
           if (!accepted) return yield* unavailable();
           // Native startup can outlive the preparation vocabulary. Revalidate before granting source or sending text.
           yield* input.registerSelected(task, connection.id, connection.bindingIdentity);
-          const text = instructions + Result.canonicalJson(yield* input.context(task));
+          const guidance = input.securityGuidance ? yield* input.securityGuidance(task) : "";
+          const text =
+            Runner.securityInstructions(instructions, guidance) +
+            Result.canonicalJson(yield* input.context(task));
           yield* currentLease.admit;
           const events = yield* current.events.pipe(
             Stream.takeUntil((event) => event.type === "terminal"),

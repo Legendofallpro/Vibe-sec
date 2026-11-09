@@ -94,14 +94,6 @@ const ownerSchema = Schema.Struct({
   taskId: C.TaskId,
   attemptId: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$/)),
 });
-const inventory = Tools.toolDefinitions.map((tool) => ({
-  name: tool.name,
-  description: tool.description,
-  inputSchema: Tools.inputSchema(tool.schema),
-}));
-const inventoryDigest = NodeCrypto.createHash("sha256")
-  .update(Result.canonicalJson(inventory))
-  .digest("hex");
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(C.JsonObject));
 const placeholder: C.JsonObject = {
   content: [{ type: "text", text: "Review tool did not complete; do not retry this request." }],
@@ -116,6 +108,18 @@ const make = Effect.gen(function* () {
       const owner = yield* Runner.decode(ownerSchema, input.owner);
       if (owner.taskId !== task.id || owner.reviewId !== task.reviewId || input.signal.aborted)
         return yield* authorityDenied();
+      // The adapted marker is the engine-granted guidance artifact; repository text cannot add it.
+      const definitions = Tools.toolDefinitionsFor(
+        task.contextArtifactIds.some((id) => String(id).startsWith("security-guidance-")),
+      );
+      const inventory = definitions.map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: Tools.inputSchema(tool.schema),
+      }));
+      const inventoryDigest = NodeCrypto.createHash("sha256")
+        .update(Result.canonicalJson(inventory))
+        .digest("hex");
       const identity = Result.canonicalJson({ owner, task });
       const sameAuthority = () => {
         try {
@@ -244,7 +248,7 @@ const make = Effect.gen(function* () {
             try: () => Spec.parseMcpCall(message.params),
             catch: transportFailure,
           });
-          const definition = Tools.toolDefinitions.find((tool) => tool.name === parameters.name);
+          const definition = definitions.find((tool) => tool.name === parameters.name);
           if (!definition) return { status: 403 };
           return yield* toolLock.withPermit(
             Effect.gen(function* () {

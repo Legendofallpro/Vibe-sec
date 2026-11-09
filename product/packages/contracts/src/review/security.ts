@@ -167,3 +167,10 @@ export const SecurityHypothesis = Schema.Struct({
   coverageUnitIds: Schema.Array(CoverageUnitId),
 });
 export type SecurityHypothesis = typeof SecurityHypothesis.Type;
+
+/** The model-facing structured result. The engine validates it again before any ledger write. */
+export const SecurityProposal = Schema.Struct({
+  coverageUpdates: Schema.Array(CoverageUpdateProposal).check(Schema.isMaxLength(64)),
+  hypotheses: Schema.Array(SecurityHypothesis).check(Schema.isMaxLength(64)),
+});
+export type SecurityProposal = typeof SecurityProposal.Type;

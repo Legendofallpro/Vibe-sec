@@ -4,7 +4,8 @@ import { Schema } from "effect";
 import * as Runner from "./ReviewRunner.ts";
 import * as Tools from "./ReviewToolDefinitions.ts";
 
-type ReviewToolName = (typeof Tools.toolDefinitions)[number]["name"];
+const allTools = Tools.toolDefinitionsFor(true);
+type ReviewToolName = (typeof allTools)[number]["name"];
 const unsupported = () =>
   Runner.error("SCHEMA_UNSUPPORTED", "The DeepSeek tool schema is unsupported.");
 const invalid = () =>
@@ -22,8 +23,27 @@ const wireCheck = Schema.Struct({
   ]),
 });
 const decodeWireCheck = Schema.decodeUnknownSync(wireCheck, { onExcessProperty: "error" });
+// The strict dialect has no null type, so the nullable preventing control travels tagged.
+const wireSecurity = Schema.Struct({
+  ...C.SecurityProposal.fields,
+  hypotheses: Schema.Array(
+    Schema.Struct({
+      ...C.SecurityHypothesis.fields,
+      strongestPreventingControl: Schema.Union([
+        Schema.Struct({ mode: Schema.Literal("none") }),
+        Schema.Struct({
+          mode: Schema.Literal("control"),
+          summary: Schema.String,
+          sourceRefs: Schema.Array(C.SourceRef),
+        }),
+      ]),
+    }),
+  ),
+});
+const decodeWireSecurity = Schema.decodeUnknownSync(wireSecurity, { onExcessProperty: "error" });
+const decodeSecurity = Schema.decodeUnknownSync(C.SecurityProposal, { onExcessProperty: "error" });
 const toolDecoders = new Map(
-  Tools.toolDefinitions.map((tool) => [
+  allTools.map((tool) => [
     tool.name,
     Schema.decodeUnknownSync(tool.schema, { onExcessProperty: "error" }),
   ]),
@@ -56,7 +76,7 @@ export const projectTool = (
   readonly removedConstraints: ReadonlyArray<string>;
   readonly mappingVersion: 1;
 } => {
-  if (!Tools.toolDefinitions.some((tool) => tool.name === toolName)) throw unsupported();
+  if (!allTools.some((tool) => tool.name === toolName)) throw unsupported();
   const root = { ...schema };
   if (root.type !== "object" || root.anyOf !== undefined || root.$ref !== undefined)
     throw unsupported();
@@ -70,6 +90,8 @@ export const projectTool = (
       variant: object(Tools.inputSchema(wireCheck).properties).variant!,
     };
   }
+  if (toolName === "security_propose")
+    root.properties = object(Tools.inputSchema(wireSecurity).properties);
   if (toolName === "finding_submit") {
     const properties = object(root.properties);
     if (properties.semanticLocation !== undefined) {
@@ -227,6 +249,22 @@ export const mapToolArguments = (toolName: ReviewToolName, wireArgs: unknown): C
         ...value,
         variant: value.variant.mode === "none" ? null : value.variant.source,
       });
+    }
+    if (toolName === "security_propose") {
+      const value = decodeWireSecurity(wireArgs);
+      // Re-decode through the original contract so trimmed and non-empty rules still hold.
+      return Runner.json(
+        decodeSecurity({
+          ...value,
+          hypotheses: value.hypotheses.map(({ strongestPreventingControl: control, ...rest }) => ({
+            ...rest,
+            strongestPreventingControl:
+              control.mode === "none"
+                ? null
+                : { summary: control.summary, sourceRefs: control.sourceRefs },
+          })),
+        }),
+      );
     }
     const decode = toolDecoders.get(toolName);
     if (!decode) throw invalid();

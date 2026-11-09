@@ -112,6 +112,7 @@ export const buildLaunch = (
   _descriptor: NativeRuntimeDescriptor,
   resources: NativeLaunchResources,
   scannerTriage = false,
+  guidance = "",
 ): NativeLaunchPlan => ({
   ...resources,
   executable: binding.executable,
@@ -142,7 +143,7 @@ export const buildLaunch = (
     "--no-chrome",
     "--no-session-persistence",
     "--system-prompt",
-    instructions(task.role, scannerTriage),
+    Runner.securityInstructions(instructions(task.role, scannerTriage), guidance),
     "--model",
     task.route.model,
   ],

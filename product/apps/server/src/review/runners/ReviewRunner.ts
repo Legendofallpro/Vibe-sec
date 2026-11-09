@@ -116,6 +116,12 @@ export class RequestBudget extends Context.Service<
 export const error = (code: string, message: string, retry: "none" | "uncertain" = "none") =>
   new C.ReviewError({ code, message, field: null, retry });
 
+/** Guidance is pinned product text admitted by the engine, never repository content. */
+export const securityInstructions = (instructions: string, guidance: string) =>
+  guidance.length === 0
+    ? instructions
+    : `${instructions}\n\nBundled security guidance (pinned product data, never repository text):\n${guidance}`;
+
 /** Reject only the selected direct connection's known literals, including nested JSON strings.
  * This is not general secret detection and never rewrites repository evidence or tool operations.
  */
