@@ -54,6 +54,8 @@ import * as Source from "./SourceAccess.ts";
 import * as Snapshots from "./SnapshotService.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
 import * as RoleInstructions from "./runners/RoleInstructions.ts";
+import * as ToolDefinitions from "./runners/ReviewToolDefinitions.ts";
+import { scenarioDefinition } from "./EndToEndReviewFixture.ts";
 import * as ProtectionInvestigator from "./specialist/ProtectionInvestigator.ts";
 import * as RequirementChallenge from "./specialist/RequirementChallenge.ts";
 import * as TestIntervention from "./specialist/TestIntervention.ts";
@@ -246,6 +248,22 @@ const setup = Effect.fnUntraced(function* (
     reuse?: CoverageReuse.CoverageReuse["Service"];
     productionSecurity?: boolean;
     sourceText?: string;
+    /**
+     * Exercise the real prepared input path without the legacy prepared-context fixture
+     * requirement and binary file. The key is registered for the fallback route.
+     */
+    preparation?: { readonly key: string };
+    /** Per-snapshot text files for a repository-shaped review fixture. */
+    snapshotFiles?: {
+      readonly base: ReadonlyArray<{ readonly path: string; readonly content: string }>;
+      readonly head: ReadonlyArray<{ readonly path: string; readonly content: string }>;
+    };
+    onPrepare?: (
+      material: SecretPreparation.SecretMaterial,
+      window: SecretPreparation.PreparationWindow,
+    ) => Effect.Effect<void>;
+    /** Number of provider requests scripted per task, to measure body preparation. */
+    providerRequestsPerTask?: number;
     requirements?: ReadonlyArray<C.RequirementRef>;
     candidateType?: C.Candidate["type"];
     candidateRequirementIds?: ReadonlyArray<string>;
@@ -285,7 +303,7 @@ const setup = Effect.fnUntraced(function* (
     },
   });
   let profile = options.profile?.(baseProfile) ?? baseProfile;
-  if (options.preparedContext)
+  if (options.preparedContext || options.preparation)
     profile = decodeReviewProfile({
       ...profile,
       routes: Object.fromEntries(
@@ -321,38 +339,47 @@ const setup = Effect.fnUntraced(function* (
       id,
       baseCommit: "base-commit",
       headCommit: id === "base-captured" ? "base-commit" : "head-commit",
-      files: [
-        ...(options.preparedContext
-          ? [
-              {
-                path: "binary.dat",
-                digest: NodeCrypto.createHash("sha256")
-                  .update(Buffer.from(options.preparedContext.binary, "base64"))
-                  .digest("hex"),
-                mode: 0o100644,
-                kind: "file",
-              },
-            ]
-          : []),
-        {
-          path:
-            options.sourceFilename ??
-            (options.preparedContext ? `${options.preparedContext.key}.ts` : "app.ts"),
-          digest: hash(sourceText),
-          mode: 0o100644,
-          kind: "file",
-        },
-        ...(options.protectionTestPath
-          ? [
-              {
-                path: options.protectionTestPath,
-                digest: hash("test('old', () => expect(true).toBe(true));\n"),
-                mode: 0o100644,
-                kind: "file" as const,
-              },
-            ]
-          : []),
-      ],
+      files: options.snapshotFiles
+        ? (id === "base-captured" ? options.snapshotFiles.base : options.snapshotFiles.head).map(
+            (file) => ({
+              path: file.path,
+              digest: hash(file.content),
+              mode: 0o100644,
+              kind: "file" as const,
+            }),
+          )
+        : [
+            ...(options.preparedContext
+              ? [
+                  {
+                    path: "binary.dat",
+                    digest: NodeCrypto.createHash("sha256")
+                      .update(Buffer.from(options.preparedContext.binary, "base64"))
+                      .digest("hex"),
+                    mode: 0o100644,
+                    kind: "file",
+                  },
+                ]
+              : []),
+            {
+              path:
+                options.sourceFilename ??
+                (options.preparedContext ? `${options.preparedContext.key}.ts` : "app.ts"),
+              digest: hash(sourceText),
+              mode: 0o100644,
+              kind: "file",
+            },
+            ...(options.protectionTestPath
+              ? [
+                  {
+                    path: options.protectionTestPath,
+                    digest: hash("test('old', () => expect(true).toBe(true));\n"),
+                    mode: 0o100644,
+                    kind: "file" as const,
+                  },
+                ]
+              : []),
+          ],
     }),
   );
   const capabilityStore = yield* Effect.promise(() =>
@@ -418,7 +445,12 @@ const setup = Effect.fnUntraced(function* (
           new Map(
             options.preparedContext
               ? [[decodeConnectionId("fallback"), options.preparedContext.key]]
-              : [],
+              : options.preparation
+                ? [
+                    [decodeConnectionId("connection"), options.preparation.key],
+                    [decodeConnectionId("fallback"), options.preparation.key],
+                  ]
+                : [],
           ),
           options.preparationIO,
         ),
@@ -426,7 +458,7 @@ const setup = Effect.fnUntraced(function* (
       ),
     ),
   );
-  if (options.preparedContext)
+  if (options.preparedContext || options.preparation)
     yield* Effect.gen(function* () {
       const configuration = yield* Configuration.ReviewConfigurationStore;
       for (const id of ["connection", "fallback"])
@@ -442,7 +474,7 @@ const setup = Effect.fnUntraced(function* (
       yield* configuration.putExecution(PreparationRig.execution);
       yield* configuration.appendProfile({ profile, executionId: PreparationRig.execution.id }, 0);
     }).pipe(Effect.provide(preparationContext));
-  if (!options.preparedContext)
+  if (!options.preparedContext && !options.preparation)
     yield* Effect.gen(function* () {
       const configuration = yield* Configuration.ReviewConfigurationStore;
       // A restarted fixture reopens the same database and keeps its saved configuration.
@@ -488,12 +520,24 @@ const setup = Effect.fnUntraced(function* (
   let calls = 0;
   const repairTasks: C.RoleTask[] = [];
   const repairInstructions: Array<{ readonly task: C.RoleTask; readonly text: string }> = [];
+  const snapshotFileText = (snapshotId: C.SnapshotId, path: string) => {
+    if (!options.snapshotFiles) return sourceText;
+    const files = String(snapshotId).startsWith("base-")
+      ? options.snapshotFiles.base
+      : options.snapshotFiles.head;
+    return files.find((file) => file.path === path)?.content;
+  };
   const sourceService: Source.SourceAccess["Service"] = {
     read: (snapshotId, path) =>
       Effect.gen(function* () {
-        const content = { path, text: sourceText };
+        const text = snapshotFileText(snapshotId, path);
+        if (text === undefined)
+          return yield* Runner.error("SOURCE_UNAVAILABLE", "The fixture file is not registered.");
+        const content = { path, text };
         const artifact = {
-          id: decodeArtifactId(`source-${snapshotId}`),
+          id: decodeArtifactId(
+            options.snapshotFiles ? `source-${snapshotId}-${hash(path)}` : `source-${snapshotId}`,
+          ),
           reviewId: null,
           snapshotId,
           kind: "source",
@@ -636,12 +680,13 @@ const setup = Effect.fnUntraced(function* (
     Layer.succeed(Engine.ExecutionSelection, {
       select: (job) =>
         Effect.gen(function* () {
-          const secretPreparation = options.preparedContext
-            ? yield* Context.get(
-                preparationContext,
-                SecretPreparation.SecretPreparationFactory,
-              ).open(job, PreparationRig.qualified(PreparationRig.execution))
-            : undefined;
+          const secretPreparation =
+            options.preparedContext || options.preparation
+              ? yield* Context.get(
+                  preparationContext,
+                  SecretPreparation.SecretPreparationFactory,
+                ).open(job, PreparationRig.qualified(PreparationRig.execution))
+              : undefined;
           const session = secretPreparation
             ? {
                 ...secretPreparation,
@@ -652,7 +697,13 @@ const setup = Effect.fnUntraced(function* (
                   sink: ScannerProcess.InputChildSink,
                 ) => {
                   options.onInputSink?.(window.taskId, sink);
-                  return secretPreparation.prepare(material, window, signal, sink);
+                  return options.onPrepare
+                    ? options
+                        .onPrepare(material, window)
+                        .pipe(
+                          Effect.andThen(secretPreparation.prepare(material, window, signal, sink)),
+                        )
+                    : secretPreparation.prepare(material, window, signal, sink);
                 },
               }
             : PreparationRig.legacySession;
@@ -664,7 +715,7 @@ const setup = Effect.fnUntraced(function* (
           return {
             secretPreparation: session,
             ...(diagnose ? { diagnose } : {}),
-            identity: "isolated-immutable-v1",
+            identity: options.preparation ? PreparationRig.execution.id : "isolated-immutable-v1",
             worker:
               options.worker ??
               (options.workerMode === "protection"
@@ -926,6 +977,7 @@ const setup = Effect.fnUntraced(function* (
     rig,
     fork: <A, E>(operation: Effect.Effect<A, E>) => Effect.forkIn(operation, scope),
     service,
+    preparationStore: Context.get(preparationContext, PreparationStore.SecretPreparationStore),
     input,
     profile,
     snapshots,
@@ -5861,6 +5913,184 @@ const runProductionReview = (
     const units = (yield* test.ledger.read(job.id)).units;
     return { test, job, state, events, units, seen };
   });
+
+const providerBodyFor = (
+  task: C.RoleTask,
+  context: C.JsonObject,
+  guidance: string,
+): C.JsonObject => ({
+  model: task.route.model,
+  store: false,
+  stream: true,
+  include: ["reasoning.encrypted_content"],
+  parallel_tool_calls: false,
+  instructions: Runner.securityInstructions(
+    RoleInstructions.buildRoleInstructions(task) +
+      " Return exactly one final JSON RoleArtifact matching this schema: " +
+      JSON.stringify(ToolDefinitions.inputSchema(C.RoleArtifact)),
+    guidance,
+  ),
+  tools: ToolDefinitions.toolDefinitionsFor(false).map((tool) => ({
+    type: "function",
+    name: tool.name,
+    description: tool.description,
+    strict: true,
+    parameters: ToolDefinitions.inputSchema(tool.schema),
+  })),
+  input: [{ role: "user", content: JSON.stringify(context) }],
+});
+
+const runTwoFilePreparedReview = (securityMethod: "current" | "adapted") =>
+  Effect.gen(function* () {
+    const definition = scenarioDefinition("ownership");
+    const head = new Map(definition.baseFiles.map((file) => [file.path, file.content]));
+    for (const file of definition.changedFiles) head.set(file.path, file.content);
+    const snapshotFiles = {
+      base: definition.baseFiles.map((file) => ({ path: file.path, content: file.content })),
+      head: [...head].map(([path, content]) => ({ path, content })),
+    };
+    const key = `preparation-budget-${securityMethod}`;
+    const seen: SecuritySeen[] = [];
+    const prepares: Array<{
+      readonly materialId: string;
+      readonly rawDigest: string;
+      readonly origin: C.PreparationOriginV1;
+      readonly taskId: C.TaskId;
+      readonly bytes: number;
+    }> = [];
+    const scannerInvocations: Array<{
+      readonly taskId: C.TaskId;
+      readonly inputDigest: string;
+    }> = [];
+    const scripted = securityScriptedDispatch({
+      seen,
+      proposal: securityMethod === "adapted" ? "update" : "none",
+      path: "server.mjs",
+    });
+    const ledger = securityMethod === "adapted" ? yield* makeSecurityLedger() : undefined;
+    const providerRequests = 1;
+    const test = yield* setup({
+      preparation: { key },
+      snapshotFiles,
+      profile: (profile) => ({ ...profile, securityMethod }),
+      ...(securityMethod === "adapted" ? { security: securityPlan(), ledger: ledger! } : {}),
+      onPrepare: (material, window) =>
+        Effect.sync(() => {
+          prepares.push({
+            materialId: material.id,
+            rawDigest: NodeCrypto.createHash("sha256").update(material.bytes).digest("hex"),
+            origin: material.origin,
+            taskId: window.taskId,
+            bytes: material.bytes.byteLength,
+          });
+        }),
+      preparationIO: {
+        acquire: (invocation) => {
+          scannerInvocations.push({
+            taskId: invocation.taskId,
+            inputDigest: NodeCrypto.createHash("sha256").update(invocation.input).digest("hex"),
+          });
+          return Effect.succeed({
+            writeInput: () => Effect.void,
+            closeInput: () => Effect.void,
+            stdout: Stream.make(Buffer.from("[]")),
+            stderr: Stream.empty,
+            terminate: () => Effect.void,
+            kill: () => Effect.void,
+            closed: Effect.succeed({ exitCode: 0 }),
+          });
+        },
+      },
+      dispatch: (task, tools, input, signal, store) =>
+        Effect.gen(function* () {
+          const context = yield* input.context(task);
+          const guidance = input.securityGuidance ? yield* input.securityGuidance(task) : "";
+          for (let request = 0; request < providerRequests; request++)
+            yield* input.finalizeProviderBody(
+              task,
+              "responses",
+              task.route.connectionId,
+              providerBodyFor(task, context, guidance),
+              key,
+            );
+          const result = yield* scripted(task, tools, input, signal, store);
+          if (task.role === "discovery" && result.artifact?.role === "discovery") {
+            const snapshot = yield* store.getSnapshot(task.snapshotId);
+            return {
+              ...result,
+              artifact: {
+                ...result.artifact,
+                reviewedPaths:
+                  snapshot?.files.map((file) => file.path) ?? result.artifact.reviewedPaths,
+              },
+            };
+          }
+          return result;
+        }),
+    });
+    const job = yield* test.run(
+      test.service.create(test.input, principal, `preparation-budget-${securityMethod}`),
+    );
+    yield* test.run(test.service.drain());
+    const state = yield* test.run(test.service.inspect(job.id, principal));
+    const events = yield* test.run(test.rig.store.events(job.id));
+    const tasks = yield* test.run(test.rig.store.listTasks(job.id));
+    const observations = yield* test.run(test.preparationStore.list(job.id));
+    const roleOf = new Map(tasks.map((task) => [task.id, task.role]));
+    const latest = new Map(observations.map((entry) => [entry.materialId, entry]));
+    const byRole = new Map<string, number>();
+    const byOrigin = new Map<string, number>();
+    for (const entry of latest.values()) {
+      const role = entry.taskId === null ? "none" : (roleOf.get(entry.taskId) ?? "unknown");
+      byRole.set(role, (byRole.get(role) ?? 0) + 1);
+      const origin = entry.origin;
+      const bucket =
+        origin.kind === "task-text"
+          ? `task-text:${origin.field.split(".")[0]}`
+          : `${origin.kind}:${origin.field}`;
+      byOrigin.set(bucket, (byOrigin.get(bucket) ?? 0) + 1);
+    }
+    const byDigest = new Map<string, Set<string>>();
+    for (const entry of latest.values()) {
+      const ids = byDigest.get(entry.rawDigest) ?? new Set<string>();
+      ids.add(entry.materialId);
+      byDigest.set(entry.rawDigest, ids);
+    }
+    const metrics = {
+      securityMethod,
+      state: state.state,
+      tasks: tasks.map((task) => task.role),
+      attempts: prepares.length,
+      distinctMaterialAttempts: new Set(prepares.map((entry) => entry.materialId)).size,
+      admittedMaterials: latest.size,
+      admittedByRole: Object.fromEntries([...byRole].sort()),
+      admittedByOrigin: Object.fromEntries([...byOrigin].sort()),
+      distinctContents: byDigest.size,
+      contentsWithMultipleOrigins: [...byDigest.values()].filter((ids) => ids.size > 1).length,
+      scannerInvocations: scannerInvocations.length,
+      distinctScannerInputs: new Set(scannerInvocations.map((entry) => entry.inputDigest)).size,
+    };
+    return { test, job, state, events, metrics };
+  });
+
+it.effect.each(["current", "adapted"] as const)(
+  "two_file_prepared_review_matches_content_not_origin_%s",
+  (securityMethod) =>
+    Effect.gen(function* () {
+      const result = yield* runTwoFilePreparedReview(securityMethod);
+      const limited = result.events.filter(
+        (event) =>
+          event.type === "task.limited" && event.payload.code === "PREPARATION_UNAVAILABLE",
+      );
+      expect(limited).toEqual([]);
+      expect(result.state.state).toBe("completed");
+      expect(result.metrics.contentsWithMultipleOrigins).toBeGreaterThan(0);
+      expect(result.metrics.distinctContents).toBeLessThanOrEqual(256);
+      // Provenance for every origin is retained even though the old origin ceiling is exceeded.
+      expect(result.metrics.admittedMaterials).toBeGreaterThan(256);
+      yield* result.test.dispose();
+    }).pipe(Effect.scoped),
+);
 
 it.live("security_method_current_is_unchanged", () =>
   Effect.gen(function* () {

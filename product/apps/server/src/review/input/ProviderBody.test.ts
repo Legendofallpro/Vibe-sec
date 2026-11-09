@@ -333,23 +333,24 @@ it.effect.each(["units", "bytes"] as const)(
       Effect.gen(function* () {
         yield* selected(input, task);
         const context = yield* input.context(task);
-        const content = Array.from({ length: limit === "units" ? 80 : 70 }, (_, index) => ({
-          type: "output_text",
-          text:
-            limit === "units"
-              ? `ordinary provider text ${index}`
-              : `${index}:` + "x".repeat(31000) + "\n" + "y".repeat(31000),
-          annotations: [],
-        }));
-        const body = responseBody(task, context, [
-          {
-            type: "message",
-            id: "bounded-history",
-            role: "assistant",
-            status: "completed",
-            content,
-          },
-        ]);
+        // Caps count distinct content, so each round carries new history rather than a resend.
+        const bodyFor = (round: number) =>
+          responseBody(task, context, [
+            {
+              type: "message",
+              id: "bounded-history",
+              role: "assistant",
+              status: "completed",
+              content: Array.from({ length: limit === "units" ? 80 : 70 }, (_, index) => ({
+                type: "output_text",
+                text:
+                  limit === "units"
+                    ? `ordinary provider text ${round}-${index}`
+                    : `${round}-${index}:` + "x".repeat(31000) + "\n" + "y".repeat(31000),
+                annotations: [],
+              })),
+            },
+          ]);
         let successes = 0;
         let failure: C.ReviewError | undefined;
         for (let round = 0; round < 24; round++) {
@@ -358,7 +359,7 @@ it.effect.each(["units", "bytes"] as const)(
               task,
               "responses",
               task.route.connectionId,
-              body,
+              bodyFor(round),
               "task4-selected-key",
             ),
           );
@@ -372,7 +373,8 @@ it.effect.each(["units", "bytes"] as const)(
         if (limit === "units") expect(successes).toBeGreaterThan(0);
         const observations = yield* preparationStore.list(task.reviewId);
         const originals = new Map(
-          observations.map((item) => [item.materialId, item.originalBytes]),
+          // The caps count distinct content; several origins may name the same bytes.
+          observations.map((item) => [item.rawDigest, item.originalBytes]),
         );
         expect(originals.size).toBeLessThanOrEqual(256);
         expect(

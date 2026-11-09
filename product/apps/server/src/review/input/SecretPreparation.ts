@@ -653,6 +653,7 @@ const make = Effect.gen(function* () {
       totalBytes = 0,
       spanCount = 0;
     let generation: string | null = null;
+    // Admission is bounded by distinct content, not by how many origins name the same bytes.
     const admitted = new Map<string, number>();
     const vocabulary = new Map<string, string>();
     interface Entry {
@@ -914,13 +915,15 @@ const make = Effect.gen(function* () {
             )
               return yield* error("material-original-mismatch");
             // Store ceilings cannot admit an extra unit as an observation either; reject before acquiring credentials.
+            // Identical bytes under a different origin are one admitted unit, so provenance alone
+            // cannot exhaust the ceiling.
             if (
-              !admitted.has(material.id) &&
+              !admitted.has(rawDigest) &&
               (admitted.size >= 256 || totalBytes + material.bytes.length > 4 * 1024 * 1024)
             )
               return yield* error("admission-limit");
-            if (!admitted.has(material.id)) {
-              admitted.set(material.id, material.bytes.length);
+            if (!admitted.has(rawDigest)) {
+              admitted.set(rawDigest, material.bytes.length);
               totalBytes += material.bytes.length;
             }
             let reason: C.PreparationReason | null = null;
@@ -1069,33 +1072,57 @@ const make = Effect.gen(function* () {
             const availability = frozen.availability;
             if (availability.state !== "qualified-host")
               return yield* error("availability-not-qualified");
-            const scanned = yield* scanner
-              .run(
-                {
-                  reviewId: job.id,
-                  taskId: task.id,
-                  installation: availability.installation,
-                  rules: availability.rules,
-                  input: masked.success.bytes,
-                  deadline: Math.min(deadline, admittedAt + 2000),
-                },
-                signal,
-                inputOwned,
-              )
-              .pipe(Effect.mapError(() => error("scanner-run-failed")));
-            const parsed =
-              scanned.reason !== null || scanned.report === null
-                ? { reason: scanned.reason ?? ("invalid-report" as const), spans: [], values: [] }
-                : yield* parseReport(
-                    scanned.report,
-                    scanned.exitCode,
-                    new Set(availability.rules.descriptors.map((rule) => rule.id)),
-                    masked.success.bytes,
-                  ).pipe(
-                    Effect.catch(() =>
-                      Effect.succeed({ reason: "invalid-report" as const, spans: [], values: [] }),
-                    ),
-                  );
+            const scannerInputDigest = hash(masked.success.bytes);
+            let parsed: {
+              readonly reason: C.PreparationReason | null;
+              readonly spans: ReadonlyArray<C.SecretSpan>;
+              readonly values: ReadonlyArray<{ readonly value: string; readonly ruleId: string }>;
+            };
+            let process: C.SecretPreparationObservationV1["process"];
+            {
+              const scanned = yield* scanner
+                .run(
+                  {
+                    reviewId: job.id,
+                    taskId: task.id,
+                    installation: availability.installation,
+                    rules: availability.rules,
+                    input: masked.success.bytes,
+                    deadline: Math.min(deadline, admittedAt + 2000),
+                  },
+                  signal,
+                  inputOwned,
+                )
+                .pipe(Effect.mapError(() => error("scanner-run-failed")));
+              parsed =
+                scanned.reason !== null || scanned.report === null
+                  ? {
+                      reason: scanned.reason ?? ("invalid-report" as const),
+                      spans: [],
+                      values: [],
+                    }
+                  : yield* parseReport(
+                      scanned.report,
+                      scanned.exitCode,
+                      new Set(availability.rules.descriptors.map((rule) => rule.id)),
+                      masked.success.bytes,
+                    ).pipe(
+                      Effect.catch(() =>
+                        Effect.succeed({
+                          reason: "invalid-report" as const,
+                          spans: [],
+                          values: [],
+                        }),
+                      ),
+                    );
+              process = {
+                exitCode: scanned.exitCode,
+                termination: scanned.termination,
+                stdoutBytes: scanned.stdoutBytes,
+                stderrBytes: scanned.stderrBytes,
+                truncated: scanned.truncated,
+              };
+            }
             reason = parsed.reason;
             if (reason === null) {
               const additions = new Map(vocabulary);
@@ -1151,14 +1178,8 @@ const make = Effect.gen(function* () {
               captured,
               rawDigest,
               spans,
-              hash(masked.success.bytes),
-              {
-                exitCode: scanned.exitCode,
-                termination: scanned.termination,
-                stdoutBytes: scanned.stdoutBytes,
-                stderrBytes: scanned.stderrBytes,
-                truncated: scanned.truncated,
-              },
+              scannerInputDigest,
+              process,
               reason,
             );
             if (result.state === "prepared") {
