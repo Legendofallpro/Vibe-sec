@@ -213,6 +213,22 @@ const seed = Effect.gen(function* () {
     sql: yield* SqlClient.SqlClient,
   };
 });
+it.effect("retained_preparation_failures_name_the_failed_check", () =>
+  database(
+    Effect.gen(function* () {
+      const { preparation } = yield* seed;
+      const failure = yield* Effect.flip(
+        preparation.get(job.id, decodeObservationId("missing-observation")),
+      );
+      expect(failure).toMatchObject({
+        code: "PREPARATION_INVALID",
+        message: "Retained input preparation is unavailable (artifact-read-mismatch).",
+        field: null,
+        retry: "none",
+      });
+    }),
+  ),
+);
 const originalRows = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   return {
