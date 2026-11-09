@@ -6,6 +6,7 @@ import { AsyncResult, Atom } from "effect/unstable/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { waitForAtomValue } from "./waitForAtomValue";
 
 export const environmentSession = createEnvironmentSessionAtoms(connectionAtomRuntime);
 
@@ -25,6 +26,22 @@ export function readPreparedConnection(environmentId: EnvironmentId) {
   return Option.getOrNull(
     appAtomRegistry.get(environmentSession.preparedConnectionValueAtom(environmentId)),
   );
+}
+
+/**
+ * The prepared connection is computed asynchronously and is not kept alive, so a one-off read on a
+ * page that holds no subscriber (a direct load of Settings, for example) sees nothing yet. Subscribe
+ * and wait briefly for it instead of failing the request.
+ */
+export async function awaitPreparedConnection(environmentId: EnvironmentId, timeoutMs = 10_000) {
+  const atom = environmentSession.preparedConnectionValueAtom(environmentId);
+  await waitForAtomValue({
+    registry: appAtomRegistry,
+    atom,
+    predicate: Option.isSome,
+    timeoutMs,
+  });
+  return Option.getOrNull(appAtomRegistry.get(atom));
 }
 
 /**

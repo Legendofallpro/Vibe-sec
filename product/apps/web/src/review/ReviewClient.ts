@@ -90,8 +90,8 @@ export class ReviewClient {
       .then(() =>
         this.options.prepared
           ? this.options.prepared()
-          : import("../state/session").then(({ readPreparedConnection }) =>
-              readPreparedConnection(this.environmentId),
+          : import("../state/session").then(({ awaitPreparedConnection }) =>
+              awaitPreparedConnection(this.environmentId),
             ),
       )
       .catch(() => null);
