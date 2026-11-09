@@ -72,3 +72,4 @@ export * from "./review/targets.ts";
 export * from "./review/security.ts";
 export * from "./review/freshness.ts";
 export * from "./review/monitors.ts";
+export * from "./review/specialist.ts";

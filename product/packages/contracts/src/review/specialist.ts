@@ -1,0 +1,53 @@
+import * as Schema from "effect/Schema";
+import { ArtifactId, ObservationId, SnapshotId } from "./contracts.ts";
+
+const text = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(65536));
+const sha256 = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/));
+const changes = Schema.Array(Schema.Struct({ path: text, text: text })).check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(8),
+);
+
+/** Recorded test-only edit proposed for a bounded protection comparison. */
+export const TestInterventionPatch = Schema.Struct({
+  version: Schema.Literal(1),
+  productionDigest: sha256,
+  changes,
+});
+export type TestInterventionPatch = typeof TestInterventionPatch.Type;
+
+/** Managed test-only overlay. The production digest names the fixed code under comparison. */
+export const ManagedTestVariant = Schema.Struct({
+  version: Schema.Literal(1),
+  snapshotId: SnapshotId,
+  productionDigest: sha256,
+  changes,
+});
+export type ManagedTestVariant = typeof ManagedTestVariant.Type;
+
+/** Controlled violating production variant used only to establish protection loss independently. */
+export const ProductionVariant = Schema.Struct({
+  version: Schema.Literal(1),
+  snapshotId: SnapshotId,
+  path: text,
+  text: text,
+});
+export type ProductionVariant = typeof ProductionVariant.Type;
+
+export const ProtectionKind = Schema.Literals([
+  "current_defect",
+  "protection_only",
+  "inconclusive",
+]);
+export type ProtectionKind = typeof ProtectionKind.Type;
+
+/** Observed specialist result. Evidence states remain EvidencePolicy's decision. */
+export const ProtectionAssessment = Schema.Struct({
+  kind: ProtectionKind,
+  scenario: text,
+  requirementIds: Schema.Array(Schema.String),
+  observationIds: Schema.Array(ObservationId),
+  interventionArtifactIds: Schema.Array(ArtifactId),
+  limitations: Schema.Array(Schema.String),
+});
+export type ProtectionAssessment = typeof ProtectionAssessment.Type;
