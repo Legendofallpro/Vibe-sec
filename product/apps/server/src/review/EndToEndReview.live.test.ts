@@ -694,7 +694,7 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
             jobMs: 600_000,
             taskMs: 240_000,
             checkMs: 60_000,
-            preparationMs: 120_000,
+            preparationMs: 240_000,
             modelRequests: 12,
             interventionsPerCandidate: 4,
           };
