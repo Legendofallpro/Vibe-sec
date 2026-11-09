@@ -898,8 +898,7 @@ const make = Effect.gen(function* () {
           origin,
           bytes: supplied.bytes.slice(),
         };
-        // Time starts once this preparation holds the lock: queued preparations would otherwise each be
-        // charged for every scan ahead of them and drain the job's shared scanner budget.
+        // Deadlines start once this preparation holds the lock, not while it waits behind other scans.
         let admittedAt = 0;
         return yield* mutex.withPermit(
           Effect.gen(function* () {
@@ -1100,6 +1099,7 @@ const make = Effect.gen(function* () {
               parsed = cachedScan;
               process = cachedScan.process;
             } else {
+              const scanStartedAt = yield* Clock.currentTimeMillis;
               const scanned = yield* scanner
                 .run(
                   {
@@ -1113,7 +1113,18 @@ const make = Effect.gen(function* () {
                   signal,
                   inputOwned,
                 )
-                .pipe(Effect.mapError(() => error("scanner-run-failed")));
+                .pipe(
+                  Effect.mapError(() => error("scanner-run-failed")),
+                  // The job budget bounds scanner execution, not this engine's own bookkeeping.
+                  Effect.ensuring(
+                    Effect.gen(function* () {
+                      remaining = Math.max(
+                        0,
+                        remaining - Math.max(0, (yield* Clock.currentTimeMillis) - scanStartedAt),
+                      );
+                    }),
+                  ),
+                );
               parsed =
                 scanned.reason !== null || scanned.report === null
                   ? {
@@ -1217,16 +1228,7 @@ const make = Effect.gen(function* () {
               revisionPending = false;
             }
             return result;
-          }).pipe(
-            Effect.ensuring(
-              Effect.gen(function* () {
-                remaining = Math.max(
-                  0,
-                  remaining - Math.max(0, (yield* Clock.currentTimeMillis) - admittedAt),
-                );
-              }),
-            ),
-          ),
+          }),
         );
       });
     const readView = (material: C.PreparedMaterial) =>
