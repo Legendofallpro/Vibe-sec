@@ -76,6 +76,7 @@ const identity = (unit: C.CoverageUnit) => [
   unit.subsystem,
   unit.attackClass,
   unit.sourceVersion,
+  unit.key,
 ];
 interface Row {
   readonly seq: number;
@@ -139,6 +140,8 @@ const make = Effect.gen(function* () {
               !transitions[previous.disposition].includes(unit.disposition) ||
               !prefix(previous.checks, unit.checks) ||
               !prefix(previous.evidenceRefs, unit.evidenceRefs) ||
+              (previous.inputs !== undefined && !same(previous.inputs, unit.inputs)) ||
+              !prefix(previous.claims ?? [], unit.claims ?? []) ||
               unit.checks
                 .slice(previous.checks.length)
                 .some((check) => check.producerTaskId !== event.taskId)
@@ -146,6 +149,11 @@ const make = Effect.gen(function* () {
               return yield* fail("MALFORMED_HISTORY");
           }
           if (new Set(unit.checks.map((check) => check.id)).size !== unit.checks.length)
+            return yield* fail("MALFORMED_HISTORY");
+          const claims = unit.claims ?? [];
+          if (new Set(claims.map((claim) => claim.rootCauseId)).size !== claims.length)
+            return yield* fail("MALFORMED_HISTORY");
+          if (unit.key !== undefined && claims.some((claim) => claim.unitKey !== unit.key))
             return yield* fail("MALFORMED_HISTORY");
         }
         units.set(unit.id, unit);
@@ -183,6 +191,14 @@ const make = Effect.gen(function* () {
           if (update.kind === "add_unit") {
             if (state.units.some((unit) => unit.id === update.unit.id))
               return yield* fail("DUPLICATE_UNIT");
+            const claims = update.unit.claims ?? [];
+            if (new Set(claims.map((claim) => claim.rootCauseId)).size !== claims.length)
+              return yield* fail("DUPLICATE_CLAIM");
+            if (
+              update.unit.key !== undefined &&
+              claims.some((claim) => claim.unitKey !== update.unit.key)
+            )
+              return yield* fail("INVALID_CLAIM");
             unit = {
               ...update.unit,
               producerTaskId,
@@ -198,6 +214,12 @@ const make = Effect.gen(function* () {
               !transitions[previous.disposition].includes(update.requestedDisposition)
             )
               return yield* fail("ILLEGAL_TRANSITION");
+            if (
+              previous.inputs !== undefined &&
+              update.inputs !== undefined &&
+              !same(previous.inputs, update.inputs)
+            )
+              return yield* fail("INPUT_MISMATCH");
             const checks = [
               ...previous.checks,
               ...update.checks.map((check) => ({ ...check, producerTaskId })),
@@ -206,12 +228,23 @@ const make = Effect.gen(function* () {
               return yield* fail("DUPLICATE_CHECK");
             if (update.requestedDisposition === "investigated" && checks.length === 0)
               return yield* fail("CHECK_REQUIRED");
+            const claims = [...(previous.claims ?? []), ...(update.claims ?? [])];
+            if (new Set(claims.map((claim) => claim.rootCauseId)).size !== claims.length)
+              return yield* fail("DUPLICATE_CLAIM");
+            if (
+              previous.key !== undefined &&
+              claims.some((claim) => claim.unitKey !== previous.key)
+            )
+              return yield* fail("INVALID_CLAIM");
+            const inputs = previous.inputs ?? update.inputs;
             unit = {
               ...previous,
               producerTaskId,
               disposition: update.requestedDisposition,
               checks,
               evidenceRefs: [...previous.evidenceRefs, ...update.evidenceRefs],
+              ...(inputs === undefined ? {} : { inputs }),
+              claims,
               blockers: update.blockers,
               remainingWork: update.remainingWork,
             };

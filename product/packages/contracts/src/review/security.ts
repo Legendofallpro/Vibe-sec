@@ -14,6 +14,42 @@ export const AttackClass = Schema.Literals([
 export type AttackClass = typeof AttackClass.Type;
 export const CoverageUnitId = TrimmedNonEmptyString.pipe(Schema.brand("CoverageUnitId"));
 export type CoverageUnitId = typeof CoverageUnitId.Type;
+/** Stable across snapshots: surface, boundary, subsystem and attack class only. */
+export const InvestigationUnitKey = TrimmedNonEmptyString.pipe(
+  Schema.brand("InvestigationUnitKey"),
+);
+export type InvestigationUnitKey = typeof InvestigationUnitKey.Type;
+/** Stable claim identity derived from semantic inputs, never a line or title. */
+export const RootCauseId = TrimmedNonEmptyString.pipe(Schema.brand("RootCauseId"));
+export type RootCauseId = typeof RootCauseId.Type;
+export const CoverageInputKind = Schema.Literals([
+  "caller",
+  "preventing_control",
+  "requirement",
+  "dependency",
+  "configuration",
+]);
+export type CoverageInputKind = typeof CoverageInputKind.Type;
+/** A recorded dependency of a conclusion. Requirement/configuration refs address a snapshot digest. */
+export const CoverageInputRef = Schema.Struct({
+  kind: CoverageInputKind,
+  path: Schema.NullOr(TrimmedNonEmptyString),
+  digest: Schema.String,
+});
+export type CoverageInputRef = typeof CoverageInputRef.Type;
+export const CoverageInputs = Schema.Array(CoverageInputRef);
+export type CoverageInputs = typeof CoverageInputs.Type;
+export const CoverageClaimOutcome = Schema.Literals(["supported", "rejected", "unresolved"]);
+export type CoverageClaimOutcome = typeof CoverageClaimOutcome.Type;
+/** A claim's conclusion and the inputs it depended on. Rejection is not unit closure. */
+export const CoverageClaim = Schema.Struct({
+  rootCauseId: RootCauseId,
+  unitKey: InvestigationUnitKey,
+  inputs: CoverageInputs,
+  observationIds: Schema.Array(ObservationId),
+  outcome: CoverageClaimOutcome,
+});
+export type CoverageClaim = typeof CoverageClaim.Type;
 
 /** A source locator, not an execution observation or a grant to read the artifact. */
 export const SourceRef = Schema.Struct({
@@ -114,6 +150,10 @@ const unitShape = Schema.Struct({
   subsystem: TrimmedNonEmptyString,
   attackClass: AttackClass,
   sourceVersion: TrimmedNonEmptyString,
+  /** Optional for retained M4.1 history; new units record it. */
+  key: Schema.optionalKey(InvestigationUnitKey),
+  inputs: Schema.optionalKey(CoverageInputs),
+  claims: Schema.optionalKey(Schema.Array(CoverageClaim)),
   blockers: Schema.Array(TrimmedNonEmptyString),
   remainingWork: Schema.Array(TrimmedNonEmptyString),
 });
@@ -138,6 +178,8 @@ const proposalShape = Schema.Union([
     evidenceRefs: Schema.Array(ObservationId),
     blockers: Schema.Array(TrimmedNonEmptyString),
     remainingWork: Schema.Array(TrimmedNonEmptyString),
+    inputs: Schema.optionalKey(CoverageInputs),
+    claims: Schema.optionalKey(Schema.Array(CoverageClaim)),
   }),
 ]);
 /** Reject state/producer fields even when the caller uses the default decoder options. */

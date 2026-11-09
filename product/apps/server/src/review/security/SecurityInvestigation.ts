@@ -1,4 +1,3 @@
-import * as NodeCrypto from "node:crypto";
 import * as C from "@t3tools/contracts";
 import { Context, Effect, Layer, Schema } from "effect";
 import * as Store from "../ReviewStore.ts";
@@ -6,6 +5,7 @@ import * as Evidence from "../ManagedEvidence.ts";
 import * as Runner from "../runners/ReviewRunner.ts";
 import * as Result from "../worker/VitestResult.ts";
 import * as Guidance from "./Guidance.ts";
+import { investigationUnitKey, unitInputs } from "./CoverageReuse.ts";
 
 export interface ObservedSurface extends Guidance.ObservedBoundary {
   readonly surface: string;
@@ -150,19 +150,13 @@ const make = Effect.gen(function* () {
             )
           )
             continue;
-          const key = JSON.stringify([
-            surface.surface,
-            surface.boundary,
-            surface.subsystem,
-            surface.attackClass,
-            context.sourceVersion,
-          ]);
-          const id = C.CoverageUnitId.make(
-            NodeCrypto.createHash("sha256").update(key).digest("hex"),
-          );
+          const key = investigationUnitKey(surface);
+          const id = C.CoverageUnitId.make(key);
           if (units.some((unit) => unit.id === id)) continue;
           const unit = yield* decodeUnit({
             id,
+            key,
+            inputs: unitInputs(snapshot, surface.sourceRefs, context.entries),
             surface: surface.surface,
             boundary: surface.boundary,
             subsystem: surface.subsystem,
