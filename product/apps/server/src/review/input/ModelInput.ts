@@ -138,7 +138,7 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
       // Metadata only: never retain returned raw objects or text. Ambiguous identical bytes
       // cannot upgrade an old history item's authority to a later reference revision.
       const receipts = new Map<string, ReadonlyArray<C.PreparedMaterial>>();
-      let receiptReferences = 0;
+      const receiptObservations = new Set<string>();
       let bodyOrdinal = 0;
       // Fixed detail codes only (never model or source text), so recorded limits say which bound
       // or receipt rule stopped the task.
@@ -216,14 +216,15 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
               if (Result.canonicalJson(previous) !== Result.canonicalJson(refs))
                 return yield* unavailable("receipt-changed");
             } else {
-              if (
-                refs.length > 256 ||
-                receipts.size >= 256 ||
-                receiptReferences + refs.length > 4096
-              )
-                return yield* unavailable("receipt-limit");
+              // Each provider request resends the conversation, so the same prepared materials recur
+              // across receipts; the total bound counts distinct observations, not repeats.
+              const added = refs.filter((ref) => !receiptObservations.has(ref.observationId));
+              if (refs.length > 256) return yield* unavailable("receipt-unit-limit");
+              if (receipts.size >= 256) return yield* unavailable("receipt-count-limit");
+              if (receiptObservations.size + added.length > 4096)
+                return yield* unavailable("receipt-reference-limit");
               receipts.set(key, structuredClone(refs));
-              receiptReferences += refs.length;
+              for (const ref of added) receiptObservations.add(ref.observationId);
             }
           }
           return value;
