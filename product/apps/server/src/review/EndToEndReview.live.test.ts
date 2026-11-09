@@ -62,6 +62,7 @@ import {
   NATIVE_SHA256,
   OPENCODE_VERSION,
   OPENROUTER_FIXTURE,
+  PROTECTION_SCENARIOS,
   ROOT_FLAG,
   SCENARIO_FLAG,
   SCENARIO_PRODUCTION_PATH,
@@ -787,7 +788,7 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
                 limitations: ReadonlyArray<string>;
                 interventionCount: number;
               }> = [];
-              if (bootstrap.scenario !== "ownership") {
+              if (PROTECTION_SCENARIOS.some((scenario) => scenario === bootstrap.scenario)) {
                 const candidates = yield* store.listCandidates(job.id);
                 const protectionCandidates = candidates.filter(
                   (candidate) => candidate.type === "test_protection_loss",
