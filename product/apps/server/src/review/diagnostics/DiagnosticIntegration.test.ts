@@ -15,7 +15,12 @@ import * as Result from "../worker/VitestResult.ts";
 import * as Store from "../ReviewStore.ts";
 import * as Advisory from "./AdvisoryStore.ts";
 import { readDiagnosticLock } from "./DiagnosticLock.ts";
-import { coverageWasLimited, diagnoseReview, dockerContainers, advisoryCacheRoot } from "./DiagnosticRuntime.ts";
+import {
+  coverageWasLimited,
+  diagnoseReview,
+  dockerContainers,
+  advisoryCacheRoot,
+} from "./DiagnosticRuntime.ts";
 import * as Diagnostics from "./DiagnosticService.ts";
 
 const lockPath = NodeURL.fileURLToPath(
@@ -47,9 +52,7 @@ const blank = { data: new Uint8Array(), bytes: 0, truncated: false };
 const decodeArtifact = Schema.decodeUnknownEffect(C.ArtifactId);
 const decodeTask = Schema.decodeUnknownEffect(C.RoleTask);
 const decodeSemgrepImage = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(
-    Schema.Struct({ "semgrep-ce": Schema.Struct({ image: Schema.String }) }),
-  ),
+  Schema.fromJsonString(Schema.Struct({ "semgrep-ce": Schema.Struct({ image: Schema.String }) })),
 );
 /** Stays open. A test that cancels a scan builds its own controller. */
 const openSignal = new AbortController().signal;
@@ -212,7 +215,9 @@ it.effect("a secret learned during the scan is masked before retention and inves
         const code = diagnosed.observations.find((item) => item.request.tool === "semgrep-ce");
         expect(code?.outcome).toBe("completed");
         expect(code?.alerts).toHaveLength(1);
-        const leadsId = yield* decodeArtifact(`diagnostic-leads-${code!.id}`);
+        const leadsId = yield* decodeArtifact(
+          Store.diagnosticArtifactId("leads", job.id, code!.id),
+        );
         const retained = textOf({
           observation: code,
           raw: yield* store.getArtifact(code!.artifactIds[0]!),
@@ -290,11 +295,7 @@ it.effect("unsafe identifiers are withheld and a missing pin or database is not 
           Effect.succeed({
             writeInput: () => Effect.void,
             closeInput: () => Effect.void,
-            stdout: Stream.make(
-              Buffer.from(
-                gitleaksReport(secretText, canary),
-              ),
-            ),
+            stdout: Stream.make(Buffer.from(gitleaksReport(secretText, canary))),
             stderr: Stream.empty,
             terminate: () => Effect.void,
             kill: () => Effect.void,
@@ -324,7 +325,7 @@ it.effect("unsafe identifiers are withheld and a missing pin or database is not 
         expect(semgrep?.errors.join(" ")).toMatch(/withheld/i);
         expect(coverageWasLimited(semgrep!)).toBe(true);
         const coverage = yield* store.getArtifact(
-          yield* decodeArtifact(`diagnostic-coverage-${semgrep!.id}`),
+          yield* decodeArtifact(Store.diagnosticArtifactId("coverage", job.id, semgrep!.id)),
         );
         expect(textOf(coverage)).not.toContain(canary);
         expect(textOf(yield* store.getArtifact(semgrep!.artifactIds[0]!))).not.toContain(canary);
@@ -693,7 +694,12 @@ it.effect("production containers use the qualified scanner invocation", () =>
             entrypoint === "/osv-scanner"
               ? '{"results":[]}'
               : '{"version":"1.181.0","results":[],"errors":[],"paths":{"scanned":["/snapshot/app.ts"]}}';
-          return { exitCode: 0, termination: "exited" as const, stdout: text(stdout), stderr: blank };
+          return {
+            exitCode: 0,
+            termination: "exited" as const,
+            stdout: text(stdout),
+            stderr: blank,
+          };
         }),
     });
     const digest = "ab".repeat(32);
@@ -810,9 +816,9 @@ it.effect("cancelling a diagnostic container releases only that lease", () =>
     yield* Deferred.await(removalStarted);
     const acquiredDuringRemoval = yield* Deferred.make<void>();
     const blocked = yield* Effect.forkChild(
-      capacity.acquireContainer().pipe(
-        Effect.tap(() => Deferred.succeed(acquiredDuringRemoval, undefined)),
-      ),
+      capacity
+        .acquireContainer()
+        .pipe(Effect.tap(() => Deferred.succeed(acquiredDuringRemoval, undefined))),
     );
     for (let step = 0; step < 5; step++) yield* Effect.yieldNow;
     // The diagnostic lease stays held until `rm -f` of that container finishes.

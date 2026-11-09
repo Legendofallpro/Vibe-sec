@@ -379,6 +379,16 @@ export interface RequestReservation {
   readonly event: C.ReviewEvent;
 }
 /** One accepted ceiling is shared by accounting, dispatch and public reports. */
+/**
+ * Diagnostic observations are reused across reviews of the same snapshot, so their retained
+ * artifacts are scoped to the review; an observation-only id collided on a second review.
+ */
+export const diagnosticArtifactId = (
+  kind: "observation" | "leads" | "coverage",
+  reviewId: string,
+  observationId: string,
+) => `diagnostic-${kind}-${reviewId}-${observationId}`;
+
 export const effectiveLimits = (job: Pick<C.ReviewJob, "input" | "profile">): C.ReviewLimits => {
   const limits = job.profile.limits;
   const requested = job.input.limits ?? limits;
@@ -772,7 +782,7 @@ const make = Effect.gen(function* () {
       )
         return yield* denied();
       const leads = yield* decodeDiagnosticLeads(artifact.content).pipe(Effect.mapError(denied));
-      const retainedId = `diagnostic-observation-${leads.observationId}`;
+      const retainedId = diagnosticArtifactId("observation", task.reviewId, leads.observationId);
       const retained = yield* read("review_artifacts", retainedId, StoredArtifact);
       if (
         !retained ||
@@ -780,7 +790,7 @@ const make = Effect.gen(function* () {
         retained.reviewId !== task.reviewId ||
         retained.snapshotId !== task.snapshotId ||
         retained.digest !== Result.digest(Result.canonicalJson(retained.content)) ||
-        id !== `diagnostic-leads-${leads.observationId}`
+        id !== diagnosticArtifactId("leads", task.reviewId, leads.observationId)
       )
         return yield* denied();
       const observation = yield* decodeDiagnosticObservation(retained.content).pipe(

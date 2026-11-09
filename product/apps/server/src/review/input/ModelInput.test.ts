@@ -1203,6 +1203,39 @@ it.effect("context_secret_canary_is_masked", () =>
     }),
   ),
 );
+it.effect.each(["security-guidance", "security-hypothesis"] as const)(
+  "%s_is_prepared_and_masked_in_closed_input",
+  (kind) =>
+    database(
+      Effect.gen(function* () {
+        // Live run (9 November): closed preparation refused these kinds, so adapted reviews
+        // failed before discovery and challenge never saw its hypothesis.
+        const content: C.JsonObject =
+          kind === "security-guidance"
+            ? { entries: [{ id: "authorization", text: "Check every owner rule. 秘密" }] }
+            : {
+                actor: "bob",
+                resource: "note-1",
+                violatedRule: "Only the owner reads a note. 秘密",
+                necessaryConditions: [],
+                strongestPreventingControl: null,
+                supportedOutcome: "unresolved",
+                coverageUnitIds: [],
+              };
+        const test = yield* fixture({
+          inherited: true,
+          inheritedArtifact: { kind, content },
+        });
+        const view = yield* test.input.projectArtifact(
+          test.task,
+          decodeArtifactId("inherited-role"),
+        );
+        expect(JSON.stringify(view)).not.toContain("秘密");
+        expect(JSON.stringify(view)).toContain(kind === "security-guidance" ? "owner" : "bob");
+        yield* test.session.close();
+      }),
+    ),
+);
 it.effect("retained_note_instructions_cannot_change_grants", () =>
   database(
     Effect.gen(function* () {

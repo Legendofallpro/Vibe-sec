@@ -101,14 +101,7 @@ export interface TaskContext {
     readonly content: C.JsonObject;
   }>;
 }
-const securityGuidanceContent = Schema.Struct({
-  entries: Schema.Array(
-    Schema.Struct({
-      id: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
-      text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(65536)),
-    }),
-  ),
-});
+const securityGuidanceContent = C.SecurityGuidanceContent;
 const sourceContent = Schema.Union([
   Schema.Struct({ path, text: Schema.String }),
   Schema.Struct({ path, encoding: Schema.Literal("base64"), data: Schema.String }),
@@ -147,8 +140,10 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
       const receipts = new Map<string, ReadonlyArray<C.PreparedMaterial>>();
       let receiptReferences = 0;
       let bodyOrdinal = 0;
-      const unavailable = () =>
-        Runner.error("PREPARATION_UNAVAILABLE", "Input preparation is unavailable.");
+      // Fixed detail codes only (never model or source text), so recorded limits say which bound
+      // or receipt rule stopped the task.
+      const unavailable = (detail: string) =>
+        Runner.error("PREPARATION_UNAVAILABLE", `Input preparation is unavailable (${detail}).`);
       const check = Effect.fnUntraced(function* (task: C.RoleTask) {
         if (
           task.id !== captured.taskId ||
@@ -219,14 +214,14 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
             const previous = receipts.get(key);
             if (previous) {
               if (Result.canonicalJson(previous) !== Result.canonicalJson(refs))
-                return yield* unavailable();
+                return yield* unavailable("receipt-changed");
             } else {
               if (
                 refs.length > 256 ||
                 receipts.size >= 256 ||
                 receiptReferences + refs.length > 4096
               )
-                return yield* unavailable();
+                return yield* unavailable("receipt-limit");
               receipts.set(key, structuredClone(refs));
               receiptReferences += refs.length;
             }
@@ -957,7 +952,7 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
               if (!closed)
                 return yield* preparation.sealProviderRequest(task, selection, id, body, actual);
               yield* preparation.registerSelected(task, id, actual);
-              if (bodyOrdinal >= 24) return yield* unavailable();
+              if (bodyOrdinal >= 24) return yield* unavailable("body-limit");
               const ordinal = bodyOrdinal++;
               let unit = 0;
               const references = yield* ProjectionReferences;
@@ -965,7 +960,7 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                 receipt: (producer, value) =>
                   Effect.gen(function* () {
                     const refs = receipts.get(`${producer}:${hash(JSON.stringify(value))}`);
-                    if (!refs) return yield* unavailable();
+                    if (!refs) return yield* unavailable("receipt-missing");
                     for (const reference of refs) {
                       yield* preparation.readView(reference);
                       references.set(`receipt:${reference.observationId}`, {
@@ -977,14 +972,14 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                   }),
                 unit: (text, kind) =>
                   Effect.gen(function* () {
-                    if (unit >= 256) return yield* unavailable();
+                    if (unit >= 256) return yield* unavailable("unit-limit");
                     const view = yield* transient(
                       `provider.${selection}.body.${ordinal}.unit.${unit++}.${kind}`,
                       text,
                     );
                     if (kind === "structure" && view.text !== text)
                       return yield* ProviderBody.conflict();
-                    if (view.text === null) return yield* unavailable();
+                    if (view.text === null) return yield* unavailable("view-withheld");
                     return view.text;
                   }),
               });

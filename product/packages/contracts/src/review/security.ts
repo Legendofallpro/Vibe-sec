@@ -276,3 +276,14 @@ export const SecurityCoverageView = Schema.Struct({
   units: Schema.Array(SecurityCoverageUnitView),
 });
 export type SecurityCoverageView = typeof SecurityCoverageView.Type;
+
+/** Engine-owned guidance granted to adapted roles; pinned product data, never repository text. */
+export const SecurityGuidanceContent = Schema.Struct({
+  entries: Schema.Array(
+    Schema.Struct({
+      id: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(128)),
+      text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(65536)),
+    }),
+  ),
+});
+export type SecurityGuidanceContent = typeof SecurityGuidanceContent.Type;

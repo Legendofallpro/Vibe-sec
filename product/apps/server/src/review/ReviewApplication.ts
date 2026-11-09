@@ -323,6 +323,8 @@ const engineLayer = Engine.layer.pipe(
       Layer.provide(Configuration.layer),
       Layer.provide(capabilityStoreLayer),
       Layer.provide(secretPreparationStoreLayer),
+      // Adapted reports read recorded coverage; without it they state coverage as unreported.
+      Layer.provide(coverageLedgerLayer),
     ),
   ),
   Layer.provide(recoveredStoreLayer),
@@ -361,6 +363,8 @@ export const layer = Layer.mergeAll(
   recoveredStoreLayer,
   resolverLayer,
   Containers.capacityLayer,
+  // Exposed for the read-only coverage route; the engine and reports share this memoized ledger.
+  coverageLedgerLayer,
   monitorLayer,
   // Default off: the HTTP worker and its restart recovery are built only for an enabled setting.
   DeepStartup.layer,

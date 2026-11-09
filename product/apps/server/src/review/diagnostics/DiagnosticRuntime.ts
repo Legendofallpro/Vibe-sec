@@ -254,7 +254,9 @@ export const runReviewDiagnostics = (input: {
         if (alreadyRetained) return;
         const at = DateTime.formatIso(yield* DateTime.now);
         const retainedContent = yield* decodeJson(observation);
-        const retainedId = yield* decodeArtifact(`diagnostic-observation-${observation.id}`);
+        const retainedId = yield* decodeArtifact(
+          Store.diagnosticArtifactId("observation", input.job.id, observation.id),
+        );
         yield* input.store.putArtifact({
           id: retainedId,
           reviewId: input.job.id,
@@ -266,7 +268,9 @@ export const runReviewDiagnostics = (input: {
         if (observation.alerts.length > 0) {
           const leads = leadsForInvestigation(observation);
           const content = yield* decodeJson({ observationId: observation.id, leads });
-          const id = yield* decodeArtifact(`diagnostic-leads-${observation.id}`);
+          const id = yield* decodeArtifact(
+            Store.diagnosticArtifactId("leads", input.job.id, observation.id),
+          );
           yield* input.store.putArtifact({
             id,
             reviewId: input.job.id,
@@ -293,7 +297,9 @@ export const runReviewDiagnostics = (input: {
             errors: observation.errors,
           });
           yield* input.store.putArtifact({
-            id: yield* decodeArtifact(`diagnostic-coverage-${observation.id}`),
+            id: yield* decodeArtifact(
+              Store.diagnosticArtifactId("coverage", input.job.id, observation.id),
+            ),
             reviewId: input.job.id,
             snapshotId: input.job.snapshotId,
             kind: "diagnostic-coverage",

@@ -342,6 +342,18 @@ const make = Effect.gen(function* () {
           artifact.content,
         );
         break;
+      case "security-guidance":
+      case "security-hypothesis":
+        if (
+          hash(canonical(artifact.content)) !== artifact.digest ||
+          Buffer.byteLength(canonical(artifact.content)) > 65536
+        )
+          return yield* error();
+        content =
+          artifact.kind === "security-guidance"
+            ? yield* decode(C.SecurityGuidanceContent, artifact.content)
+            : yield* decode(C.SecurityHypothesis, artifact.content);
+        break;
       case "diagnostic-leads":
         if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();
         content = yield* decode(

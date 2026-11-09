@@ -1547,6 +1547,26 @@ describe("automated review engine", () => {
       yield* test.dispose();
     }),
   );
+  it.effect("pipeline_defect_ends_review_with_recorded_limit", () =>
+    Effect.gen(function* () {
+      // Live run (9 November): an unexpected defect left a review `running` while drain resolved.
+      const test = yield* setup({
+        dispatch: () => Effect.die(new Error("synthetic runner defect")),
+      });
+      const job = yield* test.service.create(test.input, principal, "pipeline-defect");
+      yield* test.service.drain();
+      const saved = yield* test.service.inspect(job.id, principal);
+      expect(saved.state).not.toBe("running");
+      expect(["partial", "interrupted"]).toContain(saved.state);
+      const events = yield* Effect.promise(() => test.rig.events(job.id));
+      expect(
+        events.some(
+          (event) => event.type === "review.limited" && event.payload.code === "INTERNAL_DEFECT",
+        ),
+      ).toBe(true);
+      yield* test.dispose();
+    }),
+  );
   it.effect("direct_input_close_unknown_stop_halts_later_effects", () =>
     Effect.gen(function* () {
       let captured: { taskId: C.TaskId; sink: ScannerProcess.InputChildSink } | undefined;

@@ -439,6 +439,19 @@ const make = Effect.gen(function* () {
           artifact.content,
         );
         break;
+      case "security-guidance":
+      case "security-hypothesis":
+        // Same bounds as ModelInput's open path: engine-owned guidance and validated hypotheses.
+        if (
+          hash(canonical(artifact.content)) !== artifact.digest ||
+          Buffer.byteLength(canonical(artifact.content)) > 65536
+        )
+          return yield* error();
+        content =
+          artifact.kind === "security-guidance"
+            ? yield* decode(C.SecurityGuidanceContent, artifact.content)
+            : yield* decode(C.SecurityHypothesis, artifact.content);
+        break;
       case "diagnostic-leads":
         // Leads are prepared text. A secret in a message is masked; the alert is not a finding.
         if (hash(canonical(artifact.content)) !== artifact.digest) return yield* error();

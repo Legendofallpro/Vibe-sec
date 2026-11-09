@@ -677,12 +677,15 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
               const decisionById = new Map(
                 decisions.map((decision) => [String(decision.findingId), decision] as const),
               );
-              const reportFindings = report.findings.map((finding) => {
+              // A partial review may leave a finding undecided, but only with recorded limits.
+              const undecided = report.findings.filter((finding) => !finding.decision);
+              if (undecided.length > 0 && report.limitations.length === 0)
+                throw new Error(
+                  `E2E_UNDECIDED_FINDING_WITHOUT_LIMITATION: ${label} ${undecided[0]!.candidate.id}`,
+                );
+              const reportFindings = report.findings.flatMap((finding) => {
                 const decision = finding.decision;
-                if (!decision)
-                  throw new Error(
-                    `E2E_REPORT_FINDING_WITHOUT_DECISION: ${label} ${finding.candidate.id}`,
-                  );
+                if (!decision) return [];
                 const recorded = decisionById.get(decision.findingId);
                 if (!recorded || recorded.evidenceState !== decision.evidenceState)
                   throw new Error(`E2E_FINDING_STATE_MISMATCH: ${label} ${decision.findingId}`);
@@ -690,12 +693,14 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
                   throw new Error(`E2E_MARKDOWN_FINDING_MISSING: ${label} ${decision.findingId}`);
                 if (!markdownExport.content.includes(decision.evidenceState))
                   throw new Error(`E2E_MARKDOWN_STATE_MISSING: ${label} ${decision.findingId}`);
-                return {
-                  findingId: decision.findingId,
-                  claim: finding.candidate.claim,
-                  evidenceState: decision.evidenceState,
-                  observationIds: [...decision.observationIds],
-                };
+                return [
+                  {
+                    findingId: decision.findingId,
+                    claim: finding.candidate.claim,
+                    evidenceState: decision.evidenceState,
+                    observationIds: [...decision.observationIds],
+                  },
+                ];
               });
               const limited = events.filter((event) => event.type.endsWith(".limited"));
               if (reportFindings.length === 0 && limited.length === 0)

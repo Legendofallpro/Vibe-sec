@@ -1918,23 +1918,30 @@ const make = Effect.gen(function* () {
             inputStopUnknown: false,
             execution: chosen.execution,
           });
+          // Typed failures and unexpected defects both end the job in a recorded terminal state;
+          // otherwise a defect would leave it `running` while `finish` reports the engine idle.
+          const settle = (code: string) =>
+            Effect.gen(function* () {
+              const saved = yield* store.get(current.id);
+              if (saved)
+                yield* store.updateJob(current.id, {
+                  state:
+                    (active.get(current.id)?.pendingOwned.size ?? 0) > 0
+                      ? saved.cancellationReason !== null
+                        ? "cancelling"
+                        : "interrupted"
+                      : saved.cancellationReason !== null
+                        ? "cancelled"
+                        : "partial",
+                });
+              yield* record(current, "review.limited", { code });
+            });
           const work = runPipeline(current, chosen.execution, controller).pipe(
-            Effect.catch((failure) =>
-              Effect.gen(function* () {
-                const saved = yield* store.get(current.id);
-                if (saved)
-                  yield* store.updateJob(current.id, {
-                    state:
-                      (active.get(current.id)?.pendingOwned.size ?? 0) > 0
-                        ? saved.cancellationReason !== null
-                          ? "cancelling"
-                          : "interrupted"
-                        : saved.cancellationReason !== null
-                          ? "cancelled"
-                          : "partial",
-                  });
-                yield* record(current, "review.limited", { code: failure.code });
-              }),
+            Effect.catch((failure) => settle(failure.code)),
+            Effect.catchDefect((defect) =>
+              Effect.logError("Review pipeline defect", defect).pipe(
+                Effect.andThen(settle("INTERNAL_DEFECT")),
+              ),
             ),
             Effect.ensuring(finish(current)),
           );

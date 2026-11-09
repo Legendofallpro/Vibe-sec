@@ -3002,8 +3002,10 @@ const scannerReservationFixture = Effect.gen(function* () {
     observationId: observation.id,
     leads: observation.alerts.map((alert) => ({ kind: "scanner-lead", alert })),
   };
-  const observationId = C.ArtifactId.make(`diagnostic-observation-${observation.id}`);
-  const leadsId = C.ArtifactId.make(`diagnostic-leads-${observation.id}`);
+  const observationId = C.ArtifactId.make(
+    Store.diagnosticArtifactId("observation", f.job.id, observation.id),
+  );
+  const leadsId = C.ArtifactId.make(Store.diagnosticArtifactId("leads", f.job.id, observation.id));
   const rawId = C.ArtifactId.make("diagnostic-raw-scanner");
   const rawContent = { tool: "semgrep-ce", stdout: "sealed scanner output", stderr: "" };
   for (const artifact of [
