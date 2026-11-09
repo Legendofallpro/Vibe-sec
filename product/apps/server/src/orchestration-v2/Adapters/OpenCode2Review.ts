@@ -66,15 +66,18 @@ export class McpRegistrySettle extends Context.Reference<Duration.Input>(
   { defaultValue: () => "1500 millis" },
 ) {}
 
+const AUDITED_VERSIONS = new Set(["2.1.4", "2.2.6"]);
+
 export const open = Effect.fn("OpenCode2Review.open")(function* (
   connection: OpenCode2Connection,
   input: Review.ProviderReviewOpenInput,
 ) {
-  // The audited 2.1.4 wire shapes work with the pinned client; other 2.1 releases stay closed.
+  // Audited releases whose wire shapes work with the pinned client; other 2.1+ releases stay
+  // closed. 2.2.6 was qualified by a live source-review probe on 9 November 2026.
   // The runner still requires exact runtime/model/role qualification before executing reviews.
   if (
     connection.external ||
-    (!/^2\.0\.[0-9]+$/.test(connection.version) && connection.version !== "2.1.4")
+    (!/^2\.0\.[0-9]+$/.test(connection.version) && !AUDITED_VERSIONS.has(connection.version))
   )
     return yield* unavailable();
   const parsed = parseOpenCodeModelSlug(input.modelSelection.model);

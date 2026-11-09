@@ -291,6 +291,9 @@ it.effect.each([
   "2.1.3",
   "2.1.5",
   "2.2.0",
+  "2.2.5",
+  "2.2.7",
+  "2.2.6-rc.1",
   "3.0.0",
   "2.1.4-rc.1",
   "2.1.4+build",
@@ -312,6 +315,8 @@ it.effect.each([
   { version: "2.0.18", toolOutcome: "failed" },
   { version: "2.1.4", toolOutcome: "success" },
   { version: "2.1.4", toolOutcome: "failed" },
+  { version: "2.2.6", toolOutcome: "success" },
+  { version: "2.2.6", toolOutcome: "failed" },
 ] as const)(
   "$version review emits only the final assistant step after $toolOutcome tool-use narration",
   ({ version, toolOutcome }) =>
@@ -321,7 +326,7 @@ it.effect.each([
       // 2.1 replaces optional state/providerState/resultState with native replay metadata.
       // Send released wire shapes through the pinned decoder, without those legacy keys.
       const native =
-        version === "2.1.4" ? { native: { provider: { trace: "ignored replay data" } } } : {};
+        version === "2.0.18" ? {} : { native: { provider: { trace: "ignored replay data" } } };
       const collected = yield* runtime.events.pipe(Stream.runCollect, Effect.forkScoped);
       yield* runtime.send({ text: "prepared", outputSchema: {} });
       const sessionID = fixture.sessionId();
