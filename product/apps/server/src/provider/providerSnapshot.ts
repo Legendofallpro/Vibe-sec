@@ -116,7 +116,11 @@ export const spawnAndCollect = (binaryPath: string, command: ChildProcess.Comman
 export function parseGenericCliVersion(output: string): string | null {
   // "opencode v2.0.3"-style output: the optional "v" has to be consumed first,
   // since "v2" itself contains no word boundary.
-  const match = output.match(/\bv?(\d+\.\d+\.\d+)\b/);
+  // CLIs colour their output when FORCE_COLOR is set (OpenCode 2 prints "\e[2mv\e[0m\e[1m2.2.6"),
+  // which leaves no word boundary before the digits; strip SGR escapes first.
+  // oxlint-disable-next-line no-control-regex -- matches terminal escape sequences on purpose.
+  const plain = output.replace(/\u001b\[[0-9;]*m/g, "");
+  const match = plain.match(/\bv?(\d+\.\d+\.\d+)\b/);
   return match?.[1] ?? null;
 }
 

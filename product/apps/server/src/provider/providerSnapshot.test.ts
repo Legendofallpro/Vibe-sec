@@ -104,6 +104,14 @@ describe("parseGenericCliVersion", () => {
     expect(parseGenericCliVersion("v22.19.0")).toBe("22.19.0");
   });
 
+  it("parses a coloured version printed under FORCE_COLOR", () => {
+    expect(
+      parseGenericCliVersion(
+        "\u001b[1mopencode\u001b[0m \u001b[2mv\u001b[0m\u001b[1m2.2.6\u001b[0m\n",
+      ),
+    ).toBe("2.2.6");
+  });
+
   it("parses a version embedded in other output", () => {
     expect(parseGenericCliVersion("codex-cli 0.53.0 (build abc)")).toBe("0.53.0");
   });
