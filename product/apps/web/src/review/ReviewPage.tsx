@@ -32,19 +32,26 @@ export function ReviewMarkdown({ children }: { children: string }) {
 }
 
 /** Candidate descriptions supplement, but never override, the recorded finding decisions. */
-function readFindingDescriptions(report: C.ReviewExport | null) {
-  const descriptions = new Map<string, { claim: string; location: string }>();
-  if (report?.format !== "json") return descriptions;
+function readReportFacts(report: C.ReviewExport | null) {
+  const facts = {
+    descriptions: new Map<string, { claim: string; location: string }>(),
+    missingWork: [] as string[],
+  };
+  if (report?.format !== "json") return facts;
   try {
     const decoded: unknown = JSON.parse(report.content);
-    if (!isReportObject(decoded)) return descriptions;
+    if (!isReportObject(decoded)) return facts;
     const body = isReportObject(decoded.report) ? decoded.report : decoded;
-    if (!Array.isArray(body.findings)) return descriptions;
+    if (Array.isArray(body.missingWork))
+      facts.missingWork = body.missingWork.filter(
+        (entry): entry is string => typeof entry === "string",
+      );
+    if (!Array.isArray(body.findings)) return facts;
     for (const entry of body.findings) {
       if (!isReportObject(entry) || !isReportObject(entry.candidate)) continue;
       const candidate = entry.candidate;
       if (typeof candidate.id !== "string" || typeof candidate.claim !== "string") continue;
-      descriptions.set(candidate.id, {
+      facts.descriptions.set(candidate.id, {
         claim: candidate.claim,
         location:
           typeof candidate.path === "string"
@@ -55,7 +62,7 @@ function readFindingDescriptions(report: C.ReviewExport | null) {
   } catch {
     // Legacy and Markdown exports can have no structured candidate descriptions.
   }
-  return descriptions;
+  return facts;
 }
 
 /** Tokens are provider observations, not an internal request count or a bill. */
@@ -150,7 +157,8 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   // Export previews cannot replace the canonical JSON used for finding and provider facts.
   const [exportPreview, setExportPreview] = useState<C.ReviewExport | null>(null);
   const displayedReport = exportPreview ?? report;
-  const findingDescriptions = useMemo(() => readFindingDescriptions(report), [report]);
+  const reportFacts = useMemo(() => readReportFacts(report), [report]);
+  const findingDescriptions = reportFacts.descriptions;
   const [artifact, setArtifact] = useState<C.PublicReviewArtifact | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -686,6 +694,16 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
         <section className="flex flex-col gap-3">
           <h2 className="font-semibold">Review {selected}</h2>
           <p aria-live="polite">State: {job?.state ?? "loading"}</p>
+          {reportFacts.missingWork.length > 0 && (
+            <details aria-label="Recorded missing work">
+              <summary>Recorded missing work ({reportFacts.missingWork.length})</summary>
+              <ul>
+                {reportFacts.missingWork.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </details>
+          )}
           <Button
             variant="outline"
             onClick={() => {

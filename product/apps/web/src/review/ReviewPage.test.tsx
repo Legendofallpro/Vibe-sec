@@ -120,6 +120,7 @@ const fixture = Effect.fn(function* (
     initialJob?: boolean;
     providerAttempts?: ReadonlyArray<C.JsonObject>;
     reportFindings?: ReadonlyArray<C.JsonObject>;
+    reportMissingWork?: ReadonlyArray<string>;
     savedProfile?: C.SavedReviewProfile;
     preparation?: C.SecretPreparationSummaryV1;
     securityMethod?: "current" | "adapted";
@@ -333,7 +334,11 @@ const fixture = Effect.fn(function* (
                     ? { providerAttempts: options.providerAttempts }
                     : {}),
                   findings: options.reportFindings ?? [],
-                  missingWork: ["Checks unavailable"],
+                  missingWork: options.reportMissingWork
+                    ? url.pathname.includes("/review-next/")
+                      ? []
+                      : options.reportMissingWork
+                    : ["Checks unavailable"],
                   zeroFindingsNotice: "No findings do not certify safety",
                 })
               : "# Recorded report\nNo findings do not certify safety.\n<script>window.exposed = true</script>\n[unsafe](javascript:alert(1))\n<img src=x onerror=alert(1)>",
@@ -1911,6 +1916,7 @@ it.live("markdown_export_retains_canonical_candidate_descriptions_and_recorded_d
           requestedModel: "recorded-model",
         },
       ],
+      reportMissingWork: ["reporting output is missing"],
       reportFindings: [
         {
           candidate: {
@@ -1963,6 +1969,9 @@ it.live("markdown_export_retains_canonical_candidate_descriptions_and_recorded_d
         expect(
           container.querySelector('[aria-label="Recorded T3 provider attempts"]')?.textContent,
         ).toContain("recorded-provider-task");
+        expect(
+          container.querySelector('[aria-label="Recorded missing work"]')?.textContent,
+        ).toContain("reporting output is missing");
         expect(download).toHaveBeenCalledOnce();
         transport.releaseNext();
         await act(async () =>
@@ -1971,6 +1980,7 @@ it.live("markdown_export_retains_canonical_candidate_descriptions_and_recorded_d
           ),
         );
         await waitForText(container, "REPLACEMENT_RECORDED_REPORT");
+        expect(container.querySelector('[aria-label="Recorded missing work"]')).toBeNull();
         expect(container.querySelector('[aria-label="Recorded report"] h1')).toBeNull();
         expect(
           container.querySelector('[aria-label="Recorded findings"]')?.textContent,
