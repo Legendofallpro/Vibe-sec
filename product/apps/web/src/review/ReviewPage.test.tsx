@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { it } from "@effect/vitest";
 import * as NodeCrypto from "node:crypto";
@@ -114,10 +114,12 @@ const fixture = Effect.fn(function* (
   options: {
     rejectCreateOnce?: boolean;
     holdNextFindings?: boolean;
-    holdAction?: "evidence" | "export" | "cancel" | "create" | "profile";
+    holdAction?: "evidence" | "export" | "cancel" | "create" | "profile" | "inspect";
+    replayBurst?: number;
     selectedEnvironmentId?: C.EnvironmentId;
     initialJob?: boolean;
     providerAttempts?: ReadonlyArray<C.JsonObject>;
+    reportFindings?: ReadonlyArray<C.JsonObject>;
     savedProfile?: C.SavedReviewProfile;
     preparation?: C.SecretPreparationSummaryV1;
     securityMethod?: "current" | "adapted";
@@ -136,6 +138,7 @@ const fixture = Effect.fn(function* (
     markActionStarted = resolve;
   });
   let replayCount = 0;
+  let heldInspection = false;
   let creates = 0;
   let releaseNextFindings: () => void;
   const nextFindings = new Promise<void>((resolve) => {
@@ -152,6 +155,15 @@ const fixture = Effect.fn(function* (
         authorization: request.headers.get("authorization"),
         body,
       });
+      if (
+        options.holdAction === "inspect" &&
+        !heldInspection &&
+        url.pathname === `/api/v1/reviews/${sampleJob.id}`
+      ) {
+        heldInspection = true;
+        markActionStarted();
+        return actionResponse;
+      }
       if (
         (options.holdAction === "profile" && url.pathname.endsWith("/settings/status")) ||
         (options.holdAction === "evidence" && url.pathname.includes("/evidence/")) ||
@@ -225,6 +237,12 @@ const fixture = Effect.fn(function* (
               ];
         if (replayCount > 1 && job) job = { ...job, state: "completed" };
         if (options.holdNextFindings || options.holdAction) response = [];
+        if (options.replayBurst) {
+          response = Array.from({ length: options.replayBurst }, (_, index) =>
+            event(index + 1, "task.completed"),
+          );
+          if (job) job = { ...job, state: "completed" };
+        }
         const records = response as C.ReviewEvent[];
         return new Response(
           new ReadableStream<Uint8Array>({
@@ -314,6 +332,7 @@ const fixture = Effect.fn(function* (
                   ...(options.providerAttempts
                     ? { providerAttempts: options.providerAttempts }
                     : {}),
+                  findings: options.reportFindings ?? [],
                   missingWork: ["Checks unavailable"],
                   zeroFindingsNotice: "No findings do not certify safety",
                 })
@@ -480,6 +499,76 @@ it.live(
     }).pipe(Effect.scoped),
 );
 
+it.live("event_replay_coalesces_snapshot_reads_and_still_renders_the_latest_state", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture({ initialJob: true, holdAction: "inspect", replayBurst: 100 });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(<ReviewPage client={transport.client} reviewId={sampleJob.id} />),
+        );
+        await transport.actionStarted;
+        await waitForText(container, "100. task.completed");
+        const reads = () =>
+          transport.calls.filter(
+            (call) =>
+              call.method === "GET" && call.url.pathname === `/api/v1/reviews/${sampleJob.id}`,
+          );
+        expect(reads()).toHaveLength(1);
+        await act(async () => {
+          transport.releaseAction(Response.json({ ...sampleJob, state: "running" }));
+          await transport.synchronize();
+        });
+        await waitForText(container, "State: completed");
+        expect(reads()).toHaveLength(2);
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }),
+);
+
+it.live("effect_remount_does_not_reuse_a_stale_snapshot_read", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture({ initialJob: true, holdAction: "inspect", replayBurst: 100 });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(
+            <StrictMode>
+              <ReviewPage client={transport.client} reviewId={sampleJob.id} />
+            </StrictMode>,
+          ),
+        );
+        await transport.actionStarted;
+        await waitForText(container, "State: completed");
+        await act(async () => {
+          transport.releaseAction(Response.json({ ...sampleJob, state: "failed" }));
+          await transport.synchronize();
+        });
+        expect(container.textContent).toContain("State: completed");
+        expect(container.textContent).not.toContain("State: failed");
+        expect(
+          transport.calls.filter(
+            (call) =>
+              call.method === "GET" && call.url.pathname === `/api/v1/reviews/${sampleJob.id}`,
+          ).length,
+        ).toBeLessThanOrEqual(3);
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }),
+);
+
 it.live("reconnect_recovers_missing_events_in_order_without_duplicates", () =>
   Effect.gen(function* () {
     const transport = yield* fixture();
@@ -584,6 +673,10 @@ it.live("coverage_view_is_mounted_only_for_adapted_reviews", () =>
           ),
         );
         await waitForText(container, "Security coverage");
+        expect(container.textContent).toContain(
+          "No security coverage units recorded; coverage was not established.",
+        );
+        expect(container.textContent).not.toContain("Coverage closed: complete");
         expect(container.textContent).toContain("does not mean the code is secure");
         expect(container.textContent).toContain(C.AdaptedSecurityMethodRevision);
         expect(adapted.calls.some((call) => call.url.pathname.endsWith("/coverage"))).toBe(true);
@@ -1799,6 +1892,97 @@ it.live("create_retains_the_optional_target_profile_selection", () =>
       } finally {
         await act(async () => root.unmount());
         container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("markdown_export_retains_canonical_candidate_descriptions_and_recorded_decisions", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture({
+      initialJob: true,
+      holdNextFindings: true,
+      providerAttempts: [
+        {
+          taskId: "recorded-provider-task",
+          attemptId: "recorded-provider-attempt",
+          state: "completed",
+          connectionId: "saved-connection",
+          requestedModel: "recorded-model",
+        },
+      ],
+      reportFindings: [
+        {
+          candidate: {
+            id: "first-finding",
+            path: "access.mjs",
+            line: 2,
+            claim: "A string false flag admits another user's private note.",
+          },
+          decision: { evidenceState: "Reproduced regression", severity: "high" },
+        },
+        { candidate: { id: "unrecorded-finding", claim: "UNRECORDED_CLAIM" } },
+      ],
+    });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      const download = vi
+        .spyOn(HTMLAnchorElement.prototype, "click")
+        .mockImplementation(() => undefined);
+      const originalCreateUrl = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+      const originalRevokeUrl = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+      Object.defineProperty(URL, "createObjectURL", {
+        configurable: true,
+        value: () => "blob:canonical-report-export",
+      });
+      Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: () => undefined });
+      try {
+        await act(async () =>
+          root.render(<ReviewPage client={transport.client} reviewId={sampleJob.id} />),
+        );
+        await waitForText(container, "access.mjs:2");
+        const findings = container.querySelector('[aria-label="Recorded findings"]')!;
+        expect(findings.textContent).toContain(
+          "A string false flag admits another user's private note.",
+        );
+        expect(findings.textContent).toContain("Inconclusive · severity unknown");
+        expect(findings.textContent).not.toContain("Reproduced regression");
+        expect(findings.textContent).not.toContain("UNRECORDED_CLAIM");
+        await act(async () => button(container, "Export Markdown").click());
+        await waitForText(container, "No findings do not certify safety.");
+        expect(container.querySelector('[aria-label="Recorded report"] h1')?.textContent).toBe(
+          "Recorded report",
+        );
+        expect(findings.textContent).toContain("access.mjs:2");
+        expect(findings.textContent).toContain(
+          "A string false flag admits another user's private note.",
+        );
+        expect(findings.textContent).toContain("Inconclusive · severity unknown");
+        expect(
+          container.querySelector('[aria-label="Recorded T3 provider attempts"]')?.textContent,
+        ).toContain("recorded-provider-task");
+        expect(download).toHaveBeenCalledOnce();
+        transport.releaseNext();
+        await act(async () =>
+          root.render(
+            <ReviewPage client={transport.client} reviewId={C.ReviewId.make("review-next")} />,
+          ),
+        );
+        await waitForText(container, "REPLACEMENT_RECORDED_REPORT");
+        expect(container.querySelector('[aria-label="Recorded report"] h1')).toBeNull();
+        expect(
+          container.querySelector('[aria-label="Recorded findings"]')?.textContent,
+        ).not.toContain("A string false flag admits another user's private note.");
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+        download.mockRestore();
+        if (originalCreateUrl) Object.defineProperty(URL, "createObjectURL", originalCreateUrl);
+        else Reflect.deleteProperty(URL, "createObjectURL");
+        if (originalRevokeUrl) Object.defineProperty(URL, "revokeObjectURL", originalRevokeUrl);
+        else Reflect.deleteProperty(URL, "revokeObjectURL");
       }
     });
   }).pipe(Effect.scoped),

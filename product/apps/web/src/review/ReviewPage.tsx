@@ -31,6 +31,33 @@ export function ReviewMarkdown({ children }: { children: string }) {
   );
 }
 
+/** Candidate descriptions supplement, but never override, the recorded finding decisions. */
+function readFindingDescriptions(report: C.ReviewExport | null) {
+  const descriptions = new Map<string, { claim: string; location: string }>();
+  if (report?.format !== "json") return descriptions;
+  try {
+    const decoded: unknown = JSON.parse(report.content);
+    if (!isReportObject(decoded)) return descriptions;
+    const body = isReportObject(decoded.report) ? decoded.report : decoded;
+    if (!Array.isArray(body.findings)) return descriptions;
+    for (const entry of body.findings) {
+      if (!isReportObject(entry) || !isReportObject(entry.candidate)) continue;
+      const candidate = entry.candidate;
+      if (typeof candidate.id !== "string" || typeof candidate.claim !== "string") continue;
+      descriptions.set(candidate.id, {
+        claim: candidate.claim,
+        location:
+          typeof candidate.path === "string"
+            ? `${candidate.path}${typeof candidate.line === "number" ? `:${candidate.line}` : ""}`
+            : "",
+      });
+    }
+  } catch {
+    // Legacy and Markdown exports can have no structured candidate descriptions.
+  }
+  return descriptions;
+}
+
 /** Tokens are provider observations, not an internal request count or a bill. */
 function ProviderAttemptSummary({ report }: { report: C.ReviewExport }) {
   const attempts = readProviderReviewAttempts(report);
@@ -120,6 +147,10 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   const [deepSecurityUnavailable, setDeepSecurityUnavailable] = useState(false);
   const [events, setEvents] = useState<ReadonlyArray<C.ReviewEvent>>([]);
   const [report, setReport] = useState<C.ReviewExport | null>(null);
+  // Export previews cannot replace the canonical JSON used for finding and provider facts.
+  const [exportPreview, setExportPreview] = useState<C.ReviewExport | null>(null);
+  const displayedReport = exportPreview ?? report;
+  const findingDescriptions = useMemo(() => readFindingDescriptions(report), [report]);
   const [artifact, setArtifact] = useState<C.PublicReviewArtifact | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -164,42 +195,71 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     // oxlint-disable-next-line react/set-state-in-effect -- Load history from the external review service after connecting.
     void refreshHistory();
   }, [refreshHistory]);
+  // Replay can deliver hundreds of events before one snapshot request completes. Coalesce
+  // within the current view/connection only: StrictMode can remount effects with the same client.
+  const refreshFlight = useRef<{
+    reviewId: C.ReviewId;
+    view: number;
+    connection: number;
+    pending: boolean;
+    promise: Promise<void>;
+  } | null>(null);
   const refresh = useCallback(
-    async (id: C.ReviewId) => {
-      const current = ++generation.current;
+    (id: C.ReviewId): Promise<void> => {
       const view = viewGeneration.current;
       const connection = connectionGeneration.current;
-      try {
-        // Start the optional external read alongside the core reads so a UI barrier covers it.
-        const recordedDeep = client.deepSecurity(id).then(
-          (value) => ({ value, unavailable: false as const }),
-          () => ({ value: null, unavailable: true as const }),
-        );
-        const [inspected, decisions, exported, prepared] = await Promise.all([
-          client.inspect(id),
-          client.findings(id),
-          client.export(id, "json"),
-          client.secretPreparation(id),
-        ]);
-        const recordedCoverage =
-          inspected.profile.securityMethod === "adapted" ? await client.coverage(id) : null;
-        const deep = await recordedDeep;
-        if (
-          current !== generation.current ||
-          view !== viewGeneration.current ||
-          connection !== connectionGeneration.current
-        )
-          return;
-        setJob(inspected);
-        setFindings(decisions);
-        setReport(exported);
-        setPreparation(prepared);
-        setCoverage(recordedCoverage);
-        setDeepSecurity(deep.value);
-        setDeepSecurityUnavailable(deep.unavailable);
-      } catch (cause) {
-        reportError(cause, view, connection);
+      const active = refreshFlight.current;
+      if (active?.reviewId === id && active.view === view && active.connection === connection) {
+        active.pending = true;
+        return active.promise;
       }
+      const flight = { reviewId: id, view, connection, pending: false, promise: Promise.resolve() };
+      refreshFlight.current = flight;
+      const load = async () => {
+        do {
+          flight.pending = false;
+          const current = ++generation.current;
+          try {
+            // Start the optional external read alongside the core reads so a UI barrier covers it.
+            const recordedDeep = client.deepSecurity(id).then(
+              (value) => ({ value, unavailable: false as const }),
+              () => ({ value: null, unavailable: true as const }),
+            );
+            const [inspected, decisions, exported, prepared] = await Promise.all([
+              client.inspect(id),
+              client.findings(id),
+              client.export(id, "json"),
+              client.secretPreparation(id),
+            ]);
+            const recordedCoverage =
+              inspected.profile.securityMethod === "adapted" ? await client.coverage(id) : null;
+            const deep = await recordedDeep;
+            if (
+              current !== generation.current ||
+              view !== viewGeneration.current ||
+              connection !== connectionGeneration.current
+            )
+              return;
+            setJob(inspected);
+            setFindings(decisions);
+            setReport(exported);
+            setPreparation(prepared);
+            setCoverage(recordedCoverage);
+            setDeepSecurity(deep.value);
+            setDeepSecurityUnavailable(deep.unavailable);
+          } catch (cause) {
+            reportError(cause, view, connection);
+          }
+        } while (
+          flight.pending &&
+          view === viewGeneration.current &&
+          connection === connectionGeneration.current
+        );
+      };
+      flight.promise = load().finally(() => {
+        if (refreshFlight.current === flight) refreshFlight.current = null;
+      });
+      return flight.promise;
     },
     [client, reportError],
   );
@@ -212,6 +272,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     setJob(null);
     setPreparation(null);
     setReport(null);
+    setExportPreview(null);
     setFindings([]);
     setCoverage(null);
     setDeepSecurity(null);
@@ -227,7 +288,6 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     if (!selected) return;
     const view = viewGeneration.current;
     const connection = connectionGeneration.current;
-    // oxlint-disable-next-line react/set-state-in-effect -- Fetch and subscribe to the external review after selection or reconnection.
     void refresh(selected);
     const stop = client.subscribe(
       selected,
@@ -391,7 +451,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     try {
       const exported = await client.export(selected, format, projection);
       if (view !== viewGeneration.current || connection !== connectionGeneration.current) return;
-      setReport(exported);
+      setExportPreview(exported);
       const url = URL.createObjectURL(new Blob([exported.content], { type: exported.mediaType }));
       const link = document.createElement("a");
       link.href = url;
@@ -426,7 +486,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   };
   const setupHref = `/settings/providers?environmentId=${encodeURIComponent(client.environmentId)}`;
   return (
-    <main className="mx-auto flex w-full max-w-5xl flex-col gap-6 overflow-auto p-6">
+    <main className="mx-auto flex w-full min-w-0 max-w-5xl flex-col gap-6 p-6 [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto">
       <div>
         <h1 className="text-xl font-semibold">Reviews</h1>
         <p>
@@ -543,9 +603,9 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
                 route.fallback?.nativeContract === "native-trusted-host-v1",
             ) && (
               <p>
-                Trusted host v1 · exact runtime unavailable. Internal requests, cost and
-                detached-process stop unknown. Host and administrator settings trusted; managed
-                execution is separate.
+                Trusted host v1 · runtime, model and role are rechecked when the review starts.
+                Internal requests, cost and detached-process stop unknown. Host and administrator
+                settings trusted; managed execution is separate.
               </p>
             )}
             {Object.entries(startProfile.profile.routes).map(([role, route]) => {
@@ -666,23 +726,28 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
                     {preparation.limitations.join(", ") ||
                       "See recorded observations; no additional facts recorded."}
                   </p>
-                  {preparation.observationIds.map((id) => (
-                    <div key={id}>
-                      <span>{id}</span>
-                      <Button
-                        variant="outline"
-                        onClick={() => void showEvidence(`secret-preparation-observation-${id}`)}
-                      >
-                        Read preparation observation {id}
-                      </Button>
-                      <Button
-                        variant="outline"
-                        onClick={() => void showEvidence(`secret-preparation-view-${id}`)}
-                      >
-                        Read prepared view {id}
-                      </Button>
-                    </div>
-                  ))}
+                  <details>
+                    <summary>
+                      Preparation details ({preparation.observationIds.length} observations)
+                    </summary>
+                    {preparation.observationIds.map((id) => (
+                      <div key={id}>
+                        <span>{id}</span>
+                        <Button
+                          variant="outline"
+                          onClick={() => void showEvidence(`secret-preparation-observation-${id}`)}
+                        >
+                          Read preparation observation {id}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          onClick={() => void showEvidence(`secret-preparation-view-${id}`)}
+                        >
+                          Read prepared view {id}
+                        </Button>
+                      </div>
+                    ))}
+                  </details>
                 </section>
               )}
               <details>
@@ -709,28 +774,45 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
               </Button>
             </form>
           )}
-          <ol aria-label="Recorded review progress">
-            {events.map((event) => (
-              <li key={event.sequence}>
-                {event.sequence}. {event.type}
-                <pre>{JSON.stringify(event.payload, null, 2)}</pre>
-                {typeof event.payload.resultArtifactId === "string" && (
-                  <Button
-                    variant="outline"
-                    onClick={() => void showEvidence(String(event.payload.resultArtifactId))}
-                  >
-                    Read result {event.payload.resultArtifactId}
-                  </Button>
-                )}
-              </li>
-            ))}
-          </ol>
-          <h3>Recorded findings</h3>
-          <ul>
+          <details>
+            <summary>Recorded review progress ({events.length} events)</summary>
+            <ol aria-label="Recorded review progress">
+              {events.map((event) => (
+                <li key={event.sequence}>
+                  {event.sequence}. {event.type}
+                  <pre>{JSON.stringify(event.payload, null, 2)}</pre>
+                  {typeof event.payload.resultArtifactId === "string" && (
+                    <Button
+                      variant="outline"
+                      onClick={() => void showEvidence(String(event.payload.resultArtifactId))}
+                    >
+                      Read result {event.payload.resultArtifactId}
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </details>
+          <h3 className="font-semibold">Recorded findings</h3>
+          <ul aria-label="Recorded findings">
             {findings.map((finding) => (
-              <li key={finding.findingId}>
-                {finding.findingId} · {finding.evidenceState} · severity {finding.severity}
-                <pre>{JSON.stringify(finding, null, 2)}</pre>
+              <li key={finding.findingId} className="mb-3 rounded-md border p-3">
+                <p className="font-medium">
+                  {finding.evidenceState} · severity {finding.severity}
+                </p>
+                {findingDescriptions.has(finding.findingId) && (
+                  <>
+                    <p className="text-sm text-muted-foreground">
+                      {findingDescriptions.get(finding.findingId)?.location}
+                    </p>
+                    <p className="my-2">{findingDescriptions.get(finding.findingId)?.claim}</p>
+                  </>
+                )}
+                <p className="text-sm text-muted-foreground">{finding.findingId}</p>
+                <details>
+                  <summary>Recorded decision and evidence references</summary>
+                  <pre>{JSON.stringify(finding, null, 2)}</pre>
+                </details>
               </li>
             ))}
           </ul>
@@ -762,7 +844,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           {artifact && (
             <pre aria-label="Authorized evidence">{JSON.stringify(artifact, null, 2)}</pre>
           )}
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button variant="outline" onClick={() => void download("json", "prepared-view-v1")}>
               Export prepared view JSON
             </Button>
@@ -776,13 +858,21 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
               Export Markdown
             </Button>
           </div>
-          {report && <ProviderAttemptSummary report={report} />}
           {report && (
+            <details>
+              <summary>Provider execution details</summary>
+              <ProviderAttemptSummary report={report} />
+            </details>
+          )}
+          {displayedReport && (
             <article aria-label="Recorded report">
-              {report.format === "markdown" ? (
-                <ReviewMarkdown>{report.content}</ReviewMarkdown>
+              {displayedReport.format === "markdown" ? (
+                <ReviewMarkdown>{displayedReport.content}</ReviewMarkdown>
               ) : (
-                <pre>{report.content}</pre>
+                <details>
+                  <summary>Full recorded report (JSON)</summary>
+                  <pre>{displayedReport.content}</pre>
+                </details>
               )}
             </article>
           )}
@@ -806,8 +896,8 @@ export function ConnectedReviewPage({
     [environmentId],
   );
   return (
-    <>
-      <label className="block p-6">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto">
+      <label className="block px-6 pt-6">
         Review environment
         <select
           value={environmentId ?? ""}
@@ -836,6 +926,6 @@ export function ConnectedReviewPage({
       ) : (
         <p>Connect and select an environment to use Reviews.</p>
       )}
-    </>
+    </div>
   );
 }
