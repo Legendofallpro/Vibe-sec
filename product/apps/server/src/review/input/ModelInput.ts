@@ -464,29 +464,6 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
         fields.requirementIds = requirementIds;
         return Runner.json({ ...fields, preparation: provenance });
       });
-      // Use the same closed backend acknowledgement for retained and newly issued requests.
-      // Preserve verified opaque identities and reuse the issued request's dynamic-field preparation.
-      const projectCheckRequest = Effect.fnUntraced(function* (request: C.CheckRequest) {
-        const projected: Record<string, C.JsonObject[string]> = { ...request };
-        for (const field of ["profile", "targetId"] as const)
-          if (request[field] !== null)
-            projected[field] = (yield* transient(
-              `result.check-request.${field}`,
-              request[field]!,
-            )).text;
-        const ids: string[] = [];
-        for (let index = 0; index < request.assertionRequirementIds.length; index++) {
-          const id = request.assertionRequirementIds[index]!;
-          if (
-            (yield* transient(`result.check-request.assertionRequirementIds.${index}`, id)).text ===
-            id
-          )
-            ids.push(id);
-        }
-        projected.assertionRequirementIds = ids;
-        yield* preparation.assertNoKnownValue(bound, Runner.json(projected));
-        return Runner.json(projected);
-      });
       let substantiveArtifact = false;
       const projectClosed = Effect.fnUntraced(function* (
         artifact: Store.StoredArtifact,
@@ -551,16 +528,9 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                     ].includes(key)
                   )
                     continue;
-                  if (field === "" && key === "request") {
-                    output[key] = yield* projectCheckRequest(
-                      yield* Runner.decode(C.CheckRequest, child),
-                    );
-                    continue;
-                  }
                   if (
                     /^(?:source|variant|production\[\d+\])$/.test(field) &&
-                    (["digest", "contentDigest", "replacedDigest"].includes(key) ||
-                      (key === "artifactId" && /^(?:source|variant)$/.test(field)))
+                    ["digest", "contentDigest", "replacedDigest"].includes(key)
                   )
                     continue;
                   if (
@@ -736,10 +706,7 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
           default:
             return yield* denied();
         }
-        const content =
-          artifact.kind === "check-request"
-            ? yield* projectCheckRequest(yield* Runner.decode(C.CheckRequest, value))
-            : yield* projectClosed(artifact, value);
+        const content = yield* projectClosed(artifact, value);
         return Runner.json({
           artifactId: artifact.id,
           snapshotId: artifact.snapshotId,
@@ -1043,7 +1010,27 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                     }
                     return Runner.json(result);
                   }
-                  return yield* projectCheckRequest(yield* Runner.decode(C.CheckRequest, value));
+                  const request = yield* Runner.decode(C.CheckRequest, value);
+                  const projected: Record<string, C.JsonObject[string]> = { ...request };
+                  for (const field of ["profile", "targetId"] as const)
+                    if (request[field] !== null)
+                      projected[field] = (yield* transient(
+                        `result.check-request.${field}`,
+                        request[field]!,
+                      )).text;
+                  const ids: string[] = [];
+                  for (let index = 0; index < request.assertionRequirementIds.length; index++) {
+                    const id = request.assertionRequirementIds[index]!;
+                    if (
+                      (yield* transient(
+                        `result.check-request.assertionRequirementIds.${index}`,
+                        id,
+                      )).text === id
+                    )
+                      ids.push(id);
+                  }
+                  projected.assertionRequirementIds = ids;
+                  return projected;
                 })
               : Effect.succeed(value),
             kind,

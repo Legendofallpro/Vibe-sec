@@ -1162,11 +1162,9 @@ it.effect("retained_check_results_keep_context_bounded_and_allow_masked_individu
           "finishedAt",
         ])
           expect(content).not.toHaveProperty(field);
-        expect(content.source).toEqual({ path: "witness.test.ts" });
-        expect(content.request).toMatchObject({
-          sourceArtifactId: `detailed-${index}-source`,
-          variantArtifactId: `detailed-${index}-variant`,
-          checkId: `detailed-${index}`,
+        expect(content.source).toEqual({
+          artifactId: `detailed-${index}-source`,
+          path: "witness.test.ts",
         });
         expect(check.termination).toBe("interrupted");
         expect(check.stopped).toBe(true);
@@ -1632,76 +1630,4 @@ it.effect.each(["security-context", "coverage-view"] as const)(
         yield* test.session.close();
       }),
     ),
-);
-
-it.effect(
-  "multiple_check_results_reuse_backend_identities_without_spending_scanner_budget_on_them",
-  () =>
-    database(
-      Effect.gen(function* () {
-        const scans: string[] = [];
-        const test = yield* fixture({
-          scannerIO: {
-            acquire: (invocation) =>
-              Effect.gen(function* () {
-                scans.push(Buffer.from(invocation.input).toString("utf8"));
-                yield* TestClock.adjust(400);
-                return {
-                  writeInput: () => Effect.void,
-                  closeInput: () => Effect.void,
-                  stdout: Stream.make(Buffer.from("[]")),
-                  stderr: Stream.empty,
-                  terminate: () => Effect.void,
-                  kill: () => Effect.void,
-                  closed: Effect.succeed({ exitCode: 0 }),
-                };
-              }),
-          },
-        });
-        for (let index = 0; index < 4; index++) {
-          const id = `budget-${index}`;
-          const original = yield* registerProjectedCheck(test, test.task, { id, detailed: true });
-          const view = yield* test.input.projectArtifact(
-            test.task,
-            decodeArtifactId(`check-result-${id}`),
-          );
-          const content = view.content as C.JsonObject;
-          expect(content.request).toMatchObject({
-            checkId: id,
-            sourceArtifactId: `${id}-source`,
-            variantArtifactId: `${id}-variant`,
-          });
-          expect((content.tests as C.JsonObject).tests).toMatchObject([
-            { name: "non-owner private-note denial", status: "failed" },
-          ]);
-          expect(scans).not.toContain(id);
-          expect(scans).not.toContain(`${id}-source`);
-          expect(scans).not.toContain(`${id}-variant`);
-          expect(
-            (yield* test.reviews.getArtifact(decodeArtifactId(`check-result-${id}`)))!.content,
-          ).toEqual(original);
-        }
-        expect((yield* test.session.summary()).withheldUnits).toBe(0);
-        expect(scans.length * 400).toBeLessThan(10000);
-        yield* test.session.close();
-      }),
-    ),
-);
-
-it.effect("check_request_identities_cannot_reflect_known_values", () =>
-  database(
-    Effect.gen(function* () {
-      const test = yield* fixture();
-      const original = yield* registerProjectedCheck(test, test.task, {
-        id: "秘密",
-        detailed: true,
-      });
-      const result = yield* Effect.result(
-        test.input.projectResult(test.task, "check-request", Runner.json(original.request)),
-      );
-      expect(result._tag).toBe("Failure");
-      if (result._tag === "Failure") expect(result.failure.code).toBe("KNOWN_SECRET_OUTPUT");
-      yield* test.session.close();
-    }),
-  ),
 );
