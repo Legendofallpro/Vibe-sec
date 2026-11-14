@@ -16,6 +16,7 @@ const decodeRoleArtifact = Schema.decodeUnknownEffect(C.RoleArtifact, {
 
 import {
   ReadProposal,
+  ArtifactReadProposal,
   SearchProposal,
   FindingProposal,
   CheckProposal,
@@ -23,6 +24,7 @@ import {
 } from "./ReviewToolDefinitions.ts";
 export {
   ReadProposal,
+  ArtifactReadProposal,
   SearchProposal,
   FindingProposal,
   CheckSource,
@@ -415,6 +417,10 @@ const make = (proposalPort: Option.Option<SecurityProposalPort["Service"]>) =>
             proposal.path,
           );
         }
+        case "artifact.read": {
+          const proposal = yield* Runner.decode(ArtifactReadProposal, args);
+          return yield* input.projectArtifact(task, proposal.artifactId);
+        }
         case "snapshot.search": {
           const proposal = yield* Runner.decode(SearchProposal, args);
           return yield* input.search(
@@ -542,11 +548,14 @@ const make = (proposalPort: Option.Option<SecurityProposalPort["Service"]>) =>
           return yield* input.projectResult(task, "check-request", Runner.json(request));
         }
         case "security.propose": {
-          if (Option.isNone(proposalPort)) return yield* denied();
+          if (Option.isNone(proposalPort) || job.profile.securityMethod !== "adapted")
+            return yield* denied();
           if (
             !["discovery", "investigation", "challenge"].includes(task.role) ||
             !task.contextArtifactIds.some((id) => String(id).startsWith("security-guidance-"))
           )
+            return yield* denied();
+          if (!input.securityGuidance || !(yield* input.securityGuidance(task)).trim())
             return yield* denied();
           const rawHypotheses = yield* Runner.decode(
             Schema.Struct({
@@ -567,7 +576,8 @@ const make = (proposalPort: Option.Option<SecurityProposalPort["Service"]>) =>
           const proposal = yield* Runner.decode(C.SecurityProposal, args);
           yield* input.assertSafeOutput(task, "security-proposal", Runner.json(proposal));
           const applied = yield* proposalPort.value.apply(proposal);
-          return Runner.json(applied);
+          yield* input.assertSafeOutput(task, "security-proposal", Runner.json(applied));
+          return yield* input.projectResult(task, "security-proposal", Runner.json(applied));
         }
         default:
           return yield* denied();

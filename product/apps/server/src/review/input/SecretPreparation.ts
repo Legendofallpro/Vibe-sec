@@ -949,12 +949,10 @@ const make = Effect.gen(function* () {
               captured.preparationDeadline,
               taskDeadline,
               jobDeadline,
-              admittedAt + remaining,
               admittedAt + task.remaining.preparationMs,
             );
             if (signal.aborted) reason = "cancelled";
-            else if ((yield* Clock.currentTimeMillis) >= deadline || remaining <= 0)
-              reason = "time-limit";
+            else if ((yield* Clock.currentTimeMillis) >= deadline) reason = "time-limit";
             else if (vocabularyLimited) reason = "vocabulary-limit";
             else if (original.unsupported) reason = "unsupported-artifact";
             else if (material.bytes.length > 65536) reason = "unit-limit";
@@ -1099,6 +1097,19 @@ const make = Effect.gen(function* () {
               parsed = cachedScan;
               process = cachedScan.process;
             } else {
+              // Exhaustion prevents new scanner work, not reuse of a completed scan or view.
+              // The guard above still rechecks the current credential/detected-value vocabulary,
+              // and every path remains bounded by the preparation, task and job deadlines.
+              if (remaining <= 0)
+                return yield* commit(
+                  material,
+                  captured,
+                  rawDigest,
+                  [],
+                  null,
+                  emptyProcess,
+                  "time-limit",
+                );
               const scanStartedAt = yield* Clock.currentTimeMillis;
               const scanned = yield* scanner
                 .run(
@@ -1108,7 +1119,7 @@ const make = Effect.gen(function* () {
                     installation: availability.installation,
                     rules: availability.rules,
                     input: masked.success.bytes,
-                    deadline: Math.min(deadline, admittedAt + 2000),
+                    deadline: Math.min(deadline, admittedAt + 2000, scanStartedAt + remaining),
                   },
                   signal,
                   inputOwned,

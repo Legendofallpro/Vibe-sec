@@ -49,13 +49,18 @@ it("selects the original assigned role with unchanged optional and union semanti
       ...Tools.toolDefinitions.map((tool) => Tools.inputSchema(tool.schema)),
       original,
     ]);
-    expect(projected).toHaveLength(5);
-    expect(projected[4]!.schema.required).toEqual(original.required);
+    expect(projected).toHaveLength(Tools.toolDefinitions.length + 1);
+    expect(projected[Tools.toolDefinitions.length]!.schema.required).toEqual(original.required);
+    expect(
+      (projected[Tools.toolDefinitions.length]!.schema.properties as C.JsonObject).role,
+    ).toEqual({ type: "string", enum: [role] });
     if (role === "challenge") {
       expect(original.required).not.toContain("semanticAssessment");
       expect(
-        ((projected[4]!.schema.properties as C.JsonObject).semanticAssessment as C.JsonObject)
-          .anyOf,
+        (
+          (projected[Tools.toolDefinitions.length]!.schema.properties as C.JsonObject)
+            .semanticAssessment as C.JsonObject
+        ).anyOf,
       ).toHaveLength(2);
     }
   }

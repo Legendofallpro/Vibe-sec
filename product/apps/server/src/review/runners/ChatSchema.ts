@@ -2,6 +2,7 @@ import * as NodeUtil from "node:util";
 import * as C from "@t3tools/contracts";
 import { Predicate } from "effect";
 import * as Runner from "./ReviewRunner.ts";
+import * as Definitions from "./ReviewToolDefinitions.ts";
 import { roleSchema } from "./RoleArtifactSchema.ts";
 
 export { roleSchema } from "./RoleArtifactSchema.ts";
@@ -68,6 +69,24 @@ const optionalShapes = () => {
   ]);
 };
 
+// Only the exact code-owned security proposal may omit optional cross-run reuse hints.
+// Absence keeps engine interpretation conservative; required fields retain their original grammar.
+const omitSecurityOptionals = (value: unknown): C.JsonObject => {
+  const node = object(value);
+  const result: Record<string, C.JsonObject[string]> = { ...node };
+  if (node.type === "object" && node.properties !== undefined) {
+    const required = new Set(Array.isArray(node.required) ? node.required : []);
+    result.properties = Object.fromEntries(
+      Object.entries(object(node.properties))
+        .filter(([key]) => required.has(key))
+        .map(([key, child]) => [key, omitSecurityOptionals(child)]),
+    );
+  }
+  if (node.items !== undefined) result.items = omitSecurityOptionals(node.items);
+  if (Array.isArray(node.anyOf)) result.anyOf = node.anyOf.map(omitSecurityOptionals);
+  return result;
+};
+
 /** Strict wire schema only; original Effect decoding and registered evidence checks remain authoritative.
  * Bounds are preserved for this dialect (fine-tuned model subsets are not declared supported).
  * Documented per-schema limits: 5000 properties, 10 nesting levels, 120000 name/enum/const chars,
@@ -76,7 +95,11 @@ const optionalShapes = () => {
  */
 export const project = (schemas: ReadonlyArray<C.JsonObject>) => {
   const known = optionalShapes();
-  return schemas.map((root) => {
+  const security = Definitions.inputSchema(C.SecurityProposal);
+  return schemas.map((supplied) => {
+    const root = NodeUtil.isDeepStrictEqual(supplied, security)
+      ? omitSecurityOptionals(supplied)
+      : supplied;
     const definitions = root.$defs === undefined ? {} : object(root.$defs);
     const rootProperties = root.type === "object" ? object(root.properties) : {};
     const roleValue =

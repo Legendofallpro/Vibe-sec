@@ -185,7 +185,7 @@ describe("shared review MCP authority", () => {
         const listed = yield* rig.request({ jsonrpc: "2.0", id: "list", method: "tools/list" });
         expect(listed.status).toBe(200);
         expect((yield* decodeInventory(listed.body)).result.tools.map((tool) => tool.name)).toEqual(
-          ["snapshot_read", "snapshot_search", "check_request", "finding_submit"],
+          ["snapshot_read", "snapshot_search", "check_request", "finding_submit", "artifact_read"],
         );
         expect((yield* rig.request(call(1))).status).toBe(403);
         expect(rig.invocations).toEqual([]);
@@ -249,7 +249,7 @@ describe("shared review MCP authority", () => {
       ),
   );
 
-  it.effect("lists exactly the four review schemas while source admission starts closed", () =>
+  it.effect("lists exactly the review schemas while source admission starts closed", () =>
     use((rig) =>
       Effect.gen(function* () {
         expect((yield* rig.request(initialize)).status).toBe(200);
@@ -261,6 +261,7 @@ describe("shared review MCP authority", () => {
           "snapshot_search",
           "check_request",
           "finding_submit",
+          "artifact_read",
         ]);
         expect(tools.map((tool) => ({ name: tool.name, schema: tool.inputSchema }))).toMatchObject([
           {
@@ -299,6 +300,10 @@ describe("shared review MCP authority", () => {
                 "sourceArtifactIds",
               ],
             },
+          },
+          {
+            name: "artifact_read",
+            schema: { type: "object", additionalProperties: false, required: ["artifactId"] },
           },
         ]);
         expect((yield* rig.request(call(1))).status).toBe(403);

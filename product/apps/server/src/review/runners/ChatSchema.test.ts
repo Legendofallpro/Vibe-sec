@@ -137,9 +137,11 @@ it("preflights every role and registered tool, preserves safe local refs and ref
       ...Tools.toolDefinitions.map((tool) => Tools.inputSchema(tool.schema)),
       Chat.roleSchema(role),
     ]);
-    expect(projected).toHaveLength(5);
-    expect(projected[4]!.schema.type).toBe("object");
-    expect((projected[4]!.schema.properties as C.JsonObject).role).toEqual({
+    expect(projected).toHaveLength(Tools.toolDefinitions.length + 1);
+    expect(projected[Tools.toolDefinitions.length]!.schema.type).toBe("object");
+    expect(
+      (projected[Tools.toolDefinitions.length]!.schema.properties as C.JsonObject).role,
+    ).toEqual({
       type: "string",
       enum: [role],
     });
@@ -279,4 +281,54 @@ it("strict discovery and finding tools support recorded semantic locations", () 
     unreviewedPaths: [],
   };
   expect(decode(value)).toEqual(value);
+});
+
+it("Chat security proposals omit only optional reuse hints from the exact owned grammar", () => {
+  const owned = Tools.inputSchema(C.SecurityProposal);
+  const saved = structuredClone(owned);
+  const projected = Chat.project([owned])[0]!.schema;
+  expect(owned).toEqual(saved);
+  const branches = (projected.properties as C.JsonObject).coverageUpdates as C.JsonObject;
+  const alternatives = (branches.items as C.JsonObject).anyOf as C.JsonObject[];
+  const add = alternatives.find((entry) => (entry.properties as C.JsonObject).unit)!;
+  const update = alternatives.find((entry) => (entry.properties as C.JsonObject).unitId)!;
+  const unit = (add.properties as C.JsonObject).unit as C.JsonObject;
+  for (const key of ["key", "inputs", "claims"]) expect(unit.properties).not.toHaveProperty(key);
+  for (const key of ["inputs", "claims"]) expect(update.properties).not.toHaveProperty(key);
+  expect(unit.required).toContain("surface");
+  expect(update.required).toContain("requestedDisposition");
+  const decodeProposal = Schema.decodeUnknownSync(C.SecurityProposal, {
+    onExcessProperty: "error",
+  });
+  expect(decodeProposal({ coverageUpdates: [], hypotheses: [] })).toEqual({
+    coverageUpdates: [],
+    hypotheses: [],
+  });
+  expect(() =>
+    decodeProposal({ coverageUpdates: [], hypotheses: [], producerTaskId: "forged" }),
+  ).toThrow();
+  expect(() =>
+    Chat.project([
+      {
+        ...owned,
+        properties: { ...(owned.properties as C.JsonObject), producerTaskId: { type: "string" } },
+      },
+    ]),
+  ).toThrow();
+  expect(() =>
+    Chat.project([
+      {
+        ...owned,
+        properties: {
+          ...(owned.properties as C.JsonObject),
+          optionalUserField: { type: "string" },
+        },
+      },
+    ]),
+  ).toThrow();
+  const changedRequired = {
+    ...owned,
+    required: (owned.required as string[]).filter((key) => key !== "hypotheses"),
+  };
+  expect(() => Chat.project([changedRequired])).toThrow();
 });

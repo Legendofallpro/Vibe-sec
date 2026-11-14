@@ -264,7 +264,7 @@ describe("trusted native transport", () => {
       expect(
         plan.argv.slice(
           plan.argv.indexOf("--allowedTools") + 1,
-          plan.argv.indexOf("--allowedTools") + 5,
+          plan.argv.indexOf("--allowedTools") + 1 + Spec.operationalTools.length,
         ),
       ).toEqual(Spec.operationalTools);
       expect(plan.argv.at(-1)).toBe("requested-model");
@@ -823,7 +823,7 @@ describe("trusted native transport", () => {
         yield* Fiber.interrupt(fiber);
       }),
     );
-    it.effect("tool admission is exactly the four names with closed arguments", () =>
+    it.effect("tool admission requires the exact operational names and closed arguments", () =>
       Effect.gen(function* () {
         const { rig, fiber } = yield* open();
         yield* activate(rig);
@@ -832,7 +832,13 @@ describe("trusted native transport", () => {
           ((listed.body?.result ?? { tools: [] }) as { tools: Array<{ name: string }> }).tools.map(
             (tool) => tool.name,
           ),
-        ).toEqual(["snapshot_read", "snapshot_search", "check_request", "finding_submit"]);
+        ).toEqual([
+          "snapshot_read",
+          "snapshot_search",
+          "check_request",
+          "finding_submit",
+          "artifact_read",
+        ]);
         expect((yield* rig.request(toolCall(1, "EndConversation"))).status).toBe(403);
         expect((yield* rig.request(toolCall(2, "shell"))).status).toBe(403);
         expect((yield* rig.request(toolCall(3, "snapshot_read", { extra: "field" }))).status).toBe(

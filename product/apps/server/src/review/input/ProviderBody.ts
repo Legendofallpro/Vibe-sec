@@ -5,7 +5,14 @@ import * as ChatSchema from "../runners/ChatSchema.ts";
 import * as DeepSeekSchema from "../runners/DeepSeekSchema.ts";
 import * as MessagesSchema from "../runners/MessagesSchema.ts";
 
-export type Producer = "context" | "read" | "search" | "candidate" | "check-request" | "artifact";
+export type Producer =
+  | "context"
+  | "read"
+  | "search"
+  | "candidate"
+  | "check-request"
+  | "artifact"
+  | "security-proposal";
 export type UnitKind = "text" | "structure";
 const object = (value: unknown): value is C.JsonObject =>
   value !== null && typeof value === "object" && !Array.isArray(value);
@@ -132,6 +139,9 @@ export const project = (
   selection: C.DirectPreparationSelection,
   supplied: C.JsonObject,
   ports: {
+    /** Backend-admitted task policy, never inferred from the supplied wire inventory or schema. */
+    readonly security: boolean;
+    readonly scannerTriage: boolean;
     readonly unit: (text: string, kind: UnitKind) => Effect.Effect<string, C.ReviewError>;
     readonly receipt: (
       producer: Producer,
@@ -140,6 +150,7 @@ export const project = (
   },
 ): Effect.Effect<C.JsonObject, C.ReviewError> =>
   Effect.gen(function* () {
+    const toolDefinitions = Definitions.toolDefinitionsFor(ports.security);
     const structure = (value: string) => ports.unit(value, "structure");
     const text = (value: string) => ports.unit(value, "text");
     const receipt = (
@@ -174,7 +185,7 @@ export const project = (
         return json(yield* walk(value, []));
       });
     const named = (name: string) => {
-      const definition = Definitions.toolDefinitions.find((tool) => tool.name === name);
+      const definition = toolDefinitions.find((tool) => tool.name === name);
       return definition ? Effect.succeed(definition) : Effect.fail(unsupported());
     };
     const args = (name: string, value: unknown) =>
@@ -220,6 +231,23 @@ export const project = (
             variant: projected.variant === null ? { mode } : { mode, source: projected.variant },
           });
         }
+        if (selection === "deepseek-nonthinking-json-v1" && name === "security_propose") {
+          const proposal = yield* decode(C.SecurityProposal, projected);
+          return json({
+            ...proposal,
+            hypotheses: yield* Effect.forEach(proposal.hypotheses, (hypothesis) =>
+              Effect.gen(function* () {
+                const control = hypothesis.strongestPreventingControl;
+                const mode = control === null ? "none" : "control";
+                yield* structure(mode);
+                return {
+                  ...hypothesis,
+                  strongestPreventingControl: control === null ? { mode } : { mode, ...control },
+                };
+              }),
+            ),
+          });
+        }
         return projected;
       });
     const calls = new Map<string, string>();
@@ -240,7 +268,11 @@ export const project = (
               ? "search"
               : name === "finding_submit"
                 ? "candidate"
-                : "check-request";
+                : name === "artifact_read"
+                  ? "artifact"
+                  : name === "security_propose"
+                    ? "security-proposal"
+                    : "check-request";
         return JSON.stringify(yield* receipt(producer, yield* parse(encoded)));
       });
     const fields =
@@ -317,27 +349,25 @@ export const project = (
     const projected = yield* Effect.try({
       try: () =>
         selection === "responses"
-          ? Definitions.toolDefinitions.map((tool) => Definitions.inputSchema(tool.schema))
+          ? toolDefinitions.map((tool) => Definitions.inputSchema(tool.schema))
           : selection === "messages"
             ? MessagesSchema.project([
-                ...Definitions.toolDefinitions.map((tool) => Definitions.inputSchema(tool.schema)),
-                MessagesSchema.roleSchema(task.role),
+                ...toolDefinitions.map((tool) => Definitions.inputSchema(tool.schema)),
+                MessagesSchema.roleSchema(task.role, ports.scannerTriage),
               ]).map((item) => item.schema)
             : selection === "deepseek-nonthinking-json-v1"
-              ? Definitions.toolDefinitions.map(
+              ? toolDefinitions.map(
                   (tool) =>
                     DeepSeekSchema.projectTool(tool.name, Definitions.inputSchema(tool.schema))
                       .wireSchema,
                 )
               : ChatSchema.project([
-                  ...Definitions.toolDefinitions.map((tool) =>
-                    Definitions.inputSchema(tool.schema),
-                  ),
-                  ChatSchema.roleSchema(task.role),
+                  ...toolDefinitions.map((tool) => Definitions.inputSchema(tool.schema)),
+                  ChatSchema.roleSchema(task.role, ports.scannerTriage),
                 ]).map((item) => item.schema),
       catch: unsupported,
     });
-    const expectedTools = Definitions.toolDefinitions.map((tool, i) =>
+    const expectedTools = toolDefinitions.map((tool, i) =>
       selection === "responses"
         ? {
             type: "function",
@@ -434,7 +464,9 @@ export const project = (
           body.max_tokens !== 4096 ||
           typeof body.system !== "string" ||
           !equal(body.tool_choice, { type: "auto", disable_parallel_tool_use: true }) ||
-          !equal(body.output_config, { format: { type: "json_schema", schema: projected[4] } })
+          !equal(body.output_config, {
+            format: { type: "json_schema", schema: projected[toolDefinitions.length] },
+          })
         )
           return yield* unsupported();
         body.system = yield* structure(body.system);
@@ -454,7 +486,11 @@ export const project = (
             body.max_completion_tokens !== 4096 ||
             !equal(body.response_format, {
               type: "json_schema",
-              json_schema: { name: `review_${task.role}`, strict: true, schema: projected[4] },
+              json_schema: {
+                name: `review_${task.role}`,
+                strict: true,
+                schema: projected[toolDefinitions.length],
+              },
             })
           )
             return yield* unsupported();

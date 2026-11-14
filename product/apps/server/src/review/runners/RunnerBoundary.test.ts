@@ -624,7 +624,10 @@ describe("review engine boundary", () => {
         throw new Error("Synthetic control server did not bind");
       const executable = NodePath.join(directory, "synthetic-native.cjs");
       // Only this disposable fixture is executed. Its HOME and protocol state are synthetic.
-      const script = `#!${NodeProcess.execPath}
+      // A node path in a checkout containing spaces is not a valid shebang interpreter.
+      const runtimePath = NodePath.join(directory, "node");
+      await NodeFSP.symlink(NodeProcess.execPath, runtimePath);
+      const script = `#!${runtimePath}
 const fs = require("node:fs");
 const http = require("node:http");
 const configPath = process.argv[process.argv.indexOf("--mcp-config") + 1];
@@ -920,6 +923,7 @@ function post(url, headers, body) {
           "mcp__review__snapshot_search",
           "mcp__review__check_request",
           "mcp__review__finding_submit",
+          "mcp__review__artifact_read",
         ],
         model: "actual-model",
         permissionMode: "dontAsk",
@@ -1250,6 +1254,7 @@ function post(url, headers, body) {
         "mcp__review__snapshot_search",
         "mcp__review__check_request",
         "mcp__review__finding_submit",
+        "mcp__review__artifact_read",
       ]),
     ).toBe(true);
     expect(Claude.acceptInventory(["mcp__review__snapshot_read", "Bash"])).toBe(false);

@@ -699,6 +699,7 @@ it.effect("Chat emits only the engine-owned strict request and replaces usage sn
         "snapshot_search",
         "check_request",
         "finding_submit",
+        "artifact_read",
       ]);
       expect(
         definitions.every(

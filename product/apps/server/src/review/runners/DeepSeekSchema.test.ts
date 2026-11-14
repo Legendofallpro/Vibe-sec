@@ -198,3 +198,18 @@ it("DeepSeek projects the adapted security proposal tool and decodes its argumen
     }),
   ).toThrow();
 });
+
+it("artifact read preserves its bounded identifier and rejects additional authority", () => {
+  const definition = Tools.toolDefinitions.find((tool) => tool.name === "artifact_read")!;
+  const schema = DeepSeek.projectTool(definition.name, Tools.inputSchema(definition.schema));
+  expect(schema.wireSchema.type).toBe("object");
+  expect(DeepSeek.mapToolArguments("artifact_read", { artifactId: "check-result-one" })).toEqual({
+    artifactId: "check-result-one",
+  });
+  expect(() =>
+    DeepSeek.mapToolArguments("artifact_read", {
+      artifactId: "check-result-one",
+      taskId: "another-task",
+    }),
+  ).toThrow();
+});

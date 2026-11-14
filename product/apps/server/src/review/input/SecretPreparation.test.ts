@@ -906,6 +906,77 @@ const allowanceRequirements = (count: number) =>
     const text = `safe allowance unit ${index}`;
     return { ...job.input.requirements[0]!, id: `allowance-${index}`, text, digest: hash(text) };
   });
+it.effect("exhausted_scanner_allowance_reuses_safe_views_and_scans_but_rejects_new_content", () =>
+  database(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(0);
+      const requirements = allowanceRequirements(5);
+      requirements[3] = {
+        ...requirements[3]!,
+        text: requirements[0]!.text,
+        digest: requirements[0]!.digest,
+      };
+      const smallProfile = { ...profile, limits: { ...profile.limits, preparationMs: 1000 } };
+      const seeded = yield* seedFor(requirements[0]!.text, "automatic", requirements, smallProfile);
+      let calls = 0;
+      let credential = "old-credential";
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const prepare = Effect.fnUntraced(function* (
+            index: number,
+            signal = new AbortController().signal,
+          ) {
+            const material = yield* Session.materialFromString(
+              seeded.job.id,
+              { kind: "requirement", requirementIndex: index, field: "text" },
+              requirements[index]!.text,
+            );
+            return yield* session.prepare(material, defaultWindow, signal, sink);
+          });
+          const original = yield* prepare(0);
+          expect(original.state).toBe("prepared");
+          expect((yield* prepare(1)).state).toBe("prepared");
+          expect((yield* prepare(2)).reasons).toContain("time-limit");
+          expect(calls).toBe(3);
+
+          // Same origin reuses its immutable view; a new origin still records fresh provenance.
+          expect(yield* prepare(0)).toEqual(original);
+          const sameBytes = yield* prepare(3);
+          expect(sameBytes.state).toBe("prepared");
+          expect(sameBytes.observationId).not.toBe(original.observationId);
+          expect((yield* session.readView(sameBytes)).text).toBe(requirements[0]!.text);
+          expect((yield* prepare(4)).reasons).toContain("time-limit");
+          expect(calls).toBe(3);
+
+          // A changed credential changes scanner input, so cached unmasked text cannot escape.
+          credential = requirements[0]!.text;
+          expect((yield* prepare(0)).reasons).toContain("time-limit");
+          expect((yield* Effect.result(session.readView(original)))._tag).toBe("Failure");
+          expect(calls).toBe(3);
+
+          const controller = new AbortController();
+          controller.abort();
+          expect((yield* prepare(0, controller.signal)).reasons).toContain("cancelled");
+          expect(calls).toBe(3);
+          yield* session.close();
+        }),
+        {
+          acquire: () =>
+            Effect.gen(function* () {
+              calls++;
+              yield* TestClock.adjust(400);
+              return childFor(Buffer.from("[]"), 0);
+            }),
+        },
+        async () => credential,
+      );
+    }),
+  ),
+);
 it.effect("preparation_allowance_survives_idle_review_time_without_reset", () =>
   database(
     Effect.gen(function* () {

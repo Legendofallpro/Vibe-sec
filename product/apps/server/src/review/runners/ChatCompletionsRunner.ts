@@ -389,7 +389,7 @@ const make = Effect.gen(function* () {
                   json_schema: {
                     name: `review_${task.role}`,
                     strict: true,
-                    schema: projections[4]!,
+                    schema: projections[toolDefinitions.length]!,
                   },
                 },
             messages: history,

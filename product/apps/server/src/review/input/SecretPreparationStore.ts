@@ -128,7 +128,8 @@ export const transientField = (field: string): boolean =>
   ) ||
   /^result\.check-request\.(?:profile|targetId|assertionRequirementIds\.(?:[0-9]|[1-5][0-9]|6[0-3]))$/.test(
     field,
-  );
+  ) ||
+  /^result\.security-proposal\.coverageUnitIds\.(?:[0-9]|[1-5][0-9]|6[0-3])$/.test(field);
 export class SecretPreparationStore extends Context.Service<
   SecretPreparationStore,
   {

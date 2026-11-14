@@ -132,7 +132,7 @@ it.effect("DeepSeek sends only declared JSON fields and preserves split wire too
         response_format: { type: "json_object" },
       });
       const tools = rig.requests[0]!.body.tools as C.JsonObject[];
-      expect(tools).toHaveLength(4);
+      expect(tools).toHaveLength(5);
       for (const tool of tools)
         expect(tool.function).toMatchObject({
           strict: true,

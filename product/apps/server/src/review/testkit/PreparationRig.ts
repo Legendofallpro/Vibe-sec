@@ -30,6 +30,7 @@ const decodeSnapshot = Schema.decodeUnknownSync(C.SourceSnapshot);
 const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
 const decodeCheckRequest = Schema.decodeUnknownSync(C.CheckRequest);
 const decodeCheckObservation = Schema.decodeUnknownSync(C.CheckObservation);
+const decodeDiagnosticObservation = Schema.decodeUnknownSync(C.DiagnosticObservation);
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 export const execution = Schema.decodeUnknownSync(Configuration.ReviewExecutionConfigurationV2)({
   id: "task3-prepared-execution",
@@ -282,6 +283,9 @@ export const directFixture = (
     readonly sourceText?: string;
     readonly inheritedText?: string;
     readonly inheritedCheckText?: string;
+    readonly securityMethod?: "current" | "adapted";
+    readonly securityGuidance?: ReadonlyArray<{ readonly id: string; readonly text: string }>;
+    readonly scannerTriage?: boolean;
     readonly lookup?: CredentialsLookup;
     readonly unsupportedSource?: boolean;
     readonly extraPath?: string;
@@ -316,6 +320,7 @@ export const directFixture = (
   const profile = decodeProfile({
     id: "task4-profile",
     version: 1,
+    ...(options.securityMethod === undefined ? {} : { securityMethod: options.securityMethod }),
     routes: { discovery: route, investigation: route, challenge: route, reporting: route },
     limits: {
       jobMs: 90000,
@@ -354,14 +359,21 @@ export const directFixture = (
     profile,
     cancellationReason: null,
   });
+  const scannerLeadId = decodeArtifactId(
+    Reviews.diagnosticArtifactId("leads", job.id, "task4-diagnostic"),
+  );
   const task = decodeTask({
     id: "task4-task",
     reviewId: job.id,
     snapshotId: job.snapshotId,
-    role: "discovery",
+    role: options.scannerTriage ? "investigation" : "discovery",
     route: options.useFallback ? { ...route.fallback, fallback: null } : route,
     remaining: profile.limits,
-    contextArtifactIds: options.inheritedText ? ["task4-inherited-role"] : [],
+    contextArtifactIds: [
+      ...(options.inheritedText ? ["task4-inherited-role"] : []),
+      ...(options.securityGuidance ? ["security-guidance-task4"] : []),
+      ...(options.scannerTriage ? [scannerLeadId] : []),
+    ],
   });
   const keys = new Map([
     [selected.id, options.selectedKey ?? "task4-selected-key"],
@@ -436,6 +448,89 @@ export const directFixture = (
             ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b, "en")))
             : item,
         );
+      if (options.scannerTriage) {
+        const rawId = decodeArtifactId("task4-diagnostic-raw");
+        const observation = decodeDiagnosticObservation({
+          id: "task4-diagnostic",
+          request: {
+            snapshotId: task.snapshotId,
+            tool: "semgrep-ce",
+            configurationDigest: hash("configuration"),
+            advisoryDigest: null,
+          },
+          toolVersion: "fixture",
+          imageDigest: `sha256:${hash("fixture-image")}`,
+          outcome: "completed",
+          alerts: [
+            {
+              tool: "semgrep-ce",
+              ruleId: "fixture-rule",
+              path: "app.ts",
+              startLine: 1,
+              endLine: 1,
+              severity: "unknown",
+              message: "Inspect the source before drawing conclusions.",
+              fingerprint: hash("fixture-alert"),
+              rawArtifactId: rawId,
+            },
+          ],
+          skippedPaths: [],
+          errors: [],
+          artifactIds: [rawId],
+        });
+        const retainedId = decodeArtifactId(
+          Reviews.diagnosticArtifactId("observation", job.id, observation.id),
+        );
+        for (const item of [
+          {
+            id: rawId,
+            kind: "diagnostic-raw",
+            content: { text: "Synthetic retained scanner output." },
+          },
+          { id: retainedId, kind: "diagnostic-observation", content: Runner.json(observation) },
+          {
+            id: scannerLeadId,
+            kind: "diagnostic-leads",
+            content: Runner.json({
+              observationId: observation.id,
+              leads: observation.alerts.map((alert) => ({ kind: "scanner-lead", alert })),
+            }),
+          },
+        ])
+          yield* store.putArtifact({
+            ...item,
+            reviewId: job.id,
+            snapshotId: task.snapshotId,
+            digest: hash(canonical(item.content)),
+          });
+        yield* store.appendNext(job.id, {
+          type: "diagnostic.leads",
+          handler: "information",
+          at: new Date(startedAt).toISOString(),
+          payload: {
+            artifactId: scannerLeadId,
+            observationId: observation.id,
+            outcome: observation.outcome,
+          },
+        });
+        yield* store.appendNext(job.id, {
+          type: "diagnostic.retained",
+          handler: "information",
+          at: new Date(startedAt).toISOString(),
+          payload: { artifactId: retainedId, ...observation.request },
+        });
+      }
+      if (options.securityGuidance) {
+        const content = { entries: options.securityGuidance };
+        yield* store.putArtifact({
+          id: decodeArtifactId("security-guidance-task4"),
+          reviewId: job.id,
+          snapshotId: job.snapshotId,
+          kind: "security-guidance",
+          content,
+          digest: hash(canonical(content)),
+        });
+      }
       if (options.inheritedText) {
         const content = {
           role: "reporting",

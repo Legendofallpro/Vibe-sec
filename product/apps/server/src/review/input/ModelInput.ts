@@ -57,7 +57,7 @@ export class ModelInput extends Context.Service<
     ) => Effect.Effect<C.JsonObject, C.ReviewError>;
     readonly projectResult: (
       task: C.RoleTask,
-      kind: "candidate" | "check-request",
+      kind: "candidate" | "check-request" | "security-proposal",
       value: C.JsonObject,
     ) => Effect.Effect<C.JsonObject, C.ReviewError>;
     readonly assertSafeOutput: (
@@ -102,6 +102,9 @@ export interface TaskContext {
   }>;
 }
 const securityGuidanceContent = C.SecurityGuidanceContent;
+const securityProposalResult = Schema.Struct({
+  coverageUnitIds: Schema.Array(C.CoverageUnitId).check(Schema.isMaxLength(64)),
+});
 const sourceContent = Schema.Union([
   Schema.Struct({ path, text: Schema.String }),
   Schema.Struct({ path, encoding: Schema.Literal("base64"), data: Schema.String }),
@@ -497,8 +500,61 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
               );
             if (item !== null && typeof item === "object") {
               const output: Record<string, unknown> = {};
-              for (const [key, child] of Object.entries(item)) {
-                if (artifact.kind === "check-result" && key === "handle") continue;
+              const entries = Object.entries(item);
+              // A named reported case is necessary for semantic evidence binding. Prepare it
+              // before optional execution diagnostics can consume the remaining scanner budget.
+              if (artifact.kind === "check-result" && field === "")
+                entries.sort(
+                  ([left], [right]) => Number(right === "tests") - Number(left === "tests"),
+                );
+              for (const [key, child] of entries) {
+                if (artifact.kind === "check-result") {
+                  if (key === "handle") continue;
+                  // Verification consumes the complete execution artifact before projection. Models
+                  // need normalized test cases and bounded logs, not duplicate reporter JSON,
+                  // three copies of the runtime, or the coordinator's command and digest receipts.
+                  if (
+                    field === "" &&
+                    [
+                      "reviewId",
+                      "taskId",
+                      "snapshotId",
+                      "snapshotDigest",
+                      "environment",
+                      "environmentDigest",
+                      "preparationPlan",
+                      "startedAt",
+                      "finishedAt",
+                    ].includes(key)
+                  )
+                    continue;
+                  if (
+                    /^(?:source|variant|production\[\d+\])$/.test(field) &&
+                    ["digest", "contentDigest", "replacedDigest"].includes(key)
+                  )
+                    continue;
+                  if (
+                    (field === "preparation" || field === "check") &&
+                    ["command", "environment"].includes(key)
+                  )
+                    continue;
+                  if (
+                    (field === "preparation.result" || field === "check.result") &&
+                    key === "text"
+                  )
+                    continue;
+                  if (
+                    (field === "preparation.integrity" || field === "check.integrity") &&
+                    ![
+                      "completed",
+                      "sourceVerified",
+                      "reporterComplete",
+                      "limit",
+                      "setupError",
+                    ].includes(key)
+                  )
+                    continue;
+                }
                 output[key] = yield* walk(child, field ? `${field}.${key}` : key);
               }
               return output;
@@ -514,9 +570,21 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
         const entries = raw.artifacts;
         if (!Array.isArray(entries)) return yield* denied();
         const allowed = entries.find((entry) => object(entry) && entry.artifactId === id);
-        if (!allowed) return yield* denied();
         const artifact = yield* store.getArtifact(id);
         if (!artifact) return yield* denied();
+        if (!allowed) {
+          // Snapshot reads issue task-local source grants without growing the initial context.
+          const sourceGranted =
+            artifact.kind === "source" &&
+            (yield* store.events(job.id)).some(
+              (event) =>
+                event.type === "task.source-granted" &&
+                event.payload.handler === "information" &&
+                event.payload.taskId === bound.id &&
+                event.payload.artifactId === id,
+            );
+          if (!sourceGranted) return yield* denied();
+        }
         return yield* projectStored(artifact);
       });
       const projectStored = Effect.fnUntraced(function* (
@@ -769,8 +837,28 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
         const artifacts: C.JsonObject[] = [];
         if (Array.isArray(raw.artifacts))
           for (const entry of raw.artifacts)
-            if (object(entry) && typeof entry.artifactId === "string")
-              artifacts.push(yield* artifactView(decodeArtifactId(entry.artifactId)));
+            if (object(entry) && typeof entry.artifactId === "string") {
+              if (entry.kind === "check-result") {
+                // taskContext has already verified the observation and its granted provenance.
+                // Keep each result behind its own bounded artifact receipt: eagerly combining
+                // every normalized test/log here exhausts the context receipt in later roles.
+                const retained = yield* store.getArtifact(decodeArtifactId(entry.artifactId));
+                if (!retained) return yield* denied();
+                artifacts.push(
+                  Runner.json({
+                    artifactId: retained.id,
+                    snapshotId: retained.snapshotId,
+                    kind: retained.kind,
+                    rawDigest: retained.digest,
+                    content: {
+                      status: "retained",
+                      instruction:
+                        "Read this result with artifact_read({artifactId}) before interpreting named cases or execution details. Use the exact reported file and case name.",
+                    },
+                  }),
+                );
+              } else artifacts.push(yield* artifactView(decodeArtifactId(entry.artifactId)));
+            }
         return Runner.json({
           ...raw,
           snapshot: yield* snapshotView(bound.snapshotId),
@@ -904,6 +992,24 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                       yield* Runner.decode(C.Candidate, value),
                       "result.candidate",
                     );
+                  if (kind === "security-proposal") {
+                    if (
+                      !(yield* securityGuidance()).trim() ||
+                      !["discovery", "investigation", "challenge"].includes(bound.role)
+                    )
+                      return yield* denied();
+                    const result = yield* Runner.decode(securityProposalResult, value);
+                    yield* preparation.assertNoKnownValue(task, Runner.json(result));
+                    for (let index = 0; index < result.coverageUnitIds.length; index++) {
+                      const id = result.coverageUnitIds[index]!;
+                      const view = yield* transient(
+                        `result.security-proposal.coverageUnitIds.${index}`,
+                        id,
+                      );
+                      if (view.text !== id) return yield* ProviderBody.conflict();
+                    }
+                    return Runner.json(result);
+                  }
                   const request = yield* Runner.decode(C.CheckRequest, value);
                   const projected: Record<string, C.JsonObject[string]> = { ...request };
                   for (const field of ["profile", "targetId"] as const)
@@ -927,7 +1033,7 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                   return projected;
                 })
               : Effect.succeed(value),
-            kind === "candidate" ? "candidate" : "check-request",
+            kind,
           ),
         assertSafeOutput: (task, _kind, value) =>
           checked(
@@ -957,7 +1063,13 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
               const ordinal = bodyOrdinal++;
               let unit = 0;
               const references = yield* ProjectionReferences;
+              const focus = yield* readTaskFocus(store, bound);
+              const scannerTriage =
+                bound.role === "investigation" && focus?.findingIds.length === 0;
+              if (scannerTriage) yield* store.validateScannerTriage(bound, []);
               const projected = yield* ProviderBody.project(task, selection, body, {
+                security: (yield* securityGuidance()).trim().length > 0,
+                scannerTriage,
                 receipt: (producer, value) =>
                   Effect.gen(function* () {
                     const refs = receipts.get(`${producer}:${hash(JSON.stringify(value))}`);
@@ -1039,6 +1151,18 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                 }
               }
               if (substantiveArtifact) return;
+              // Lazy result manifests alone are not useful prepared source. For check-only
+              // tasks, admit one substantive result through the same guarded projection as reads.
+              if (Array.isArray(initial.artifacts))
+                for (const entry of initial.artifacts)
+                  if (
+                    object(entry) &&
+                    entry.kind === "check-result" &&
+                    typeof entry.artifactId === "string"
+                  ) {
+                    yield* artifactView(decodeArtifactId(entry.artifactId));
+                    if (substantiveArtifact) return;
+                  }
               return yield* Runner.error(
                 "SECRET_PREPARATION_BLOCKED",
                 "Useful prepared task context is unavailable.",

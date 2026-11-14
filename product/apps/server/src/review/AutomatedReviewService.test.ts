@@ -6039,7 +6039,7 @@ const providerBodyFor = (
       JSON.stringify(ToolDefinitions.inputSchema(C.RoleArtifact)),
     guidance,
   ),
-  tools: ToolDefinitions.toolDefinitionsFor(false).map((tool) => ({
+  tools: ToolDefinitions.toolDefinitionsFor(guidance.length > 0).map((tool) => ({
     type: "function",
     name: tool.name,
     description: tool.description,

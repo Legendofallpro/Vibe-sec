@@ -220,7 +220,7 @@ const make = Effect.gen(function* () {
             })),
             tool_choice: { type: "auto", disable_parallel_tool_use: true },
             output_config: {
-              format: { type: "json_schema", schema: projections[4]!.schema },
+              format: { type: "json_schema", schema: projections[toolDefinitions.length]!.schema },
             },
             messages: history,
           };

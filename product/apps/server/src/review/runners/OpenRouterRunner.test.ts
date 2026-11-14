@@ -125,7 +125,7 @@ it.effect("OpenRouter sends exactly the selected strict declaration and wire too
           json_schema: { name: "review_discovery", strict: true },
         },
       });
-      expect(body.tools).toHaveLength(4);
+      expect(body.tools).toHaveLength(5);
       for (const tool of body.tools as MutableObject[])
         expect(tool.function).toMatchObject({
           strict: true,

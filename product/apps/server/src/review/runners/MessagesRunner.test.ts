@@ -413,7 +413,11 @@ it.effect(
           output_config: {
             format: {
               type: "json_schema",
-              schema: { type: "object", additionalProperties: false },
+              schema: {
+                type: "object",
+                additionalProperties: false,
+                required: expect.arrayContaining(["role", "candidates"]),
+              },
             },
           },
         });

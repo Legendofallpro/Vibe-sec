@@ -273,11 +273,48 @@ const decodeNativeConnection = Schema.decodeUnknownSync(
 );
 const decodeProjectedRequest = Schema.decodeUnknownSync(C.CheckRequest);
 const decodeProjectedObservation = Schema.decodeUnknownSync(C.CheckObservation);
+const decodePreparedMaterial = Schema.decodeUnknownSync(C.PreparedMaterial);
+// Receipt bounds belong to ModelInput; supply stable prepared views without rerunning scanner
+// and persistence checks thousands of times in these boundary tests.
+const receiptPreparation = (revise = false): Session.SecretPreparation["Service"] => {
+  const views = new Map<C.ObservationId, C.SecretPreparationViewV1>();
+  let revision = 0;
+  return {
+    ...Rig.legacySession,
+    mode: "closed-model-text-v1",
+    prepare: (material) =>
+      Effect.sync(() => {
+        const text = Buffer.from(material.bytes).toString("utf8");
+        const reference = decodePreparedMaterial({
+          observationId: `prepared-${material.id}${revise ? `-${revision++}` : ""}`,
+          viewArtifactId: `view-${material.id}`,
+          state: "prepared",
+          rawDigest: hash(text),
+          scannerInputDigest: hash(text),
+          viewDigest: hash(text),
+          reasons: [],
+          limitations: [],
+        });
+        views.set(reference.observationId, {
+          ...reference,
+          schemaVersion: 1,
+          reviewId: material.reviewId,
+          origin: material.origin,
+          text,
+        });
+        return reference;
+      }),
+    readView: (reference) => Effect.succeed(views.get(reference.observationId)!),
+  };
+};
 const fixture = Effect.fnUntraced(function* (
   options: {
     unsupported?: boolean;
     empty?: boolean;
     requirement?: string;
+    requirements?: C.ReviewJob["input"]["requirements"];
+    searchArtifactId?: (query: string) => string;
+    preparation?: Session.SecretPreparation["Service"];
     onRead?: () => Effect.Effect<void>;
     native?: "strict" | "trusted";
     inherited?: boolean;
@@ -320,7 +357,7 @@ const fixture = Effect.fnUntraced(function* (
   const seeded = yield* seedFor(
     options.requirement ?? (options.empty ? "" : raw),
     "automatic",
-    undefined,
+    options.requirements,
     selectedProfile,
     options.unsupported ?? false,
     options.native ? nativeConnection : connection,
@@ -359,7 +396,7 @@ const fixture = Effect.fnUntraced(function* (
             : [],
         };
         const artifact = {
-          id: decodeArtifactId(`search-${hash(query)}`),
+          id: decodeArtifactId(options.searchArtifactId?.(query) ?? `search-${hash(query)}`),
           reviewId: null,
           snapshotId: id,
           kind: "source",
@@ -370,41 +407,43 @@ const fixture = Effect.fnUntraced(function* (
         return artifact;
       }),
   };
-  const session = yield* Effect.flatMap(Session.SecretPreparationFactory, (factory) =>
-    factory.open(seeded.job, Rig.qualified(execution)),
-  ).pipe(
-    Effect.provide(
-      Rig.sessionLayer(
-        new Map([[connection.id, "秘密"]]),
-        options.scannerIO ??
-          (options.native
-            ? {
-                acquire: (invocation) =>
-                  Effect.sync(() => {
-                    const found = Buffer.from(invocation.input).toString("utf8").includes("秘密");
-                    return {
-                      writeInput: () => Effect.void,
-                      closeInput: () => Effect.void,
-                      stdout: Stream.make(
-                        Buffer.from(
-                          found
-                            ? JSON.stringify([
-                                { RuleID: "fixture-rule", Match: "秘密", Secret: "秘密" },
-                              ])
-                            : "[]",
+  const session =
+    options.preparation ??
+    (yield* Effect.flatMap(Session.SecretPreparationFactory, (factory) =>
+      factory.open(seeded.job, Rig.qualified(execution)),
+    ).pipe(
+      Effect.provide(
+        Rig.sessionLayer(
+          new Map([[connection.id, "秘密"]]),
+          options.scannerIO ??
+            (options.native
+              ? {
+                  acquire: (invocation) =>
+                    Effect.sync(() => {
+                      const found = Buffer.from(invocation.input).toString("utf8").includes("秘密");
+                      return {
+                        writeInput: () => Effect.void,
+                        closeInput: () => Effect.void,
+                        stdout: Stream.make(
+                          Buffer.from(
+                            found
+                              ? JSON.stringify([
+                                  { RuleID: "fixture-rule", Match: "秘密", Secret: "秘密" },
+                                ])
+                              : "[]",
+                          ),
                         ),
-                      ),
-                      stderr: Stream.empty,
-                      terminate: () => Effect.void,
-                      kill: () => Effect.void,
-                      closed: Effect.succeed({ exitCode: found ? 10 : 0 }),
-                    };
-                  }),
-              }
-            : undefined),
+                        stderr: Stream.empty,
+                        terminate: () => Effect.void,
+                        kill: () => Effect.void,
+                        closed: Effect.succeed({ exitCode: found ? 10 : 0 }),
+                      };
+                    }),
+                }
+              : undefined),
+        ),
       ),
-    ),
-  );
+    ));
   const controller = new AbortController();
   const input = yield* Input.ModelInput.pipe(
     Effect.provide(
@@ -445,6 +484,98 @@ const fixture = Effect.fnUntraced(function* (
     nativeConnection,
   };
 });
+it.effect("repeated_context_references_do_not_exhaust_the_receipt_reference_budget", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture({
+        preparation: receiptPreparation(),
+        requirements: Array.from({ length: 60 }, (_, index) => ({
+          ...job.input.requirements[0]!,
+          id: `requirement-${index}`,
+        })),
+      });
+      const observations = new Set<string>();
+      let referenceCount = 0;
+      for (let index = 0; index < 18; index++) {
+        const result = yield* test.input.search(test.task, test.task.snapshotId, `absent-${index}`);
+        const receipt = new Set<string>();
+        const pending: unknown[] = [result];
+        while (pending.length > 0) {
+          const value = pending.pop();
+          if (value === null || typeof value !== "object") continue;
+          for (const [key, child] of Object.entries(value)) {
+            if (key === "observationId" && typeof child === "string") receipt.add(child);
+            else pending.push(child);
+          }
+        }
+        referenceCount += receipt.size;
+        for (const id of receipt) observations.add(id);
+      }
+      expect(referenceCount).toBeGreaterThan(4096);
+      expect(observations.size).toBeLessThan(4096);
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("distinct_receipts_remain_bounded_when_their_prepared_inputs_are_shared", () =>
+  database(
+    Effect.gen(function* () {
+      let ordinal = 0;
+      const test = yield* fixture({
+        preparation: receiptPreparation(),
+        searchArtifactId: () => `search-result-${ordinal++}`,
+      });
+      for (let index = 0; index < 256; index++)
+        yield* test.input.search(test.task, test.task.snapshotId, "absent");
+      const error = yield* Effect.flip(
+        test.input.search(test.task, test.task.snapshotId, "absent"),
+      );
+      expect(error.code).toBe("PREPARATION_UNAVAILABLE");
+      expect(error.message).toContain("receipt-count-limit");
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("a_single_receipt_cannot_exceed_256_prepared_inputs", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture({
+        preparation: receiptPreparation(),
+        requirements: Array.from({ length: 64 }, (_, index) => ({
+          ...job.input.requirements[0]!,
+          id: `requirement-${index}`,
+        })),
+      });
+      const error = yield* Effect.flip(
+        test.input.search(test.task, test.task.snapshotId, "absent"),
+      );
+      expect(error.code).toBe("PREPARATION_UNAVAILABLE");
+      expect(error.message).toContain("receipt-unit-limit");
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("revised_prepared_observations_still_exhaust_the_distinct_reference_budget", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture({
+        preparation: receiptPreparation(true),
+        requirements: Array.from({ length: 60 }, (_, index) => ({
+          ...job.input.requirements[0]!,
+          id: `requirement-${index}`,
+        })),
+      });
+      for (let index = 0; index < 16; index++)
+        yield* test.input.search(test.task, test.task.snapshotId, "absent");
+      const error = yield* Effect.flip(
+        test.input.search(test.task, test.task.snapshotId, "absent"),
+      );
+      expect(error.code).toBe("PREPARATION_UNAVAILABLE");
+      expect(error.message).toContain("receipt-reference-limit");
+      yield* test.session.close();
+    }),
+  ),
+);
 it.effect("prepared_context_read_search_and_artifacts_preserve_raw_authority", () =>
   database(
     Effect.gen(function* () {
@@ -801,13 +932,15 @@ it.effect("prepared_preflight_reuses_unchanged_useful_artifacts_and_rechecks_abo
 const registerProjectedCheck = Effect.fnUntraced(function* (
   test: { reviews: Reviews.ReviewStore["Service"] },
   producer: C.RoleTask,
+  options: { id?: string; detailed?: boolean } = {},
 ) {
+  const id = options.id ?? "projected";
   const request = decodeProjectedRequest({
     taskId: producer.id,
     snapshotId: job.snapshotId,
-    checkId: "projected",
-    sourceArtifactId: "projected-source",
-    variantArtifactId: "projected-variant",
+    checkId: id,
+    sourceArtifactId: `${id}-source`,
+    variantArtifactId: `${id}-variant`,
     assertionRequirementIds: ["req"],
     profile: "vitest",
     targetId: null,
@@ -836,7 +969,7 @@ const registerProjectedCheck = Effect.fnUntraced(function* (
     });
   }
   yield* test.reviews.putArtifact({
-    id: decodeArtifactId("check-request-projected"),
+    id: decodeArtifactId(`check-request-${id}`),
     reviewId: job.id,
     snapshotId: job.snapshotId,
     kind: "check-request",
@@ -845,6 +978,63 @@ const registerProjectedCheck = Effect.fnUntraced(function* (
   });
   const snapshot = yield* test.reviews.getSnapshot(job.snapshotId);
   const stdout = `/fixture/private-output 秘密`;
+  const environment: Results.RuntimeEnvironment | null = options.detailed
+    ? {
+        imageId: `sha256:${"a".repeat(64)}`,
+        baseImage: Results.BASE_IMAGE,
+        dockerVersion: "29.9.2",
+        platform: "linux",
+        architecture: "arm64",
+        nodeVersion: "v24.13.1",
+        npmVersion: "11.8.0",
+        pnpmVersion: "11.10.0",
+        vitestVersion: "4.0.18",
+        metadataGuard: {
+          method: "landlock-pre-node-v1",
+          landlockAbi: 8,
+          asyncWritesDenied: true,
+          descendantsRestricted: true,
+          inheritedFilesClosed: true,
+          parentSignalsDenied: true,
+          coordinatorPathWritesDenied: true,
+          protectedResultHandle: true,
+        },
+        preparationNetwork: "bridge",
+        checkNetwork: "none",
+      }
+    : null;
+  const phase = (phase: "preparation" | "check"): Results.PhaseArtifact => ({
+    phase,
+    handle: "private-container-handle",
+    termination: "interrupted",
+    exitCode: null,
+    command: ["node", "/opt/review/run.mjs", phase],
+    stdout: { text: stdout, bytes: Buffer.byteLength(stdout), truncated: false },
+    stderr: { text: "", bytes: 0, truncated: false },
+    result: options.detailed
+      ? { text: "private-reporter-json", bytes: 21, truncated: false }
+      : null,
+    environment,
+    integrity: options.detailed
+      ? {
+          version: 1,
+          phase,
+          guard: environment!.metadataGuard,
+          snapshotDigest: "a".repeat(64),
+          overlayDigest: "b".repeat(64),
+          toolsDigest: "c".repeat(64),
+          resultDigest: "d".repeat(64),
+          childExitCode: null,
+          childSignal: null,
+          sourceVerified: true,
+          reporterComplete: false,
+          completed: false,
+          limit: "interrupted",
+          setupError: null,
+        }
+      : null,
+    stopped: true,
+  });
   const result = Results.decodeArtifact({
     version: 2,
     reviewId: job.id,
@@ -854,32 +1044,36 @@ const registerProjectedCheck = Effect.fnUntraced(function* (
     snapshotDigest: hash(Results.canonicalJson(snapshot!.files)),
     source: descriptors[0],
     variant: descriptors[1],
-    environment: null,
-    environmentDigest: Results.environmentDigest(null),
+    environment,
+    environmentDigest: Results.environmentDigest(environment),
     preparationPlan: null,
-    preparation: null,
-    check: {
-      phase: "check",
-      handle: "private-container-handle",
-      termination: "interrupted",
-      exitCode: null,
-      command: ["node", "/opt/review/run.mjs", "check"],
-      stdout: { text: stdout, bytes: Buffer.byteLength(stdout), truncated: false },
-      stderr: { text: "", bytes: 0, truncated: false },
-      result: null,
-      environment: null,
-      integrity: null,
-      stopped: true,
-    },
+    preparation: options.detailed ? phase("preparation") : null,
+    check: phase("check"),
     outcome: "interrupted",
     evidence: "inconclusive",
-    tests: Results.emptyDetails(),
+    tests: options.detailed
+      ? {
+          ...Results.emptyDetails(),
+          executed: 1,
+          failed: 1,
+          emptySelection: false,
+          tests: [
+            {
+              file: "witness.test.ts",
+              name: "non-owner private-note denial",
+              status: "failed",
+              durationMs: 1,
+              failureMessages: ["Expected 403, received 200 秘密"],
+            },
+          ],
+        }
+      : Results.emptyDetails(),
     limits: ["Incomplete controlled execution."],
     startedAt: "start",
     finishedAt: "finish",
   });
   yield* test.reviews.putArtifact({
-    id: decodeArtifactId("check-result-projected"),
+    id: decodeArtifactId(`check-result-${id}`),
     reviewId: job.id,
     snapshotId: job.snapshotId,
     kind: "check-result",
@@ -889,12 +1083,12 @@ const registerProjectedCheck = Effect.fnUntraced(function* (
   yield* test.reviews.putObservation(
     job.id,
     decodeProjectedObservation({
-      id: "observation-projected",
+      id: `observation-${id}`,
       request,
       outcome: "interrupted",
       exitCode: null,
-      resultArtifactId: "check-result-projected",
-      environmentDigest: Results.environmentDigest(null),
+      resultArtifactId: `check-result-${id}`,
+      environmentDigest: Results.environmentDigest(environment),
       truncated: false,
     }),
   );
@@ -919,6 +1113,117 @@ it.effect("prepared_check_views_keep_host_root_and_handle_privacy", () =>
       expect(
         (yield* test.reviews.getArtifact(decodeArtifactId("check-result-projected")))?.content,
       ).toEqual(rawResult);
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("retained_check_results_keep_context_bounded_and_allow_masked_individual_reads", () =>
+  database(
+    Effect.gen(function* () {
+      const test = yield* fixture();
+      const originals: Results.ExecutionResultArtifact[] = [];
+      for (let index = 0; index < 6; index++)
+        originals.push(
+          yield* registerProjectedCheck(test, test.task, {
+            id: `detailed-${index}`,
+            detailed: true,
+          }),
+        );
+      const context = yield* test.input.context(test.task);
+      const serialized = Results.canonicalJson(context);
+      expect(serialized).not.toContain("秘密");
+      expect(serialized).not.toContain("/fixture");
+      expect(serialized).not.toContain("private-container-handle");
+      expect(serialized).not.toContain("private-reporter-json");
+      expect(serialized).not.toContain("non-owner private-note denial");
+      expect(serialized).not.toContain("Expected 403, received 200");
+      const artifacts = context.artifacts as C.JsonObject[];
+      for (let index = 0; index < 6; index++) {
+        const id = decodeArtifactId(`check-result-detailed-${index}`);
+        const manifest = artifacts.find((artifact) => artifact.artifactId === id)!;
+        expect((manifest.content as C.JsonObject).status).toBe("retained");
+        const result = yield* test.tools.invoke("artifact.read", { artifactId: id }, test.task);
+        const encoded = Results.canonicalJson(result);
+        expect(encoded).toContain("non-owner private-note denial");
+        expect(encoded).toContain("Expected 403, received 200");
+        expect(encoded).not.toContain("秘密");
+        expect(encoded).not.toContain("/fixture");
+        const content = result.content as C.JsonObject;
+        const check = content.check as C.JsonObject;
+        for (const field of [
+          "reviewId",
+          "taskId",
+          "snapshotId",
+          "snapshotDigest",
+          "environment",
+          "environmentDigest",
+          "preparationPlan",
+          "startedAt",
+          "finishedAt",
+        ])
+          expect(content).not.toHaveProperty(field);
+        expect(content.source).toEqual({
+          artifactId: `detailed-${index}-source`,
+          path: "witness.test.ts",
+        });
+        expect(check.termination).toBe("interrupted");
+        expect(check.stopped).toBe(true);
+        expect((check.integrity as C.JsonObject).limit).toBe("interrupted");
+        expect((check.stdout as C.JsonObject).text).toContain("[snapshot]/private-output");
+        expect(check.result).toEqual({ bytes: 21, truncated: false });
+        for (const field of ["environment", "command"]) expect(check).not.toHaveProperty(field);
+        expect((yield* test.reviews.getArtifact(id))!.content).toEqual(originals[index]);
+      }
+      expect(
+        (yield* Effect.flip(
+          test.tools.invoke("artifact.read", { artifactId: "ungranted-result" }, test.task),
+        )).code,
+      ).toBe("TOOL_DENIED");
+      yield* test.session.close();
+    }),
+  ),
+);
+it.effect("named_check_cases_are_prepared_before_diagnostics_within_the_scanner_budget", () =>
+  database(
+    Effect.gen(function* () {
+      const scans: string[] = [];
+      const test = yield* fixture({
+        scannerIO: {
+          acquire: (invocation) =>
+            Effect.gen(function* () {
+              scans.push(Buffer.from(invocation.input).toString("utf8"));
+              yield* TestClock.adjust(400);
+              return {
+                writeInput: () => Effect.void,
+                closeInput: () => Effect.void,
+                stdout: Stream.make(Buffer.from("[]")),
+                stderr: Stream.empty,
+                terminate: () => Effect.void,
+                kill: () => Effect.void,
+                closed: Effect.succeed({ exitCode: 0 }),
+              };
+            }),
+        },
+      });
+      const original = yield* registerProjectedCheck(test, test.task, { detailed: true });
+      const view = yield* test.input.projectArtifact(
+        test.task,
+        decodeArtifactId("check-result-projected"),
+      );
+      const content = view.content as C.JsonObject;
+      const tests = content.tests as C.JsonObject;
+      const cases = tests.tests as C.JsonObject[];
+      expect(scans[0]).toBe("witness.test.ts");
+      expect(scans[1]).toBe("non-owner private-note denial");
+      expect(cases[0]!.file).toBe("witness.test.ts");
+      expect(cases[0]!.name).toBe("non-owner private-note denial");
+      expect(cases[0]!.status).toBe("failed");
+      expect(Results.canonicalJson(view)).not.toContain("秘密");
+      expect(scans.length * 400).toBeLessThan(10000);
+      expect((yield* test.session.summary()).withheldUnits).toBe(0);
+      expect(
+        (yield* test.reviews.getArtifact(decodeArtifactId("check-result-projected")))!.content,
+      ).toEqual(original);
       yield* test.session.close();
     }),
   ),
