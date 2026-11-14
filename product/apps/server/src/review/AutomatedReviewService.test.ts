@@ -5696,6 +5696,7 @@ const securityScriptedDispatch =
     readonly unitId?: string | undefined;
     readonly path?: string | undefined;
     readonly challengeContext?: ((context: C.JsonObject, task: C.RoleTask) => void) | undefined;
+    readonly challengeFailure?: "TIME_LIMIT" | "REQUEST_LIMIT" | undefined;
   }) =>
   (
     task: C.RoleTask,
@@ -5820,6 +5821,10 @@ const securityScriptedDispatch =
         );
       }
       if (task.role === "challenge") {
+        if (options.challengeFailure)
+          return yield* Effect.fail(
+            Runner.error(options.challengeFailure, "The challenge budget is exhausted."),
+          );
         options.challengeContext?.(context, task);
         return securityRoleResult(
           {
@@ -5851,6 +5856,7 @@ const runAdaptedReview = (
     readonly units?: ReadonlyArray<C.CoverageUnit>;
     readonly guidance?: ReadonlyArray<{ readonly id: string; readonly text: string }>;
     readonly challengeContext?: (context: C.JsonObject, task: C.RoleTask) => void;
+    readonly challengeFailure?: "TIME_LIMIT" | "REQUEST_LIMIT";
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -5875,6 +5881,7 @@ const runAdaptedReview = (
         proposal: options.proposal,
         foreignObservation: options.foreignObservation,
         challengeContext: options.challengeContext,
+        challengeFailure: options.challengeFailure,
       }),
     });
     const job = yield* test.run(
@@ -6509,4 +6516,21 @@ it.live("current_profile_never_calls_reuse", () =>
     yield* test.run(test.service.drain());
     expect(calls).toEqual([]);
   }).pipe(Effect.scoped),
+);
+
+it.live.each(["TIME_LIMIT", "REQUEST_LIMIT"] as const)(
+  "challenge_%s_closes_coverage_as_budget_exhausted",
+  (challengeFailure) =>
+    Effect.gen(function* () {
+      const result = yield* runAdaptedReview({ challengeFailure });
+      expect(result.state.state).toBe("partial");
+      expect(
+        result.events.some(
+          (event) =>
+            event.type === "task.limited" && String(event.payload.code).includes(challengeFailure),
+        ),
+      ).toBe(true);
+      expect((yield* result.ledger.read(result.job.id)).closedReason).toBe("budget_exhausted");
+      expect(result.units.every((unit) => unit.disposition === "unfinished")).toBe(true);
+    }).pipe(Effect.scoped),
 );

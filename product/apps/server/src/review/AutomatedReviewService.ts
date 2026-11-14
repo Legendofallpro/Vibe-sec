@@ -1884,9 +1884,23 @@ const make = Effect.gen(function* () {
       if (security && Option.isSome(coverageLedger)) {
         // Backend closure records the real reason. Any still-open unit becomes unfinished work and
         // remains visible; exhaustion cannot masquerade as completed coverage.
+        const availableAtClosure = yield* remaining(job, undefined, false).pipe(Effect.result);
+        const exhaustedAtClosure =
+          availableAtClosure._tag === "Failure" &&
+          ["TIME_LIMIT", "REQUEST_LIMIT"].includes(availableAtClosure.failure.code);
+        const taskBudgetExhausted = groupingEvents.some(
+          (event) =>
+            event.type === "task.limited" &&
+            [
+              "TIME_LIMIT",
+              "REQUEST_LIMIT",
+              "DISPATCHED_TIME_LIMIT",
+              "DISPATCHED_REQUEST_LIMIT",
+            ].includes(String(event.payload.code)),
+        );
         const reason = controller.signal.aborted
           ? "cancelled"
-          : securityBudgetExhausted
+          : securityBudgetExhausted || exhaustedAtClosure || taskBudgetExhausted
             ? "budget_exhausted"
             : "complete";
         const closed = yield* coverageLedger.value.close(job.id, reason).pipe(Effect.result);

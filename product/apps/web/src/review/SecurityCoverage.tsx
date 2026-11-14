@@ -29,7 +29,7 @@ export function SecurityCoverage({ coverage }: { coverage: C.SecurityCoverageVie
         .
       </p>
       {coverage.units.length > 0 && coverage.closedReason && (
-        <p>Coverage closed: {coverage.closedReason}.</p>
+        <p>Recorded closure reason: {coverage.closedReason}.</p>
       )}
       {coverage.units.length === 0 && (
         <p>No security coverage units recorded; coverage was not established.</p>
