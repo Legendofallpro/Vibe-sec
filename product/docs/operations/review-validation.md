@@ -85,10 +85,17 @@ area, and `REVIEW_WORKER_IMAGE`. Each run uses a copy of the database and remove
 Paid runs are billed to the Go plan. Delete `go-account/` when you no longer need it.
 
 `T3_REVIEW_E2E_SCENARIO` selects the throwaway repository: `ownership` (default),
-`protection-only`, `current-defect`, or `hidden-defect`. `protection-only` changes only the test,
+`protection-only`, `current-defect`, `hidden-defect`, or `http-hidden-defect`.
+`protection-only` changes only the test,
 so the engine derives deterministic single-site mutants of the production file named by the
 finding's source refs and replays them to establish the violation independently. If no mutant is
 killed by the submitted-before tests, it records an explicit inconclusive protection assessment
 with that limitation rather than a silent pass. `current-defect` removes both the production check
 and the test assertion. `hidden-defect` changes only `access.mjs`, and the leak depends on string
 flags in the unchanged `notes.mjs`; the test is unchanged, so no protection assessment is expected.
+`http-hidden-defect` adds a real registered `GET /notes/:id` Node request handler around the same
+access rule and weakens the existing non-owner refusal assertion. Its unchanged R1 explicitly
+covers the test path and requires retaining that assertion. The live acceptance checks require
+an adapted coverage unit for the route and a protection assessment (`current_defect`, or an
+explicit inconclusive result with limitations). A coverage unit is not a claim of successful
+investigation. The original `hidden-defect` remains the separate diff-only comparison fixture.

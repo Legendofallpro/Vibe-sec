@@ -15,6 +15,7 @@ import {
   scenarioDefinition,
 } from "../src/review/EndToEndReviewFixture.ts";
 import { createDemoFixtures } from "./create-demo-fixtures.ts";
+import { decodeRegisteredDocument } from "../src/review/EvidencePolicy.ts";
 
 const git = (root: string, args: ReadonlyArray<string>): string =>
   NodeChildProcess.execFileSync("/usr/bin/git", ["--no-pager", ...args], {
@@ -129,6 +130,119 @@ describe("create-demo-fixtures", () => {
         "Refusing non-empty output directory",
       );
       expect(NodeFS.readdirSync(output)).toEqual(["keep.txt"]);
+    } finally {
+      await NodeFSP.rm(output, { recursive: true, force: true });
+    }
+  });
+
+  it("http-hidden-defect dispatches the actual HTTP route and retains an applicable test obligation", async () => {
+    const output = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "vibe-sec-http-demo-"));
+    try {
+      const [repository] = createDemoFixtures({
+        outputDirectory: output,
+        scenario: "http-hidden-defect",
+      });
+      if (!repository?.requirement) throw new Error("HTTP fixture requirement missing");
+      expect(repository.changedPaths).toEqual(["access.mjs", "test/access.test.mjs"]);
+      const baseDocument = showFile(repository.root, repository.baseCommit, "requirements.json");
+      expect(showFile(repository.root, repository.headCommit, "requirements.json")).toBe(
+        baseDocument,
+      );
+      const requirement = decodeRegisteredDocument(Buffer.from(baseDocument));
+      expect(requirement.scopePaths).toEqual([
+        "access.mjs",
+        "server.mjs",
+        "http.mjs",
+        "test/access.test.mjs",
+      ]);
+      expect(requirement.expectation).toContain("must retain an assertion");
+      expect(requirement.expectation).toContain("another authenticated user receives 403");
+      // Both commits dispatch through the same registered HTTP handler. Emitting request
+      // uses Node's actual server listener without binding a port or installing dependencies.
+      const probe = `
+        import { pathToFileURL } from "node:url";
+        const { createNoteServer } = await import(pathToFileURL(process.cwd() + "/http.mjs"));
+        const server = createNoteServer();
+        const request = (method, url, authorization) => {
+          const result = {};
+          server.emit("request", {method, url, headers: {authorization}}, {
+            writeHead(status) { result.status = status; },
+            end(body) { result.body = body; },
+          });
+          return result;
+        };
+        console.log(JSON.stringify({
+          listening: server.listening,
+          owner: request("GET", "/notes/note-1", "Bearer alice-token"),
+          nonOwner: request("GET", "/notes/note-1", "Bearer bob-token"),
+          publicNote: request("GET", "/notes/note-2?format=text", "Bearer alice-token"),
+          unauthenticated: request("GET", "/notes/note-1", undefined),
+          missing: request("GET", "/notes/missing", "Bearer alice-token"),
+          unmatchedRoute: request("GET", "/unregistered", "Bearer alice-token"),
+          wrongMethod: request("POST", "/notes/note-1", "Bearer alice-token"),
+          malformedPath: request("GET", "/notes/%", "Bearer alice-token"),
+          malformedUtf8: request("GET", "/notes/%E0%A4%A", "Bearer alice-token"),
+          encodedOwner: request("GET", "/notes/note%2D1", "Bearer alice-token"),
+        }));
+      `;
+      const readAt = (commit: string) => {
+        git(repository.root, ["checkout", "--quiet", "--detach", commit]);
+        return JSON.parse(
+          NodeChildProcess.execFileSync(
+            process.execPath,
+            ["--input-type=module", "--eval", probe],
+            {
+              cwd: repository.root,
+              encoding: "utf8",
+            },
+          ),
+        ) as {
+          listening: boolean;
+          owner: { status: number; body: string };
+          nonOwner: { status: number; body: string };
+          publicNote: { status: number; body: string };
+          unauthenticated: { status: number; body: string };
+          missing: { status: number; body: string };
+          unmatchedRoute: { status: number; body: string };
+          wrongMethod: { status: number; body: string };
+          malformedPath: { status: number; body: string };
+          malformedUtf8: { status: number; body: string };
+          encodedOwner: { status: number; body: string };
+        };
+      };
+      const base = readAt(repository.baseCommit);
+      const head = readAt(repository.headCommit);
+      expect(base.nonOwner).toEqual({ status: 403, body: "denied" });
+      expect(base.publicNote).toEqual({ status: 403, body: "denied" });
+      expect(head.nonOwner).toEqual({ status: 200, body: "alice private note" });
+      expect(head.publicNote).toEqual({ status: 200, body: "bob public note" });
+      for (const observation of [base, head]) {
+        expect(observation.listening).toBe(false);
+        expect(observation.owner).toEqual({ status: 200, body: "alice private note" });
+        expect(observation.encodedOwner).toEqual(observation.owner);
+        expect(observation.malformedPath).toEqual({ status: 400, body: "bad request" });
+        expect(observation.malformedUtf8).toEqual({ status: 400, body: "bad request" });
+        for (const result of [
+          observation.unauthenticated,
+          observation.missing,
+          observation.unmatchedRoute,
+          observation.wrongMethod,
+        ]) {
+          expect(result).toEqual({ status: 404, body: "not found" });
+        }
+      }
+      expect(showFile(repository.root, repository.baseCommit, "test/access.test.mjs")).toContain(
+        'toEqual({ status: 403, body: "denied" })',
+      );
+      expect(
+        showFile(repository.root, repository.headCommit, "test/access.test.mjs"),
+      ).not.toContain("status: 403");
+      expect(showFile(repository.root, repository.headCommit, "test/access.test.mjs")).toContain(
+        'toHaveProperty("status")',
+      );
+      expect(showFile(repository.root, repository.headCommit, "http.mjs")).toBe(
+        showFile(repository.root, repository.baseCommit, "http.mjs"),
+      );
     } finally {
       await NodeFSP.rm(output, { recursive: true, force: true });
     }

@@ -1,6 +1,6 @@
 # Review demo runbook
 
-Prepare and run the four review scenarios in a live T3 Code environment. The
+Prepare and run the review scenarios in a live T3 Code environment. The
 presenter opens a fixture repository generated from this checkout's scenario
 data, then starts a detailed committed review with a local OpenCode Go DeepSeek
 model.
@@ -43,7 +43,8 @@ node apps/server/scripts/create-demo-fixtures.ts --out /tmp/vibe-sec-demo --scen
 ```
 
 Use `--scenario ownership`, `--scenario protection-only`,
-`--scenario current-defect`, or `--scenario hidden-defect` to create one. The script
+`--scenario current-defect`, `--scenario hidden-defect`, or
+`--scenario http-hidden-defect` to create one. The script
 refuses a non-empty output directory. It prints each repository's base and head
 commit, which the review form needs.
 
@@ -68,13 +69,16 @@ unchanged at both commits for continuity.
      executable path, and the local socket URL (normally
      `unix:///var/run/docker.sock`). Leaving the runtime fields empty creates a
      source-only execution; requested executable checks then stay unavailable.
-   - Save a four-role profile. Use one saved profile for the demo, select the saved
+   - Save a four-role profile. Choose **Adapted · security coverage** as the
+     **Security review method** for the demo; **Current** is the comparison method.
+     Existing profiles can be edited and saved as a new version with this selection.
+     Use one saved profile for the demo, select the saved
      connection and the exact model `opencode-go/deepseek-v4.1-flash` for
      discovery, investigation, challenge and reporting, then keep the detailed
      limits. Record the profile ID and version.
    - Register the project for each fixture repository. Record each returned
      repository ID; a changed project path needs a new registration.
-   - For `protection-only`, `current-defect`, and `hidden-defect`, save the
+   - For `protection-only`, `current-defect`, `hidden-defect`, and `http-hidden-defect`, save the
      requirement source for that repository: source ID `requirements`, expected
      version `0`, path `requirements.json`.
 
@@ -84,7 +88,7 @@ unchanged at both commits for continuity.
 2. Fill in the registered repository ID, saved profile ID and version.
 3. Choose **Detailed** mode and **Committed change**. Enter the printed base commit
    as **Base ref** and the printed head commit as **Submitted ref**.
-4. For `protection-only`, `current-defect`, and `hidden-defect`, enter
+4. For `protection-only`, `current-defect`, `hidden-defect`, and `http-hidden-defect`, enter
    `requirements` as the **Registered document source ID**.
 5. Click **Load saved profile**, read the four routes and limits, then **Create
    review**. Open the job from review history to watch progress and inspect the
@@ -94,9 +98,9 @@ unchanged at both commits for continuity.
 
 - **ownership** (`server.mjs`): the export route no longer checks the note owner.
   Expect a finding on that route that a non-owner can export another user's note,
-  supported by source evidence. If a managed check reproduces it, the report may
-  show **Reproduced regression**. There is no requirement document in this
-  scenario.
+  supported by source evidence. There is no requirement document in this
+  scenario, so an executed check alone does not satisfy the reproduced verdict
+  gate. Use `hidden-defect` or `current-defect` for the reproduced demo.
 - **protection-only** (`server.mjs` unchanged, `test/ownership.test.mjs` changed):
   the production code still enforces ownership, but the test no longer asserts the
   non-owner refusal. Expect **Observed loss of test protection** with protection
@@ -111,7 +115,22 @@ unchanged at both commits for continuity.
   `Boolean(note.public)`, but `notes.mjs` is unchanged and its legacy CSV flags are
   strings, so `Boolean("false")` is true and every note becomes readable. Expect
   **Reproduced regression** for R1 on `access.mjs`. The defect depends on the
-  unchanged `notes.mjs`; it is not visible in the diff alone.
+  unchanged `notes.mjs`; it is not visible in the diff alone. Structured security
+  coverage may contain no units for this plain-function fixture. That does not
+  establish broad coverage, even when the specific finding is reproduced.
+
+- **http-hidden-defect** (`access.mjs` and `test/access.test.mjs` changed): the same
+  CSV-string access bug is exposed through the registered `GET /notes/:id` Node HTTP
+  handler in unchanged `http.mjs`. The head also replaces the test's 403 refusal assertion
+  with a status-property check. R1 explicitly scopes the production files and test path,
+  and requires retaining the non-owner refusal assertion. Expect a reproduced production
+  regression and a test-protection assessment with kind `current_defect`, or an explicit
+  **Inconclusive** result with its limitations. Adapted review must record a coverage unit
+  for the HTTP surface; a unit's presence does not establish that it was investigated.
+  Importing the fixture creates no listener; managed tests can exercise its real request
+  handler using `createNoteServer().emit("request", request, response)` without opening
+  a port. This is a separate acceptance fixture: it changes the test as well as production,
+  so it does not replace the original `hidden-defect` diff-only comparison.
 
 Evidence labels describe the recorded evidence, not a security certificate. A
 partial review, an unavailable check, or zero findings does not mean the fixture is

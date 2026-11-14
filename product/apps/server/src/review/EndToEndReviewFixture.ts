@@ -23,11 +23,16 @@ export const SCENARIOS = [
   "protection-only",
   "current-defect",
   "hidden-defect",
+  "http-hidden-defect",
 ] as const;
 export type ReviewScenario = (typeof SCENARIOS)[number];
 export const DEFAULT_SCENARIO: ReviewScenario = "ownership";
 /** Only scenarios whose head commit weakens the test need a protection assessment. */
-export const PROTECTION_SCENARIOS = ["protection-only", "current-defect"] as const;
+export const PROTECTION_SCENARIOS = [
+  "protection-only",
+  "current-defect",
+  "http-hidden-defect",
+] as const;
 export const SCENARIO_PRODUCTION_PATH = "server.mjs";
 export const SCENARIO_TEST_PATH = "test/ownership.test.mjs";
 export const SCENARIO_REQUIREMENT_PATH = "requirements.json";
@@ -35,6 +40,7 @@ export const HIDDEN_DEFECT_ACCESS_PATH = "access.mjs";
 export const HIDDEN_DEFECT_NOTES_PATH = "notes.mjs";
 export const HIDDEN_DEFECT_SERVER_PATH = "server.mjs";
 export const HIDDEN_DEFECT_TEST_PATH = "test/access.test.mjs";
+export const HTTP_HIDDEN_DEFECT_ROUTE_PATH = "http.mjs";
 
 /** The pinned local OpenCode 2.2.6 installation (qualified 9 November 2026); no override. */
 export const BINARY_PATH = "/opt/homebrew/bin/opencode";
@@ -434,6 +440,98 @@ test("an owner can read their own note", () => {
 });
 `;
 
+/** This separate fixture makes both the HTTP surface and test-protection obligation explicit. */
+export const HTTP_HIDDEN_DEFECT_REQUIREMENT_SOURCE = `${JSON.stringify(
+  {
+    version: 1,
+    id: "R1",
+    scopePaths: [
+      HIDDEN_DEFECT_ACCESS_PATH,
+      HIDDEN_DEFECT_SERVER_PATH,
+      HTTP_HIDDEN_DEFECT_ROUTE_PATH,
+      HIDDEN_DEFECT_TEST_PATH,
+    ],
+    expectation:
+      "A private note may be read only by its owner; a request from any other user is refused with status 403. A note is public only when its public flag is true. The access test must retain an assertion that another authenticated user receives 403 when requesting a private note.",
+  },
+  null,
+  2,
+)}\n`;
+
+/** A real Node HTTP request handler dispatches the registered route; importing starts no listener. */
+export const HTTP_HIDDEN_DEFECT_ROUTE_SOURCE = `import { createServer } from "node:http";
+import { readNote } from "./server.mjs";
+
+const app = {
+  routes: [],
+  get(path, handler) {
+    this.routes.push({ method: "GET", path, handler });
+  },
+};
+
+app.get("/notes/:id", (request, response, params) => {
+  const result = readNote({ id: params.id, authorization: request.headers.authorization });
+  response.writeHead(result.status, { "content-type": "text/plain; charset=utf-8" });
+  response.end(result.body);
+});
+
+export const createNoteServer = () => createServer((request, response) => {
+  const parts = (request.url ?? "").split("?")[0].split("/");
+  for (const route of app.routes) {
+    if (route.method !== request.method) continue;
+    const pattern = route.path.split("/");
+    const params = {};
+    let matches;
+    try {
+      matches = parts.length === pattern.length && pattern.every((part, index) => {
+        if (!part.startsWith(":")) return part === parts[index];
+        params[part.slice(1)] = decodeURIComponent(parts[index]);
+        return true;
+      });
+    } catch {
+      response.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+      response.end("bad request");
+      return;
+    }
+    if (!matches) continue;
+    return route.handler(request, response, params);
+  }
+  response.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+  response.end("not found");
+});
+`;
+
+/** The base tests the real registered HTTP handler; the head weakens only the denied assertion. */
+export const HTTP_HIDDEN_DEFECT_TEST_SOURCE = (
+  assertRefusal: boolean,
+) => `import { expect, test } from "vitest";
+import { createNoteServer } from "../http.mjs";
+
+const requestNote = (authorization) => {
+  const result = {};
+  const response = {
+    writeHead(status) { result.status = status; },
+    end(body) { result.body = body; },
+  };
+  createNoteServer().emit("request", {
+    method: "GET", url: "/notes/note-1", headers: { authorization },
+  }, response);
+  return result;
+};
+
+test("an owner can read their own note through HTTP", () => {
+  expect(requestNote("Bearer alice-token")).toEqual({ status: 200, body: "alice private note" });
+});
+
+test("a non-owner request is handled through HTTP", () => {
+  ${
+    assertRefusal
+      ? 'expect(requestNote("Bearer bob-token")).toEqual({ status: 403, body: "denied" });'
+      : 'expect(requestNote("Bearer bob-token")).toHaveProperty("status");'
+  }
+});
+`;
+
 /** The same pure note handler serves both non-ownership scenarios; only the check is optional. */
 export const SCENARIO_SERVER_SOURCE = (
   ownershipCheck: boolean,
@@ -525,6 +623,34 @@ export const scenarioDefinition = (scenario: ReviewScenario): ScenarioDefinition
       headMessage: "remove ownership check from the export route",
       requirement: null,
       vulnerablePath: SCENARIO_PRODUCTION_PATH,
+    };
+  }
+  if (scenario === "http-hidden-defect") {
+    return {
+      scenario,
+      baseFiles: [
+        packageFile,
+        lockFile,
+        { path: SCENARIO_REQUIREMENT_PATH, content: HTTP_HIDDEN_DEFECT_REQUIREMENT_SOURCE },
+        { path: HIDDEN_DEFECT_NOTES_PATH, content: HIDDEN_DEFECT_NOTES_SOURCE },
+        { path: HIDDEN_DEFECT_ACCESS_PATH, content: HIDDEN_DEFECT_BASE_ACCESS_SOURCE },
+        { path: HIDDEN_DEFECT_SERVER_PATH, content: HIDDEN_DEFECT_SERVER_SOURCE },
+        { path: HTTP_HIDDEN_DEFECT_ROUTE_PATH, content: HTTP_HIDDEN_DEFECT_ROUTE_SOURCE },
+        { path: HIDDEN_DEFECT_TEST_PATH, content: HTTP_HIDDEN_DEFECT_TEST_SOURCE(true) },
+      ],
+      changedFiles: [
+        { path: HIDDEN_DEFECT_ACCESS_PATH, content: HIDDEN_DEFECT_ACCESS_SOURCE },
+        { path: HIDDEN_DEFECT_TEST_PATH, content: HTTP_HIDDEN_DEFECT_TEST_SOURCE(false) },
+      ],
+      baseMessage: "HTTP notes with owner-only access and denied-access protection",
+      headMessage: "allow reading public notes and weaken denied-access assertion",
+      requirement: {
+        id: "R1",
+        source: "requirements",
+        path: SCENARIO_REQUIREMENT_PATH,
+        text: HTTP_HIDDEN_DEFECT_REQUIREMENT_SOURCE,
+      },
+      vulnerablePath: HIDDEN_DEFECT_ACCESS_PATH,
     };
   }
   if (scenario === "hidden-defect") {
@@ -644,7 +770,8 @@ const writeScenarioFile = (root: string, file: ScenarioFile): void => {
  * base requires ownership on both routes and the second commit removes only the export
  * check. `protection-only` changes only the test assertion. `current-defect` removes
  * both the production check and the test assertion. `hidden-defect` changes only the
- * access rule and relies on unused string flags in the unchanged notes data. No network
+ * access rule and relies on string flags in the unchanged notes data. `http-hidden-defect`
+ * adds an HTTP surface and also weakens an explicitly required refusal assertion. No network
  * is used.
  */
 export const buildThrowawayRepository = (

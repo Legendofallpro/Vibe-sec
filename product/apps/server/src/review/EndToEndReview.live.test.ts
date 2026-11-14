@@ -801,7 +801,7 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
                 const submittedProductionDigest =
                   TestIntervention.productionDigest(submittedSnapshot);
                 const expectedKind: C.ProtectionKind =
-                  bootstrap.scenario === "current-defect" ? "current_defect" : "protection_only";
+                  bootstrap.scenario === "protection-only" ? "protection_only" : "current_defect";
                 for (const candidate of protectionCandidates) {
                   const artifact = yield* store.getArtifact(
                     ProtectionInvestigator.assessmentArtifactId(job.id, candidate.id),
@@ -924,6 +924,11 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
               const coverageState =
                 profile.securityMethod === "adapted" ? yield* coverage.read(job.id) : null;
               if (profile.securityMethod === "adapted") {
+                if (
+                  bootstrap.scenario === "http-hidden-defect" &&
+                  !coverageState?.units.some((unit) => unit.surface === "GET /notes/:id")
+                )
+                  return yield* Effect.fail(new Error(`E2E_HTTP_COVERAGE_EMPTY: ${label}`));
                 if (!report.securityCoverage)
                   return yield* Effect.fail(new Error(`E2E_COVERAGE_SECTION_MISSING: ${label}`));
                 if (!events.some((event) => event.type === "security.planned"))
