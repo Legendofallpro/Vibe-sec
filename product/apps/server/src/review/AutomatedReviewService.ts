@@ -1898,11 +1898,15 @@ const make = Effect.gen(function* () {
               "DISPATCHED_REQUEST_LIMIT",
             ].includes(String(event.payload.code)),
         );
-        const reason = controller.signal.aborted
+        const closingJob = yield* store.get(job.id);
+        const explicitlyCancelled = closingJob !== null && closingJob.cancellationReason !== null;
+        const reason = explicitlyCancelled
           ? "cancelled"
           : securityBudgetExhausted || exhaustedAtClosure || taskBudgetExhausted
             ? "budget_exhausted"
-            : "complete";
+            : controller.signal.aborted
+              ? "cancelled"
+              : "complete";
         const closed = yield* coverageLedger.value.close(job.id, reason).pipe(Effect.result);
         if (closed._tag === "Failure") {
           partial = true;

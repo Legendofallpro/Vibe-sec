@@ -5697,6 +5697,7 @@ const securityScriptedDispatch =
     readonly path?: string | undefined;
     readonly challengeContext?: ((context: C.JsonObject, task: C.RoleTask) => void) | undefined;
     readonly challengeFailure?: "TIME_LIMIT" | "REQUEST_LIMIT" | undefined;
+    readonly cancelOnChallenge?: boolean | undefined;
   }) =>
   (
     task: C.RoleTask,
@@ -5821,6 +5822,11 @@ const securityScriptedDispatch =
         );
       }
       if (task.role === "challenge") {
+        if (options.cancelOnChallenge)
+          yield* store.updateJob(task.reviewId, {
+            state: "cancelling",
+            cancellationReason: "Owner cancelled this synthetic review.",
+          });
         if (options.challengeFailure)
           return yield* Effect.fail(
             Runner.error(options.challengeFailure, "The challenge budget is exhausted."),
@@ -5857,6 +5863,7 @@ const runAdaptedReview = (
     readonly guidance?: ReadonlyArray<{ readonly id: string; readonly text: string }>;
     readonly challengeContext?: (context: C.JsonObject, task: C.RoleTask) => void;
     readonly challengeFailure?: "TIME_LIMIT" | "REQUEST_LIMIT";
+    readonly cancelOnChallenge?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -5882,6 +5889,7 @@ const runAdaptedReview = (
         foreignObservation: options.foreignObservation,
         challengeContext: options.challengeContext,
         challengeFailure: options.challengeFailure,
+        cancelOnChallenge: options.cancelOnChallenge,
       }),
     });
     const job = yield* test.run(
@@ -6533,4 +6541,15 @@ it.live.each(["TIME_LIMIT", "REQUEST_LIMIT"] as const)(
       expect((yield* result.ledger.read(result.job.id)).closedReason).toBe("budget_exhausted");
       expect(result.units.every((unit) => unit.disposition === "unfinished")).toBe(true);
     }).pipe(Effect.scoped),
+);
+
+it.live("explicit_cancellation_takes_precedence_over_a_challenge_budget_limit", () =>
+  Effect.gen(function* () {
+    const result = yield* runAdaptedReview({
+      challengeFailure: "TIME_LIMIT",
+      cancelOnChallenge: true,
+    });
+    expect(result.state.state).toBe("cancelled");
+    expect((yield* result.ledger.read(result.job.id)).closedReason).toBe("cancelled");
+  }).pipe(Effect.scoped),
 );
