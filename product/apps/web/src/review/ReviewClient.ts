@@ -8,7 +8,7 @@ import {
   RemoteEnvironmentAuthorization,
   type EnvironmentHttpAuthHeaders,
 } from "@t3tools/client-runtime/state/environmentHttpAuth";
-import { Effect, Schema, Stream } from "effect";
+import { Data, Effect, Schema, Stream } from "effect";
 import type { HttpClient, HttpMethod } from "effect/unstable/http";
 import { AtomRegistry } from "effect/unstable/reactivity";
 
@@ -17,6 +17,9 @@ type MonitorApi = Effect.Success<ReturnType<typeof makeEnvironmentHttpApiGroupCl
 type DeepSecurityApi = Effect.Success<
   ReturnType<typeof makeEnvironmentHttpApiGroupClient<"deepSecurity">>
 >;
+class ReviewPreparationStatusUnavailable extends Data.TaggedError(
+  "ReviewPreparationStatusUnavailable",
+)<{ readonly message: string }> {}
 const authorizationServices = Effect.all({
   signer: Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner),
   remoteAuthorization: Effect.serviceOption(RemoteEnvironmentAuthorization),
@@ -295,19 +298,16 @@ export class ReviewClient {
   }
   settings() {
     return this.request("GET", "/api/reviews/settings/status", (client, headers) =>
-      client
-        .settings({ headers, query: { projection: "secret-preparation-v1" } })
-        .pipe(
-          Effect.flatMap((status) =>
-            "schemaVersion" in status && status.schemaVersion === 2
-              ? Effect.succeed(status)
-              : Effect.fail(
-                  new Error(
-                    "The selected environment does not support explicit preparation status.",
-                  ),
-                ),
-          ),
+      client.settings({ headers, query: { projection: "secret-preparation-v1" } }).pipe(
+        Effect.filterOrFail(
+          (status): status is C.PublicReviewSettingsV2 =>
+            "schemaVersion" in status && status.schemaVersion === 2,
+          () =>
+            new ReviewPreparationStatusUnavailable({
+              message: "The selected environment does not support explicit preparation status.",
+            }),
         ),
+      ),
     );
   }
   capabilities(id: C.ConnectionId, model: string, role: C.ReviewRole) {

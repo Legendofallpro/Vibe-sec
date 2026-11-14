@@ -408,6 +408,46 @@ export function ReviewSettings({
       if (current === generation.current) setBusy(false);
     }
   };
+  const executionFrom = (data: FormData) => {
+    const selected = value(data, "preparationInstallation");
+    const acknowledged = data.has("preparationTrust");
+    const installation = settings?.secretPreparation.installations.find(
+      (item) => `${item.installationId}:${item.rulesId}` === selected,
+    );
+    if ((selected || acknowledged) && (!installation || !acknowledged))
+      throw new Error("Choose and acknowledge explicit preparation.");
+    const imageId = value(data, "imageId");
+    if (!imageId && !installation) return {};
+    return decodeExecutionCommand({
+      runtime: imageId
+        ? {
+            imageId,
+            dockerPath: value(data, "dockerPath"),
+            dockerHost: value(data, "dockerHost"),
+          }
+        : null,
+      preparation: {
+        registry: value(data, "registry"),
+        commands: value(data, "commands") ? JSON.parse(value(data, "commands")) : [],
+      },
+      scripts: false,
+      ...(installation && settings
+        ? {
+            schemaVersion: 2,
+            secretPreparation: {
+              mode: "trusted-static-host-v1",
+              installationId: installation.installationId,
+              rulesId: installation.rulesId,
+              modelInputPolicy: "closed-model-text-v1",
+              trustAcknowledgement: {
+                contractId: settings.secretPreparation.contract.contractId,
+                contractDigest: settings.secretPreparation.contract.contractDigest,
+              },
+            },
+          }
+        : {}),
+    });
+  };
   const prepareProfile = (form: HTMLFormElement, retry = false) => {
     const data = new FormData(form);
     void save(async (isCurrent) => {
@@ -424,34 +464,7 @@ export function ReviewSettings({
         throw new Error("Choose and acknowledge explicit preparation.");
       let executionId = retry ? preparedRevision : null;
       if (!retry && installation) {
-        const imageId = value(data, "imageId");
-        const result = await client.saveExecution(
-          decodeExecutionCommand({
-            schemaVersion: 2,
-            runtime: imageId
-              ? {
-                  imageId,
-                  dockerPath: value(data, "dockerPath"),
-                  dockerHost: value(data, "dockerHost"),
-                }
-              : null,
-            preparation: {
-              registry: value(data, "registry"),
-              commands: value(data, "commands") ? JSON.parse(value(data, "commands")) : [],
-            },
-            scripts: false,
-            secretPreparation: {
-              mode: "trusted-static-host-v1",
-              installationId: installation.installationId,
-              rulesId: installation.rulesId,
-              modelInputPolicy: "closed-model-text-v1",
-              trustAcknowledgement: {
-                contractId: settings.secretPreparation.contract.contractId,
-                contractDigest: settings.secretPreparation.contract.contractDigest,
-              },
-            },
-          }),
-        );
+        const result = await client.saveExecution(executionFrom(data));
         executionId = result.id;
         if (!isCurrent()) return;
         setPreparedRevision(executionId);
@@ -526,7 +539,7 @@ export function ReviewSettings({
           Direct Responses, Anthropic Messages and supported Chat Completions routes require
           separate direct connections. Existing T3 providers use their environment's setup and
           sign-in. Saving a connection does not establish live support. Trusted host v1 requires
-          exact runtime qualification and remains unavailable. Fixed policy v1 remains unavailable.
+          qualification of the exact runtime, model and role. Fixed policy v1 remains unavailable.
           Source-only execution is useful; optional checks remain unavailable until a supported
           managed runtime is configured.
         </p>
@@ -954,24 +967,7 @@ export function ReviewSettings({
             onSubmit={(event) =>
               submit(event, async (data) => {
                 const imageId = value(data, "imageId");
-                const result = await client.saveExecution(
-                  imageId
-                    ? decodeExecutionCommand({
-                        runtime: {
-                          imageId,
-                          dockerPath: value(data, "dockerPath"),
-                          dockerHost: value(data, "dockerHost"),
-                        },
-                        preparation: {
-                          registry: value(data, "registry"),
-                          commands: value(data, "commands")
-                            ? JSON.parse(value(data, "commands"))
-                            : [],
-                        },
-                        scripts: false,
-                      })
-                    : {},
-                );
+                const result = await client.saveExecution(executionFrom(data));
                 return `Saved execution ${result.id}. ${imageId ? "Runtime eligibility is checked when used." : "Source-only; requested checks will be recorded as unavailable."}`;
               })
             }
@@ -1171,6 +1167,7 @@ export function ReviewSettings({
                   id: value(data, "profileId"),
                   expectedVersion: editing?.profile.version ?? 0,
                   executionId: value(data, "executionId"),
+                  securityMethod: value(data, "securityMethod"),
                   routes,
                   limits: Object.fromEntries(
                     Object.keys(limits).map((name) => [name, Number(value(data, name))]),
@@ -1205,6 +1202,18 @@ export function ReviewSettings({
                     ))}
                 </select>
               </label>
+              <label>
+                Security review method
+                <select
+                  name="securityMethod"
+                  defaultValue={editing?.profile.securityMethod ?? "current"}
+                  required
+                >
+                  <option value="current">Current</option>
+                  <option value="adapted">Adapted · security coverage</option>
+                </select>
+              </label>
+              <p>Adapted reviews track security investigation coverage and remaining work.</p>
               {roles.map((role) => (
                 <div key={role}>
                   <ReviewRoleSelection
@@ -1316,7 +1325,7 @@ export function ReviewSettings({
             {settings.profiles.map((record) => (
               <li key={`${record.profile.id}:${record.profile.version}`}>
                 {record.profile.id} version {record.profile.version} · execution{" "}
-                {record.executionId}
+                {record.executionId} · security method: {record.profile.securityMethod}
                 {roles.map((role) => (
                   <p key={role}>
                     {role}: {describeRoute(role, record.profile.routes[role])}; fallback:{" "}

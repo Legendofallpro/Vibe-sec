@@ -1655,6 +1655,68 @@ it.live.each([
 
 it.layer(NodeServices.layer)("review owner settings", (it) => {
   it.effect(
+    "T3 bindings accept enabled legacy default instances and honor explicit overrides",
+    () =>
+      Effect.gen(function* () {
+        const rig = yield* fixture;
+        const instanceId = C.ProviderInstanceId.make("opencode");
+        const driver = C.ProviderDriverKind.make("opencode");
+        const instance = Object.create(rig.nativeInstance) as ProviderInstance;
+        Object.defineProperties(instance, {
+          instanceId: { value: instanceId },
+          driverKind: { value: driver },
+          continuationIdentity: {
+            value: { driverKind: driver, continuationKey: "legacy-default-account" },
+          },
+        });
+        rig.instances.set(instanceId, instance);
+        yield* Effect.gen(function* () {
+          const settings = yield* Settings.ReviewSettingsService;
+          const serverSettings = yield* ServerSettings.ServerSettingsService;
+          yield* serverSettings.updateSettings({ providers: { opencode: { enabled: true } } });
+          expect((yield* serverSettings.getSettings).providerInstances[instanceId]).toBeUndefined();
+          const command = {
+            kind: "t3-provider",
+            providerInstanceId: instanceId,
+            reviewProfileId: "opencode-2-review-v1",
+            nativeContract: "native-trusted-host-v1",
+            label: "Legacy OpenCode",
+          } as const;
+          const saved = yield* settings.saveConnection(command);
+          const original = yield* settings.resolveT3Binding(saved.id);
+          expect(
+            (yield* settings.status()).connections.find((entry) => entry.id === saved.id)
+              ?.availability.code,
+          ).toBe("T3_REVIEW_UNQUALIFIED");
+
+          // A streamed registry entry may lag a settings write. Current settings must win.
+          yield* serverSettings.updateSettings({ providers: { opencode: { enabled: false } } });
+          expect((yield* Effect.flip(settings.resolveT3Binding(saved.id))).code).toBe(
+            "T3_BINDING_UNAVAILABLE",
+          );
+          yield* serverSettings.updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver, enabled: true, config: {} },
+          });
+          expect(yield* settings.resolveT3Binding(saved.id)).toEqual(original);
+          yield* serverSettings.updateSettings({ providers: { opencode: { enabled: true } } });
+          yield* serverSettings.updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver, enabled: false, config: {} },
+          });
+          expect((yield* Effect.flip(settings.saveConnection(command))).code).toBe(
+            "T3_BINDING_UNAVAILABLE",
+          );
+          expect(rig.credentialAcquisitions()).toBe(0);
+        }).pipe(
+          Effect.provide(rig.layer),
+          Effect.provideService(C.EnvironmentAuthenticatedPrincipal, principal),
+        );
+      }),
+  );
+  it.effect(
     "T3 retained binding refuses account identity drift, removal, disablement and retirement",
     () =>
       Effect.gen(function* () {

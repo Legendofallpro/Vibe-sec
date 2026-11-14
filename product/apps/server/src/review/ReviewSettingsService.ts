@@ -15,6 +15,7 @@ import * as Capabilities from "./ReviewCapabilityService.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Instances from "../provider/Services/ProviderInstanceRegistry.ts";
+import { deriveProviderInstanceConfigMap } from "../provider/Layers/ProviderInstanceRegistryHydration.ts";
 import * as ProviderReview from "../orchestration-v2/ProviderReview.ts";
 import { resolveClaudeHomePath } from "../provider/Drivers/ClaudeHome.ts";
 import { expandHomePath } from "../pathExpansion.ts";
@@ -357,7 +358,7 @@ const make = Effect.gen(function* () {
     const instance = yield* instances.getInstance(providerInstanceId);
     if (
       !declared ||
-      declared.enabled === false ||
+      !C.resolveProviderInstanceEnabled(declared) ||
       !instance?.enabled ||
       instance.instanceId !== providerInstanceId ||
       declared.driver !== instance.driverKind ||
@@ -381,7 +382,7 @@ const make = Effect.gen(function* () {
     serverSettings
       .withSettingsSnapshot((settings) =>
         t3DeclaredProjection(
-          settings.providerInstances[providerInstanceId],
+          deriveProviderInstanceConfigMap(settings)[providerInstanceId],
           providerInstanceId,
           reviewProfileId,
         ),
@@ -877,7 +878,7 @@ const make = Effect.gen(function* () {
             if (record.value.kind === "t3-provider") {
               const current = yield* Effect.result(
                 t3DeclaredProjection(
-                  settings.providerInstances[record.value.providerInstanceId],
+                  deriveProviderInstanceConfigMap(settings)[record.value.providerInstanceId],
                   record.value.providerInstanceId,
                   record.value.reviewProfileId,
                 ),

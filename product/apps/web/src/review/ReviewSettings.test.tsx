@@ -99,6 +99,8 @@ const fixture = Effect.fn(function* (
   options: {
     capabilities?: (url: URL) => Promise<Response>;
     selected?: PreparedConnection;
+    installations?: ReadonlyArray<C.PublicPreparationInstallation>;
+    legacyStatus?: boolean;
   } = {},
 ) {
   const selected = options.selected ?? prepared;
@@ -173,18 +175,24 @@ const fixture = Effect.fn(function* (
             ]),
           ),
         );
-        response = {
-          ...settings,
-          ...preparationMetadata,
-          retainedConnections: retiredConnections
-            .filter((connection) => referenced.has(connection.id))
-            .map((connection) => ({
-              id: connection.id,
-              kind: connection.kind,
-              ...(connection.dialect ? { dialect: connection.dialect } : {}),
-              ...(connection.routing ? { routing: connection.routing } : {}),
-            })),
-        };
+        response = options.legacyStatus
+          ? settings
+          : {
+              ...settings,
+              ...preparationMetadata,
+              secretPreparation: {
+                ...preparationMetadata.secretPreparation,
+                installations: options.installations ?? [],
+              },
+              retainedConnections: retiredConnections
+                .filter((connection) => referenced.has(connection.id))
+                .map((connection) => ({
+                  id: connection.id,
+                  kind: connection.kind,
+                  ...(connection.dialect ? { dialect: connection.dialect } : {}),
+                  ...(connection.routing ? { routing: connection.routing } : {}),
+                })),
+            };
       } else if (
         url.pathname.includes("/settings/connections/") &&
         url.pathname.endsWith("/retire")
@@ -1096,6 +1104,57 @@ const inspectionSetup = {
     },
   ],
 };
+it.live.each(["current", "adapted"] as const)(
+  "profile method %s is saved, retained on revision and can be changed explicitly",
+  (method) =>
+    Effect.gen(function* () {
+      const transport = yield* fixture();
+      transport.seed({ ...inspectionSetup, profiles: [] });
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await act(async () => transport.synchronize());
+          const profile = form(container, "Save review profile");
+          expect((profile.elements.namedItem("securityMethod") as HTMLSelectElement).value).toBe(
+            "current",
+          );
+          fill(profile, "profileId", "method-profile");
+          fill(profile, "executionId", "source-only-execution");
+          fill(profile, "securityMethod", method);
+          for (const role of ["discovery", "investigation", "challenge", "reporting"]) {
+            fill(profile, `${role}:connection`, "connection-one");
+            fill(profile, `${role}:model`, "saved-default-model");
+          }
+          await submit(profile, transport.nextReload);
+          expect(transport.profiles.at(-1)?.securityMethod).toBe(method);
+          expect(container.textContent).toContain(`security method: ${method}`);
+          await act(async () => button(container, "Edit profile method-profile").click());
+          const revision = form(container, "Save review profile");
+          expect((revision.elements.namedItem("securityMethod") as HTMLSelectElement).value).toBe(
+            method,
+          );
+          fill(revision, "discovery:model", "revised-model");
+          await submit(revision, transport.nextReload);
+          expect(transport.profiles.at(-1)?.securityMethod).toBe(method);
+          await act(async () => button(container, "Edit profile method-profile").click());
+          const changed = method === "current" ? "adapted" : "current";
+          fill(form(container, "Save review profile"), "securityMethod", changed);
+          await submit(form(container, "Save review profile"), transport.nextReload);
+          expect(transport.profiles.at(-1)?.securityMethod).toBe(changed);
+          expect(transport.profiles[0]?.securityMethod).toBe(method);
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
 it.live(
   "capability inspection sends only an explicit exact editable selection through the selected client",
   () =>
@@ -1331,6 +1390,123 @@ it.live.each([200, 500])(
           });
           expect(container.textContent).toContain("Capability inspection is unavailable.");
           expect(container.textContent).not.toMatch(/private-error|Capability status:/);
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live("explicit preparation settings reject a legacy status projection", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture({ legacyStatus: true });
+    yield* Effect.promise(async () => {
+      await expect(transport.client.settings()).rejects.toThrow(
+        "The selected environment could not complete the review request.",
+      );
+    });
+  }).pipe(Effect.scoped),
+);
+
+const qualifiedInstallation: C.PublicPreparationInstallation = {
+  installationId: C.ReviewConfigurationId.make("synthetic-installation"),
+  rulesId: C.ReviewConfigurationId.make("synthetic-rules"),
+  protocolId: "gitleaks-stdin-unredacted-v1",
+  toolSourceRef: "synthetic",
+  toolVersion: "fixture",
+  platform: "fixture",
+  architecture: "fixture",
+  executableDigest: "b".repeat(64),
+  rulesDigest: "c".repeat(64),
+  qualification: "qualified",
+  qualificationEvidenceId: C.ReviewConfigurationId.make("synthetic-evidence"),
+  declaredClasses: ["fixture"],
+  omissions: [],
+  containment: "trusted-host-unconfined",
+  network: "not-requested-not-enforced",
+  trustDescription: "Trusted local software.",
+};
+
+it.live.each([false, true])(
+  "save execution retains explicit secret preparation with runtime %s",
+  (runtime) =>
+    Effect.gen(function* () {
+      const transport = yield* fixture({ installations: [qualifiedInstallation] });
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await waitForText(container, "Activate retained storage.");
+          const execution = form(container, "Save execution configuration");
+          fill(execution, "preparationInstallation", "synthetic-installation:synthetic-rules");
+          (execution.elements.namedItem("preparationTrust") as HTMLInputElement).checked = true;
+          if (runtime) {
+            fill(execution, "imageId", `sha256:${"d".repeat(64)}`);
+            fill(execution, "dockerPath", "/fixture/docker");
+            fill(execution, "dockerHost", "unix:///fixture/docker.sock");
+          }
+          await submit(execution, transport.nextReload);
+          expect(
+            transport.calls.find((call) => call.url.pathname.endsWith("/execution"))?.body,
+          ).toEqual({
+            schemaVersion: 2,
+            runtime: runtime
+              ? {
+                  imageId: `sha256:${"d".repeat(64)}`,
+                  dockerPath: "/fixture/docker",
+                  dockerHost: "unix:///fixture/docker.sock",
+                }
+              : null,
+            preparation: { registry: "https://registry.npmjs.org/", commands: [] },
+            scripts: false,
+            secretPreparation: {
+              mode: "trusted-static-host-v1",
+              installationId: "synthetic-installation",
+              rulesId: "synthetic-rules",
+              modelInputPolicy: "closed-model-text-v1",
+              trustAcknowledgement: {
+                contractId: preparationMetadata.secretPreparation.contract.contractId,
+                contractDigest: preparationMetadata.secretPreparation.contract.contractDigest,
+              },
+            },
+          });
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.live.each(["installation", "acknowledgement"])(
+  "save execution rejects incomplete preparation selection: %s only",
+  (selection) =>
+    Effect.gen(function* () {
+      const transport = yield* fixture({ installations: [qualifiedInstallation] });
+      yield* Effect.promise(async () => {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        try {
+          await act(async () =>
+            root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+          );
+          await waitForText(container, "Activate retained storage.");
+          const execution = form(container, "Save execution configuration");
+          if (selection === "installation")
+            fill(execution, "preparationInstallation", "synthetic-installation:synthetic-rules");
+          else
+            (execution.elements.namedItem("preparationTrust") as HTMLInputElement).checked = true;
+          await act(async () => button(container, "Save execution").click());
+          await waitForText(container, "Review setup could not be saved.");
+          expect(transport.calls.some((call) => call.url.pathname.endsWith("/execution"))).toBe(
+            false,
+          );
         } finally {
           await act(async () => root.unmount());
           container.remove();
@@ -2033,16 +2209,7 @@ it.live(
           fill(
             target,
             "rules",
-            JSON.stringify([
-              {
-                actorId: "alice",
-                resourceId: "note",
-                method: "GET",
-                path: "/notes/1",
-                expectedStatus: 403,
-                bodyCondition: null,
-              },
-            ]),
+            '[{"actorId":"alice","resourceId":"note","method":"GET","path":"/notes/1","expectedStatus":403,"bodyCondition":null}]',
           );
           expect((target.elements.namedItem("accountRefs") as HTMLInputElement).type).toBe(
             "password",
