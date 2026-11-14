@@ -234,7 +234,20 @@ const candidateGroups = (candidates: ReadonlyArray<C.Candidate>) => {
     });
     groups.set(key, [...(groups.get(key) ?? []), candidate]);
   }
-  return [...groups.values()];
+  // UUID/store order must not decide which source locations receive the bounded review budget.
+  // Preserve duplicate membership and representatives; order distinct claims by source location.
+  const compareText = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
+  return [...groups.entries()]
+    .sort(([leftKey, left], [rightKey, right]) => {
+      const first = left[0]!;
+      const second = right[0]!;
+      return (
+        compareText(first.path, second.path) ||
+        first.line - second.line ||
+        compareText(leftKey, rightKey)
+      );
+    })
+    .map(([, group]) => group);
 };
 const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
@@ -1710,7 +1723,7 @@ const make = Effect.gen(function* () {
           {
             code: "PREPARATION_SCOPE_WITHHELD",
             observationIds: summary.observationIds,
-            reason: `Prepared input scope was withheld. Observation references: ${summary.observationIds.join(", ")}`,
+            reason: `Prepared input scope was withheld for ${summary.withheldUnits} of ${summary.observationIds.length} recorded observations. See preparation details for the recorded references.`,
           },
           `preparation-scope:${Result.digest(Result.canonicalJson(summary))}`,
         );

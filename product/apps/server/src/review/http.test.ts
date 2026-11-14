@@ -4802,7 +4802,10 @@ it.live("backend_preparation_loss_overrules_model_complete_scope_in_application"
         fixture.reviews.getArtifact(C.ArtifactId.make(`review-report-${accepted.id}`)),
       );
       expect(JSON.stringify(report?.content)).toContain("PREPARATION_SCOPE_WITHHELD");
-      expect(JSON.stringify(report?.content)).toContain(String(summary.observationIds[0]));
+      expect(JSON.stringify(report?.content)).toContain(
+        `Prepared input scope was withheld for ${summary.withheldUnits} of ${summary.observationIds.length} recorded observations.`,
+      );
+      expect(losses.at(-1)?.payload.observationIds).toEqual(summary.observationIds);
       expect(JSON.stringify(viewed)).not.toContain("private-scope-canary");
       expect(
         events.filter((event) => event.type === "task.limited").map((event) => event.payload),

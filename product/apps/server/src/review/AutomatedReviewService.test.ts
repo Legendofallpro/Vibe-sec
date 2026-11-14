@@ -3032,6 +3032,115 @@ describe("automated review engine", () => {
       }
     }).pipe(Effect.scoped),
   );
+  it.live("candidate_dispatch_order_follows_source_locations_independently_of_ids", () =>
+    Effect.gen(function* () {
+      for (const reverseIds of [false, true]) {
+        const files = ["app.ts", "z.ts"].map((path) => ({
+          path,
+          content: "export const empty = () => null;\n".repeat(12),
+        }));
+        const dispatched: Array<{ role: C.ReviewRole; path: string; line: number }> = [];
+        const specs = [
+          { path: "z.ts", line: 1, type: "production_defect" as const },
+          { path: "app.ts", line: 10, type: "test_protection_loss" as const },
+          { path: "app.ts", line: 2, type: "production_defect" as const },
+          { path: "app.ts", line: 2, type: "production_defect" as const },
+        ];
+        const test = yield* setup({
+          snapshotFiles: { base: files, head: files },
+          dispatch: (task, tools, input, _signal, store) =>
+            Effect.gen(function* () {
+              yield* store.reserveRequest(task, "responses-request");
+              let artifact: C.RoleArtifact;
+              if (task.role === "discovery") {
+                // Seed persisted findings with controlled IDs to exercise the actual store ordering.
+                const candidates: C.Candidate[] = [];
+                for (const [index, spec] of specs.entries()) {
+                  const source = yield* tools.invoke(
+                    "snapshot.read",
+                    { snapshot: "task", path: spec.path },
+                    task,
+                  );
+                  const candidate = decodeTriageCandidate({
+                    ...candidateProposal,
+                    ...spec,
+                    id: `ordered-candidate-${reverseIds ? specs.length - index : index + 1}`,
+                    sourceArtifactIds: [decodeArtifactId(source.artifactId)],
+                  });
+                  yield* store.putCandidate(task.reviewId, candidate);
+                  candidates.push(candidate);
+                }
+                artifact = {
+                  role: "discovery",
+                  candidates,
+                  reviewedPaths: files.map((file) => file.path),
+                  unreviewedPaths: [],
+                };
+              } else {
+                const context = yield* input.context(task);
+                const candidates = decodeTriageCandidates(context.candidates);
+                if (task.role === "investigation" || task.role === "challenge") {
+                  expect(candidates).toHaveLength(1);
+                  const candidate = candidates[0]!;
+                  dispatched.push({ role: task.role, path: candidate.path, line: candidate.line });
+                  artifact =
+                    task.role === "investigation"
+                      ? {
+                          role: "investigation",
+                          findingId: candidate.id,
+                          requirementIds: [],
+                          sourceArtifactIds: candidate.sourceArtifactIds,
+                          checkRequests: [],
+                          assumptions: [],
+                          conflicts: [],
+                        }
+                      : { role: "challenge", findingId: candidate.id, objections: [] };
+                } else {
+                  artifact = {
+                    role: "reporting",
+                    narrative: "The source locations were reviewed in deterministic order.",
+                    findingIds: candidates.map((candidate) => candidate.id),
+                    observationIds: [],
+                  };
+                }
+              }
+              return {
+                status: "completed" as const,
+                artifact,
+                actualConnectionId: task.route.connectionId,
+                actualModel: "observed-model",
+                usage: { controllableRequests: 1 },
+                remoteStop: "confirmed" as const,
+              };
+            }),
+        });
+        try {
+          const job = yield* test.run(
+            test.service.create(test.input, principal, `order-${reverseIds}`),
+          );
+          yield* test.run(test.service.drain());
+          expect(dispatched).toEqual([
+            { role: "investigation", path: "app.ts", line: 2 },
+            { role: "challenge", path: "app.ts", line: 2 },
+            { role: "investigation", path: "app.ts", line: 10 },
+            { role: "challenge", path: "app.ts", line: 10 },
+            { role: "investigation", path: "z.ts", line: 1 },
+            { role: "challenge", path: "z.ts", line: 1 },
+          ]);
+          const events = yield* test.run(test.rig.store.events(job.id));
+          const grouped = events.filter((event) => event.type === "candidate.grouped");
+          expect(grouped).toHaveLength(3);
+          expect(
+            grouped.filter((event) => (event.payload.duplicateFindingIds as string[]).length === 1),
+          ).toHaveLength(1);
+          expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(8);
+          expect(test.calls()).toBe(8);
+        } finally {
+          yield* test.dispose();
+        }
+      }
+    }).pipe(Effect.scoped),
+  );
   it.live("check_preparation_receives_the_remaining_model_task_deadline", () =>
     Effect.gen(function* () {
       let received: C.ReviewLimits | null = null;
