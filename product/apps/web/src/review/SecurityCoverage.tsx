@@ -28,8 +28,12 @@ export function SecurityCoverage({ coverage }: { coverage: C.SecurityCoverageVie
           "none recorded"}
         .
       </p>
-      {coverage.closedReason && <p>Coverage closed: {coverage.closedReason}.</p>}
-      {coverage.units.length === 0 && <p>No coverage units were recorded.</p>}
+      {coverage.units.length > 0 && coverage.closedReason && (
+        <p>Coverage closed: {coverage.closedReason}.</p>
+      )}
+      {coverage.units.length === 0 && (
+        <p>No security coverage units recorded; coverage was not established.</p>
+      )}
       {groups.map(({ disposition, label }) => {
         const units = coverage.units.filter((unit) => unit.disposition === disposition);
         if (units.length === 0) return null;

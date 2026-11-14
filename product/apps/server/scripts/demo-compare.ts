@@ -382,6 +382,8 @@ const limitationsText = (vibesec: VibesecView): string => {
 const coverageText = (vibesec: VibesecView): string => {
   if (!vibesec.coverageRecorded) return "not recorded";
   if (vibesec.coverage === null) return "no security coverage recorded";
+  if (vibesec.coverage.unitCount === 0)
+    return "No security coverage units recorded; coverage was not established.";
   const units =
     vibesec.coverage.unitCount === null
       ? "units not recorded"
@@ -528,6 +530,8 @@ const markdownLimitations = (vibesec: VibesecView): ReadonlyArray<string> => {
 const markdownCoverage = (vibesec: VibesecView): ReadonlyArray<string> => {
   if (!vibesec.coverageRecorded) return ["Not recorded in this run summary."];
   if (vibesec.coverage === null) return ["No security coverage recorded for this run."];
+  if (vibesec.coverage.unitCount === 0)
+    return ["No security coverage units recorded; coverage was not established."];
   const units =
     vibesec.coverage.unitCount === null
       ? "Units not recorded"

@@ -61,6 +61,23 @@ describe("demo comparison", () => {
     expect(markdown).not.toContain("0 findings");
   });
 
+  it("does not present an empty completed ledger as established security coverage", () => {
+    const { plain } = samples();
+    const comparison = buildComparison(
+      plain,
+      {
+        runs: [{ label: "adapted", coverage: { unitCount: 0, closedReason: "complete" } }],
+      },
+      "adapted",
+    );
+    for (const output of [renderComparisonMarkdown(comparison), renderComparisonHtml(comparison)]) {
+      expect(output).toContain(
+        "No security coverage units recorded; coverage was not established.",
+      );
+      expect(output).not.toContain("0 units, closed: complete");
+    }
+  });
+
   it("selects the requested run and defaults to adapted", () => {
     const { summary } = samples();
     expect(normalizeRunSummary(summary, "current").label).toBe("current");
