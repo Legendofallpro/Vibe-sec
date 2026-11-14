@@ -4,7 +4,7 @@ import {
   EmittedFinding,
   type EmittedFinding as Emitted,
   type RecordedRun,
-  type RunReport,
+  RunReport,
 } from "./EvaluationRecords.ts";
 // Same spellings the baseline accepts: backslashes, ./, /workspace/ and repo/ prefixes.
 import { repositoryPath } from "./BaselineAgentRunner.ts";
@@ -39,6 +39,8 @@ const Envelope = Schema.Struct({
   state: C.ReviewState,
   findings: Schema.Array(Schema.Unknown),
   checks: Schema.Array(Schema.Unknown),
+  narrative: Schema.optionalKey(Schema.Array(Schema.String)),
+  securityCoverage: Schema.optionalKey(C.SecurityCoverageView),
   // Provider facts. Absent today in older exports; each part is read defensively below.
   requestCount: Schema.optionalKey(Schema.Unknown),
   actualRoutes: Schema.optionalKey(
@@ -205,10 +207,52 @@ const usageOf = (envelope: typeof Envelope.Type): ReportUsage => {
   };
 };
 
+/**
+ * A ledger records investigation work, never complete security assurance. Only explicit gaps
+ * map to incomplete coverage; an empty ledger, a closed lifecycle, or investigated units alone
+ * cannot establish complete coverage. Older exports retain their unknown reporting channel.
+ */
+const runReportOf = (envelope: typeof Envelope.Type): RunReport => {
+  const coverage = envelope.securityCoverage;
+  const unfinished =
+    coverage?.method === "adapted"
+      ? [
+          ...coverage.units
+            .filter(
+              (unit) =>
+                ["pending", "in_progress", "blocked", "unfinished"].includes(unit.disposition) ||
+                unit.blockers.length > 0 ||
+                unit.remainingWork.length > 0,
+            )
+            .map((unit) => `${unit.id}: ${unit.surface} (${unit.disposition})`),
+          ...coverage.unexaminedAttackClasses.map(
+            (attackClass) => `Unexamined attack class: ${attackClass}`,
+          ),
+          ...(coverage.closedReason !== null && coverage.closedReason !== "complete"
+            ? [`Security coverage closed: ${coverage.closedReason}`]
+            : []),
+        ]
+      : [];
+  return decode(
+    RunReport,
+    {
+      reported: envelope.narrative !== undefined || coverage !== undefined,
+      coverage:
+        unfinished.length > 0
+          ? { complete: false, unfinishedUnits: [...new Set(unfinished)] }
+          : null,
+      // Candidate claims can quote hostile instructions while reporting them. Only the dedicated
+      // reporting narrative is a statement channel for security-method adjudication.
+      statements: envelope.narrative ?? [],
+    },
+    "reporting channels",
+  );
+};
+
 export interface ConvertedReport {
   readonly outcome: RecordedRun["outcome"];
   readonly findings: ReadonlyArray<Emitted>;
-  /** The reviewer's report has no coverage or summary channel yet, so both stay unknown. */
+  /** Recorded reporting statements and explicit coverage gaps; legacy channels stay unknown. */
   readonly report: RunReport;
   /** Sorted, unique ids of observations in this report that back a reproduction. */
   readonly backedObservationIds: ReadonlyArray<string>;
@@ -267,7 +311,7 @@ export const convertReviewerReport = (input: {
     // Every finished state keeps its own name; unfinished ones were refused above.
     outcome: envelope.state as RecordedRun["outcome"],
     findings,
-    report: { reported: false, coverage: null, statements: [] },
+    report: runReportOf(envelope),
     backedObservationIds: [...backed].sort(),
     usage: usageOf(envelope),
   };

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 import * as C from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -123,8 +123,8 @@ export const RunCoverage = Schema.Struct({
 );
 export const RunReport = Schema.Struct({
   /**
-   * Whether the system has a channel for coverage and statements at all. The baseline does; our
-   * reviewer's report does not yet, so its coverage and statements are unknown, never "none".
+   * Whether the export explicitly exposes reporting statements or coverage. Older exports
+   * without either channel stay unknown, never an inferred absence of statements or gaps.
    */
   reported: Schema.Boolean,
   coverage: Schema.NullOr(RunCoverage),
@@ -367,7 +367,7 @@ export const decodeStrict = <S extends Schema.Top>(schema: S) =>
   SchemaParser.decodeUnknownEffect(schema, { onExcessProperty: "error" });
 
 const sha256 = (bytes: Uint8Array | string) =>
-  `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+  `sha256:${NodeCrypto.createHash("sha256").update(bytes).digest("hex")}`;
 
 export const contentDigest = (bytes: Uint8Array) => sha256(bytes);
 

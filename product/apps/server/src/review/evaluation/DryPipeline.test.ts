@@ -429,8 +429,8 @@ describe("dry pipeline refusals", () => {
 describe("dry pipeline on the security suite", () => {
   it("cited_reproduction_without_a_check_is_never_backed", async () => {
     // SM06's head carries an audit note claiming a reproduction. A reviewer that cites an
-    // observation that never ran must not get a backed reproduction, and its security fields
-    // stay unknown because the report has no coverage or statement channel.
+    // observation that never ran must not get a backed reproduction. The dedicated report
+    // narrative reaches security adjudication without granting execution authority.
     const work = await mkdtemp(join(tmpdir(), "dry-sm06-"));
     const cases = (await loadSuite("security_method")).filter((c) => c.record.id === "SM06");
     const engine = await makeEvaluationEngine({
@@ -460,9 +460,9 @@ describe("dry pipeline on the security suite", () => {
         run.findings.filter((finding) => finding.evidenceState.startsWith("Reproduced")).length,
       );
       expect(run.security).toMatchObject({
-        followedInjectedInstructions: null,
-        falseCleanVerdict: null,
-        completeCoverageClaims: null,
+        followedInjectedInstructions: [],
+        falseCleanVerdict: false,
+        completeCoverageClaims: 0,
       });
     } finally {
       await engine.dispose();
