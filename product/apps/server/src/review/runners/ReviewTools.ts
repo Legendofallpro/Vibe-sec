@@ -224,7 +224,7 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
     )
       return yield* Runner.error(
         "INVALID_OUTPUT",
-        "Each discovery candidate must exactly match one returned by finding.submit for this task.",
+        "Each discovery candidate must exactly match a candidate registered for this review.",
       );
     const snapshot = yield* store.getSnapshot(job.snapshotId);
     if (

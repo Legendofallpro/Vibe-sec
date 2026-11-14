@@ -1307,9 +1307,8 @@ const challengeSemantic = {
 const recordedMistakes = [
   {
     role: "discovery" as const,
-    reason:
-      "Each discovery candidate must exactly match one returned by finding.submit for this task.",
-    rule: "call finding.submit for every candidate before final output",
+    reason: "Each discovery candidate must exactly match a candidate registered for this review.",
+    rule: "Call finding.submit for each genuinely distinct newly discovered candidate",
     invalid: {
       role: "discovery" as const,
       candidates: [{ ...focusedFinding, id: "unregistered-finding" }],
@@ -1365,6 +1364,39 @@ const recordedMistakes = [
     },
   },
 ];
+it.effect(
+  "discovery can retain a candidate registered by an earlier attempt without submitting it again",
+  () => {
+    const rig = fixture({
+      repairReason: "The model did not return complete valid JSON.",
+      rounds: [
+        round(
+          JSON.stringify({
+            role: "discovery",
+            candidates: [focusedFinding],
+            reviewedPaths: ["app.ts"],
+            unreviewedPaths: [],
+          }),
+        ),
+      ],
+    });
+    return rig.use(({ store, run }) =>
+      Effect.gen(function* () {
+        yield* store.putCandidate(job.id, focusedFinding);
+        const result = yield* run();
+        expect(result.status).toBe("completed");
+        expect(result.artifact).toMatchObject({ candidates: [focusedFinding] });
+        expect(yield* store.listCandidates(job.id)).toEqual([focusedFinding]);
+        expect(rig.toolCalls()).toBe(0);
+        const system = (rig.requests[0]!.body.messages as C.JsonObject[])[0]!.content;
+        expect(String(system)).toContain("candidates retained from an earlier attempt");
+        expect(String(system)).toContain(
+          "do not submit them again or paraphrase them as new candidates",
+        );
+      }),
+    );
+  },
+);
 it.effect.each(recordedMistakes)(
   "$role instructions state the validated rule and carry the fixed repair reason",
   ({ role, reason, rule, repaired }) => {
@@ -1381,8 +1413,27 @@ it.effect.each(recordedMistakes)(
         const system = (rig.requests[0]!.body.messages as C.JsonObject[])[0]!.content;
         expect(String(system)).toContain(rule);
         expect(String(system)).toContain(reason);
-        if (role !== "discovery")
+        expect(String(system)).not.toContain("Submit candidates and checks through the tools");
+        if (role !== "discovery") {
           expect(String(system)).toContain(JSON.stringify(focusedFinding.id));
+          expect(String(system)).toContain("The focused candidate is already registered");
+          expect(String(system)).toContain(
+            "Do not call finding.submit to register it again or paraphrase it as a new candidate",
+          );
+          expect(String(system)).toContain(
+            "Use finding.submit only for a genuinely distinct newly discovered claim",
+          );
+          expect(rig.toolCalls()).toBe(0);
+        }
+        if (role === "challenge") {
+          expect(String(system)).toContain(
+            "read its artifact with artifact.read before naming a check",
+          );
+          expect(String(system)).toContain(
+            "Copy file and name exactly from one entry in tests.tests[]",
+          );
+          expect(String(system)).toContain("never infer, shorten or rewrite it");
+        }
         expect(task.focusedFindingIds).toEqual(role === "discovery" ? [] : [focusedFinding.id]);
       }),
     );

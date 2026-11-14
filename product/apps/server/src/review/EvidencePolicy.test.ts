@@ -1188,7 +1188,7 @@ describe("evidence meanings", () => {
       await test.rig.dispose();
     }
   });
-  it.each(["claim", "assertion", "case", "result", "observation", "source"])(
+  it.each(["claim", "assertion", "file", "case", "result", "observation", "source"])(
     "%s_mismatched_semantic_assessment_is_rejected",
     async (mutation) => {
       const test = await fixture({ registered: true });
@@ -1211,23 +1211,40 @@ describe("evidence meanings", () => {
                       ...check,
                       ...(mutation === "assertion"
                         ? { assertion: "expect(other()).toBe(true)" }
-                        : mutation === "case"
-                          ? { name: "another case" }
-                          : mutation === "result"
-                            ? {
-                                resultArtifactId: Schema.decodeUnknownSync(C.ArtifactId)(
-                                  "foreign-result",
-                                ),
-                              }
-                            : {
-                                observationId: Schema.decodeUnknownSync(C.ObservationId)(
-                                  "foreign-observation",
-                                ),
-                              }),
+                        : mutation === "file"
+                          ? { file: "check.test.ts" }
+                          : mutation === "case"
+                            ? { name: "another case" }
+                            : mutation === "result"
+                              ? {
+                                  resultArtifactId: Schema.decodeUnknownSync(C.ArtifactId)(
+                                    "foreign-result",
+                                  ),
+                                }
+                              : {
+                                  observationId: Schema.decodeUnknownSync(C.ObservationId)(
+                                    "foreign-observation",
+                                  ),
+                                }),
                     },
                   ],
                 };
         await test.completeRoles(invalid);
+        if (mutation === "file" || mutation === "case") {
+          const challenge = (await test.rig.run(test.rig.store.listTasks(test.job.id))).find(
+            (task) => task.role === "challenge",
+          )!;
+          const output = await test.rig.run(
+            test.rig.store.getArtifact(Schema.decodeUnknownSync(C.ArtifactId)("output-challenge")),
+          );
+          await expect(
+            test.rig.run(Tools.validateFocusedArtifact(test.rig.store, challenge, output!.content)),
+          ).rejects.toMatchObject({
+            code: "INVALID_OUTPUT",
+            message:
+              "The named case or assertion is not unambiguously bound to the witness: file and name must equal exactly one reported test case of the observation.",
+          });
+        }
         await expect(test.decide()).rejects.toMatchObject({ code: "EVIDENCE_DENIED" });
       } finally {
         await test.rig.dispose();

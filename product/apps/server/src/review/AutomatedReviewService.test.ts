@@ -3032,7 +3032,7 @@ describe("automated review engine", () => {
       }
     }).pipe(Effect.scoped),
   );
-  it.live("candidate_dispatch_order_follows_source_locations_independently_of_ids", () =>
+  it.live("candidate_dispatch_visits_distinct_locations_before_returning", () =>
     Effect.gen(function* () {
       for (const reverseIds of [false, true]) {
         const files = ["app.ts", "z.ts"].map((path) => ({
@@ -3045,6 +3045,12 @@ describe("automated review engine", () => {
           { path: "app.ts", line: 10, type: "test_protection_loss" as const },
           { path: "app.ts", line: 2, type: "production_defect" as const },
           { path: "app.ts", line: 2, type: "production_defect" as const },
+          {
+            path: "app.ts",
+            line: 2,
+            type: "production_defect" as const,
+            conditions: "A distinct input at the same location",
+          },
         ];
         const test = yield* setup({
           snapshotFiles: { base: files, head: files },
@@ -3082,7 +3088,11 @@ describe("automated review engine", () => {
                 if (task.role === "investigation" || task.role === "challenge") {
                   expect(candidates).toHaveLength(1);
                   const candidate = candidates[0]!;
-                  dispatched.push({ role: task.role, path: candidate.path, line: candidate.line });
+                  dispatched.push({
+                    role: task.role,
+                    path: candidate.path,
+                    line: candidate.line,
+                  });
                   artifact =
                     task.role === "investigation"
                       ? {
@@ -3126,15 +3136,19 @@ describe("automated review engine", () => {
             { role: "challenge", path: "app.ts", line: 10 },
             { role: "investigation", path: "z.ts", line: 1 },
             { role: "challenge", path: "z.ts", line: 1 },
+            { role: "investigation", path: "app.ts", line: 2 },
+            { role: "challenge", path: "app.ts", line: 2 },
           ]);
           const events = yield* test.run(test.rig.store.events(job.id));
           const grouped = events.filter((event) => event.type === "candidate.grouped");
-          expect(grouped).toHaveLength(3);
+          expect(grouped).toHaveLength(4);
           expect(
             grouped.filter((event) => (event.payload.duplicateFindingIds as string[]).length === 1),
           ).toHaveLength(1);
-          expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(8);
-          expect(test.calls()).toBe(8);
+          expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(
+            10,
+          );
+          expect(test.calls()).toBe(10);
         } finally {
           yield* test.dispose();
         }

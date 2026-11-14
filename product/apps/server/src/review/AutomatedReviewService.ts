@@ -235,9 +235,11 @@ const candidateGroups = (candidates: ReadonlyArray<C.Candidate>) => {
     groups.set(key, [...(groups.get(key) ?? []), candidate]);
   }
   // UUID/store order must not decide which source locations receive the bounded review budget.
-  // Preserve duplicate membership and representatives; order distinct claims by source location.
+  // Preserve duplicate membership and representatives. Visit each source location before
+  // returning to additional distinct claims there, so one crowded location cannot consume
+  // the budget before another location receives any investigation or challenge work.
   const compareText = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
-  return [...groups.entries()]
+  const sorted = [...groups.entries()]
     .sort(([leftKey, left], [rightKey, right]) => {
       const first = left[0]!;
       const second = right[0]!;
@@ -248,6 +250,22 @@ const candidateGroups = (candidates: ReadonlyArray<C.Candidate>) => {
       );
     })
     .map(([, group]) => group);
+  const locations = new Map<string, C.Candidate[][]>();
+  for (const group of sorted) {
+    const candidate = group[0]!;
+    const location = Result.canonicalJson({ path: candidate.path, line: candidate.line });
+    const queue = locations.get(location) ?? [];
+    queue.push(group);
+    locations.set(location, queue);
+  }
+  const scheduled: C.Candidate[][] = [];
+  for (let round = 0; scheduled.length < sorted.length; round++) {
+    for (const queue of locations.values()) {
+      const group = queue[round];
+      if (group) scheduled.push(group);
+    }
+  }
+  return scheduled;
 };
 const make = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
