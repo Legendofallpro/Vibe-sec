@@ -39,6 +39,9 @@ const Envelope = Schema.Struct({
   state: C.ReviewState,
   findings: Schema.Array(Schema.Unknown),
   checks: Schema.Array(Schema.Unknown),
+  profile: Schema.optionalKey(
+    Schema.Struct({ automaticTestProtection: Schema.optionalKey(Schema.Boolean) }),
+  ),
   narrative: Schema.optionalKey(Schema.Array(Schema.String)),
   securityCoverage: Schema.optionalKey(C.SecurityCoverageView),
   // Provider facts. Absent today in older exports; each part is read defensively below.
@@ -250,6 +253,8 @@ const runReportOf = (envelope: typeof Envelope.Type): RunReport => {
 };
 
 export interface ConvertedReport {
+  /** Explicit recorded execution control; absent on historical exports stays unknown. */
+  readonly automaticTestProtection: boolean | null;
   readonly outcome: RecordedRun["outcome"];
   readonly findings: ReadonlyArray<Emitted>;
   /** Recorded reporting statements and explicit coverage gaps; legacy channels stay unknown. */
@@ -310,6 +315,7 @@ export const convertReviewerReport = (input: {
   return {
     // Every finished state keeps its own name; unfinished ones were refused above.
     outcome: envelope.state as RecordedRun["outcome"],
+    automaticTestProtection: envelope.profile?.automaticTestProtection ?? null,
     findings,
     report: runReportOf(envelope),
     backedObservationIds: [...backed].sort(),

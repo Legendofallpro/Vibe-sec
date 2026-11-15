@@ -714,7 +714,11 @@ const make = Effect.gen(function* () {
         baseSnapshotId: job.baseSnapshotId,
         baseCommit: base.headCommit,
         submittedCommit: snapshot.headCommit,
-        profile: { id: job.profile.id, version: job.profile.version },
+        profile: {
+          id: job.profile.id,
+          version: job.profile.version,
+          automaticTestProtection: job.profile.automaticTestProtection !== false,
+        },
         routes: Object.entries(job.profile.routes).map(([role, route]) => ({
           role,
           connectionId: route.connectionId,
@@ -918,6 +922,7 @@ const make = Effect.gen(function* () {
       const lines = [
         `# Review ${prose(json.reviewId)}`,
         `State: ${prose(json.state)}. Profile: ${prose(publicProfile.id)} v${prose(publicProfile.version)}.`,
+        `Automatic test-protection investigation: ${publicProfile.automaticTestProtection ? "enabled" : "disabled"}.`,
         `No review result certifies repository safety. This report does not certify repository safety.`,
         `Reviewed paths: ${(publicScope.reviewedPaths as string[]).length}; unreviewed paths: ${(publicScope.unreviewedPaths as string[]).length}.`,
         "",

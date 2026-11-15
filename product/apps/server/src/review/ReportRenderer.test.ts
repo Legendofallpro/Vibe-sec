@@ -33,6 +33,48 @@ const decodeReportNativeProgress = Schema.decodeUnknownSync(Store.NativeProgress
 const decodeProtectionReportCandidate = Schema.decodeUnknownSync(C.Candidate);
 const decodeProtectionReportContent = Schema.decodeUnknownSync(C.JsonObject);
 
+it.each([undefined, true, false])(
+  "exports effective automatic test protection mode %s from the accepted profile",
+  async (automaticTestProtection) => {
+    const rig = await makeReviewRig();
+    try {
+      await rig.run(rig.store.putSnapshot(rig.snapshot()));
+      const initial = rig.job();
+      const job = await rig.accept(
+        {
+          ...initial,
+          profile:
+            automaticTestProtection === undefined
+              ? initial.profile
+              : {
+                  ...initial.profile,
+                  automaticTestProtection,
+                },
+        },
+        "owner",
+        "protection-mode-report",
+        "digest",
+      );
+      const render = (format: "json" | "markdown") =>
+        rig.run(
+          Effect.flatMap(Reports.ReportRenderer, (renderer) => renderer.render(job, format)).pipe(
+            Effect.provide(reportLayer),
+          ),
+        );
+      const enabled = automaticTestProtection !== false;
+      expect(JSON.parse((await render("json")).content).profile.automaticTestProtection).toBe(
+        enabled,
+      );
+      expect((await render("markdown")).content).toContain(
+        `Automatic test-protection investigation: ${enabled ? "enabled" : "disabled"}.`,
+      );
+      expect((await rig.get(job.id))!.profile).toEqual(job.profile);
+    } finally {
+      await rig.dispose();
+    }
+  },
+);
+
 const withProtectionReport = async (
   kind:
     | "recorded"

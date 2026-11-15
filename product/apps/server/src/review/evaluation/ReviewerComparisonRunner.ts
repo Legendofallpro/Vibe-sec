@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { join } from "node:path";
+import * as NodeCrypto from "node:crypto";
+import * as NodePath from "node:path";
 import type * as C from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -50,11 +50,9 @@ class SystemUnavailableError extends Schema.TaggedError<SystemUnavailableError>(
   }
 }
 
-/** Why the specialist ablation is refused, and what the engine would need to support it. */
+/** A comparison must use an engine configured for the requested execution control. */
 export const SPECIALIST_ABLATION_UNAVAILABLE =
-  "ReviewProfile has no specialist setting, so reviewer_without_specialist cannot differ from " +
-  "reviewer only in that setting. It needs an engine profile field that turns the specialist " +
-  "role off and that the engine honours.";
+  "reviewer_without_specialist requires automaticTestProtection=false on the engine profile.";
 
 /** One attempt of the reviewer on one case: the recorded run plus what produced it. */
 export interface ReviewerAttempt {
@@ -73,7 +71,7 @@ export interface ReviewerAttempt {
 }
 
 export const repositoryIdFor = (caseId: string) => `case-${caseId.toLowerCase()}`;
-const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+const sha256 = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
 /** Token counts are whole numbers; anything else is not a count and stays unknown. */
 const wholeOrNull = (value: number | null) =>
   value !== null && Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -107,15 +105,18 @@ export const runReviewerCases = (input: {
   readonly trace?: (step: "review" | "reference", caseId: string) => void;
 }) =>
   Effect.gen(function* () {
-    if (input.system === "reviewer_without_specialist")
-      return yield* new SystemUnavailableError({
-        system: input.system,
-        reason: SPECIALIST_ABLATION_UNAVAILABLE,
-      });
-    if (input.system !== "reviewer")
+    if (input.system !== "reviewer" && input.system !== "reviewer_without_specialist")
       return yield* new SystemUnavailableError({
         system: input.system,
         reason: "this runner runs the reviewer only",
+      });
+    const expectedAutomaticProtection = input.system === "reviewer";
+    if ((input.engine.profile.automaticTestProtection ?? true) !== expectedAutomaticProtection)
+      return yield* new SystemUnavailableError({
+        system: input.system,
+        reason: expectedAutomaticProtection
+          ? "reviewer requires automaticTestProtection=true on the engine profile."
+          : SPECIALIST_ABLATION_UNAVAILABLE,
       });
     yield* admitCases(
       input.cases.map(
@@ -139,7 +140,7 @@ export const runReviewerCases = (input: {
       Effect.gen(function* () {
         const caseId = loaded.record.id;
         const materialized = yield* materializer
-          .materialize(loaded, join(input.workRoot, caseId))
+          .materialize(loaded, NodePath.join(input.workRoot, caseId))
           .pipe(Effect.result);
         if (materialized._tag === "Failure")
           return conclusion("setup_failed", `materialize: ${String(materialized.failure)}`, {
@@ -187,6 +188,19 @@ export const runReviewerCases = (input: {
           );
         }
         const { job, reportJson } = reviewed.success;
+        if (
+          (job.profile.automaticTestProtection ?? true) !== expectedAutomaticProtection ||
+          job.profile.id !== input.engine.profile.id ||
+          job.profile.version !== input.engine.profile.version
+        )
+          return conclusion(
+            "setup_failed",
+            "Created review profile does not match the comparison system.",
+            {
+              job,
+              requests: "unknown",
+            },
+          );
         const caseFiles = yield* materializer.listFiles(materialized.success.repoPath);
         const converted = yield* Effect.try({
           try: () => convertReviewerReport({ json: reportJson, caseFiles }),
@@ -197,6 +211,12 @@ export const runReviewerCases = (input: {
           return conclusion(
             converted.failure instanceof ReportPathError ? "failed" : "setup_failed",
             `convert: ${String(converted.failure)}`,
+            { job, requests: "unknown" },
+          );
+        if (converted.success.automaticTestProtection !== expectedAutomaticProtection)
+          return conclusion(
+            "setup_failed",
+            "Report does not record automatic test protection matching the comparison system.",
             { job, requests: "unknown" },
           );
         return conclusion(converted.success.outcome, null, {

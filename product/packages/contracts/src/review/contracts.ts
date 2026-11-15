@@ -244,6 +244,8 @@ export const RouteAssignment = Schema.Struct({
 });
 export const SecurityMethod = Schema.Literals(["current", "adapted"]);
 export const ReviewProfile = Schema.Struct({
+  /** Legacy profiles enable automatic test-protection investigation when this is absent. */
+  automaticTestProtection: Schema.optionalKey(Schema.Boolean),
   securityMethod: SecurityMethod.pipe(
     Schema.withDecodingDefaultKey(Effect.succeed("current" as const)),
   ),

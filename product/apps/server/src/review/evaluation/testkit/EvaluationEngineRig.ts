@@ -7,10 +7,10 @@
 // Imported first: under plain Node ESM, entering the engine's EvidencePolicy and settings import
 // cycle from here initializes it in a working order (Vitest's loader hides the difference).
 import * as PreparationRig from "../../testkit/PreparationRig.ts";
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as C from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -77,9 +77,10 @@ export interface EvaluationEngine {
   readonly dispose: () => Promise<void>;
 }
 
-const sha256 = (value: Uint8Array | string) => createHash("sha256").update(value).digest("hex");
+const sha256 = (value: Uint8Array | string) =>
+  NodeCrypto.createHash("sha256").update(value).digest("hex");
 const git = (repoPath: string, args: ReadonlyArray<string>) =>
-  execFileSync("git", ["-c", "core.autocrlf=false", "-C", repoPath, ...args], {
+  NodeChildProcess.execFileSync("git", ["-c", "core.autocrlf=false", "-C", repoPath, ...args], {
     maxBuffer: 64 << 20,
   });
 const reviewError = (code: string, message: string) =>
@@ -93,6 +94,7 @@ export const makeEvaluationEngine = async (options: {
   /** Repositories the principal may use that have no script: their capture fails at create. */
   readonly unscripted?: ReadonlyArray<string>;
   readonly storageRoot: string;
+  readonly automaticTestProtection?: boolean;
 }): Promise<EvaluationEngine> => {
   const repositoryIds = [...Object.keys(options.scripts), ...(options.unscripted ?? [])];
   const jobIds: Array<C.ReviewId> = [];
@@ -104,6 +106,7 @@ export const makeEvaluationEngine = async (options: {
   const profile = Schema.decodeUnknownSync(C.ReviewProfile)({
     id: "evaluation-dry-run",
     version: 1,
+    automaticTestProtection: options.automaticTestProtection ?? true,
     routes: { discovery: route, investigation: route, challenge: route, reporting: route },
     limits: options.limits,
   });
@@ -201,10 +204,12 @@ export const makeEvaluationEngine = async (options: {
           );
           const existing = yield* rig.store.getSnapshot(id);
           if (existing) return existing;
-          const root = join(options.storageRoot, id, "source");
+          const root = NodePath.join(options.storageRoot, id, "source");
           for (const entry of entries) {
-            mkdirSync(join(root, ...entry.path.split("/"), ".."), { recursive: true });
-            writeFileSync(join(root, ...entry.path.split("/")), entry.bytes);
+            NodeFS.mkdirSync(NodePath.join(root, ...entry.path.split("/"), ".."), {
+              recursive: true,
+            });
+            NodeFS.writeFileSync(NodePath.join(root, ...entry.path.split("/")), entry.bytes);
           }
           const snapshot = { ...identity, id, root };
           yield* rig.store.putSnapshot(snapshot);
@@ -224,7 +229,10 @@ export const makeEvaluationEngine = async (options: {
         read: (root, relativePath) =>
           Effect.sync(() => {
             try {
-              return { bytes: readFileSync(join(root, ...relativePath.split("/"))), mode: 0o644 };
+              return {
+                bytes: NodeFS.readFileSync(NodePath.join(root, ...relativePath.split("/"))),
+                mode: 0o644,
+              };
             } catch {
               return null;
             }

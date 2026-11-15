@@ -760,9 +760,13 @@ const make = Effect.gen(function* () {
   ) {
     yield* authority.owner();
     const edit = yield* strict(C.ReviewProfileEdit, input);
+    const previous =
+      edit.expectedVersion > 0 ? yield* store.getProfile(edit.id, edit.expectedVersion) : null;
     const profile = yield* strict(C.SavedReviewProfile, {
       id: edit.id,
       version: edit.expectedVersion + 1,
+      automaticTestProtection:
+        edit.automaticTestProtection ?? previous?.value.profile.automaticTestProtection ?? true,
       securityMethod: edit.securityMethod,
       routes: edit.routes,
       limits: edit.limits,

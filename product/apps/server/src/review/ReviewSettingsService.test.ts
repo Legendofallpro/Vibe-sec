@@ -2921,6 +2921,7 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
         expect(saved.routes.discovery.model).toBe("exact-model@version");
         expect(saved.version).toBe(1);
         expect(saved.securityMethod).toBe("current");
+        expect(saved.automaticTestProtection).toBe(true);
         const adapted = yield* settings.saveProfile({
           ...edit,
           expectedVersion: 1,
@@ -2928,6 +2929,29 @@ it.layer(NodeServices.layer)("review owner settings", (it) => {
         });
         expect(adapted.securityMethod).toBe("adapted");
         expect((yield* store.getProfile(edit.id, 2))?.value.profile.securityMethod).toBe("adapted");
+        const disabled = yield* settings.saveProfile({
+          ...edit,
+          expectedVersion: 2,
+          automaticTestProtection: false,
+        });
+        expect(disabled.automaticTestProtection).toBe(false);
+        const retained = yield* settings.saveProfile({ ...edit, expectedVersion: 3 });
+        expect(retained.automaticTestProtection).toBe(false);
+        const enabled = yield* settings.saveProfile({
+          ...edit,
+          expectedVersion: 4,
+          automaticTestProtection: true,
+        });
+        expect(enabled.automaticTestProtection).toBe(true);
+        expect((yield* store.getProfile(edit.id, 3))?.value.profile.automaticTestProtection).toBe(
+          false,
+        );
+        expect((yield* store.getProfile(edit.id, 4))?.value.profile.automaticTestProtection).toBe(
+          false,
+        );
+        expect((yield* store.getProfile(edit.id, 5))?.value.profile.automaticTestProtection).toBe(
+          true,
+        );
         expect((yield* store.getExecution(executionId))?.value.preparation).toEqual({
           registry: "https://registry.npmjs.org/",
           commands: [],

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Manifest from "./CaseManifest.ts";
 import * as Materializer from "./CaseMaterializer.ts";
@@ -394,7 +395,7 @@ describe("dry pipeline refusals", () => {
     }
   });
 
-  it("specialist_ablation_is_refused_until_engine_supports_it", async () => {
+  it("specialist_ablation_requires_an_explicitly_disabled_engine", async () => {
     const work = await mkdtemp(join(tmpdir(), "dry-ablation-"));
     const cases = (await loadSuite("core")).filter((c) => c.record.id === "D01");
     const engine = await makeEvaluationEngine({
@@ -424,6 +425,75 @@ describe("dry pipeline refusals", () => {
       await rm(work, { recursive: true, force: true });
     }
   });
+});
+
+describe("specialist ablation comparison control", () => {
+  it.effect.each(["disabled", "advertised-only", "wrong-report", "missing-report"])(
+    "%s preserves the requested execution identity",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const work = yield* Effect.acquireRelease(
+          fs.makeTempDirectory({ prefix: "dry-ablation-control-" }),
+          (directory) => fs.remove(directory, { recursive: true }).pipe(Effect.orDie),
+        );
+        const manifest = yield* Manifest.CaseManifest;
+        const cases = (yield* manifest.load(evaluationRoot, { suite: "core" })).filter(
+          (c) => c.record.id === "D01",
+        );
+        const engine = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            makeEvaluationEngine({
+              limits: LIMITS,
+              automaticTestProtection: scenario === "advertised-only",
+              scripts: scriptsFor({ D01: CORE_SCRIPTS.D01! }),
+              storageRoot: join(work, "storage"),
+            }),
+          ),
+          (engine) => Effect.promise(() => engine.dispose()),
+        );
+        const controlled = {
+          ...engine,
+          profile: { ...engine.profile, automaticTestProtection: false },
+          review: (input: C.CreateReviewInput, key: string) =>
+            engine.review(input, key).pipe(
+              Effect.map((result) => {
+                if (scenario !== "wrong-report" && scenario !== "missing-report") return result;
+                const report = JSON.parse(result.reportJson);
+                if (scenario === "wrong-report") report.profile.automaticTestProtection = true;
+                else delete report.profile.automaticTestProtection;
+                return { ...result, reportJson: JSON.stringify(report) };
+              }),
+            ),
+        };
+        const attempts = yield* runReviewerCases({
+          engine: controlled,
+          system: "reviewer_without_specialist",
+          cases,
+          records: cases.map(ready),
+          workRoot: join(work, "cases"),
+        });
+        expect(attempts).toHaveLength(1);
+        const attempt = attempts[0]!;
+        expect(attempt.recordedRun.system).toBe("reviewer_without_specialist");
+        const jobs = yield* Effect.promise(() => engine.jobs());
+        expect(jobs).toHaveLength(1);
+        expect(jobs[0]!.profile.automaticTestProtection).toBe(scenario === "advertised-only");
+        expect(attempt.jobLimits).toEqual(LIMITS);
+        if (scenario === "disabled") {
+          expect(attempt.recordedRun.outcome).not.toBe("setup_failed");
+          expect(attempt.reason).toBeNull();
+          expect(engine.dispatches().map((dispatch) => dispatch.role)).toContain("investigation");
+          expect(engine.dispatches().map((dispatch) => dispatch.role)).toContain("challenge");
+        } else {
+          expect(attempt.recordedRun.outcome).toBe("setup_failed");
+          expect(attempt.recordedRun.resources.modelRequests).toBeNull();
+          expect(attempt.reason).toContain(
+            scenario === "advertised-only" ? "Created review profile" : "Report does not record",
+          );
+        }
+      }).pipe(Effect.scoped, Effect.provide(services)),
+  );
 });
 
 describe("dry pipeline on the security suite", () => {

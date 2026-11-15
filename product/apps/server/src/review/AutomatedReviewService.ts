@@ -746,6 +746,7 @@ const make = Effect.gen(function* () {
     task: C.RoleTask | null,
     candidate: C.Candidate,
   ) {
+    if (job.profile.automaticTestProtection === false) return null;
     if (candidate.type !== "test_protection_loss" || Option.isNone(protectionInvestigator))
       return null;
     const unavailable = (code: string, message: string): C.ProtectionAssessment => ({

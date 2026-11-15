@@ -3463,47 +3463,118 @@ describe("automated review engine", () => {
       }
     }).pipe(Effect.scoped),
   );
-  it.live("protection_loss_candidate_runs_specialist_in_flow", () =>
-    Effect.gen(function* () {
-      const test = yield* setup({
-        candidateType: "test_protection_loss",
-        candidateRequirementIds: ["R1"],
-        requirements: [protectionRequirement],
-        requirementVerification: continuingVerification,
-        investigationVariant: true,
-        protectionTestPath: "test/app.test.ts",
-        workerMode: "protection",
-        protection: true,
-      });
-      try {
-        const job = yield* test.run(test.service.create(test.input, principal, "protection-flow"));
-        yield* test.run(test.service.drain());
-        const candidate = (yield* test.run(test.rig.store.listCandidates(job.id)))[0]!;
-        const artifact = yield* test.run(
-          test.rig.store.getArtifact(
-            ProtectionInvestigator.assessmentArtifactId(job.id, candidate.id),
-          ),
-        );
-        expect(artifact?.kind).toBe("protection-assessment");
-        const assessment = decodeFixtureProtectionAssessment(artifact!.content);
-        expect(assessment.kind).toBe("current_defect");
-        expect(assessment.observationIds).toHaveLength(1);
-        expect(assessment.interventionArtifactIds).toHaveLength(1);
-        expect(assessment.limitations.join(" ")).toContain("minimality");
-        const events = yield* test.run(test.rig.store.events(job.id));
-        expect(events.filter((event) => event.type === "check.requested").length).toBeGreaterThan(
-          1,
-        );
-        expect(
-          events.some(
-            (event) =>
-              event.type === "finding.protection" && event.payload.kind === "current_defect",
-          ),
-        ).toBe(true);
-      } finally {
-        yield* test.dispose();
-      }
-    }).pipe(Effect.scoped),
+  it.live.each([undefined, true, false])(
+    "automatic protection mode %s controls specialized work after ordinary check registration",
+    (automaticTestProtection) =>
+      Effect.gen(function* () {
+        const test = yield* setup({
+          profile: (profile) =>
+            automaticTestProtection === undefined
+              ? profile
+              : { ...profile, automaticTestProtection },
+          candidateType: "test_protection_loss",
+          candidateRequirementIds: ["R1"],
+          requirements: [protectionRequirement],
+          requirementVerification: continuingVerification,
+          investigationVariant: true,
+          protectionTestPath: "test/app.test.ts",
+          workerMode: "protection",
+          protection: true,
+        });
+        try {
+          const job = yield* test.run(
+            test.service.create(test.input, principal, "protection-flow"),
+          );
+          yield* test.run(test.service.drain());
+          const candidate = (yield* test.run(test.rig.store.listCandidates(job.id)))[0]!;
+          const artifact = yield* test.run(
+            test.rig.store.getArtifact(
+              ProtectionInvestigator.assessmentArtifactId(job.id, candidate.id),
+            ),
+          );
+          const events = yield* test.run(test.rig.store.events(job.id));
+          expect(job.profile.limits).toEqual(test.profile.limits);
+          expect(
+            events
+              .filter((event) => event.type === "task.dispatch")
+              .map((event) => event.payload.role),
+          ).toEqual(["discovery", "investigation", "challenge"]);
+          // This legacy worker fixture supplies tests-only result objects. Evidence admission
+          // rejects those before challenge/reporting, independently of the automatic setting.
+          expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(3);
+          expect(test.calls()).toBe(3);
+          if (automaticTestProtection === false) {
+            expect(artifact).toBeNull();
+            expect(events.some((event) => event.type === "finding.protection")).toBe(false);
+            expect(events.filter((event) => event.type === "check.requested")).toHaveLength(1);
+            const artifacts = yield* Effect.promise(() =>
+              test.rig.run(
+                Effect.flatMap(
+                  SqlClient.SqlClient,
+                  (sql) =>
+                    sql<{
+                      count: number;
+                    }>`SELECT COUNT(*) AS count FROM review_artifacts WHERE review_id = ${job.id} AND json_extract(body, '$.kind') IN ('test-intervention', 'test-intervention-patch', 'production-variant', 'protection-assessment')`,
+                ),
+              ),
+            );
+            expect(artifacts[0]!.count).toBe(0);
+          } else {
+            expect(artifact?.kind).toBe("protection-assessment");
+            const assessment = decodeFixtureProtectionAssessment(artifact!.content);
+            expect(assessment.kind).toBe("current_defect");
+            expect(assessment.observationIds).toHaveLength(1);
+            expect(assessment.interventionArtifactIds).toHaveLength(1);
+            expect(assessment.limitations.join(" ")).toContain("minimality");
+            expect(
+              events.filter((event) => event.type === "check.requested").length,
+            ).toBeGreaterThan(1);
+            expect(
+              events.some(
+                (event) =>
+                  event.type === "finding.protection" && event.payload.kind === "current_defect",
+              ),
+            ).toBe(true);
+          }
+        } finally {
+          yield* test.dispose();
+        }
+      }).pipe(Effect.scoped),
+  );
+  it.live.each([undefined, true, false])(
+    "automatic protection mode %s retains all ordinary roles and model accounting",
+    (automaticTestProtection) =>
+      Effect.gen(function* () {
+        const test = yield* setup({
+          profile: (profile) =>
+            automaticTestProtection === undefined
+              ? profile
+              : { ...profile, automaticTestProtection },
+          candidateType: "test_protection_loss",
+          protection: true,
+        });
+        try {
+          const job = yield* test.run(
+            test.service.create(test.input, principal, "ordinary-protection-mode"),
+          );
+          yield* test.run(test.service.drain());
+          const events = yield* test.run(test.rig.store.events(job.id));
+          expect(
+            events
+              .filter((event) => event.type === "task.completed")
+              .map((event) => event.payload.role),
+          ).toEqual(["discovery", "investigation", "challenge", "reporting"]);
+          expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(4);
+          expect(test.calls()).toBe(4);
+          expect(job.profile.limits).toEqual(test.profile.limits);
+          expect(events.filter((event) => event.type === "check.requested")).toHaveLength(0);
+          expect(events.some((event) => event.type === "finding.protection")).toBe(
+            automaticTestProtection !== false,
+          );
+        } finally {
+          yield* test.dispose();
+        }
+      }).pipe(Effect.scoped),
   );
   it.live("specialist_respects_remaining_review_limits", () =>
     Effect.gen(function* () {

@@ -312,6 +312,25 @@ const derive = (json: string, mutate: (report: Json) => void) => {
 const convert = (json: string) => convertReviewerReport({ json, caseFiles: CASE_FILES });
 
 describe("reviewer report converter", () => {
+  it.each([false, true, undefined])(
+    "automatic protection execution fact %s stays explicit or unknown",
+    async (flag) => {
+      const converted = convert(
+        derive(await renderRealExport(), (report) => {
+          if (flag === undefined) delete report.profile.automaticTestProtection;
+          else report.profile.automaticTestProtection = flag;
+        }),
+      );
+      expect(converted.automaticTestProtection).toBe(flag ?? null);
+    },
+  );
+  it("rejects a malformed automatic protection execution fact", async () => {
+    const json = derive(await renderRealExport(), (report) => {
+      report.profile.automaticTestProtection = "disabled";
+    });
+    expect(() => convert(json)).toThrow(ReportShapeError);
+  });
+
   it("converts_a_real_renderer_json_export", async () => {
     const json = await renderRealExport();
     const converted = convert(json);

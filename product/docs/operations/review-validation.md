@@ -38,6 +38,19 @@ A specialist uniqueness or benefit claim requires a passed gate with two runs
 across two distinct held-out repositories. A failed or missing gate never yields
 that claim, even when every A1–A21 check passes.
 
+For the specialist ablation, use an owner-managed profile with
+`automaticTestProtection: false` and select `reviewer_without_specialist` in the
+comparison harness. A normal `reviewer` comparison requires the setting enabled;
+legacy profiles default to enabled. This control disables automatic test-protection
+investigation while retaining ordinary roles, check tools and the same aggregate
+limits. The harness checks the accepted job and explicit export setting, so a
+mislabeled or missing execution setting cannot qualify the comparison.
+
+JSON and Markdown exports retain specialist assessments separately from the
+finding's evidence decision. Neither enabling this control nor a scripted dry
+comparison establishes specialist effectiveness; that still requires the separate
+held-out gate above.
+
 ## Live checks
 
 These tests are skipped unless explicitly enabled. A skipped run is recorded as

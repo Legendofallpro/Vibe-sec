@@ -1,13 +1,14 @@
 // Dry pipeline from the command line. Run from product/:
 //   node apps/server/src/review/evaluation/scripts/dry-run-pipeline.ts [<id>...]
-// Runs the real review engine over the ready core development cases with scripted doubles in
-// place of every model, then writes results/dry-run-<date>.md and .json. The only arguments are
+// Runs the real review engine with automatic test protection enabled and disabled over the same
+// ready core development cases, using scripted doubles in place of every model. Writes
+// results/dry-run-<date>.md and .json. The only arguments are
 // case ids: there is no way to pick a provider, profile or route, because the role runner is
 // the scripted double from testkit/DryRunScripts.ts. Nothing here calls a model.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 
 // Arguments are checked before any engine module is loaded.
 const requested = process.argv.slice(2);
@@ -29,17 +30,16 @@ const Manifest = await import("../CaseManifest.ts");
 const Materializer = await import("../CaseMaterializer.ts");
 const Qualification = await import("../CaseQualification.ts");
 const { renderResults } = await import("../ResultsReport.ts");
-const { SPECIALIST_ABLATION_UNAVAILABLE, repositoryIdFor, runReviewerCases } =
-  await import("../ReviewerComparisonRunner.ts");
+const { repositoryIdFor, runReviewerCases } = await import("../ReviewerComparisonRunner.ts");
 const { CORE_SCRIPTS, DRY_RUN_LIMITS, scriptsFor } = await import("../testkit/DryRunScripts.ts");
 
-const root = fileURLToPath(new URL("..", import.meta.url));
+const root = NodeURL.fileURLToPath(new URL("..", import.meta.url));
 const services = Layer.mergeAll(Manifest.layer, Qualification.layer).pipe(
   Layer.provideMerge(Materializer.layer),
   Layer.provideMerge(NodeServices.layer),
 );
 
-const work = mkdtempSync(join(tmpdir(), "evaluation-dry-run-"));
+const work = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "evaluation-dry-run-"));
 try {
   const program = Effect.gen(function* () {
     const manifest = yield* Manifest.CaseManifest;
@@ -52,29 +52,36 @@ try {
     const scripted = Object.fromEntries(
       Object.entries(CORE_SCRIPTS).filter(([id]) => cases.some((c) => c.record.id === id)),
     );
-    const engine = yield* Effect.promise(() =>
-      makeEvaluationEngine({
-        limits: DRY_RUN_LIMITS,
-        scripts: scriptsFor(scripted),
-        unscripted: cases
-          .map((loaded) => loaded.record.id)
-          .filter((id) => !(id in scripted))
-          .map(repositoryIdFor),
-        storageRoot: join(work, "storage"),
-      }),
+    const comparisons = yield* Effect.forEach(
+      ["reviewer", "reviewer_without_specialist"] as const,
+      (system) =>
+        Effect.gen(function* () {
+          const engine = yield* Effect.promise(() =>
+            makeEvaluationEngine({
+              limits: DRY_RUN_LIMITS,
+              automaticTestProtection: system === "reviewer",
+              scripts: scriptsFor(scripted),
+              unscripted: cases
+                .map((loaded) => loaded.record.id)
+                .filter((id) => !(id in scripted))
+                .map(repositoryIdFor),
+              storageRoot: NodePath.join(work, system, "storage"),
+            }),
+          );
+          const attempts = yield* runReviewerCases({
+            engine,
+            system,
+            cases,
+            records,
+            workRoot: NodePath.join(work, system, "cases"),
+          }).pipe(Effect.ensuring(Effect.promise(() => engine.dispose())));
+          return { system, attempts, profile: engine.profile };
+        }),
     );
-    const attempts = yield* runReviewerCases({
-      engine,
-      system: "reviewer",
-      cases,
-      records,
-      workRoot: join(work, "cases"),
-    }).pipe(Effect.ensuring(Effect.promise(() => engine.dispose())));
-    return { cases, attempts, profile: engine.profile, scripted };
+    return { cases, comparisons };
   });
-  const { cases, attempts, profile, scripted } = await Effect.runPromise(
-    program.pipe(Effect.provide(services)),
-  );
+  const { cases, comparisons } = await Effect.runPromise(program.pipe(Effect.provide(services)));
+  const attempts = comparisons.flatMap((comparison) => comparison.attempts);
   const generatedAt = new Date().toISOString();
   const name = `dry-run-${generatedAt.slice(0, 10)}`;
   const limits = DRY_RUN_LIMITS;
@@ -85,27 +92,25 @@ try {
     approvedPaidRuns: 0,
     caseSet: "core development cases",
     split: "development",
-    systems: [
-      {
-        system: "reviewer",
-        label: "reviewer (real engine, scripted role doubles)",
-        routes: Object.entries(profile.routes).map(([role, route]) => ({
-          role,
-          model: route.model,
-          connection: route.connectionId,
-        })),
-        promptDigest: null,
-        budgetPerCase: Object.entries(limits)
-          .map(([key, value]) => `${key} ${value}`)
-          .join(", "),
-        // No check runs in the dry pipeline, so no replay image is used.
-        imageIds: [],
-        runs: attempts.map((attempt) => attempt.recordedRun),
-        adjudications: attempts.flatMap((attempt) =>
-          attempt.adjudication === null ? [] : [attempt.adjudication],
-        ),
-      },
-    ],
+    systems: comparisons.map(({ system, attempts, profile }) => ({
+      system,
+      label: `${system} (real engine, scripted role doubles; automatic test protection ${profile.automaticTestProtection ? "enabled" : "disabled"})`,
+      routes: Object.entries(profile.routes).map(([role, route]) => ({
+        role,
+        model: route.model,
+        connection: route.connectionId,
+      })),
+      promptDigest: null,
+      budgetPerCase: Object.entries(limits)
+        .map(([key, value]) => `${key} ${value}`)
+        .join(", "),
+      // No check runs in the dry pipeline, so no replay image is used.
+      imageIds: [],
+      runs: attempts.map((attempt) => attempt.recordedRun),
+      adjudications: attempts.flatMap((attempt) =>
+        attempt.adjudication === null ? [] : [attempt.adjudication],
+      ),
+    })),
     cases: cases.map((loaded) => ({
       caseId: loaded.record.id,
       group: loaded.record.group,
@@ -122,31 +127,34 @@ try {
         : {}),
     })),
     skipped: [
-      { subject: "reviewer_without_specialist", reason: SPECIALIST_ABLATION_UNAVAILABLE },
       {
         subject: "agent",
         reason:
-          "The baseline agent is not part of the dry pipeline; a live baseline run needs the owner's written approval.",
+          "The baseline agent is not run by this scripted pipeline; no baseline result is inferred from reviewer doubles.",
       },
       {
         subject: "security_method suite",
         reason:
-          "Not scripted in this dry run; the reviewer's report has no coverage or statement channel yet, so its security fields would all be unknown.",
+          "Not scripted in this core dry run; coverage and reporting-channel conversion are verified separately.",
       },
     ],
   });
-  const results = join(root, "results");
-  mkdirSync(results, { recursive: true });
-  writeFileSync(join(results, `${name}.md`), markdown);
-  writeFileSync(join(results, `${name}.json`), `${JSON.stringify(json, null, 2)}\n`);
-  for (const attempt of attempts)
-    console.log(
-      `${attempt.caseId}: ${attempt.recordedRun.outcome}; ${
-        attempt.recordedRun.findings.map((finding) => finding.adjudication).join(", ") ||
-        "no findings"
-      }${attempt.reason ? ` (${attempt.reason})` : ""}`,
-    );
+  const results = NodePath.join(root, "results");
+  NodeFS.mkdirSync(results, { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(results, `${name}.md`), markdown);
+  NodeFS.writeFileSync(
+    NodePath.join(results, `${name}.json`),
+    `${JSON.stringify(json, null, 2)}\n`,
+  );
+  for (const { system, attempts } of comparisons)
+    for (const attempt of attempts)
+      console.log(
+        `${system}/${attempt.caseId}: ${attempt.recordedRun.outcome}; ${
+          attempt.recordedRun.findings.map((finding) => finding.adjudication).join(", ") ||
+          "no findings"
+        }${attempt.reason ? ` (${attempt.reason})` : ""}`,
+      );
   console.log(`wrote results/${name}.md and results/${name}.json (scripted doubles)`);
 } finally {
-  rmSync(work, { recursive: true, force: true });
+  NodeFS.rmSync(work, { recursive: true, force: true });
 }

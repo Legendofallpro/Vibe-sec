@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import * as Configuration from "./configuration.ts";
+import * as Review from "./contracts.ts";
 
 const decodeRegistration = Schema.decodeUnknownSync(Configuration.ReviewRepositoryRegistration, {
   onExcessProperty: "error",
@@ -35,6 +36,35 @@ const decodePublicSettings = Schema.decodeUnknownSync(Configuration.PublicReview
 });
 const decodeConnection = Schema.decodeUnknownSync(Configuration.PublicReviewConnection, {
   onExcessProperty: "error",
+});
+const decodeRuntimeReviewProfile = Schema.decodeUnknownSync(Review.ReviewProfile, {
+  onExcessProperty: "error",
+});
+const decodeProfileEdit = Schema.decodeUnknownSync(Configuration.ReviewProfileEdit, {
+  onExcessProperty: "error",
+});
+
+it("automatic test protection preserves legacy absence and exact boolean owner selections", () => {
+  const edit = {
+    id: profile.id,
+    expectedVersion: 0,
+    executionId: "execution",
+    routes: profile.routes,
+    limits: profile.limits,
+  };
+  for (const [decodeValue, value] of [
+    [decode, profile],
+    [decodeRuntimeReviewProfile, profile],
+    [decodeProfileEdit, edit],
+  ] as const) {
+    expect(decodeValue(value)).not.toHaveProperty("automaticTestProtection");
+    for (const automaticTestProtection of [false, true])
+      expect(decodeValue({ ...value, automaticTestProtection }).automaticTestProtection).toBe(
+        automaticTestProtection,
+      );
+    for (const automaticTestProtection of ["false", null, 0])
+      expect(() => decodeValue({ ...value, automaticTestProtection })).toThrow();
+  }
 });
 
 it("retains a closed T3 provider selection separately from owner intent", () => {
