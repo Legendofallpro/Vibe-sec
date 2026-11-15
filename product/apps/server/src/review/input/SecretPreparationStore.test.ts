@@ -1,6 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import { expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as C from "@t3tools/contracts";
 import * as Sqlite from "@t3tools/shared/nodeSqliteClient";
 import { Effect, Layer, Schema } from "effect";
@@ -1699,4 +1700,109 @@ it.effect("task3_fix1_transient_derivative_requires_latest_capture_and_current_i
       expect((yield* preparation.get(job.id, record.id)).view).toEqual(filteredView);
     }),
   ),
+);
+
+it.effect.each([1, 400, 4096])(
+  "preparation_append_shares_common_reads_but_revalidates_%i_retained_receipts",
+  (historySize) =>
+    database(
+      Effect.gen(function* () {
+        const { preparation, reviews, configuration, sql } = yield* activateTransient;
+        // Populate immutable history directly so fixture setup does not perform quadratic appends.
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            for (let index = 0; index < historySize; index++) {
+              const id = decodeObservationId(`history-${index}`);
+              const retained = {
+                ...observation,
+                id,
+                viewArtifactId: decodeArtifactId(`secret-preparation-view-${id}`),
+              };
+              const retainedView = { ...view, observationId: id };
+              const records = [
+                {
+                  id: decodeArtifactId(`secret-preparation-observation-${id}`),
+                  kind: "secret-preparation-observation",
+                  content: retained,
+                },
+                {
+                  id: retained.viewArtifactId,
+                  kind: "secret-preparation-view",
+                  content: retainedView,
+                },
+              ];
+              for (const record of records)
+                yield* reviews.putArtifact({
+                  ...record,
+                  reviewId: job.id,
+                  snapshotId: job.snapshotId,
+                  digest: hash(canonical(record.content)),
+                });
+              yield* reviews.appendNext(job.id, {
+                type: "secret-preparation.observed",
+                handler: "information",
+                intentId: `secret-preparation:${id}`,
+                at: "1970-01-01T00:00:00.000Z",
+                payload: {
+                  observationId: id,
+                  observationArtifactId: records[0]!.id,
+                  viewArtifactId: retained.viewArtifactId,
+                },
+              });
+            }
+          }),
+        );
+        const profileRead = vi.spyOn(configuration, "getProfile");
+        const executionRead = vi.spyOn(configuration, "getExecution");
+        const taskRead = vi.spyOn(reviews, "listTasks");
+        const artifactRead = vi.spyOn(reviews, "getArtifact");
+        try {
+          const { record, filteredView } = transientRecord();
+          const appended = yield* Effect.result(
+            preparation.commitTransient(record, filteredView, Buffer.from(raw)),
+          );
+          if (historySize === 4096) {
+            expect(appended._tag).toBe("Failure");
+            if (appended._tag === "Failure")
+              expect(appended.failure.message).toBe(
+                "Retained input preparation is unavailable (store-limit).",
+              );
+          } else expect(appended._tag).toBe("Success");
+          expect(profileRead).toHaveBeenCalledTimes(1);
+          expect(executionRead).toHaveBeenCalledTimes(1);
+          expect(taskRead).toHaveBeenCalledTimes(1);
+          expect(artifactRead.mock.calls.length).toBeGreaterThanOrEqual(historySize * 2);
+          expect(yield* preparation.list(job.id)).toHaveLength(
+            historySize === 4096 ? 4096 : historySize + 1,
+          );
+          // A later operation must reload common state and inspect even the oldest retained view.
+          const oldViewId = "secret-preparation-view-history-0";
+          yield* sql`UPDATE review_artifacts SET body = json_set(body, '$.content.text', 'tampered') WHERE id = ${oldViewId}`;
+          const nextId = decodeObservationId("after-tamper");
+          const failed = yield* Effect.flip(
+            preparation.commit(
+              {
+                ...observation,
+                id: nextId,
+                viewArtifactId: decodeArtifactId(`secret-preparation-view-${nextId}`),
+              },
+              { ...view, observationId: nextId },
+            ),
+          );
+          expect(failed.message).toBe(
+            "Retained input preparation is unavailable (artifact-read-mismatch).",
+          );
+          expect(
+            yield* reviews.getArtifact(
+              decodeArtifactId(`secret-preparation-observation-${nextId}`),
+            ),
+          ).toBeNull();
+        } finally {
+          profileRead.mockRestore();
+          executionRead.mockRestore();
+          taskRead.mockRestore();
+          artifactRead.mockRestore();
+        }
+      }),
+    ),
 );

@@ -228,6 +228,13 @@ const make = Effect.gen(function* () {
     if (!saved) return yield* error("execution-missing");
     return { job, execution: saved.value };
   });
+  // Share common reads only within one transaction; every retained artifact is still verified.
+  const validationContext = Effect.fnUntraced(function* (id: C.ReviewId) {
+    const producingContext = yield* producing(id);
+    const tasks = yield* reviews.listTasks(id);
+    return { ...producingContext, tasks };
+  });
+  type ValidationContext = Effect.Success<ReturnType<typeof validationContext>>;
   const ownedArtifact = Effect.fnUntraced(function* (
     job: C.ReviewJob,
     id: C.ArtifactId,
@@ -470,8 +477,9 @@ const make = Effect.gen(function* () {
     view: C.SecretPreparationViewV1 | null,
     captured?: Uint8Array,
     initiatingTaskId?: C.TaskId,
+    context?: ValidationContext,
   ) {
-    const { job, execution } = yield* producing(observation.reviewId);
+    const { job, execution } = context ?? (yield* producing(observation.reviewId));
     if (
       !("schemaVersion" in execution) ||
       !same(execution.secretPreparation, observation.selection) ||
@@ -484,8 +492,9 @@ const make = Effect.gen(function* () {
     const task =
       observation.taskId === null
         ? null
-        : ((yield* reviews.listTasks(job.id)).find((entry) => entry.id === observation.taskId) ??
-          null);
+        : ((context?.tasks ?? (yield* reviews.listTasks(job.id))).find(
+            (entry) => entry.id === observation.taskId,
+          ) ?? null);
     if (observation.taskId !== null && (!task || task.snapshotId !== job.snapshotId))
       return yield* error("task-snapshot-mismatch");
     const history = yield* originBytes(observation, job, task);
@@ -742,9 +751,10 @@ const make = Effect.gen(function* () {
     id: C.ArtifactId,
     reviewId: C.ReviewId,
     kind: string,
+    context?: ValidationContext,
   ) {
     const stored = yield* reviews.getArtifact(id);
-    const job = yield* reviews.get(reviewId);
+    const job = context?.job ?? (yield* reviews.get(reviewId));
     if (
       !stored ||
       !job ||
@@ -760,11 +770,13 @@ const make = Effect.gen(function* () {
   const get = Effect.fn("SecretPreparationStore.get")(function* (
     reviewId: C.ReviewId,
     id: C.ObservationId,
+    context?: ValidationContext,
   ) {
     const stored = yield* readArtifact(
       observationArtifactId(id),
       reviewId,
       "secret-preparation-observation",
+      context,
     );
     const observation = yield* decode(C.SecretPreparationObservationV1, stored.content);
     if (observation.id !== id || observation.reviewId !== reviewId)
@@ -774,14 +786,21 @@ const make = Effect.gen(function* () {
         ? null
         : yield* decode(
             C.SecretPreparationViewV1,
-            (yield* readArtifact(observation.viewArtifactId, reviewId, "secret-preparation-view"))
-              .content,
+            (yield* readArtifact(
+              observation.viewArtifactId,
+              reviewId,
+              "secret-preparation-view",
+              context,
+            )).content,
           );
-    yield* validate(observation, view);
+    yield* validate(observation, view, undefined, undefined, context);
     return { observation, view };
   }, Effect.mapError(mapError));
-  const list = Effect.fn("SecretPreparationStore.list")(function* (reviewId: C.ReviewId) {
-    yield* producing(reviewId);
+  const list = Effect.fn("SecretPreparationStore.list")(function* (
+    reviewId: C.ReviewId,
+    context?: ValidationContext,
+  ) {
+    const current = context ?? (yield* validationContext(reviewId));
     const events = (yield* reviews.events(reviewId)).filter(
       (event) => event.type === "secret-preparation.observed",
     );
@@ -790,7 +809,7 @@ const make = Effect.gen(function* () {
     return yield* Effect.forEach(events, (event) =>
       Effect.gen(function* () {
         const id = yield* decode(C.ObservationId, event.payload.observationId);
-        const record = yield* get(reviewId, id);
+        const record = yield* get(reviewId, id, current);
         if (
           ids.has(id) ||
           event.payload.handler !== "information" ||
@@ -803,7 +822,7 @@ const make = Effect.gen(function* () {
         return record.observation;
       }),
     );
-  }, Effect.mapError(mapError));
+  }, transaction);
   const artifact = (
     id: C.ArtifactId,
     job: C.ReviewJob,
@@ -830,9 +849,10 @@ const make = Effect.gen(function* () {
     const bytes = captured?.slice();
     return yield* transaction(
       Effect.gen(function* () {
+        const context = yield* validationContext(observation.reviewId);
         if (revision) {
-          const prior = (yield* get(observation.reviewId, revision.prior)).observation;
-          const history = yield* list(observation.reviewId);
+          const prior = (yield* get(observation.reviewId, revision.prior, context)).observation;
+          const history = yield* list(observation.reviewId, context);
           const latest = history.findLast((entry) => entry.materialId === prior.materialId);
           if (
             prior.origin.kind !== "task-text" ||
@@ -866,15 +886,15 @@ const make = Effect.gen(function* () {
           )
             return yield* error("revision-prior-invalid");
         }
-        const job = yield* validate(observation, view, bytes, revision?.initiatingTaskId);
+        const job = yield* validate(observation, view, bytes, revision?.initiatingTaskId, context);
         const old = yield* reviews.getArtifact(observationArtifactId(observation.id));
         if (old) {
-          const existing = yield* get(observation.reviewId, observation.id);
+          const existing = yield* get(observation.reviewId, observation.id, context);
           if (!same(existing, { observation, view }))
             return yield* error("revision-conflict", "PREPARATION_CONFLICT");
           return material(observation);
         }
-        const history = yield* list(observation.reviewId);
+        const history = yield* list(observation.reviewId, context);
         // Identical content under another origin is one retained unit; origins are provenance.
         const unique = new Map(history.map((entry) => [entry.rawDigest, entry.originalBytes]));
         unique.set(observation.rawDigest, observation.originalBytes);
