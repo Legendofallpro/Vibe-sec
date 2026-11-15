@@ -188,7 +188,8 @@ const make = Effect.gen(function* () {
       for (const row of attempts) {
         const assembled = assemble(row, byAttempt.get(row.attempt_id) ?? []);
         if (assembled === null) unreadable.push(row.attempt_id);
-        else if (assembled.status.phase !== "finished") open.push(assembled);
+        else if (assembled.status.phase !== "finished" || !assembled.status.capacityReleased)
+          open.push(assembled);
       }
       // History without an intent row cannot be trusted either.
       for (const id of byAttempt.keys()) if (!known.has(id)) unreadable.push(id);

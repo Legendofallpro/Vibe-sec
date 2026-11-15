@@ -4,7 +4,6 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Redacted from "effect/Redacted";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Migrations from "../../../persistence/Migrations.ts";
 import * as Settings from "../../ReviewSettingsService.ts";
@@ -59,6 +58,7 @@ describe("DeepSecuritySettingsService", () => {
         baseUrl: null,
         credential: "none",
         ready: false,
+        qualificationReason: "protocol-unqualified",
         appliesOn: "restart",
       });
       assert.isTrue(Option.isNone(yield* settings.resolve()));
@@ -79,7 +79,8 @@ describe("DeepSecuritySettingsService", () => {
         enabled: true,
         baseUrl: "http://deep.test:8080/",
         credential: "stored",
-        ready: true,
+        ready: false,
+        qualificationReason: "protocol-unqualified",
         appliesOn: "restart",
       });
       assert.strictEqual(fixture.secrets.get("deep-security-service"), TOKEN);
@@ -88,11 +89,7 @@ describe("DeepSecuritySettingsService", () => {
       assert.notInclude(JSON.stringify(rows), TOKEN);
       assert.notInclude(JSON.stringify(yield* settings.status()), TOKEN);
       const resolved = yield* settings.resolve();
-      assert.isTrue(Option.isSome(resolved));
-      if (Option.isSome(resolved)) {
-        assert.strictEqual(Redacted.value(resolved.value.apiToken!), TOKEN);
-        assert.notInclude(String(resolved.value.apiToken), TOKEN);
-      }
+      assert.isTrue(Option.isNone(resolved));
     }).pipe(Effect.provide(fixture.layer));
   });
 
@@ -151,8 +148,7 @@ describe("DeepSecuritySettingsService", () => {
       yield* sql`INSERT INTO review_deep_security_settings VALUES (1, '{"enabled":true,"baseUrl":"http://deep.test","credentialRef":"deep-security-service"}')`;
       assert.strictEqual((yield* settings.status()).credential, "unavailable");
       const resolved = yield* settings.resolve();
-      assert.isTrue(Option.isSome(resolved));
-      if (Option.isSome(resolved)) assert.isUndefined(resolved.value.apiToken);
+      assert.isTrue(Option.isNone(resolved));
     }).pipe(Effect.provide(fixture.layer));
   });
 });

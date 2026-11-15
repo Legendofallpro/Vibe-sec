@@ -485,8 +485,10 @@ export const deepSecurityHttpApiLayer = HttpApiBuilder.group(
             const availability: C.DeepSecurityAvailability =
               status === null || status.credential === "unavailable"
                 ? "unavailable"
-                : status.enabled && status.ready
-                  ? "ready"
+                : status.enabled
+                  ? status.ready
+                    ? "ready"
+                    : "unavailable"
                   : "disabled";
             return {
               reviewId: params.reviewId,

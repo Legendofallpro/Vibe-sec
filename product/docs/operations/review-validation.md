@@ -51,6 +51,18 @@ finding's evidence decision. Neither enabling this control nor a scripted dry
 comparison establishes specialist effectiveness; that still requires the separate
 held-out gate above.
 
+The optional PentAGI preview is not qualified for activation. Saving its configuration
+does not start a worker: owner status reports `ready: false` with
+`qualificationReason: "protocol-unqualified"`. Historical attempts and handoffs remain
+readable. Model routing, upstream protocol, target confinement, retention and actual
+resource closure must be qualified before adding an active workflow.
+
+At startup, unresolved or unreadable external ownership quarantines the shared execution
+allowance without contacting a possibly changed endpoint. Disabling the setting or
+changing its URL does not establish cleanup. Do not delete ownership records or treat a
+terminal upstream flow as resource-closure proof. With no unresolved external ownership,
+ordinary review behavior is unchanged.
+
 ## Live checks
 
 These tests are skipped unless explicitly enabled. A skipped run is recorded as

@@ -3,7 +3,6 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Settings from "../../ReviewSettingsService.ts";
@@ -11,6 +10,7 @@ import {
   resolveDeepSecuritySettings,
   type DeepSecuritySettings,
 } from "./DeepSecurityHttpAdapter.ts";
+import { qualification } from "./DeepSecurityQualification.ts";
 
 /** Where the service token lives in the credential store. The saved row only names this. */
 const CREDENTIAL_REF = C.ConnectionId.make("deep-security-service");
@@ -44,8 +44,7 @@ export class DeepSecuritySettingsService extends Context.Service<
       edit: C.DeepSecuritySettingsEdit,
     ) => Effect.Effect<C.DeepSecuritySettingsStatus, C.ReviewError>;
     /**
-     * Settings for the worker, read once at startup. Anything unreadable or invalid means the
-     * feature is off, and the credential store is not touched unless the feature is enabled.
+     * The preview is unqualified: saved settings never resolve a runtime or read credentials.
      */
     readonly resolve: () => Effect.Effect<Option.Option<DeepSecuritySettings>>;
   }
@@ -79,6 +78,7 @@ const make = Effect.gen(function* () {
         baseUrl: null,
         credential: "none" as const,
         ready: false,
+        qualificationReason: qualification.reason,
         appliesOn: "restart" as const,
       };
     const state = yield* credentialState;
@@ -91,7 +91,8 @@ const make = Effect.gen(function* () {
           : state.state === "absent"
             ? ("none" as const)
             : ("unavailable" as const),
-      ready: stored.enabled && stored.baseUrl !== null && validUrl(stored.baseUrl),
+      ready: false,
+      qualificationReason: qualification.reason,
       appliesOn: "restart" as const,
     };
   });
@@ -123,17 +124,8 @@ const make = Effect.gen(function* () {
     return yield* statusOf(stored);
   });
 
-  const resolve = Effect.fn("DeepSecuritySettings.resolve")(function* () {
-    const stored = yield* load.pipe(Effect.catch(() => Effect.succeed(null)));
-    if (stored === null || !stored.enabled || stored.baseUrl === null || !validUrl(stored.baseUrl))
-      return Option.none<DeepSecuritySettings>();
-    const state = yield* credentialState;
-    return resolveDeepSecuritySettings({
-      enabled: true,
-      baseUrl: stored.baseUrl,
-      apiToken: state.state === "present" ? Redacted.make(state.value) : undefined,
-    });
-  });
+  // Unqualified configurations never resolve credentials or construct a live worker.
+  const resolve = () => Effect.succeed(Option.none<DeepSecuritySettings>());
 
   return DeepSecuritySettingsService.of({ status, save, resolve });
 });

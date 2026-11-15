@@ -234,6 +234,7 @@ describe("DeepSecuritySettingsStatus", () => {
       "baseUrl",
       "credential",
       "enabled",
+      "qualificationReason",
       "ready",
     ]);
   });

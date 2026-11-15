@@ -209,8 +209,9 @@ export const DeepSecuritySettingsStatus = Schema.Struct({
   baseUrl: Schema.NullOr(Schema.String),
   /** "none" means no token is stored; "unavailable" means the credential store cannot be read. */
   credential: Schema.Literals(["none", "stored", "unavailable"]),
-  /** True only when the saved settings would start the worker. */
+  /** True only for a qualified and available worker configuration. */
   ready: Schema.Boolean,
+  qualificationReason: Schema.Literal("protocol-unqualified"),
   appliesOn: Schema.Literal("restart"),
 });
 export type DeepSecuritySettingsStatus = typeof DeepSecuritySettingsStatus.Type;

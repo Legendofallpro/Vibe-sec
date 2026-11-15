@@ -138,7 +138,8 @@ it.live("only an owner can read or change the setting, and the token is never ec
         enabled: true,
         baseUrl: "http://deep.test:8080",
         credential: "stored",
-        ready: true,
+        ready: false,
+        qualificationReason: "protocol-unqualified",
         appliesOn: "restart",
       });
       const status = yield* fixture.send(
@@ -240,6 +241,8 @@ it.live("lists a job's attempts and unverified leads only with the job's read gr
           { repositoryId: "repo", operations: ["read"] },
         ]),
       );
+      const settings = yield* fixture.run(DeepSettings.DeepSecuritySettingsService);
+      yield* fixture.run(settings.save({ enabled: true, baseUrl: "http://changed-service.test" }));
       const response = yield* fixture.send("GET", path, fixture.owner.token);
       expect(response.status).toBe(200);
       const view = decodeView(yield* Effect.promise(() => response.json()));
@@ -247,7 +250,7 @@ it.live("lists a job's attempts and unverified leads only with the job's read gr
         ["attempt-1", "planned"],
       ]);
       expect(view.attempts[0]?.state).toBe("waiting");
-      expect(view.availability).toBe("disabled");
+      expect(view.availability).toBe("unavailable");
       expect(view.handoffs[0]).toMatchObject({ outcome: "leads", activeState: "Inconclusive" });
       expect(view.handoffs[0]?.leads[0]?.status).toBe("unverified");
       expect(JSON.stringify(view)).not.toContain("marker");
@@ -334,7 +337,7 @@ it.live("public_dto_has_no_endpoint_or_path", () =>
         "startedAt",
         "state",
       ]);
-      expect(parsed.availability).toBe("ready");
+      expect(parsed.availability).toBe("unavailable");
       for (const hidden of [
         "deep.test",
         TOKEN,

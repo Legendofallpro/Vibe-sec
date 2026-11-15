@@ -27,6 +27,7 @@ import * as Worker from "./worker/ManagedWorker.ts";
 import * as DeepAttempts from "./security/deep/DeepSecurityAttemptStore.ts";
 import * as TargetSettings from "./security/TargetProfileSettingsService.ts";
 import * as DeepHandoff from "./security/deep/DeepSecurityHandoff.ts";
+import * as DeepCapacity from "./security/deep/DeepSecurityCapacity.ts";
 import * as DeepStartup from "./security/deep/DeepSecurityStartup.ts";
 import * as SecurityInvestigation from "./security/SecurityInvestigation.ts";
 import * as CoverageLedger from "./security/CoverageLedger.ts";
@@ -230,10 +231,7 @@ const scannerIOLayer = Layer.effect(
 const secretPreparationLayer = SecretPreparation.layer.pipe(
   Layer.provide(CredentialGuard.layer),
   Layer.provide(
-    ScannerProcess.layer.pipe(
-      Layer.provide(scannerIOLayer),
-      Layer.provide(Containers.capacityLayer),
-    ),
+    ScannerProcess.layer.pipe(Layer.provide(scannerIOLayer), Layer.provide(DeepCapacity.layer)),
   ),
   Layer.provide(secretPreparationStoreLayer),
   Layer.provide(Configuration.layer),
@@ -266,7 +264,7 @@ const resolverLayer = Resolver.layer.pipe(
   Layer.provide(Configuration.layer),
   Layer.provide(recoveredStoreLayer),
   Layer.provide(factoryLayer),
-  Layer.provide(Containers.capacityLayer),
+  Layer.provide(DeepCapacity.layer),
 );
 const enginePortsLayer = Layer.mergeAll(
   Layer.effect(
@@ -363,11 +361,11 @@ export const layer = Layer.mergeAll(
   Configuration.layer,
   recoveredStoreLayer,
   resolverLayer,
-  Containers.capacityLayer,
+  DeepCapacity.layer,
   // Exposed for the read-only coverage route; the engine and reports share this memoized ledger.
   coverageLedgerLayer,
   monitorLayer,
-  // Default off: the HTTP worker and its restart recovery are built only for an enabled setting.
+  // Unqualified preview: no remote worker; unresolved ownership quarantines shared capacity.
   DeepStartup.layer,
   DeepHandoff.layer.pipe(Layer.provide(DeepAttempts.layer), Layer.provide(recoveredStoreLayer)),
 ).pipe(
