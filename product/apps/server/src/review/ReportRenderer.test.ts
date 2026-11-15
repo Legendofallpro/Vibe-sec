@@ -18,6 +18,7 @@ import * as NodeCrypto from "node:crypto";
 import * as Result from "./worker/VitestResult.ts";
 import * as Reports from "./ReportRenderer.ts";
 import * as CoverageLedger from "./security/CoverageLedger.ts";
+import * as Protection from "./specialist/ProtectionInvestigator.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 
 const reportLayer = Reports.layer.pipe(
@@ -29,6 +30,169 @@ const decodeT3ReportConnection = Schema.decodeSync(C.T3ProviderConnectionConfigu
 const decodeNativeReportJob = Schema.decodeUnknownSync(C.ReviewJob);
 const decodeNativeReportTask = Schema.decodeUnknownSync(C.RoleTask);
 const decodeReportNativeProgress = Schema.decodeUnknownSync(Store.NativeProgress);
+const decodeProtectionReportCandidate = Schema.decodeUnknownSync(C.Candidate);
+const decodeProtectionReportContent = Schema.decodeUnknownSync(C.JsonObject);
+
+const withProtectionReport = async (
+  kind:
+    | "recorded"
+    | "missing"
+    | "foreign-review"
+    | "foreign-snapshot"
+    | "wrong-kind"
+    | "bad-digest"
+    | "malformed"
+    | "excess-property"
+    | "unknown-requirement"
+    | "unknown-observation"
+    | "unknown-intervention"
+    | "production-candidate",
+  operation: (value: {
+    assessment: C.ProtectionAssessment;
+    decision: C.FindingDecision;
+    artifactId: C.ArtifactId;
+    render: (format: "json" | "markdown") => Promise<Reports.ExportArtifact>;
+  }) => Promise<void>,
+) => {
+  const rig = await makeReviewRig();
+  try {
+    await rig.run(rig.store.putSnapshot(rig.snapshot()));
+    const baseId = C.SnapshotId.make("protection-base-snapshot");
+    await rig.run(rig.store.putSnapshot({ ...rig.snapshot(), id: baseId }));
+    const initial = { ...rig.job(), baseSnapshotId: baseId };
+    const accepted = await rig.accept(initial, "owner", "protection-report", "digest");
+    const job = await rig.run(rig.store.updateJob(accepted.id, { state: "partial" }));
+    const candidate = decodeProtectionReportCandidate({
+      id: "protection-report-candidate",
+      type: kind === "production-candidate" ? "production_defect" : "test_protection_loss",
+      claim: "The access test no longer checks denial.",
+      conditions: "A non-owner requests a private note.",
+      expected: "The denial expectation remains protected.",
+      path: "test/access.test.ts",
+      line: 4,
+      requirementIds: [],
+      sourceArtifactIds: ["protection-report-source"],
+    });
+    const source = { path: candidate.path, text: "test('retains denial', () => {});" };
+    await rig.run(
+      rig.store.putArtifact({
+        id: candidate.sourceArtifactIds[0]!,
+        reviewId: null,
+        snapshotId: job.snapshotId,
+        kind: "source",
+        content: source,
+        digest: Result.digest(JSON.stringify(source)),
+      }),
+    );
+    await rig.run(rig.store.putCandidate(job.id, candidate));
+    const decision: C.FindingDecision = {
+      findingId: candidate.id,
+      type: candidate.type,
+      severity: "unknown",
+      evidenceState: "Inconclusive",
+      requirementIds: [],
+      observationIds: [],
+      limitations: ["The ordinary finding decision remains unresolved."],
+    };
+    await rig.run(rig.store.putDecision(job.id, decision));
+    const assessment: C.ProtectionAssessment = {
+      kind: "protection_only",
+      scenario: "Observed loss of test protection",
+      requirementIds: [],
+      observationIds: [],
+      interventionArtifactIds: [],
+      limitations: ["A recorded specialist assessment does not replace the finding decision."],
+    };
+    const artifactId = Protection.assessmentArtifactId(job.id, candidate.id);
+    if (kind === "foreign-review")
+      await rig.accept(
+        { ...initial, id: C.ReviewId.make("foreign-review") },
+        "owner",
+        "foreign",
+        "digest",
+      );
+    const content = decodeProtectionReportContent({
+      ...assessment,
+      ...(kind === "malformed" ? { kind: "not-an-assessment" } : {}),
+      ...(kind === "excess-property" ? { privateValue: "unexposed-assessment-canary" } : {}),
+      ...(kind === "unknown-requirement" ? { requirementIds: ["unrelated-requirement"] } : {}),
+      ...(kind === "unknown-observation" ? { observationIds: ["unregistered-observation"] } : {}),
+      ...(kind === "unknown-intervention"
+        ? { interventionArtifactIds: ["unregistered-intervention"] }
+        : {}),
+    });
+    if (kind !== "missing")
+      await rig.run(
+        rig.store.putArtifact({
+          id: artifactId,
+          reviewId: kind === "foreign-review" ? C.ReviewId.make("foreign-review") : job.id,
+          snapshotId: kind === "foreign-snapshot" ? baseId : job.snapshotId,
+          kind: kind === "wrong-kind" ? "role-artifact" : "protection-assessment",
+          content,
+          digest:
+            kind === "bad-digest" ? "0".repeat(64) : Result.digest(Result.canonicalJson(content)),
+        }),
+      );
+    await operation({
+      assessment,
+      decision,
+      artifactId,
+      render: (format) =>
+        rig.run(
+          Effect.flatMap(Reports.ReportRenderer, (renderer) => renderer.render(job, format)).pipe(
+            Effect.provide(reportLayer),
+          ),
+        ),
+    });
+  } finally {
+    await rig.dispose();
+  }
+};
+
+it("recorded specialist protection is exported separately from an inconclusive finding decision", () =>
+  withProtectionReport("recorded", async ({ assessment, decision, artifactId, render }) => {
+    const json = JSON.parse((await render("json")).content);
+    const finding = json.findings[0];
+    expect(finding.decision.evidenceState).toBe("Inconclusive");
+    expect(finding.decision).toEqual(decision);
+    expect(finding.protectionAssessment).toEqual({ status: "recorded", artifactId, assessment });
+    const markdown = (await render("markdown")).content;
+    expect(markdown).toContain(
+      "Specialist protection assessment (separate from the finding evidence state)",
+    );
+    expect(markdown).toContain("Observed loss of test protection");
+    expect(markdown).toContain("Evidence: Inconclusive");
+  }));
+it.each([
+  "missing",
+  "foreign-review",
+  "foreign-snapshot",
+  "wrong-kind",
+  "bad-digest",
+  "malformed",
+  "excess-property",
+  "unknown-requirement",
+  "unknown-observation",
+  "unknown-intervention",
+] as const)(
+  "%s specialist protection remains unavailable without changing the finding decision",
+  (kind) =>
+    withProtectionReport(kind, async ({ render }) => {
+      const json = JSON.parse((await render("json")).content);
+      const finding = json.findings[0];
+      expect(finding.decision.evidenceState).toBe("Inconclusive");
+      expect(finding.protectionAssessment).toMatchObject({ status: "unavailable" });
+      expect(finding.protectionAssessment).not.toHaveProperty("assessment");
+      expect(JSON.stringify(json)).not.toContain("unexposed-assessment-canary");
+      expect((await render("markdown")).content).not.toContain("Observed loss of test protection");
+    }),
+);
+it("a protection artifact cannot attach specialist semantics to a production-defect candidate", () =>
+  withProtectionReport("production-candidate", async ({ render }) => {
+    const json = JSON.parse((await render("json")).content);
+    expect(json.findings[0].protectionAssessment).toBeNull();
+    expect(json.findings[0].decision.evidenceState).toBe("Inconclusive");
+  }));
 it.each([false, true])(
   "T3 reports classify missing-facts=%s without losing exact slash model identity",
   async (missingFacts) => {

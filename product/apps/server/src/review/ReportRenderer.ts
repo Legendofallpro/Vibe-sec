@@ -16,6 +16,14 @@ import * as Result from "./worker/VitestResult.ts";
 import * as Policy from "./EvidencePolicy.ts";
 import { handoffsFromEvents } from "./security/deep/DeepSecurityHandoff.ts";
 import * as DeepAttempts from "./security/deep/DeepSecurityAttemptStore.ts";
+import * as Protection from "./specialist/ProtectionInvestigator.ts";
+
+const decodeProtectionAssessment = Schema.decodeUnknownEffect(C.ProtectionAssessment, {
+  onExcessProperty: "error",
+});
+const decodeManagedTestVariant = Schema.decodeUnknownEffect(C.ManagedTestVariant, {
+  onExcessProperty: "error",
+});
 
 export interface ExportArtifact {
   readonly format: "json" | "markdown";
@@ -391,45 +399,98 @@ const make = Effect.gen(function* () {
     );
     const duplicateIdSet = new Set(duplicateIds);
     const primary = candidates.filter((candidate) => !duplicateIdSet.has(candidate.id));
-    const findings = primary.map((candidate) => {
-      const decision = decisions.find((decision) => decision.findingId === candidate.id);
-      const investigation = completed.find(
-        (item) =>
-          item.artifact.role === "investigation" &&
-          !("candidateIds" in item.artifact) &&
-          item.artifact.findingId === candidate.id,
-      )?.artifact;
-      const challenge = completed.find(
-        (item) => item.artifact.role === "challenge" && item.artifact.findingId === candidate.id,
-      )?.artifact;
-      if (!investigation) missingWork.push(`investigation for ${candidate.id} is missing`);
-      if (!challenge) missingWork.push(`challenge for ${candidate.id} is missing`);
-      if (!decision) missingWork.push(`evidence decision for ${candidate.id} is missing`);
+    const managedObservations = yield* store.listObservations(job.id);
+    const readProtectionAssessment = Effect.fnUntraced(function* (candidate: C.Candidate) {
+      if (candidate.type !== "test_protection_loss") return null;
+      const unavailable = () => ({
+        status: "unavailable" as const,
+        limitation: "A current, bound specialist protection assessment is unavailable.",
+      });
+      const id = Protection.assessmentArtifactId(job.id, candidate.id);
+      const artifact = yield* store.getArtifact(id);
       if (
-        !completed.some(
-          (item) =>
-            item.artifact.role === "reporting" && item.artifact.findingIds.includes(candidate.id),
+        !artifact ||
+        artifact.kind !== "protection-assessment" ||
+        artifact.reviewId !== job.id ||
+        artifact.snapshotId !== job.snapshotId ||
+        artifact.digest !== Result.digest(Result.canonicalJson(artifact.content))
+      )
+        return unavailable();
+      const decoded = yield* decodeProtectionAssessment(artifact.content).pipe(Effect.result);
+      if (decoded._tag === "Failure") return unavailable();
+      const assessment = decoded.success;
+      if (
+        assessment.requirementIds.some((id) => !candidate.requirementIds.includes(id)) ||
+        assessment.observationIds.some(
+          (id) =>
+            !managedObservations.some(
+              (observation) =>
+                observation.id === id && observation.request.snapshotId === job.snapshotId,
+            ),
         )
       )
-        missingWork.push(`reporting for ${candidate.id} is missing`);
-      const impact =
-        investigation?.role === "investigation" && !("candidateIds" in investigation)
-          ? (investigation.impactAssessment ?? null)
-          : null;
-      const group = events.findLast(
-        (event) => event.type === "candidate.grouped" && event.payload.findingId === candidate.id,
-      );
-      return {
-        candidate,
-        decision: decision ?? null,
-        potentialImpact: impact
-          ? { ...impact, kind: "model estimate" }
-          : { severity: "unknown", impact: null, kind: "unavailable" },
-        semanticAssessment:
-          challenge?.role === "challenge" ? (challenge.semanticAssessment ?? null) : null,
-        groupedCandidateIds: group?.payload.duplicateFindingIds ?? [],
-      };
+        return unavailable();
+      for (const id of assessment.interventionArtifactIds) {
+        const intervention = yield* store.getArtifact(id);
+        if (
+          !intervention ||
+          intervention.kind !== "test-intervention" ||
+          intervention.reviewId !== job.id ||
+          intervention.snapshotId !== job.snapshotId ||
+          intervention.digest !== Result.digest(Result.canonicalJson(intervention.content))
+        )
+          return unavailable();
+        const variant = yield* decodeManagedTestVariant(intervention.content).pipe(Effect.result);
+        if (variant._tag === "Failure" || variant.success.snapshotId !== job.snapshotId)
+          return unavailable();
+      }
+      // This is the specialist's recorded assessment, not an EvidencePolicy decision or
+      // an upgrade of the execution evidence shown separately under recorded checks.
+      return { status: "recorded" as const, artifactId: id, assessment };
     });
+    const findings = yield* Effect.forEach(
+      primary,
+      Effect.fnUntraced(function* (candidate) {
+        const decision = decisions.find((decision) => decision.findingId === candidate.id);
+        const investigation = completed.find(
+          (item) =>
+            item.artifact.role === "investigation" &&
+            !("candidateIds" in item.artifact) &&
+            item.artifact.findingId === candidate.id,
+        )?.artifact;
+        const challenge = completed.find(
+          (item) => item.artifact.role === "challenge" && item.artifact.findingId === candidate.id,
+        )?.artifact;
+        if (!investigation) missingWork.push(`investigation for ${candidate.id} is missing`);
+        if (!challenge) missingWork.push(`challenge for ${candidate.id} is missing`);
+        if (!decision) missingWork.push(`evidence decision for ${candidate.id} is missing`);
+        if (
+          !completed.some(
+            (item) =>
+              item.artifact.role === "reporting" && item.artifact.findingIds.includes(candidate.id),
+          )
+        )
+          missingWork.push(`reporting for ${candidate.id} is missing`);
+        const impact =
+          investigation?.role === "investigation" && !("candidateIds" in investigation)
+            ? (investigation.impactAssessment ?? null)
+            : null;
+        const group = events.findLast(
+          (event) => event.type === "candidate.grouped" && event.payload.findingId === candidate.id,
+        );
+        return {
+          candidate,
+          decision: decision ?? null,
+          potentialImpact: impact
+            ? { ...impact, kind: "model estimate" }
+            : { severity: "unknown", impact: null, kind: "unavailable" },
+          semanticAssessment:
+            challenge?.role === "challenge" ? (challenge.semanticAssessment ?? null) : null,
+          protectionAssessment: yield* readProtectionAssessment(candidate),
+          groupedCandidateIds: group?.payload.duplicateFindingIds ?? [],
+        };
+      }),
+    );
     // Adapted reviews report recorded coverage facts. A missing ledger is stated as a limitation,
     // never rendered as empty or complete coverage.
     const adapted = job.profile.securityMethod === "adapted";
@@ -450,7 +511,7 @@ const make = Effect.gen(function* () {
         "The adapted security method has no recorded coverage ledger; coverage is unreported.",
       );
     const checks: C.JsonObject[] = [];
-    for (const observation of yield* store.listObservations(job.id)) {
+    for (const observation of managedObservations) {
       const verified = yield* Evidence.verifyObservation(store, job, observation).pipe(
         Effect.result,
       );
@@ -972,6 +1033,18 @@ const make = Effect.gen(function* () {
           "",
         );
         writeRecord("Recorded finding and evidence references", finding);
+        const protection = finding.protectionAssessment as C.JsonObject | null;
+        if (protection) {
+          lines.push("Specialist protection assessment (separate from the finding evidence state)");
+          if (protection.status === "recorded") {
+            const recorded = protection.assessment as C.JsonObject;
+            lines.push(
+              `Recorded kind: ${prose(recorded.kind)}. Scenario: ${prose(recorded.scenario)}.`,
+              "This recorded assessment does not change the finding evidence state; execution evidence is listed separately under recorded checks.",
+            );
+          } else lines.push(prose(protection.limitation));
+          writeRecord("Recorded specialist protection assessment and references", protection);
+        }
         const assessment = finding.semanticAssessment as C.JsonObject | null;
         const controls = assessment?.controls as C.JsonObject | undefined;
         if (assessment) {
