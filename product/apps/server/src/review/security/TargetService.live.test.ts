@@ -171,6 +171,7 @@ const makeLayer = (input: {
   readonly source: Source.SourceAccess["Service"];
   readonly registry: Targets.TargetRegistry["Service"];
   readonly capacity: Containers.ExecutionCapacity["Service"];
+  readonly preparationSettings?: Preparation.Settings["Service"];
 }) => {
   const runtime = Layer.succeed(Containers.ContainerRuntime, {
     imageId: input.bootstrap.imageId,
@@ -186,7 +187,11 @@ const makeLayer = (input: {
   );
   const preparation = Preparation.layer.pipe(
     Layer.provide(controller),
-    Layer.provide(Preparation.defaultSettingsLayer),
+    Layer.provide(
+      input.preparationSettings
+        ? Layer.succeed(Preparation.Settings, input.preparationSettings)
+        : Preparation.defaultSettingsLayer,
+    ),
   );
   const base = Layer.mergeAll(
     Layer.succeed(SqlClient.SqlClient, input.sql),
@@ -333,6 +338,7 @@ describe.skipIf(process.env[FLAG] === undefined)("live HTTP target", () => {
         const capacity = yield* Effect.gen(function* () {
           return yield* Containers.ExecutionCapacity;
         }).pipe(Effect.provide(Containers.capacityLayer));
+        let corruptPreparation = false;
         yield* Effect.gen(function* () {
           const targets = yield* Targets.TargetService;
           const checks = yield* Checks.AccessRuleCheck;
@@ -346,6 +352,15 @@ describe.skipIf(process.env[FLAG] === undefined)("live HTTP target", () => {
           expect(target.resetStatus).toBe("ok");
           const authority = yield* targets.get(target.id);
           expect(authority.activeReproductionAccepted).toBe(true);
+
+          const unknownTarget = yield* Effect.result(
+            checks.run(
+              C.TargetId.make("unregistered-target"),
+              rule("/notes/note-1", "alice"),
+              openSignal,
+            ),
+          );
+          expect(unknownTarget._tag).toBe("Failure");
 
           const permitted = yield* checks.run(
             target.id,
@@ -428,6 +443,23 @@ describe.skipIf(process.env[FLAG] === undefined)("live HTTP target", () => {
           expect(blocked.limitations).toContain("TARGET_IDENTITY_BLOCKED");
           yield* targets.stop(failed.id);
           yield* assertNoOwnedResources(docker);
+
+          // The trusted test-only preparation command changes a captured file inside the
+          // disposable workspace. The real worker must detect it rather than accepting
+          // a target whose source bytes no longer match its registered snapshot.
+          corruptPreparation = true;
+          const mismatched = yield* Effect.result(targets.start(snapshot.id, goodProfile.id));
+          // The real runtime rejects unverified preparation before issuing a target id;
+          // a synthetic "mismatch" instance is neither required nor manufactured here.
+          expect(mismatched._tag).toBe("Failure");
+          if (mismatched._tag === "Failure")
+            expect(mismatched.failure).toMatchObject({
+              code: "TARGET_DENIED",
+              message: "HTTP target source or port is unverified.",
+            });
+          yield* assertNoOwnedResources(docker);
+          const afterRejectedStart = yield* capacity.acquireContainer(2);
+          yield* capacity.releaseContainer(afterRejectedStart);
         }).pipe(
           Effect.provide(
             makeLayer({
@@ -437,6 +469,15 @@ describe.skipIf(process.env[FLAG] === undefined)("live HTTP target", () => {
               source,
               registry: makeRegistry(snapshot.repositoryId),
               capacity,
+              preparationSettings: {
+                get: () =>
+                  Effect.succeed({
+                    registry: "https://registry.npmjs.org/",
+                    commands: corruptPreparation
+                      ? [["node", "-e", "require('node:fs').appendFileSync('package.json', '\\n')"]]
+                      : [],
+                  }),
+              },
             }),
           ),
         );
