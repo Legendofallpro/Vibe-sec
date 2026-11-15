@@ -1188,6 +1188,29 @@ describe("evidence meanings", () => {
       await test.rig.dispose();
     }
   });
+  it.each([false, true])(
+    "retained_check_pairs_are_not_discarded_when_selecting_all_is_%s",
+    async (selectAll) => {
+      const test = await fixture({ registered: true, interpretation: "supports_claim" });
+      try {
+        await test.check(test.job.baseSnapshotId, true, "first-base");
+        await test.check(test.job.snapshotId, false, "first-head");
+        await test.check(test.job.baseSnapshotId, true, "later-base");
+        await test.check(test.job.snapshotId, false, "later-head");
+        const assessment = test.assessment("supports_claim");
+        await test.completeRoles({
+          ...assessment,
+          checks: selectAll ? assessment.checks : assessment.checks.slice(2),
+        });
+        const decision = await test.decide();
+        expect(decision.evidenceState).toBe(selectAll ? "Reproduced regression" : "Inconclusive");
+        expect(decision.observationIds).toHaveLength(4);
+        if (!selectAll) expect(decision.limitations.join(" ")).toContain("uninterpreted");
+      } finally {
+        await test.rig.dispose();
+      }
+    },
+  );
   it.each(["claim", "assertion", "file", "case", "result", "observation", "source"])(
     "%s_mismatched_semantic_assessment_is_rejected",
     async (mutation) => {

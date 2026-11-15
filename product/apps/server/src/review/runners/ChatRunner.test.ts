@@ -1433,6 +1433,10 @@ it.effect.each(recordedMistakes)(
             "Copy file and name exactly from one entry in tests.tests[]",
           );
           expect(String(system)).toContain("never infer, shorten or rewrite it");
+          expect(String(system)).toContain(
+            "including retained checks from failed or repaired attempts",
+          );
+          expect(String(system)).toContain("Keep contrary and unavailable results explicit");
         }
         expect(task.focusedFindingIds).toEqual(role === "discovery" ? [] : [focusedFinding.id]);
       }),

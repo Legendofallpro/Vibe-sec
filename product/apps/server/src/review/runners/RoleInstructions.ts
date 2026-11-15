@@ -11,7 +11,7 @@ const existingCandidateRules =
   "The focused candidate is already registered: reference its existing backend-issued id and recorded fields. Do not call finding.submit to register it again or paraphrase it as a new candidate. Use finding.submit only for a genuinely distinct newly discovered claim; it does not replace or change this task's focus.";
 
 const namedCaseRules =
-  "If a granted check-result manifest does not include the reported cases, read its artifact with artifact.read before naming a check. Copy file and name exactly from one entry in tests.tests[] of that observation's result. The reported file may be an absolute container path and differ from source.path or the path used to write the test; never infer, shorten or rewrite it.";
+  "If a granted check-result manifest does not include the reported cases, read its artifact with artifact.read before naming a check. Copy file and name exactly from one entry in tests.tests[] of that observation's result. The reported file may be an absolute container path and differ from source.path or the path used to write the test; never infer, shorten or rewrite it. Interpret every executed observation granted for the focused candidate, including retained checks from failed or repaired attempts. Selecting only the latest pair leaves earlier results uninterpreted. Keep contrary and unavailable results explicit; if a result cannot be read or bound, leave the interpretation unresolved.";
 
 const quotedIds = (ids: ReadonlyArray<C.FindingId>) =>
   ids.map((id) => JSON.stringify(String(id))).join(", ");
