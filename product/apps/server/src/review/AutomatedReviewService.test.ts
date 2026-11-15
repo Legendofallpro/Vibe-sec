@@ -3576,111 +3576,142 @@ describe("automated review engine", () => {
         }
       }).pipe(Effect.scoped),
   );
-  it.live("specialist_respects_remaining_review_limits", () =>
-    Effect.gen(function* () {
-      const seen: C.ReviewLimits[] = [];
-      const worker: ProtectionInvestigator.ProtectionWorker["Service"] = {
-        run: (input, remaining) =>
-          Effect.sync(() => {
-            seen.push(remaining);
-            return {
-              observation: decodeFixtureCheckObservation({
-                id: `observation-${input.checkId}`,
-                request: {
-                  taskId: input.taskId,
-                  snapshotId: input.snapshotId,
-                  checkId: input.checkId,
-                  sourceArtifactId: input.testArtifactId,
-                  variantArtifactId: input.interventionArtifactId,
-                  assertionRequirementIds: input.assertionRequirementIds,
-                  profile: "vitest",
-                  targetId: null,
-                },
-                outcome: "setup_failed",
-                exitCode: null,
-                resultArtifactId: null,
-                environmentDigest: "fixture-environment",
-                truncated: false,
-              }),
-              tests: Result.emptyDetails(),
-              productionDigest: "fixture-production-digest",
-            } satisfies ProtectionInvestigator.ProtectionObservation;
-          }),
-      };
-      const holder: {
-        store: Store.ReviewStore["Service"] | null;
-        reviewId: C.ReviewId | null;
-      } = { store: null, reviewId: null };
-      const edits: ProtectionInvestigator.RecordedTestEdits["Service"] = {
-        list: (_candidate, snapshotId) =>
-          Effect.gen(function* () {
-            const store = holder.store;
-            const reviewId = holder.reviewId;
-            if (!store || !reviewId) return [];
-            const snapshot = yield* store.getSnapshot(snapshotId);
-            if (!snapshot) return [];
-            const productionDigest = TestIntervention.productionDigest(snapshot);
-            const recorded: ProtectionInvestigator.RecordedTestEdit[] = [];
-            for (let index = 0; index < 20; index++) {
-              const patch = {
-                version: 1 as const,
-                productionDigest,
-                changes: [
-                  {
-                    path: "test/app.test.ts",
-                    text: `test('old ${index}', () => expect(${index}).toBe(true));\n`,
+  it.live.each([false, true])(
+    "specialist_respects_remaining_review_limits reporting reserve=%s",
+    (reportingReserve) =>
+      Effect.gen(function* () {
+        let now = Date.now();
+        const startedAt = now;
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+        const seen: C.ReviewLimits[] = [];
+        const worker: ProtectionInvestigator.ProtectionWorker["Service"] = {
+          run: (input, remaining) =>
+            Effect.sync(() => {
+              seen.push(remaining);
+              if (reportingReserve) now += remaining.jobMs + 1;
+              return {
+                observation: decodeFixtureCheckObservation({
+                  id: `observation-${input.checkId}`,
+                  request: {
+                    taskId: input.taskId,
+                    snapshotId: input.snapshotId,
+                    checkId: input.checkId,
+                    sourceArtifactId: input.testArtifactId,
+                    variantArtifactId: input.interventionArtifactId,
+                    assertionRequirementIds: input.assertionRequirementIds,
+                    profile: "vitest",
+                    targetId: null,
                   },
-                ],
-              };
-              const patchId = C.ArtifactId.make(`fixture-protection-patch-${reviewId}-${index}`);
-              yield* store.putArtifact({
-                id: patchId,
-                reviewId,
-                snapshotId,
-                kind: "test-intervention-patch",
-                content: decodeFixtureJsonObject(patch),
-                digest: Result.digest(Result.canonicalJson(patch)),
-              });
-              recorded.push({
-                patchArtifactId: patchId,
-                testArtifactId: C.ArtifactId.make("fixture-test-source"),
-                witnessArtifactId: null,
-                productionVariantArtifactIds: [],
-              });
-            }
-            return recorded;
-          }),
-      };
-      const test = yield* setup({
-        candidateType: "test_protection_loss",
-        candidateRequirementIds: ["R1"],
-        requirements: [protectionRequirement],
-        requirementVerification: continuingVerification,
-        protectionTestPath: "test/app.test.ts",
-        protection: { worker, edits },
-      });
-      holder.store = test.rig.store;
-      try {
-        const job = yield* test.run(
-          test.service.create(test.input, principal, "protection-limits"),
-        );
-        holder.reviewId = job.id;
-        yield* test.run(test.service.drain());
-        expect(seen.length).toBe(8);
-        expect(seen.every((limits) => limits.interventionsPerCandidate <= 8)).toBe(true);
-        expect(seen.every((limits) => limits.jobMs <= test.profile.limits.jobMs)).toBe(true);
-        const candidate = (yield* test.run(test.rig.store.listCandidates(job.id)))[0]!;
-        const artifact = yield* test.run(
-          test.rig.store.getArtifact(
-            ProtectionInvestigator.assessmentArtifactId(job.id, candidate.id),
-          ),
-        );
-        const assessment = decodeFixtureProtectionAssessment(artifact!.content);
-        expect(assessment.kind).toBe("inconclusive");
-      } finally {
-        yield* test.dispose();
-      }
-    }).pipe(Effect.scoped),
+                  outcome: "setup_failed",
+                  exitCode: null,
+                  resultArtifactId: null,
+                  environmentDigest: "fixture-environment",
+                  truncated: false,
+                }),
+                tests: Result.emptyDetails(),
+                productionDigest: "fixture-production-digest",
+              } satisfies ProtectionInvestigator.ProtectionObservation;
+            }),
+        };
+        const holder: {
+          store: Store.ReviewStore["Service"] | null;
+          reviewId: C.ReviewId | null;
+        } = { store: null, reviewId: null };
+        const edits: ProtectionInvestigator.RecordedTestEdits["Service"] = {
+          list: (_candidate, snapshotId) =>
+            Effect.gen(function* () {
+              const store = holder.store;
+              const reviewId = holder.reviewId;
+              if (!store || !reviewId) return [];
+              const snapshot = yield* store.getSnapshot(snapshotId);
+              if (!snapshot) return [];
+              const productionDigest = TestIntervention.productionDigest(snapshot);
+              const recorded: ProtectionInvestigator.RecordedTestEdit[] = [];
+              for (let index = 0; index < 20; index++) {
+                const patch = {
+                  version: 1 as const,
+                  productionDigest,
+                  changes: [
+                    {
+                      path: "test/app.test.ts",
+                      text: `test('old ${index}', () => expect(${index}).toBe(true));\n`,
+                    },
+                  ],
+                };
+                const patchId = C.ArtifactId.make(`fixture-protection-patch-${reviewId}-${index}`);
+                yield* store.putArtifact({
+                  id: patchId,
+                  reviewId,
+                  snapshotId,
+                  kind: "test-intervention-patch",
+                  content: decodeFixtureJsonObject(patch),
+                  digest: Result.digest(Result.canonicalJson(patch)),
+                });
+                recorded.push({
+                  patchArtifactId: patchId,
+                  testArtifactId: C.ArtifactId.make("fixture-test-source"),
+                  witnessArtifactId: null,
+                  productionVariantArtifactIds: [],
+                });
+              }
+              return recorded;
+            }),
+        };
+        const ledger = reportingReserve ? yield* makeSecurityLedger() : undefined;
+        const test = yield* setup({
+          ...(reportingReserve
+            ? {
+                profile: (profile) => ({
+                  ...profile,
+                  securityMethod: "adapted",
+                  limits: { ...profile.limits, jobMs: 20000 },
+                }),
+                security: securityPlan(),
+                ...(ledger === undefined ? {} : { ledger }),
+              }
+            : {}),
+          candidateType: "test_protection_loss",
+          candidateRequirementIds: ["R1"],
+          requirements: [protectionRequirement],
+          requirementVerification: continuingVerification,
+          protectionTestPath: "test/app.test.ts",
+          protection: { worker, edits },
+        });
+        holder.store = test.rig.store;
+        try {
+          const job = yield* test.run(
+            test.service.create(test.input, principal, "protection-limits"),
+          );
+          holder.reviewId = job.id;
+          yield* test.run(test.service.drain());
+          expect(seen.length).toBe(reportingReserve ? 1 : 8);
+          if (reportingReserve) {
+            const events = yield* test.run(test.rig.store.events(job.id));
+            const planned = events.find((event) => event.type === "security.planned")!;
+            expect(seen[0]!.jobMs).toBe(
+              (planned.payload.reporting as { cutoff: number }).cutoff - startedAt,
+            );
+            expect(
+              events.some(
+                (event) => event.type === "task.completed" && event.payload.role === "reporting",
+              ),
+            ).toBe(true);
+          }
+          expect(seen.every((limits) => limits.interventionsPerCandidate <= 8)).toBe(true);
+          expect(seen.every((limits) => limits.jobMs <= test.profile.limits.jobMs)).toBe(true);
+          const candidate = (yield* test.run(test.rig.store.listCandidates(job.id)))[0]!;
+          const artifact = yield* test.run(
+            test.rig.store.getArtifact(
+              ProtectionInvestigator.assessmentArtifactId(job.id, candidate.id),
+            ),
+          );
+          const assessment = decodeFixtureProtectionAssessment(artifact!.content);
+          expect(assessment.kind).toBe("inconclusive");
+        } finally {
+          yield* test.dispose();
+          clock.mockRestore();
+        }
+      }).pipe(Effect.scoped),
   );
   it.live("specialist_exhaustion_is_inconclusive_with_limitation", () =>
     Effect.gen(function* () {
@@ -5783,6 +5814,11 @@ const securityScriptedDispatch =
     readonly challengeContext?: ((context: C.JsonObject, task: C.RoleTask) => void) | undefined;
     readonly challengeFailure?: "TIME_LIMIT" | "REQUEST_LIMIT" | undefined;
     readonly cancelOnChallenge?: boolean | undefined;
+    readonly challengeOutcome?: (
+      output: C.RunnerResult,
+      task: C.RoleTask,
+      store: Store.ReviewStore["Service"],
+    ) => Effect.Effect<C.RunnerResult, C.ReviewError, Runner.RequestBudget>;
   }) =>
   (
     task: C.RoleTask,
@@ -5917,7 +5953,7 @@ const securityScriptedDispatch =
             Runner.error(options.challengeFailure, "The challenge budget is exhausted."),
           );
         options.challengeContext?.(context, task);
-        return securityRoleResult(
+        const output = securityRoleResult(
           {
             role: "challenge",
             findingId: candidate.id,
@@ -5925,6 +5961,9 @@ const securityScriptedDispatch =
           },
           task,
         );
+        return options.challengeOutcome
+          ? yield* options.challengeOutcome(output, task, store)
+          : output;
       }
       return securityRoleResult(
         {
@@ -5943,6 +5982,8 @@ const runAdaptedReview = (
     readonly foreignObservation?: boolean;
     readonly reserveRequests?: number;
     readonly modelRequests?: number;
+    readonly jobMs?: number;
+    readonly challengeOutcome?: Parameters<typeof securityScriptedDispatch>[0]["challengeOutcome"];
     readonly seen?: SecuritySeen[];
     readonly units?: ReadonlyArray<C.CoverageUnit>;
     readonly guidance?: ReadonlyArray<{ readonly id: string; readonly text: string }>;
@@ -5958,9 +5999,11 @@ const runAdaptedReview = (
       profile: (profile) => ({
         ...profile,
         securityMethod: "adapted",
-        ...(options.modelRequests === undefined
-          ? {}
-          : { limits: { ...profile.limits, modelRequests: options.modelRequests } }),
+        limits: {
+          ...profile.limits,
+          ...(options.modelRequests === undefined ? {} : { modelRequests: options.modelRequests }),
+          ...(options.jobMs === undefined ? {} : { jobMs: options.jobMs }),
+        },
       }),
       security: securityPlan({
         units: options.units,
@@ -5975,6 +6018,9 @@ const runAdaptedReview = (
         challengeContext: options.challengeContext,
         challengeFailure: options.challengeFailure,
         cancelOnChallenge: options.cancelOnChallenge,
+        ...(options.challengeOutcome === undefined
+          ? {}
+          : { challengeOutcome: options.challengeOutcome }),
       }),
     });
     const job = yield* test.run(
@@ -6637,4 +6683,138 @@ it.live("explicit_cancellation_takes_precedence_over_a_challenge_budget_limit", 
     expect(result.state.state).toBe("cancelled");
     expect((yield* result.ledger.read(result.job.id)).closedReason).toBe("cancelled");
   }).pipe(Effect.scoped),
+);
+
+it.live.each([
+  "confirmed",
+  "cancelled",
+  "completed-unknown",
+  "cancelled-unknown",
+  "job-expired",
+  "owner-cancelled",
+  "failed",
+] as const)("reporting reserve after late challenge requires confirmed stop: %s", (outcome) =>
+  Effect.gen(function* () {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const result = yield* runAdaptedReview({
+        jobMs: 20000,
+        modelRequests: 24,
+        challengeOutcome: (output, task, store) =>
+          Effect.gen(function* () {
+            const events = yield* store.events(task.reviewId);
+            const planned = events.find((event) => event.type === "security.planned")!;
+            const allocation = planned.payload.reporting as { cutoff: number; jobDeadline: number };
+            const dispatch = events.find(
+              (event) => event.type === "task.dispatch" && event.payload.taskId === task.id,
+            )!;
+            expect(dispatch.payload.deadline).toBe(allocation.cutoff);
+            now = outcome === "job-expired" ? allocation.jobDeadline + 1 : allocation.cutoff + 1;
+            if (outcome === "owner-cancelled")
+              yield* store.updateJob(task.reviewId, {
+                state: "cancelling",
+                cancellationReason: "Owner cancelled.",
+              });
+            if (outcome === "failed")
+              return yield* Runner.error("DISPATCHED_TIME_LIMIT", "Stop was not confirmed.");
+            if (outcome === "completed-unknown") {
+              expect(output.status).toBe("completed");
+              expect(output.artifact?.role).toBe("challenge");
+            }
+            return {
+              ...output,
+              ...(outcome === "completed-unknown" || outcome === "cancelled-unknown"
+                ? { remoteStop: "unknown" as const }
+                : {}),
+              ...(outcome === "cancelled" || outcome === "cancelled-unknown"
+                ? { status: "cancelled" as const, artifact: null }
+                : {}),
+            };
+          }),
+      });
+      try {
+        const roles = result.seen.map((entry) => entry.role);
+        const reporting = outcome === "confirmed" || outcome === "cancelled";
+        expect(roles.includes("reporting")).toBe(reporting);
+        const requests = result.events.filter((event) => event.type === "model.request-reserved");
+        expect(requests.length).toBeLessThanOrEqual(24);
+        expect(
+          requests.filter(
+            (event) =>
+              result.seen.find((entry) => entry.taskId === event.payload.taskId)?.role ===
+              "reporting",
+          ),
+        ).toHaveLength(reporting ? 1 : 0);
+        const tasks = yield* result.test.run(result.test.rig.store.listTasks(result.job.id));
+        if (outcome === "completed-unknown" || outcome === "cancelled-unknown") {
+          const challenge = tasks.find((task) => task.role === "challenge")!;
+          const attempts = yield* result.test.run(
+            result.test.rig.store.listAttempts(result.job.id),
+          );
+          expect(attempts.find((attempt) => attempt.taskId === challenge.id)).toMatchObject({
+            state: "uncertain",
+            remoteStop: "unknown",
+          });
+          expect(tasks.some((task) => task.role === "reporting")).toBe(false);
+        }
+        const acceptedAt = Date.parse(
+          result.events.find((event) => event.type === "review.accepted")!.at,
+        );
+        for (const event of result.events.filter((event) => event.type === "task.dispatch"))
+          expect(event.payload.deadline as number).toBeLessThanOrEqual(acceptedAt + 20000);
+        if (reporting) {
+          expect(tasks.find((task) => task.role === "reporting")!.remaining.jobMs).toBeGreaterThan(
+            2000,
+          );
+          expect(
+            result.events.some(
+              (event) => event.type === "task.completed" && event.payload.role === "reporting",
+            ),
+          ).toBe(true);
+          expect(
+            result.events.some(
+              (event) => event.type === "task.completed" && event.payload.role === "challenge",
+            ),
+          ).toBe(false);
+        }
+      } finally {
+        yield* result.test.dispose();
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live(
+  "reporting request reserve rejects the next challenge request without spending the last request",
+  () =>
+    Effect.gen(function* () {
+      let denied: C.ReviewError | null = null;
+      const result = yield* runAdaptedReview({
+        modelRequests: 6,
+        challengeOutcome: (output, task) =>
+          Effect.gen(function* () {
+            const budget = yield* Runner.RequestBudget;
+            yield* budget.reserve(task, "responses-request");
+            yield* budget.reserve(task, "responses-request");
+            const next = yield* Effect.result(budget.reserve(task, "responses-request"));
+            expect(next._tag).toBe("Failure");
+            if (next._tag === "Failure") denied = next.failure;
+            return output;
+          }),
+      });
+      try {
+        expect(denied).toMatchObject({ code: "SECURITY_REPORTING_RESERVE_HELD" });
+        const reservations = result.events.filter(
+          (event) => event.type === "model.request-reserved",
+        );
+        expect(reservations).toHaveLength(6);
+        expect(result.seen.at(-1)?.role).toBe("reporting");
+        expect(reservations.at(-1)?.payload.taskId).toBe(result.seen.at(-1)?.taskId);
+      } finally {
+        yield* result.test.dispose();
+      }
+    }).pipe(Effect.scoped),
 );

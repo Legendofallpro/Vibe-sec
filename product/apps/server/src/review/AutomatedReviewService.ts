@@ -82,6 +82,7 @@ interface SecurityPlanState {
   readonly guidanceId: C.ArtifactId | null;
   readonly reserved: C.ReviewLimits;
   readonly unitCount: number;
+  readonly reporting: { readonly cutoff: number; readonly jobDeadline: number };
 }
 
 /** Selection must freeze settings/runtime and resolve an original saved identity on recovery. */
@@ -322,6 +323,7 @@ const make = Effect.gen(function* () {
       nativeSettlementFailed: boolean;
       inputStopUnknown: boolean;
       execution: FrozenExecution;
+      security?: SecurityPlanState;
     }
   >();
   let idle = yield* Deferred.make<void, C.ReviewError>();
@@ -359,6 +361,39 @@ const make = Effect.gen(function* () {
       jobMs: Math.max(1, jobMs),
       taskMs: Math.max(1, Math.min(jobMs, taskMs, 300000)),
       modelRequests: Math.max(1, limits.modelRequests - requests),
+    };
+  });
+  const allocated = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    role: C.ReviewRole,
+    task?: C.RoleTask,
+    needsModelRequest = true,
+  ) {
+    const available = yield* remaining(job, task, needsModelRequest);
+    const security = active.get(job.id)?.security;
+    if (!security || role === "reporting") return available;
+    const workMs = security.reporting.cutoff - Date.now();
+    if (workMs <= 0 || (needsModelRequest && available.modelRequests <= 1)) {
+      yield* record(
+        job,
+        "review.limited",
+        {
+          code: "SECURITY_REPORTING_RESERVE_HELD",
+          reason: "Remaining security capacity is reserved for reporting.",
+        },
+        "security-reporting-reserve-held",
+      );
+      return yield* error(
+        "SECURITY_REPORTING_RESERVE_HELD",
+        "Remaining security capacity is reserved for reporting.",
+      );
+    }
+    return {
+      ...available,
+      jobMs: Math.min(available.jobMs, workMs),
+      taskMs: Math.min(available.taskMs, workMs),
+      preparationMs: Math.min(available.preparationMs, workMs),
+      modelRequests: Math.max(1, available.modelRequests - 1),
     };
   });
   const contextGrants = Effect.fnUntraced(function* (
@@ -476,7 +511,7 @@ const make = Effect.gen(function* () {
       );
     }
     const outcome = yield* Effect.gen(function* () {
-      const available = yield* remaining(job, task, false);
+      const available = yield* allocated(job, task.role, task, false);
       const jobMs = Math.min(available.jobMs, available.taskMs);
       return yield* frozen.worker.run(
         request,
@@ -616,6 +651,7 @@ const make = Effect.gen(function* () {
     input: ProtectionInvestigator.ProtectionCheck,
     signal: AbortSignal,
   ) {
+    yield* allocated(job, task.role, task, false);
     const snapshot = yield* store.getSnapshot(job.snapshotId);
     let productionDigest = snapshot ? TestIntervention.productionDigest(snapshot) : "";
     let productionVariantArtifactId: C.ArtifactId | null = null;
@@ -764,20 +800,34 @@ const make = Effect.gen(function* () {
         "No recorded investigation task can carry the protection checks.",
       );
     } else {
-      const available = yield* remaining(job, task, false).pipe(Effect.result);
+      const available = yield* allocated(job, task.role, task, false).pipe(Effect.result);
       if (available._tag === "Failure") {
         assessment = unavailable(
           available.failure.code,
           "The remaining review limits prevent a bounded protection investigation.",
         );
       } else {
-        const worker: ProtectionInvestigator.ProtectionWorker["Service"] = Option.isSome(
+        const underlyingWorker: ProtectionInvestigator.ProtectionWorker["Service"] = Option.isSome(
           suppliedProtectionWorker,
         )
           ? suppliedProtectionWorker.value
           : {
               run: (input, _limits, signal) => runProtectionCheck(job, frozen, task, input, signal),
             };
+        const worker: ProtectionInvestigator.ProtectionWorker["Service"] = {
+          run: (input, _limits, signal) =>
+            Effect.gen(function* () {
+              const available = yield* allocated(job, task.role, task, false);
+              return yield* underlyingWorker.run(
+                input,
+                {
+                  ...available,
+                  checkMs: Math.min(available.checkMs, available.jobMs, available.taskMs),
+                },
+                signal,
+              );
+            }),
+        };
         const edits: ProtectionInvestigator.RecordedTestEdits["Service"] = Option.isSome(
           suppliedRecordedEdits,
         )
@@ -937,12 +987,20 @@ const make = Effect.gen(function* () {
       content: coverageContent,
       digest: coverageDigest,
     });
+    const accepted = (yield* store.events(job.id)).find(
+      (event) => event.type === "review.accepted",
+    );
+    const jobDeadline = Date.parse(accepted?.at ?? "") + Store.effectiveLimits(job).jobMs;
     const state: SecurityPlanState = {
       contextId: plan.context.id,
       coverageId,
       guidanceId,
       reserved: plan.reserved,
       unitCount: coverageUnits.length,
+      reporting: {
+        jobDeadline,
+        cutoff: jobDeadline - Math.ceil(plan.reserved.jobMs / 2),
+      },
     };
     yield* record(
       job,
@@ -952,6 +1010,7 @@ const make = Effect.gen(function* () {
         coverageId: state.coverageId,
         guidanceId: state.guidanceId,
         reserved: state.reserved,
+        reporting: state.reporting,
         unitCount: state.unitCount,
         guidance: plan.guidance.map((entry) => entry.id),
         unavailableProfiles: plan.unavailableProfiles,
@@ -1005,7 +1064,7 @@ const make = Effect.gen(function* () {
     repairDeadline?: number,
     repairReason?: string,
   ) {
-    const limits = yield* remaining(job);
+    const limits = yield* allocated(job, role);
     if (repairDeadline !== undefined) {
       limits.taskMs = Math.min(limits.taskMs, repairDeadline - Date.now());
       if (limits.taskMs <= 0)
@@ -1043,7 +1102,7 @@ const make = Effect.gen(function* () {
       !active.has(job.id)
     )
       return yield* error("TASK_DENIED", "The review is not active.");
-    const available = yield* remaining(job);
+    const available = yield* allocated(job, role);
     if (repairDeadline !== undefined && repairDeadline <= Date.now())
       return yield* error("TIME_LIMIT", "The original task deadline is exhausted.");
     const dispatchAt = Date.now();
@@ -1051,6 +1110,7 @@ const make = Effect.gen(function* () {
       dispatchAt + task.remaining.taskMs,
       dispatchAt + available.taskMs,
       repairDeadline ?? Infinity,
+      role === "reporting" ? Infinity : (security?.reporting.cutoff ?? Infinity),
     );
     const intent = yield* store.appendNext(job.id, {
       type: "task.dispatch",
@@ -1220,12 +1280,29 @@ const make = Effect.gen(function* () {
       }),
     );
     const trusted = task.route.nativeContract === "native-trusted-host-v1";
+    const requestAdmission = yield* Semaphore.make(1);
+    const taskBudget = Runner.RequestBudget.of({
+      reserve: (requested, kind) =>
+        requestAdmission.withPermit(
+          allocated(job, requested.role, requested).pipe(
+            Effect.andThen(budget.reserve(requested, kind)),
+          ),
+        ),
+    });
     let result = yield* (
       trusted
         ? dispatch.run(task, tools, taskSignal, input, owned)
         : dispatch.run(task, tools, taskSignal, input)
-    ).pipe(Effect.provideService(Runner.RequestBudget, budget), Effect.result);
-    if (deadlineExpired && !signal.aborted)
+    ).pipe(Effect.provideService(Runner.RequestBudget, taskBudget), Effect.result);
+    const reportingCutoff =
+      role !== "reporting" && security !== null && deadline === security.reporting.cutoff;
+    const canYieldReporting = () =>
+      reportingCutoff &&
+      Date.now() >= deadline &&
+      Date.now() < security!.reporting.jobDeadline &&
+      !signal.aborted &&
+      !active.get(job.id)?.inputStopUnknown;
+    if (deadlineExpired && !signal.aborted && !reportingCutoff)
       result = yield* Effect.result(
         Effect.fail(
           Runner.error(
@@ -1467,7 +1544,12 @@ const make = Effect.gen(function* () {
         yield* record(job, "task.limited", {
           taskId: task.id,
           role,
-          code: output.status === "uncertain" ? "UNCERTAIN_DISPATCH" : "RUNNER_INCOMPLETE",
+          code:
+            output.status === "uncertain"
+              ? "UNCERTAIN_DISPATCH"
+              : !trusted && output.remoteStop === "confirmed" && canYieldReporting()
+                ? "SECURITY_REPORTING_RESERVE_HELD"
+                : "RUNNER_INCOMPLETE",
           ...(native === undefined ? {} : { native }),
           ...metadata,
         });
@@ -1476,7 +1558,10 @@ const make = Effect.gen(function* () {
           failure: null,
           deadline,
           interrupted: trusted && !nativeCancelled,
-          stop: trusted || output.remoteStop === "unknown" || output.status === "cancelled",
+          stop:
+            trusted ||
+            output.remoteStop === "unknown" ||
+            (output.status === "cancelled" && !canYieldReporting()),
         };
       }
       const validated = yield* input
@@ -1489,7 +1574,11 @@ const make = Effect.gen(function* () {
         yield* record(job, "task.limited", {
           taskId: task.id,
           role,
-          code: signal.aborted ? "CANCELLED" : "TIME_LIMIT",
+          code: signal.aborted
+            ? "CANCELLED"
+            : canYieldReporting()
+              ? "SECURITY_REPORTING_RESERVE_HELD"
+              : "TIME_LIMIT",
           requestedConnectionId: task.route.connectionId,
           requestedModel: task.route.model,
           actualConnectionId: output.actualConnectionId,
@@ -1497,7 +1586,7 @@ const make = Effect.gen(function* () {
           usage: output.usage,
           remoteStop: output.remoteStop,
         });
-        return { artifact: null, failure: null, deadline, stop: true };
+        return { artifact: null, failure: null, deadline, stop: !canYieldReporting() };
       }
       if (validated._tag === "Failure") {
         yield* store.putAttempt({ ...attempt, state: "failed", remoteStop: output.remoteStop });
@@ -1797,7 +1886,11 @@ const make = Effect.gen(function* () {
             code: planned.failure.code,
             reason: planned.failure.message,
           });
-        } else security = planned.success;
+        } else {
+          security = planned.success;
+          const running = active.get(job.id);
+          if (running) running.security = security;
+        }
       }
       yield* attemptRole("discovery", []);
       yield* foldPreparation;
@@ -1907,6 +2000,9 @@ const make = Effect.gen(function* () {
         const exhaustedAtClosure =
           availableAtClosure._tag === "Failure" &&
           ["TIME_LIMIT", "REQUEST_LIMIT"].includes(availableAtClosure.failure.code);
+        const reportingReserveHeld = groupingEvents.some(
+          (event) => event.payload.code === "SECURITY_REPORTING_RESERVE_HELD",
+        );
         const taskBudgetExhausted = groupingEvents.some(
           (event) =>
             event.type === "task.limited" &&
@@ -1921,7 +2017,10 @@ const make = Effect.gen(function* () {
         const explicitlyCancelled = closingJob !== null && closingJob.cancellationReason !== null;
         const reason = explicitlyCancelled
           ? "cancelled"
-          : securityBudgetExhausted || exhaustedAtClosure || taskBudgetExhausted
+          : securityBudgetExhausted ||
+              reportingReserveHeld ||
+              exhaustedAtClosure ||
+              taskBudgetExhausted
             ? "budget_exhausted"
             : controller.signal.aborted
               ? "cancelled"
