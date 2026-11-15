@@ -820,8 +820,10 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
               },
               file.path,
             );
-            if (view.text === file.path) files.push({ ...file, preparation: view.provenance });
-            else withheld.push({ status: "withheld", preparation: view.provenance });
+            // This receipt covers the pathname, not the file bytes identified by file.digest.
+            const pathPreparation = { ...view.provenance, field: "path" };
+            if (view.text === file.path) files.push({ ...file, preparation: pathPreparation });
+            else withheld.push({ status: "withheld", preparation: pathPreparation });
           }
           return { id: snapshot.id, files, withheld };
         });

@@ -123,6 +123,7 @@ const seedFor = (
   grantedEvidence = false,
   grantSource = true,
   inheritedArtifact?: { kind: string; content: C.JsonObject },
+  baseText?: string,
 ) =>
   Effect.gen(function* () {
     const fixtureProfile =
@@ -140,6 +141,8 @@ const seedFor = (
         : producingProfile;
     const activeJob = {
       ...job,
+      baseSnapshotId:
+        baseText === undefined ? job.baseSnapshotId : C.SnapshotId.make("base-snapshot"),
       profile: fixtureProfile,
       input: {
         ...job.input,
@@ -181,6 +184,19 @@ const seedFor = (
         configDigest: "configuration",
       }),
     );
+    if (baseText !== undefined)
+      yield* reviews.putSnapshot(
+        decodeSnapshot({
+          id: activeJob.baseSnapshotId,
+          repositoryId: "repo",
+          root: "/fixture-base",
+          baseCommit: "base",
+          headCommit: null,
+          files: [{ path: filename, digest: hash(baseText), mode: 420, kind: "file" }],
+          requirementsDigest: "requirements",
+          configDigest: "configuration",
+        }),
+      );
     yield* reviews.putArtifact({
       id: decodeArtifactId("source"),
       reviewId: null,
@@ -265,6 +281,7 @@ import * as Input from "./ModelInput.ts";
 import * as Source from "../SourceAccess.ts";
 import * as Tools from "../runners/ReviewTools.ts";
 import * as Runner from "../runners/ReviewRunner.ts";
+import { buildRoleInstructions } from "../runners/RoleInstructions.ts";
 import * as Results from "../worker/VitestResult.ts";
 import * as Focus from "../TaskFocus.ts";
 import type * as Scanner from "./ScannerProcess.ts";
@@ -320,6 +337,7 @@ const fixture = Effect.fnUntraced(function* (
     inherited?: boolean;
     inheritedArtifact?: { kind: string; content: C.JsonObject };
     filename?: string;
+    baseText?: string;
     grantedEvidence?: boolean;
     grantSource?: boolean;
     scannerIO?: Scanner.ScannerProcessIO["Service"];
@@ -366,6 +384,7 @@ const fixture = Effect.fnUntraced(function* (
     options.grantedEvidence ?? false,
     options.grantSource ?? true,
     options.inheritedArtifact,
+    options.baseText,
   );
   const { reviews } = seeded;
   const bound = seeded.task;
@@ -1474,6 +1493,72 @@ it.effect("ordinary prepared discovery does not receive scanner triage instructi
       yield* test.session.close();
     }),
   ),
+);
+
+it.effect(
+  "prepared snapshot path hashes remain distinct from changed file content identity in the provider request",
+  () =>
+    database(
+      Effect.gen(function* () {
+        const baseText = "different base source bytes";
+        const test = yield* fixture({
+          baseText,
+          preparation: { ...receiptPreparation(), registerSelected: () => Effect.void },
+        });
+        const context = yield* test.input.context(test.task);
+        const files = (snapshot: C.JsonObject[string]) =>
+          (snapshot as C.JsonObject).files as C.JsonObject[];
+        const head = files(context.snapshot!)[0]!;
+        const base = files(context.baseSnapshot!)[0]!;
+        expect(head.path).toBe("file.ts");
+        expect(base.path).toBe(head.path);
+        expect(head.digest).toBe(hash(raw));
+        expect(base.digest).toBe(hash(baseText));
+        expect(head.digest).not.toBe(base.digest);
+        for (const file of [head, base]) {
+          const preparation = file.preparation as C.JsonObject;
+          expect(preparation).toMatchObject({
+            field: "path",
+            rawDigest: hash("file.ts"),
+            viewDigest: hash("file.ts"),
+            state: "prepared",
+          });
+          expect(preparation.observationId).toEqual(expect.any(String));
+          expect(preparation.viewArtifactId).toEqual(expect.any(String));
+        }
+        const sealed = yield* test.input.finalizeProviderBody(
+          test.task,
+          "responses",
+          test.task.route.connectionId,
+          {
+            model: test.task.route.model,
+            store: false,
+            stream: true,
+            include: ["reasoning.encrypted_content"],
+            parallel_tool_calls: false,
+            instructions: buildRoleInstructions(test.task),
+            tools: Tools.toolDefinitions.map((tool) => ({
+              type: "function",
+              name: tool.name,
+              description: tool.description,
+              strict: true,
+              parameters: Tools.inputSchema(tool.schema),
+            })),
+            input: [{ role: "user", content: JSON.stringify(context) }],
+          },
+          "synthetic-key",
+        );
+        const wireContext = JSON.parse((sealed.body.input as C.JsonObject[])[0]!.content as string);
+        expect(wireContext.snapshot).toEqual(context.snapshot);
+        expect(wireContext.baseSnapshot).toEqual(context.baseSnapshot);
+        expect(sealed.serializedBody).toContain(hash(raw));
+        expect(sealed.serializedBody).toContain(hash(baseText));
+        expect(sealed.body.instructions).toContain(
+          "Equal pathname hashes do not establish equal file contents",
+        );
+        yield* test.session.close();
+      }),
+    ),
 );
 
 it.effect("context_secret_canary_is_masked", () =>
