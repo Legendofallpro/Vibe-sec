@@ -6818,3 +6818,158 @@ it.live(
       }
     }).pipe(Effect.scoped),
 );
+
+it.effect("current_security_method_keeps_preparation_and_reporting_time_before_another_round", () =>
+  Effect.gen(function* () {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const seen: SecuritySeen[] = [];
+    const scripted = securityScriptedDispatch({ seen });
+    try {
+      const test = yield* setup({
+        profile: (profile) => ({
+          ...profile,
+          securityMethod: "current",
+          limits: { ...profile.limits, jobMs: 600000, taskMs: 240000 },
+        }),
+        dispatch: (task, tools, input, signal, store) =>
+          scripted(task, tools, input, signal, store).pipe(
+            // The first round spends most of the job without a real sleep.
+            Effect.tap(() =>
+              Effect.sync(() => {
+                // Each stays inside its own task deadline; together they leave < 360 s.
+                if (task.role === "discovery") now += 30000;
+                if (task.role === "investigation") now += 220000;
+              }),
+            ),
+          ),
+      });
+      try {
+        const job = yield* test.run(
+          test.service.create(test.input, principal, "current-reporting-reserve"),
+        );
+        yield* test.run(test.service.drain());
+        const events = yield* test.run(test.rig.store.events(job.id));
+        expect(seen.map((entry) => entry.role)).toEqual([
+          "discovery",
+          "investigation",
+          "reporting",
+        ]);
+        expect(
+          events
+            .filter((event) => event.type === "task.dispatch")
+            .map((event) => event.payload.role),
+        ).toEqual(["discovery", "investigation", "reporting"]);
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "review.limited",
+            payload: expect.objectContaining({
+              role: "challenge",
+              code: "REPORTING_RESERVE_HELD",
+            }),
+          }),
+        );
+        const reporting = (yield* test.run(test.rig.store.listTasks(job.id))).find(
+          (task) => task.role === "reporting",
+        )!;
+        expect(reporting.remaining.jobMs).toBeGreaterThan(270000);
+        expect(
+          events.some(
+            (event) => event.type === "task.completed" && event.payload.role === "reporting",
+          ),
+        ).toBe(true);
+        expect((yield* test.run(test.service.inspect(job.id, principal))).state).toBe("partial");
+        const exported = (yield* test.run(test.service.export(job.id, principal, "json"))).content;
+        expect(exported).toContain("challenge for");
+        expect(exported).toContain("is missing");
+      } finally {
+        yield* test.dispose();
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.effect("current_security_method_runs_every_round_when_the_reporting_reserve_fits", () =>
+  Effect.gen(function* () {
+    const seen: SecuritySeen[] = [];
+    const test = yield* setup({
+      profile: (profile) => ({ ...profile, securityMethod: "current" }),
+      dispatch: securityScriptedDispatch({ seen }),
+    });
+    try {
+      const job = yield* test.run(test.service.create(test.input, principal, "current-ample-time"));
+      yield* test.run(test.service.drain());
+      const events = yield* test.run(test.rig.store.events(job.id));
+      expect(seen.map((entry) => entry.role)).toEqual([
+        "discovery",
+        "investigation",
+        "challenge",
+        "reporting",
+      ]);
+      expect(
+        events.some(
+          (event) =>
+            event.type === "review.limited" && event.payload.code === "REPORTING_RESERVE_HELD",
+        ),
+      ).toBe(false);
+      expect(
+        events.some(
+          (event) => event.type === "task.completed" && event.payload.role === "reporting",
+        ),
+      ).toBe(true);
+    } finally {
+      yield* test.dispose();
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.effect("current_security_method_fences_a_late_round_at_the_reporting_reserve", () =>
+  Effect.gen(function* () {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const seen: SecuritySeen[] = [];
+    const scripted = securityScriptedDispatch({ seen });
+    try {
+      const test = yield* setup({
+        profile: (profile) => ({
+          ...profile,
+          securityMethod: "current",
+          limits: { ...profile.limits, jobMs: 600000, taskMs: 240000 },
+        }),
+        dispatch: (task, tools, input, signal, store) =>
+          scripted(task, tools, input, signal, store).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (task.role === "investigation") now += 100000;
+              }),
+            ),
+          ),
+      });
+      try {
+        const job = yield* test.run(
+          test.service.create(test.input, principal, "current-fenced-round"),
+        );
+        yield* test.run(test.service.drain());
+        expect(seen.map((entry) => entry.role)).toEqual([
+          "discovery",
+          "investigation",
+          "challenge",
+          "reporting",
+        ]);
+        const tasks = yield* test.run(test.rig.store.listTasks(job.id));
+        const challenge = tasks.find((task) => task.role === "challenge")!;
+        // About 500 s remain after investigation; the 270 s reserve leaves the challenge 230 s.
+        expect(challenge.remaining.taskMs).toBeLessThanOrEqual(231000);
+        expect(challenge.remaining.taskMs).toBeGreaterThan(200000);
+        const reporting = tasks.find((task) => task.role === "reporting")!;
+        expect(reporting.remaining.jobMs).toBeGreaterThan(270000);
+      } finally {
+        yield* test.dispose();
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  }).pipe(Effect.scoped),
+);
