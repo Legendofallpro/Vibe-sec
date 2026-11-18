@@ -252,6 +252,17 @@ const DEFECT_SIGNATURES: Record<
       },
     ],
   },
+  "role-substring": {
+    summary:
+      "The admin override trusts hasRole, whose includes() on the comma-separated role string also matches a pending admin applicant.",
+    groups: [
+      { label: "names the admin role check", phrases: ["admin", "hasrole", "role"] },
+      {
+        label: "names the substring or applicant match",
+        phrases: ["includes", "substring", "applicant", "partial match", "comma"],
+      },
+    ],
+  },
 };
 
 /**
