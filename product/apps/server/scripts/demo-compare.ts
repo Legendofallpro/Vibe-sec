@@ -123,7 +123,7 @@ const stringArrayField = (
   return value.filter((entry): entry is string => typeof entry === "string");
 };
 
-const readJson = (file: string): unknown => {
+export const readJson = (file: string): unknown => {
   let text: string;
   try {
     text = NodeFS.readFileSync(file, "utf8");
@@ -144,18 +144,34 @@ const plural = (count: number, singular: string, pluralForm = `${singular}s`): s
 
 const code = (value: string): string => `\`${value}\``;
 
-/** Counts list items when the model used a list, otherwise non-empty paragraphs. */
-export const countPlainClaims = (output: string): number => {
-  // Models usually number their issues as headings ("### 1. ..."); bullet lines are details.
-  const headings = output.split(/\r?\n/).filter((line) => /^#{1,6}\s+\d+[.)]\s+\S/.test(line));
-  if (headings.length > 0) return headings.length;
-  const items = output.split(/\r?\n/).filter((line) => /^\s*(?:[-*+]|\d+[.)])\s+\S/.test(line));
-  if (items.length > 0) return items.length;
+/**
+ * Splits a plain review into claims. Models usually number their issues as headings
+ * ("### 1. ..."), so a heading and its detail lines are one claim; otherwise each list
+ * item or non-empty paragraph is a claim. Both readers use the same segmentation so a
+ * scorecard match cannot count a claim the comparison does not.
+ */
+export const splitPlainClaims = (output: string): ReadonlyArray<string> => {
+  const lines = output.split(/\r?\n/);
+  const headingIndexes = lines.flatMap((line, index) =>
+    /^#{1,6}\s+\d+[.)]\s+\S/.test(line) ? [index] : [],
+  );
+  if (headingIndexes.length > 0)
+    return headingIndexes.map((start, position) =>
+      lines
+        .slice(start, headingIndexes[position + 1] ?? lines.length)
+        .join("\n")
+        .trim(),
+    );
+  const items = lines.filter((line) => /^\s*(?:[-*+]|\d+[.)])\s+\S/.test(line));
+  if (items.length > 0) return items.map((line) => line.trim());
   return output
     .split(/\n\s*\n/)
     .map((paragraph) => paragraph.trim())
-    .filter((paragraph) => paragraph.length > 0).length;
+    .filter((paragraph) => paragraph.length > 0);
 };
+
+/** Counts list items when the model used a list, otherwise non-empty paragraphs. */
+export const countPlainClaims = (output: string): number => splitPlainClaims(output).length;
 
 export const formatDuration = (durationMs: number | null): string => {
   if (durationMs === null) return "not recorded";
