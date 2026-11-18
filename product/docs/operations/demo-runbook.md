@@ -200,6 +200,42 @@ when the change itself removes both the production check and its test.
    no executed check, and a Vibe-sec finding is only as strong as its recorded
    evidence state.
 
+## Record several runs and score them
+
+A single pair of runs can match by luck. Record N runs per scenario for both systems and
+score them against the planted defect. Every recorded attempt stays in the denominator.
+
+Choose a root outside the checkout, for example `/tmp/vibe-sec-scorecard`, and one
+directory per scenario. Number the recordings:
+
+```text
+/tmp/vibe-sec-scorecard/current-defect/
+  plain-1.json
+  plain-2.json
+  plain-3.json
+  vibesec-1/run-summary.json
+  vibesec-2/run-summary.json
+  vibesec-3/run-summary.json
+```
+
+Write each plain run with `demo-plain-review.ts`, and copy each Vibe-sec live test's
+`run-summary.json` into a numbered `vibesec-<n>` directory. Keep failed and timed-out
+recordings. A numbered gap is scored as a failed attempt.
+
+```sh
+node apps/server/scripts/demo-scorecard.ts \
+  --root /tmp/vibe-sec-scorecard \
+  --out /tmp/vibe-sec-scorecard/scorecard.md \
+  --html /tmp/vibe-sec-scorecard/scorecard.html
+```
+
+Use `--scenario current-defect` to score one scenario. The Markdown prints the matching
+rule, the planted file and requirement for each scenario, per-system totals, and one row
+per run. A run counts as identifying the planted defect only when a claim or finding
+matches the printed groups; a plain claim must also name the planted file. Failed, partial
+and inconclusive Vibe-sec runs stay in the denominator. Claims and findings outside the
+match are reported as unverified extra claims, not as false.
+
 ## Recovery
 
 - **Checks end in setup failure.** Executable checks need a root `package.json` and exactly one
