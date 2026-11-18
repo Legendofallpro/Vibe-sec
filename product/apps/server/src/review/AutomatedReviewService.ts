@@ -340,17 +340,16 @@ const make = Effect.gen(function* () {
     job: C.ReviewJob,
     task?: C.RoleTask,
     needsModelRequest = true,
+    at = Date.now(),
   ) {
     const events = yield* store.events(job.id);
     const limits = Store.effectiveLimits(job);
     const accepted = events.find((event) => event.type === "review.accepted");
-    const jobMs = limits.jobMs - Math.max(0, Date.now() - Date.parse(accepted?.at ?? ""));
+    const jobMs = limits.jobMs - Math.max(0, at - Date.parse(accepted?.at ?? ""));
     const started = task
       ? events.find((event) => event.type === "task.dispatch" && event.payload.taskId === task.id)
       : null;
-    const taskMs = started
-      ? Store.taskDeadline(task!, started, limits.taskMs) - Date.now()
-      : limits.taskMs;
+    const taskMs = started ? Store.taskDeadline(task!, started, limits.taskMs) - at : limits.taskMs;
     const requests = events.filter((event) => event.type === "model.request-reserved").length;
     if (!Number.isFinite(jobMs) || !Number.isFinite(taskMs) || jobMs <= 0 || taskMs <= 0)
       return yield* error("TIME_LIMIT", "The review or task time limit is exhausted.");
@@ -363,16 +362,53 @@ const make = Effect.gen(function* () {
       modelRequests: Math.max(1, limits.modelRequests - requests),
     };
   });
+  /** A shorter round is not worth starting: it cannot finish a check and its interpretation. */
+  const MINIMUM_ROUND_MS = 90_000;
+  /** The preparation allowance granted before a review's first scan, independent of the ceiling. */
+  const initialPreparationMs = (job: C.ReviewJob) =>
+    job.input.mode === "automatic" ? 10_000 : 30_000;
+  /** Reporting needs its own input preparation plus one task, bounded by the job itself. */
+  const reportingReserveMs = (job: C.ReviewJob) => {
+    const limits = Store.effectiveLimits(job);
+    const reserve = limits.taskMs + Math.min(limits.preparationMs, initialPreparationMs(job));
+    // A reserve larger than the room one planned task leaves would forbid every round.
+    return Math.max(0, Math.min(limits.jobMs, reserve, limits.jobMs - limits.taskMs));
+  };
+  /**
+   * A further optional round starts only when at least a minimum round fits before the reporting
+   * reserve; its deadline is then fenced at the reserve instead of the full task limit.
+   * Adapted plans fence their own cutoff and keep that behaviour unchanged.
+   */
+  const reportingReserveHeld = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    role: C.ReviewRole,
+    security: SecurityPlanState | null,
+  ) {
+    if (role === "reporting" || security) return false;
+    const reserveMs = reportingReserveMs(job);
+    if (reserveMs <= 0) return false;
+    const available = yield* remaining(job, undefined, false).pipe(Effect.result);
+    if (available._tag === "Failure") return false;
+    return available.success.jobMs - reserveMs < MINIMUM_ROUND_MS;
+  });
+  /** An optional round's own deadline ends where the reporting reserve begins. */
+  const fencedRoundMs = (job: C.ReviewJob, jobMs: number, taskMs: number) => {
+    const reserveMs = reportingReserveMs(job);
+    return reserveMs <= 0 ? taskMs : Math.max(1, Math.min(taskMs, jobMs - reserveMs));
+  };
   const allocated = Effect.fnUntraced(function* (
     job: C.ReviewJob,
     role: C.ReviewRole,
     task?: C.RoleTask,
     needsModelRequest = true,
+    at = Date.now(),
   ) {
-    const available = yield* remaining(job, task, needsModelRequest);
+    const available = yield* remaining(job, task, needsModelRequest, at);
     const security = active.get(job.id)?.security;
+    if (!security && (role === "investigation" || role === "challenge"))
+      return { ...available, taskMs: fencedRoundMs(job, available.jobMs, available.taskMs) };
     if (!security || role === "reporting") return available;
-    const workMs = security.reporting.cutoff - Date.now();
+    const workMs = security.reporting.cutoff - at;
     if (workMs <= 0 || (needsModelRequest && available.modelRequests <= 1)) {
       yield* record(
         job,
@@ -1102,10 +1138,10 @@ const make = Effect.gen(function* () {
       !active.has(job.id)
     )
       return yield* error("TASK_DENIED", "The review is not active.");
-    const available = yield* allocated(job, role);
-    if (repairDeadline !== undefined && repairDeadline <= Date.now())
-      return yield* error("TIME_LIMIT", "The original task deadline is exhausted.");
     const dispatchAt = Date.now();
+    const available = yield* allocated(job, role, undefined, true, dispatchAt);
+    if (repairDeadline !== undefined && repairDeadline <= dispatchAt)
+      return yield* error("TIME_LIMIT", "The original task deadline is exhausted.");
     const deadline = Math.min(
       dispatchAt + task.remaining.taskMs,
       dispatchAt + available.taskMs,
@@ -1777,6 +1813,22 @@ const make = Effect.gen(function* () {
           });
           return;
         }
+      }
+      // Discovery establishes the review scope. Optional rounds stop before they would spend the
+      // preparation and reporting window, and the skip is recorded rather than hidden.
+      if (
+        ["investigation", "challenge"].includes(role) &&
+        (yield* reportingReserveHeld(job, role, security))
+      ) {
+        partial = true;
+        yield* record(job, "review.limited", {
+          role,
+          code: "REPORTING_RESERVE_HELD",
+          reason:
+            "Remaining review time is reserved for input preparation and the final reporting task.",
+          findingIds: [...findingIds],
+        });
+        return;
       }
       const outcome = yield* runRole(
         job,
