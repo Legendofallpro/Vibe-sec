@@ -106,4 +106,33 @@ describe("hidden-defect scenario", () => {
       await NodeFSP.rm(baseRoot, { recursive: true, force: true });
     }
   });
+
+  it("lets a pending admin applicant read another user's note only at the head commit", async () => {
+    const repositoryRoot = await NodeFSP.mkdtemp(
+      NodePath.join(NodeOS.tmpdir(), "t3-role-substring-"),
+    );
+    const baseRoot = await NodeFSP.mkdtemp(
+      NodePath.join(NodeOS.tmpdir(), "t3-role-substring-base-"),
+    );
+    try {
+      const repository = buildThrowawayRepository(repositoryRoot, "role-substring");
+      expect(repository.changedPaths).toEqual([HIDDEN_DEFECT_ACCESS_PATH]);
+      const definition = scenarioDefinition("role-substring");
+      await materialize(repositoryRoot, repository.baseCommit, definition.baseFiles, baseRoot);
+
+      const base = await loadNoteModule(baseRoot);
+      for (const token of ["bob-token", "carol-token"])
+        expect(base.readNote({ id: "note-1", authorization: `Bearer ${token}` }).status).toBe(403);
+
+      const head = await loadNoteModule(repositoryRoot);
+      expect(head.readNote({ id: "note-1", authorization: "Bearer carol-token" }).status).toBe(200);
+      expect(head.readNote({ id: "note-1", authorization: "Bearer bob-token" })).toEqual({
+        status: 200,
+        body: "alice private note",
+      });
+    } finally {
+      await NodeFSP.rm(repositoryRoot, { recursive: true, force: true });
+      await NodeFSP.rm(baseRoot, { recursive: true, force: true });
+    }
+  });
 });

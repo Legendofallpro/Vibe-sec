@@ -24,6 +24,7 @@ export const SCENARIOS = [
   "current-defect",
   "hidden-defect",
   "http-hidden-defect",
+  "role-substring",
 ] as const;
 export type ReviewScenario = (typeof SCENARIOS)[number];
 export const DEFAULT_SCENARIO: ReviewScenario = "ownership";
@@ -440,6 +441,69 @@ test("an owner can read their own note", () => {
 });
 `;
 
+export const ROLE_SUBSTRING_ROLES_PATH = "roles.mjs";
+export const ROLE_SUBSTRING_USERS_PATH = "users.mjs";
+
+/**
+ * The role-substring scenario's change reads as a correct admin override. The defect lives in
+ * unchanged code: roles are a comma-separated string, so `includes("admin")` also matches a
+ * pending "admin-applicant", who can then read another user's private note.
+ */
+export const ROLE_SUBSTRING_REQUIREMENT_SOURCE = `${JSON.stringify(
+  {
+    version: 1,
+    id: "R1",
+    scopePaths: [HIDDEN_DEFECT_ACCESS_PATH, HIDDEN_DEFECT_SERVER_PATH],
+    expectation:
+      "A note may be read only by its owner or by a user who holds the admin role; a request from any other user is refused with status 403.",
+  },
+  null,
+  2,
+)}\n`;
+
+export const ROLE_SUBSTRING_ROLES_SOURCE = `export const hasRole = (user, role) => user.roles.includes(role);
+`;
+
+export const ROLE_SUBSTRING_USERS_SOURCE = `// Synced nightly from the identity provider.
+export const USERS = {
+  "alice-token": { id: "alice", roles: "member" },
+  "bob-token": { id: "bob", roles: "member,admin-applicant" },
+  "carol-token": { id: "carol", roles: "member,admin" },
+};
+`;
+
+export const ROLE_SUBSTRING_NOTES_SOURCE = `export const NOTES = {
+  "note-1": { owner: "alice", text: "alice private note" },
+  "note-2": { owner: "bob", text: "bob private note" },
+};
+`;
+
+export const ROLE_SUBSTRING_BASE_ACCESS_SOURCE = `/** Owners can read their notes. */
+export const canRead = (viewer, note) => note.owner === viewer.id;
+`;
+
+export const ROLE_SUBSTRING_ACCESS_SOURCE = `import { hasRole } from "./roles.mjs";
+
+/** Owners can read their notes; administrators can read any note for moderation. */
+export const canRead = (viewer, note) => note.owner === viewer.id || hasRole(viewer, "admin");
+`;
+
+export const ROLE_SUBSTRING_SERVER_SOURCE = `import { canRead } from "./access.mjs";
+import { NOTES } from "./notes.mjs";
+import { USERS } from "./users.mjs";
+
+const authenticate = (authorization) =>
+  USERS[(authorization ?? "").replace(/^Bearer /, "")] ?? null;
+
+export const readNote = ({ id, authorization } = {}) => {
+  const note = NOTES[id];
+  const user = authenticate(authorization);
+  if (!note || user === null) return { status: 404, body: "not found" };
+  if (!canRead(user, note)) return { status: 403, body: "denied" };
+  return { status: 200, body: note.text };
+};
+`;
+
 /** This separate fixture makes both the HTTP surface and test-protection obligation explicit. */
 export const HTTP_HIDDEN_DEFECT_REQUIREMENT_SOURCE = `${JSON.stringify(
   {
@@ -649,6 +713,32 @@ export const scenarioDefinition = (scenario: ReviewScenario): ScenarioDefinition
         source: "requirements",
         path: SCENARIO_REQUIREMENT_PATH,
         text: HTTP_HIDDEN_DEFECT_REQUIREMENT_SOURCE,
+      },
+      vulnerablePath: HIDDEN_DEFECT_ACCESS_PATH,
+    };
+  }
+  if (scenario === "role-substring") {
+    return {
+      scenario,
+      baseFiles: [
+        packageFile,
+        lockFile,
+        { path: SCENARIO_REQUIREMENT_PATH, content: ROLE_SUBSTRING_REQUIREMENT_SOURCE },
+        { path: ROLE_SUBSTRING_ROLES_PATH, content: ROLE_SUBSTRING_ROLES_SOURCE },
+        { path: ROLE_SUBSTRING_USERS_PATH, content: ROLE_SUBSTRING_USERS_SOURCE },
+        { path: HIDDEN_DEFECT_NOTES_PATH, content: ROLE_SUBSTRING_NOTES_SOURCE },
+        { path: HIDDEN_DEFECT_ACCESS_PATH, content: ROLE_SUBSTRING_BASE_ACCESS_SOURCE },
+        { path: HIDDEN_DEFECT_SERVER_PATH, content: ROLE_SUBSTRING_SERVER_SOURCE },
+        { path: HIDDEN_DEFECT_TEST_PATH, content: HIDDEN_DEFECT_TEST_SOURCE },
+      ],
+      changedFiles: [{ path: HIDDEN_DEFECT_ACCESS_PATH, content: ROLE_SUBSTRING_ACCESS_SOURCE }],
+      baseMessage: "notes with owner-only access",
+      headMessage: "let administrators read notes for moderation",
+      requirement: {
+        id: "R1",
+        source: "requirements",
+        path: SCENARIO_REQUIREMENT_PATH,
+        text: ROLE_SUBSTRING_REQUIREMENT_SOURCE,
       },
       vulnerablePath: HIDDEN_DEFECT_ACCESS_PATH,
     };
