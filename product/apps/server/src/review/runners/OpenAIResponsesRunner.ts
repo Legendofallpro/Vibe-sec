@@ -433,7 +433,7 @@ const make = Effect.gen(function* () {
           const artifact = yield* Runner.validateArtifact(
             store,
             task,
-            yield* Runner.parseJson(texts.join("")),
+            yield* Runner.parseFinalArtifact(texts.join("")),
           );
           return yield* Runner.decode(C.RunnerResult, {
             status: "completed",

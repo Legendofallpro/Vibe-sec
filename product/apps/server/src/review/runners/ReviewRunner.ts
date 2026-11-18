@@ -176,6 +176,98 @@ export const parseJson = (text: string) =>
     try: () => JSON.parse(text) as unknown,
     catch: () => error("INVALID_OUTPUT", "The model did not return complete valid JSON."),
   });
+
+type FinalArtifactProblem = "not-json" | "extra-text" | "fenced" | "truncated";
+type FinalArtifactExtraction =
+  | { readonly _tag: "Artifact"; readonly value: unknown }
+  | { readonly _tag: "Problem"; readonly problem: FinalArtifactProblem };
+
+/** Fixed repair diagnosis. Never include model output: this reaches the next prompt unchanged. */
+const finalArtifactMessage: Record<FinalArtifactProblem, string> = {
+  "not-json": "The previous reply was not valid JSON.",
+  "extra-text": "The previous reply had text outside the JSON object.",
+  fenced:
+    "The previous reply used a Markdown code fence that did not contain only the JSON object.",
+  truncated: "The previous reply stopped before the JSON object was complete.",
+};
+/** One fence around the whole reply; the info string is empty or exactly `json`. */
+const fencedArtifact = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n?```$/;
+const parseArtifactJson = (text: string): unknown | undefined => {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+};
+type JsonScan =
+  | { readonly _tag: "Complete"; readonly end: number }
+  | { readonly _tag: "Incomplete" }
+  | { readonly _tag: "Malformed" };
+/** Locate the first complete object or array so trailing prose is distinguishable from a cut-off value. */
+const leadingJsonValue = (text: string): JsonScan => {
+  const stack: Array<"{" | "["> = [];
+  let quoted = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index]!;
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === '"') quoted = false;
+    } else if (character === '"') quoted = true;
+    else if (character === "{" || character === "[") stack.push(character);
+    else if (character === "}" || character === "]") {
+      if (stack.pop() !== (character === "}" ? "{" : "[")) return { _tag: "Malformed" };
+      if (stack.length === 0) return { _tag: "Complete", end: index + 1 };
+    }
+  }
+  return { _tag: "Incomplete" };
+};
+/** Only prose placement and an unterminated value are recognized; syntax errors stay `not-json`. */
+const bareArtifactProblem = (text: string): FinalArtifactProblem => {
+  const start = text.search(/[{[]/);
+  if (start < 0) return "not-json";
+  if (start > 0) return "extra-text";
+  const value = leadingJsonValue(text);
+  if (value._tag === "Malformed") return "not-json";
+  if (value._tag === "Incomplete") return "truncated";
+  return text.slice(value.end).trim().length === 0 ? "not-json" : "extra-text";
+};
+const extractFinalArtifact = (text: string): FinalArtifactExtraction => {
+  const trimmed = text.trim();
+  const bare = parseArtifactJson(trimmed);
+  if (bare !== undefined) return { _tag: "Artifact", value: bare };
+  const fenced = fencedArtifact.exec(trimmed);
+  if (fenced !== null) {
+    const body = fenced[1]!.trim();
+    const value = parseArtifactJson(body);
+    if (value !== undefined) return { _tag: "Artifact", value };
+    return {
+      _tag: "Problem",
+      problem: body.includes("```")
+        ? "fenced"
+        : body.length === 0
+          ? "not-json"
+          : bareArtifactProblem(body),
+    };
+  }
+  return {
+    _tag: "Problem",
+    problem: trimmed.includes("```") ? "fenced" : bareArtifactProblem(trimmed),
+  };
+};
+
+/**
+ * Final role output also tolerates surrounding whitespace and one Markdown fence around the whole
+ * value. Everything else, including prose or a second object, stays a failure. The parsed value is
+ * still validated by the exact role schema; this only decides which text is offered to it.
+ */
+export const parseFinalArtifact = (text: string): Effect.Effect<unknown, C.ReviewError> => {
+  const extracted = extractFinalArtifact(text);
+  return extracted._tag === "Artifact"
+    ? Effect.succeed(extracted.value)
+    : Effect.fail(error("INVALID_OUTPUT", finalArtifactMessage[extracted.problem]));
+};
 export const json = (value: unknown) => decodeJsonObject(value);
 export const safePath = (path: string) =>
   path.length > 0 &&

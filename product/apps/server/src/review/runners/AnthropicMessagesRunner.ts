@@ -498,7 +498,7 @@ const make = Effect.gen(function* () {
           const artifact = yield* Runner.validateArtifact(
             store,
             task,
-            yield* Runner.parseJson(
+            yield* Runner.parseFinalArtifact(
               blocks
                 .filter((block) => block.type === "text")
                 .map((block) => block.text)

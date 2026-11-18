@@ -892,6 +892,41 @@ it.live.each([
   }).pipe(Effect.provide(domain), Effect.scoped),
 );
 
+it.live("a single fenced final artifact completes through the provider runner", () =>
+  Effect.gen(function* () {
+    const rig = yield* setup({
+      rawOutput: `\`\`\`json\n${encodeJson(finalArtifact)}\n\`\`\``,
+    });
+    const result = yield* rig.run;
+    expect(result.status).toBe("completed");
+    expect(result.artifact).toEqual(finalArtifact);
+  }).pipe(Effect.provide(domain), Effect.scoped),
+);
+
+it.live("a fenced artifact still fails exact role schema validation", () =>
+  Effect.gen(function* () {
+    const rig = yield* setup({
+      rawOutput: `\`\`\`json\n${encodeJson({ ...finalArtifact, extra: true })}\n\`\`\``,
+    });
+    const failure = yield* Effect.flip(rig.run);
+    expect(failure.code).toBe("DISPATCHED_INVALID_OUTPUT");
+    expect(failure.message).toContain("required RoleArtifact schema");
+  }).pipe(Effect.provide(domain), Effect.scoped),
+);
+
+it.live("prose around a final artifact fails once with a fixed repairable reason", () =>
+  Effect.gen(function* () {
+    const rig = yield* setup({
+      rawOutput: `Here is the artifact:\n${encodeJson(finalArtifact)}`,
+    });
+    const failure = yield* Effect.flip(rig.run);
+    expect(failure.code).toBe("DISPATCHED_INVALID_OUTPUT");
+    expect(failure.message).toContain("text outside the JSON object");
+    expect(failure.message).not.toContain("reviewedPaths");
+    expect(rig.calls.filter((call) => call === "send")).toHaveLength(1);
+  }).pipe(Effect.provide(domain), Effect.scoped),
+);
+
 it.live.each([{ unknownClose: true }, { failedClose: true }])(
   "unknown or failed provider close never releases ownership: %j",
   (options) =>
