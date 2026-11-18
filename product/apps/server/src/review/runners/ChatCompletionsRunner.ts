@@ -699,7 +699,7 @@ const make = Effect.gen(function* () {
             continue;
           }
           if (call || !text.trim()) return yield* invalid();
-          const raw = yield* protocol(C.JsonObject, yield* Runner.parseJson(text));
+          const raw = yield* protocol(C.JsonObject, yield* Runner.parseFinalArtifact(text));
           const artifact = yield* Runner.validateArtifact(
             store,
             task,

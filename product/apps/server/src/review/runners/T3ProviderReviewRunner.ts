@@ -361,7 +361,7 @@ const make = Effect.gen(function* () {
           return yield* input.retain(
             task,
             Effect.gen(function* () {
-              const artifact = yield* Runner.parseJson(output).pipe(
+              const artifact = yield* Runner.parseFinalArtifact(output).pipe(
                 Effect.flatMap((value) => Tools.validateFocusedArtifact(store, task, value)),
               );
               yield* assertNoAllocatedValue(artifact);
