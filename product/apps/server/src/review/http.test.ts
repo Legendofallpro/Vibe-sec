@@ -79,6 +79,7 @@ const decodeFixtureJsonObject = Schema.decodeUnknownSync(C.JsonObject);
 const decodeFixtureCandidate = Schema.decodeUnknownSync(C.Candidate);
 const decodeFixtureCandidateArray = Schema.decodeUnknownSync(Schema.Array(C.Candidate));
 const decodeFixtureFindingViews = Schema.decodeUnknownSync(Schema.Array(C.FindingView));
+const decodeFixtureReviewFindings = Schema.decodeUnknownSync(Schema.Array(C.ReviewFinding));
 const decodeFixturePreparationArtifacts = Schema.decodeUnknownSync(
   Schema.Struct({
     manifest: Schema.Array(C.JsonObject),
@@ -88,6 +89,7 @@ const decodeFixturePreparationArtifacts = Schema.decodeUnknownSync(
 );
 const decodeFixtureRoleTask = Schema.decodeUnknownSync(C.RoleTask);
 const decodeFixtureCheckRequest = Schema.decodeUnknownSync(C.CheckRequest);
+const decodeFixtureCheckObservation = Schema.decodeUnknownSync(C.CheckObservation);
 
 const decodePreparationSettings = Schema.decodeUnknownSync(C.PublicReviewSettingsV2);
 const decodePreparationToken = Schema.decodeUnknownSync(C.IssuedReviewToken);
@@ -1053,6 +1055,132 @@ it.live("canonical_v1_review_family_uses_the_authenticated_engine", () =>
         );
         expect(read.status).toBe(200);
       }
+    } finally {
+      yield* Effect.promise(() => fixture.dispose());
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live("detailed_findings_return_the_reproducing_test_only_for_reproduced_decisions", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    try {
+      yield* grant(fixture);
+      const created = yield* create(fixture, input, "reproducing-findings-key");
+      yield* fixture.run(fixture.reviews.drain());
+      const store = yield* fixture.run(Store.ReviewStore);
+      const job = yield* fixture.run(store.get(created.id));
+      expect(job).not.toBeNull();
+      const sourceContent = decodeFixtureJsonObject({
+        path: "test/access.test.ts",
+        text: "test('denies', () => expect(deny()).toBe(true));",
+      });
+      const sourceId = C.ArtifactId.make("reproducing-source");
+      yield* fixture.run(
+        store.putArtifact({
+          id: sourceId,
+          reviewId: job!.id,
+          snapshotId: job!.snapshotId,
+          kind: "check-source",
+          content: sourceContent,
+          digest: hash(JSON.stringify(sourceContent)),
+        }),
+      );
+      const task = decodeFixtureRoleTask({
+        id: "reproducing-task",
+        reviewId: job!.id,
+        snapshotId: job!.snapshotId,
+        role: "investigation",
+        route: job!.profile.routes.investigation,
+        remaining: job!.profile.limits,
+        contextArtifactIds: [],
+      });
+      yield* fixture.run(store.putTask(task));
+      const request = decodeFixtureCheckRequest({
+        taskId: task.id,
+        snapshotId: job!.snapshotId,
+        checkId: "reproducing",
+        sourceArtifactId: sourceId,
+        variantArtifactId: null,
+        assertionRequirementIds: [],
+        profile: "vitest",
+        targetId: null,
+      });
+      yield* fixture.run(
+        store.putArtifact({
+          id: C.ArtifactId.make("check-request-reproducing"),
+          reviewId: job!.id,
+          snapshotId: job!.snapshotId,
+          kind: "check-request",
+          content: decodeFixtureJsonObject(request),
+          digest: hash(JSON.stringify(request)),
+        }),
+      );
+      const observation = decodeFixtureCheckObservation({
+        id: "observation-reproducing",
+        request,
+        outcome: "interrupted",
+        exitCode: null,
+        resultArtifactId: null,
+        environmentDigest: "fixture-environment",
+        truncated: false,
+      });
+      yield* fixture.run(store.putObservation(job!.id, observation));
+      const candidate = (id: string) =>
+        decodeFixtureCandidate({
+          id,
+          type: "production_defect",
+          claim: "Empty input returns null.",
+          conditions: "Input is empty.",
+          expected: "Return an array.",
+          path: "app.ts",
+          line: 1,
+          requirementIds: [],
+          sourceArtifactIds: [],
+        });
+      const reproduced = candidate("reproduced-finding");
+      const inconclusive = candidate("inconclusive-finding");
+      yield* fixture.run(store.putCandidate(job!.id, reproduced));
+      yield* fixture.run(store.putCandidate(job!.id, inconclusive));
+      yield* fixture.run(
+        store.putDecision(job!.id, {
+          findingId: reproduced.id,
+          type: reproduced.type,
+          severity: "high",
+          evidenceState: "Reproduced regression",
+          requirementIds: [],
+          observationIds: [observation.id],
+          limitations: [],
+        }),
+      );
+      yield* fixture.run(
+        store.putDecision(job!.id, {
+          findingId: inconclusive.id,
+          type: inconclusive.type,
+          severity: "low",
+          evidenceState: "Inconclusive",
+          requirementIds: [],
+          observationIds: [],
+          limitations: ["Checks unavailable"],
+        }),
+      );
+      const response = yield* Effect.promise(() =>
+        fixture.routes.handler(
+          get(`/api/v1/reviews/${created.id}/findings`, fixture.owner.token),
+          fixture.context,
+        ),
+      );
+      expect(response.status).toBe(200);
+      const findings = decodeFixtureReviewFindings(yield* Effect.promise(() => response.json()));
+      const reproducedFinding = findings.find((finding) => finding.findingId === reproduced.id)!;
+      expect(reproducedFinding.reproducingTest).toBeDefined();
+      expect(reproducedFinding.reproducingTest?.missing.join(" ")).toContain(
+        "unavailable or withheld",
+      );
+      const inconclusiveFinding = findings.find(
+        (finding) => finding.findingId === inconclusive.id,
+      )!;
+      expect(inconclusiveFinding).not.toHaveProperty("reproducingTest");
     } finally {
       yield* Effect.promise(() => fixture.dispose());
     }

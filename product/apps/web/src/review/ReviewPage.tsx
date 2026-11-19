@@ -10,6 +10,7 @@ import { randomUUID } from "../lib/utils";
 import { useEnvironments } from "../state/environments";
 import { ReviewClient, readProviderReviewAttempts } from "./ReviewClient";
 import { DeepSecurityStatus } from "./DeepSecurityStatus";
+import { ReproducingTestEvidence } from "./ReproducingTestEvidence";
 import { SecurityCoverage } from "./SecurityCoverage";
 
 type SavedRoute = C.SavedReviewProfile["routes"]["discovery"];
@@ -148,7 +149,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   }, [reviewId]);
   const [job, setJob] = useState<C.ReviewJob | null>(null);
   const [preparation, setPreparation] = useState<C.SecretPreparationSummaryV1 | null>(null);
-  const [findings, setFindings] = useState<ReadonlyArray<C.FindingDecision>>([]);
+  const [findings, setFindings] = useState<ReadonlyArray<C.ReviewFinding>>([]);
   const [coverage, setCoverage] = useState<C.SecurityCoverageView | null>(null);
   const [deepSecurity, setDeepSecurity] = useState<C.DeepSecurityJobView | null>(null);
   const [deepSecurityUnavailable, setDeepSecurityUnavailable] = useState(false);
@@ -827,6 +828,9 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
                   </>
                 )}
                 <p className="text-sm text-muted-foreground">{finding.findingId}</p>
+                {finding.reproducingTest && (
+                  <ReproducingTestEvidence test={finding.reproducingTest} />
+                )}
                 <details>
                   <summary>Recorded decision and evidence references</summary>
                   <pre>{JSON.stringify(finding, null, 2)}</pre>

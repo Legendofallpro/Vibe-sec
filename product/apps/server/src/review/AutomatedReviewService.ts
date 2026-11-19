@@ -15,6 +15,7 @@ import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Snapshots from "./SnapshotService.ts";
 import * as Source from "./SourceAccess.ts";
 import * as Policy from "./EvidencePolicy.ts";
+import * as Reproducing from "./ReproducingEvidence.ts";
 import * as Reports from "./ReportRenderer.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
 import * as Tools from "./runners/ReviewTools.ts";
@@ -119,7 +120,7 @@ export class AutomatedReviewService extends Context.Service<
     readonly findings: (
       id: C.ReviewId,
       principal: C.ReviewPrincipal,
-    ) => Effect.Effect<ReadonlyArray<C.FindingDecision>, C.ReviewError>;
+    ) => Effect.Effect<ReadonlyArray<C.ReviewFinding>, C.ReviewError>;
     /** A finite ordered replay. Transports resume using the last recorded sequence. */
     readonly events: (
       id: C.ReviewId,
@@ -2254,10 +2255,23 @@ const make = Effect.gen(function* () {
     reviewId: C.ReviewId,
     principal: C.ReviewPrincipal,
   ) {
-    const job = yield* inspect(reviewId, principal);
-    return yield* strict(
+    const inspected = yield* inspect(reviewId, principal);
+    const job = yield* store.get(inspected.id);
+    if (!job) return yield* error("NOT_FOUND", "The review does not exist.");
+    const decisions = yield* strict(
       Schema.Array(C.FindingDecision),
       publicValue(yield* store.listDecisions(job.id), yield* rootsFor(job)),
+    );
+    return yield* strict(
+      Schema.Array(C.ReviewFinding),
+      yield* Effect.forEach(decisions, (decision) =>
+        Reproducing.fromDecision(store, job, decision).pipe(
+          Effect.map((reproducingTest) => ({
+            ...decision,
+            ...(reproducingTest ? { reproducingTest } : {}),
+          })),
+        ),
+      ),
     );
   });
   const events = (reviewId: C.ReviewId, principal: C.ReviewPrincipal, afterSequence: number) =>

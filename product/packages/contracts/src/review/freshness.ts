@@ -44,6 +44,15 @@ export const ReproducingTest = Schema.Struct({
   missing: Schema.Array(Schema.String),
 });
 export type ReproducingTest = typeof ReproducingTest.Type;
+/**
+ * A recorded decision as returned by a review's detailed findings read. Reproduced decisions also
+ * carry the recorded test; older servers omit it.
+ */
+export const ReviewFinding = Schema.Struct({
+  ...FindingDecision.fields,
+  reproducingTest: Schema.optionalKey(ReproducingTest),
+});
+export type ReviewFinding = typeof ReviewFinding.Type;
 export const FindingView = Schema.Struct({
   id: FindingId,
   relatedFindingIds: Schema.Array(FindingId),

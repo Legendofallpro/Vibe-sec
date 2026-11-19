@@ -955,7 +955,7 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
     HttpApiEndpoint.get("findings", "/api/v1/reviews/:reviewId/findings", {
       ...reviewEndpointOptions,
       params: reviewParams,
-      success: Schema.Array(Review.FindingDecision),
+      success: Schema.Array(Freshness.ReviewFinding),
     }),
   )
   .add(

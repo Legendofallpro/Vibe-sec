@@ -74,6 +74,7 @@ const sampleJob = Schema.decodeUnknownSync(C.ReviewJob)({
 });
 const decodeSavedProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
 const decodeDeepSecurity = Schema.decodeUnknownSync(C.DeepSecurityJobView);
+const decodeReviewFinding = Schema.decodeUnknownSync(C.ReviewFinding);
 const decodeCreate = Schema.decodeUnknownSync(
   Schema.Struct({ input: C.CreateReviewInput, idempotencyKey: Schema.String }),
 );
@@ -119,6 +120,7 @@ const fixture = Effect.fn(function* (
     selectedEnvironmentId?: C.EnvironmentId;
     initialJob?: boolean;
     providerAttempts?: ReadonlyArray<C.JsonObject>;
+    findings?: ReadonlyArray<C.ReviewFinding>;
     reportFindings?: ReadonlyArray<C.JsonObject>;
     reportMissingWork?: ReadonlyArray<string>;
     savedProfile?: C.SavedReviewProfile;
@@ -284,21 +286,23 @@ const fixture = Effect.fn(function* (
         };
       } else if (url.pathname.endsWith("/findings")) {
         if (options.holdNextFindings && url.pathname.includes("/review-next/")) await nextFindings;
-        response = options.holdNextFindings
-          ? [
-              {
-                findingId: url.pathname.includes("/review-next/")
-                  ? "next-finding"
-                  : "first-finding",
-                type: "production_defect",
-                severity: "unknown",
-                evidenceState: "Inconclusive",
-                requirementIds: [],
-                observationIds: [],
-                limitations: ["Checks unavailable"],
-              },
-            ]
-          : [];
+        response =
+          options.findings ??
+          (options.holdNextFindings
+            ? [
+                {
+                  findingId: url.pathname.includes("/review-next/")
+                    ? "next-finding"
+                    : "first-finding",
+                  type: "production_defect",
+                  severity: "unknown",
+                  evidenceState: "Inconclusive",
+                  requirementIds: [],
+                  observationIds: [],
+                  limitations: ["Checks unavailable"],
+                },
+              ]
+            : []);
       } else if (url.pathname.includes("/evidence/"))
         response = {
           id: "recorded-source",
@@ -1894,6 +1898,88 @@ it.live("create_retains_the_optional_target_profile_selection", () =>
         );
         await waitForText(container, "Review review-wire");
         expect(transport.getJob()?.input.targetProfileId).toBe("saved-http");
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+const reproducedReviewFinding = decodeReviewFinding({
+  findingId: "reproduced-finding",
+  type: "production_defect",
+  severity: "high",
+  evidenceState: "Reproduced regression",
+  requirementIds: [],
+  observationIds: ["observation-change", "observation-base"],
+  limitations: [],
+  reproducingTest: {
+    testPath: "test/access.test.ts",
+    testSource:
+      "import { expect, test } from 'vitest'; test('denies', () => expect(deny()).toBe(true));",
+    runtime: {
+      command: ["node", "/opt/review/run.mjs", "check"],
+      nodeVersion: "v24.13.1",
+      vitestVersion: "4.0.18",
+      imageId: `sha256:${"a".repeat(64)}`,
+      architecture: "arm64",
+    },
+    onChange: {
+      observationId: "observation-change",
+      snapshotId: "submitted-snapshot",
+      testName: "denies",
+      status: "failed",
+      exitCode: 1,
+      failureMessages: ["expected false to be true"],
+    },
+    onBase: {
+      observationId: "observation-base",
+      snapshotId: "base-snapshot",
+      testName: "denies",
+      status: "passed",
+      exitCode: 0,
+      failureMessages: [],
+    },
+    missing: [],
+  },
+});
+const inconclusiveReviewFinding = decodeReviewFinding({
+  findingId: "inconclusive-finding",
+  type: "production_defect",
+  severity: "low",
+  evidenceState: "Inconclusive",
+  requirementIds: [],
+  observationIds: [],
+  limitations: ["Checks unavailable"],
+});
+
+it.live("detailed_review_page_shows_the_reproducing_test_for_a_reproduced_finding", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture({
+      initialJob: true,
+      findings: [reproducedReviewFinding, inconclusiveReviewFinding],
+    });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(<ReviewPage client={transport.client} reviewId={sampleJob.id} />),
+        );
+        await waitForText(container, "Test the reviewer ran");
+        const findings = container.querySelector('[aria-label="Recorded findings"]')!;
+        expect(findings.textContent).toContain("Reproduced regression · severity high");
+        expect(findings.textContent).toContain("Test path: test/access.test.ts");
+        expect(findings.textContent).toContain("Failed on this change (exit code 1)");
+        expect(findings.textContent).toContain("Passed on the base snapshot (exit code 0)");
+        expect(findings.textContent).toContain("Failing assertion: expected false to be true");
+        expect(findings.textContent).toContain("Inconclusive · severity low");
+        const blocks = container.querySelectorAll('section[aria-label="Reproducing test"]');
+        expect(blocks).toHaveLength(1);
+        expect(blocks[0]!.textContent).toContain("test('denies'");
+        expect(blocks[0]!.querySelector('button[aria-label="Copy test source"]')).not.toBeNull();
       } finally {
         await act(async () => root.unmount());
         container.remove();
