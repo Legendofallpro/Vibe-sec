@@ -1206,6 +1206,65 @@ it.effect.each(["source", "artifact-source", "context-artifact", "own-check"])(
     ),
 );
 
+it.effect("equivalent_concurrent_observation_does_not_supersede_a_sibling_view", () =>
+  database(
+    Effect.gen(function* () {
+      const { preparation, reviews } = yield* seed;
+      yield* admitBodyTask(reviews, task);
+      yield* preparation.commit(observation, view);
+      const siblingTask = { ...task, id: decodeTaskId("sibling-task") };
+      yield* reviews.putTask(siblingTask);
+      yield* reviews.putAttempt({
+        id: "sibling-attempt",
+        taskId: siblingTask.id,
+        state: "planned",
+        requestDigest: hash(canonical(siblingTask)),
+        remoteStop: "unknown",
+      });
+      yield* reviews.appendNext(job.id, {
+        type: "task.dispatch",
+        handler: "dispatch",
+        intentId: `task:${siblingTask.id}`,
+        at: new Date().toISOString(),
+        payload: { taskId: siblingTask.id, role: siblingTask.role, attemptId: "sibling-attempt" },
+      });
+      const sibling = {
+        ...observation,
+        id: decodeObservationId("sibling-observation"),
+        taskId: siblingTask.id,
+        viewArtifactId: decodeArtifactId("secret-preparation-view-sibling-observation"),
+      };
+      yield* preparation.commit(sibling, { ...view, observationId: sibling.id });
+      const record = bodyFor("shared-material-body", task, [observation.id]);
+      // The sibling prepared the same masked bytes, so the original view is still exact.
+      yield* preparation.recordProviderBody(record);
+      expect((yield* reviews.getArtifact(record.id))?.content).toEqual(record);
+      const masked = "***** ******\r\nomega";
+      const changed = {
+        ...sibling,
+        id: decodeObservationId("sibling-observation-changed"),
+        viewArtifactId: decodeArtifactId("secret-preparation-view-sibling-observation-changed"),
+        spans: [
+          { startByte: 0, endByte: 5, reason: "scanner-match" as const, ruleId: "fixture-rule" },
+          ...observation.spans,
+        ],
+        viewDigest: hash(masked),
+      };
+      yield* preparation.commit(changed, {
+        ...view,
+        observationId: changed.id,
+        viewDigest: changed.viewDigest,
+        text: masked,
+      });
+      // A sibling that exposes a different masked view does supersede the original.
+      expect(
+        (yield* Effect.flip(
+          preparation.recordProviderBody({ ...record, id: decodeArtifactId("stale-shared-body") }),
+        )).code,
+      ).toBe("PREPARATION_INVALID");
+    }),
+  ),
+);
 it.effect("nullable_preparation_global_material_preserves_original_task_ownership", () =>
   database(
     Effect.gen(function* () {

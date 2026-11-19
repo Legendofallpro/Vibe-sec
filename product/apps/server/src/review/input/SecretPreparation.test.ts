@@ -1206,6 +1206,314 @@ it.effect("automatic_allowance_is_shared_across_every_round", () =>
     }),
   ),
 );
+type Seeded = {
+  readonly job: C.ReviewJob;
+  readonly task: C.RoleTask;
+  readonly reviews: Reviews.ReviewStore["Service"];
+};
+const addTask = (seeded: Seeded, id: string, role: C.ReviewRole = "investigation") =>
+  Effect.gen(function* () {
+    const added = { ...seeded.task, id: decodeTaskId(id), role };
+    yield* seeded.reviews.putTask(added);
+    yield* seeded.reviews.putAttempt({
+      id: `${id}-attempt`,
+      taskId: added.id,
+      state: "planned",
+      requestDigest: hash(canonical(added)),
+      remoteStop: "unknown",
+    });
+    yield* seeded.reviews.appendNext(seeded.job.id, {
+      type: "task.dispatch",
+      handler: "dispatch",
+      intentId: `task:${added.id}`,
+      at: new Date(0).toISOString(),
+      payload: {
+        taskId: added.id,
+        role: added.role,
+        attemptId: `${id}-attempt`,
+        deadline: seeded.job.profile.limits.taskMs,
+      },
+    });
+    return added;
+  });
+it.effect("overlapping_tasks_keep_their_own_read_views_for_shared_content", () =>
+  database(
+    Effect.gen(function* () {
+      const seeded = yield* seedFor(raw);
+      const other = yield* addTask(seeded, "overlap-task");
+      yield* seeded.reviews.appendNext(seeded.job.id, {
+        type: "execution.selected",
+        handler: "information",
+        intentId: "execution-selection",
+        at: new Date(0).toISOString(),
+        payload: { identity: execution.id },
+      });
+      yield* seeded.reviews.appendNext(seeded.job.id, {
+        type: "review.start",
+        handler: "dispatch",
+        intentId: "review-pipeline",
+        at: new Date(0).toISOString(),
+        payload: { operation: "review.pipeline", executionIdentity: execution.id },
+      });
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const shared = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            raw,
+          );
+          const firstPrepared = yield* Deferred.make<void>();
+          const secondPrepared = yield* Deferred.make<void>();
+          const first = yield* Effect.forkChild(
+            Effect.gen(function* () {
+              const result = yield* session.prepare(
+                shared,
+                defaultWindow,
+                new AbortController().signal,
+                sink,
+              );
+              yield* Deferred.succeed(firstPrepared, undefined);
+              yield* Deferred.await(secondPrepared);
+              return { result, view: yield* session.readView(result) };
+            }),
+          );
+          const second = yield* Effect.forkChild(
+            Effect.gen(function* () {
+              yield* Deferred.await(firstPrepared);
+              const result = yield* session.prepare(
+                shared,
+                { ...defaultWindow, taskId: other.id },
+                new AbortController().signal,
+                sink,
+              );
+              yield* Deferred.succeed(secondPrepared, undefined);
+              return { result, view: yield* session.readView(result) };
+            }),
+          );
+          const firstResult = yield* Fiber.join(first);
+          const secondResult = yield* Fiber.join(second);
+          expect(firstResult.result.state).toBe("prepared");
+          expect(secondResult.result.state).toBe("prepared");
+          expect(firstResult.result.observationId).not.toBe(secondResult.result.observationId);
+          expect(firstResult.view.text).toBe(raw);
+          expect(secondResult.view.text).toBe(raw);
+          const sealedFirst = yield* session.sealProviderRequest(
+            seeded.task,
+            "responses",
+            connection.id,
+            { model: "fixture-model", input: raw },
+            "key",
+          );
+          const sealedSecond = yield* session.sealProviderRequest(
+            other,
+            "responses",
+            connection.id,
+            { model: "fixture-model", input: raw },
+            "key",
+          );
+          expect(sealedFirst.observationIds).toEqual([firstResult.result.observationId]);
+          expect(sealedSecond.observationIds).toEqual([secondResult.result.observationId]);
+          yield* session.close();
+        }),
+        { acquire: () => Effect.succeed(childFor(Buffer.from("[]"), 0)) },
+        async () => "key",
+      );
+    }),
+  ),
+);
+it.effect("overlapping_tasks_keep_distinct_read_views_for_different_content", () =>
+  database(
+    Effect.gen(function* () {
+      const otherText = `${raw} extra`;
+      const requirements = [
+        { ...job.input.requirements[0]!, text: raw, digest: hash(raw) },
+        { ...job.input.requirements[0]!, id: "other", text: otherText, digest: hash(otherText) },
+      ];
+      const seeded = yield* seedFor(raw, "automatic", requirements);
+      const other = yield* addTask(seeded, "overlap-task");
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const firstMaterial = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            raw,
+          );
+          const secondMaterial = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 1, field: "text" },
+            otherText,
+          );
+          const firstPrepared = yield* Deferred.make<void>();
+          const secondPrepared = yield* Deferred.make<void>();
+          const first = yield* Effect.forkChild(
+            Effect.gen(function* () {
+              const result = yield* session.prepare(
+                firstMaterial,
+                defaultWindow,
+                new AbortController().signal,
+                sink,
+              );
+              yield* Deferred.succeed(firstPrepared, undefined);
+              yield* Deferred.await(secondPrepared);
+              return { result, view: yield* session.readView(result) };
+            }),
+          );
+          const second = yield* Effect.forkChild(
+            Effect.gen(function* () {
+              yield* Deferred.await(firstPrepared);
+              const result = yield* session.prepare(
+                secondMaterial,
+                { ...defaultWindow, taskId: other.id },
+                new AbortController().signal,
+                sink,
+              );
+              yield* Deferred.succeed(secondPrepared, undefined);
+              return { result, view: yield* session.readView(result) };
+            }),
+          );
+          const firstResult = yield* Fiber.join(first);
+          const secondResult = yield* Fiber.join(second);
+          expect(firstResult.view.text).toBe(raw);
+          expect(secondResult.view.text).toBe(otherText);
+          yield* session.close();
+        }),
+        { acquire: () => Effect.succeed(childFor(Buffer.from("[]"), 0)) },
+      );
+    }),
+  ),
+);
+it.effect("overlapping_tasks_resolve_reads_against_their_own_windows", () =>
+  database(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(0);
+      const seeded = yield* seedFor(raw);
+      const other = yield* addTask(seeded, "overlap-task");
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const shared = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            raw,
+          );
+          const early = yield* session.prepare(
+            shared,
+            { ...defaultWindow, taskDeadline: 1000 },
+            new AbortController().signal,
+            sink,
+          );
+          const later = yield* session.prepare(
+            shared,
+            { ...defaultWindow, taskId: other.id },
+            new AbortController().signal,
+            sink,
+          );
+          yield* TestClock.adjust(2000);
+          expect((yield* Effect.flip(session.readView(early))).message).toContain(
+            "read-view-expired",
+          );
+          expect((yield* session.readView(later)).text).toBe(raw);
+          yield* session.close();
+        }),
+        { acquire: () => Effect.succeed(childFor(Buffer.from("[]"), 0)) },
+      );
+    }),
+  ),
+);
+it.effect("a_detection_in_one_overlapping_task_still_invalidates_the_other_view", () =>
+  database(
+    Effect.gen(function* () {
+      const secret = "detected-secret";
+      const firstText = `prefix ${secret} tail`;
+      const secondText = `${secret} elsewhere`;
+      const requirements = [
+        { ...job.input.requirements[0]!, text: firstText, digest: hash(firstText) },
+        { ...job.input.requirements[0]!, id: "other", text: secondText, digest: hash(secondText) },
+      ];
+      const seeded = yield* seedFor(firstText, "automatic", requirements);
+      const other = yield* addTask(seeded, "overlap-task");
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const firstMaterial = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 0, field: "text" },
+            firstText,
+          );
+          const secondMaterial = yield* Session.materialFromString(
+            job.id,
+            { kind: "requirement", requirementIndex: 1, field: "text" },
+            secondText,
+          );
+          const firstPrepared = yield* Deferred.make<void>();
+          const secondPrepared = yield* Deferred.make<void>();
+          const first = yield* Effect.forkChild(
+            Effect.gen(function* () {
+              const result = yield* session.prepare(
+                firstMaterial,
+                defaultWindow,
+                new AbortController().signal,
+                sink,
+              );
+              yield* Deferred.succeed(firstPrepared, undefined);
+              yield* Deferred.await(secondPrepared);
+              return result;
+            }),
+          );
+          const second = yield* Effect.forkChild(
+            Effect.gen(function* () {
+              yield* Deferred.await(firstPrepared);
+              const result = yield* session.prepare(
+                secondMaterial,
+                { ...defaultWindow, taskId: other.id },
+                new AbortController().signal,
+                sink,
+              );
+              yield* Deferred.succeed(secondPrepared, undefined);
+              return result;
+            }),
+          );
+          const firstResult = yield* Fiber.join(first);
+          const secondResult = yield* Fiber.join(second);
+          expect(firstResult.state).toBe("prepared");
+          expect(secondResult.state).toBe("prepared");
+          expect((yield* Effect.result(session.readView(firstResult)))._tag).toBe("Failure");
+          expect((yield* session.readView(secondResult)).text).not.toContain(secret);
+          yield* session.close();
+        }),
+        {
+          acquire: (invocation) =>
+            Effect.sync(() => {
+              const input = Buffer.from(invocation.input).toString("utf8");
+              const found = input.includes("elsewhere");
+              return childFor(
+                Buffer.from(
+                  found
+                    ? JSON.stringify([{ RuleID: "fixture-rule", Match: secret, Secret: secret }])
+                    : "[]",
+                ),
+                found ? 10 : 0,
+              );
+            }),
+        },
+      );
+    }),
+  ),
+);
 it.effect("two_review_sessions_do_not_share_private_state", () =>
   database(
     Effect.gen(function* () {

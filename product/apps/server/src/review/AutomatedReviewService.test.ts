@@ -3264,8 +3264,7 @@ describe("automated review engine", () => {
       }
     }).pipe(Effect.scoped),
   );
-  // Re-enable with MAX_CONCURRENT_CANDIDATE_CHAINS > 1 once concurrent input preparation is fixed.
-  it.live.skip("two_candidate_chains_overlap_investigation_and_challenge", () =>
+  it.live("two_candidate_chains_overlap_investigation_and_challenge", () =>
     Effect.gen(function* () {
       const investigations = { count: 0, both: Deferred.makeUnsafe<void>() };
       const challenges = { count: 0, both: Deferred.makeUnsafe<void>() };
@@ -3445,8 +3444,7 @@ describe("automated review engine", () => {
       }
     }).pipe(Effect.scoped),
   );
-  // Re-enable with MAX_CONCURRENT_CANDIDATE_CHAINS > 1 once concurrent input preparation is fixed.
-  it.live.skip("concurrent_chains_still_hold_the_reporting_reserve", () =>
+  it.live("concurrent_chains_still_hold_the_reporting_reserve", () =>
     Effect.gen(function* () {
       let now = Date.now();
       const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -3548,8 +3546,7 @@ describe("automated review engine", () => {
       }
     }).pipe(Effect.scoped),
   );
-  // Re-enable with MAX_CONCURRENT_CANDIDATE_CHAINS > 1 once concurrent input preparation is fixed.
-  it.live.skip("an_uncertain_candidate_chain_does_not_corrupt_the_other", () =>
+  it.live("an_uncertain_candidate_chain_does_not_corrupt_the_other", () =>
     Effect.gen(function* () {
       const both = Deferred.makeUnsafe<void>();
       let investigations = 0;

@@ -673,6 +673,10 @@ const make = Effect.gen(function* () {
       readonly result: C.PreparedMaterial;
       readonly usable: boolean;
     }
+    // A prepared result belongs to the task window that admitted it. Two tasks may prepare the
+    // same bytes under the same origin, so the material id alone cannot key the map: replacing one
+    // task's result must not unseat the other's read view.
+    const entryKey = (taskId: C.TaskId, materialId: string) => `${taskId}\u0000${materialId}`;
     const entries = new Map<string, Entry>();
     const propagatedSpans = (bytes: Uint8Array) => {
       let spans: ReadonlyArray<C.SecretSpan> = [];
@@ -823,7 +827,7 @@ const make = Effect.gen(function* () {
         reasons: observation.reasons,
         limitations: observation.limitations,
       };
-      const previous = entries.get(material.id);
+      const previous = entries.get(entryKey(window.taskId, material.id));
       const result = yield* material.origin.kind === "task-text"
         ? previous && initiatingTaskId !== window.taskId
           ? store.reviseTransient(
@@ -836,7 +840,7 @@ const make = Effect.gen(function* () {
           : store.commitTransient(observation, view, material.bytes)
         : store.commit(observation, view);
       spanCount += spans.length;
-      entries.set(material.id, {
+      entries.set(entryKey(window.taskId, material.id), {
         material: { ...material, bytes: material.bytes.slice() },
         window,
         taskId: window.taskId,
@@ -1038,7 +1042,7 @@ const make = Effect.gen(function* () {
             }
             generation = masked.success.generationId;
             requiresPreparationRefresh = false;
-            const prior = entries.get(material.id);
+            const prior = entries.get(entryKey(task.id, material.id));
             if (
               prior?.taskId === task.id &&
               prior.usable &&
@@ -1234,8 +1238,8 @@ const make = Effect.gen(function* () {
               if (signal.aborted) return yield* error("prepared-after-abort");
             }
             if (result.state === "prepared") {
-              const current = entries.get(material.id)!;
-              entries.set(material.id, { ...current, usable: true });
+              const current = entries.get(entryKey(task.id, material.id))!;
+              entries.set(entryKey(task.id, material.id), { ...current, usable: true });
               revisionPending = false;
             }
             return result;

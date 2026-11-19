@@ -1048,14 +1048,37 @@ const make = Effect.gen(function* () {
           new Set(record.observationIds).size !== record.observationIds.length
         )
           return yield* error("body-selection-mismatch");
-        const latest = new Map((yield* list(job.id)).map((entry) => [entry.materialId, entry.id]));
+        const history = yield* list(job.id);
+        const materialHistory = new Map<string, C.SecretPreparationObservationV1[]>();
+        for (const entry of history) {
+          const entries = materialHistory.get(entry.materialId) ?? [];
+          entries.push(entry);
+          materialHistory.set(entry.materialId, entries);
+        }
+        // A concurrent sibling task may prepare the same bytes after this task. That later
+        // observation supersedes this one only if it belongs to this task (a revision of this
+        // task's own capture) or exposes a different masked view. An equivalent sibling view is
+        // still the exact prepared result, so the task may record it.
+        const superseded = (observation: C.SecretPreparationObservationV1) => {
+          const entries = materialHistory.get(observation.materialId) ?? [];
+          const index = entries.findIndex((entry) => entry.id === observation.id);
+          if (index < 0) return true;
+          return entries
+            .slice(index + 1)
+            .some(
+              (newer) =>
+                newer.taskId === observation.taskId ||
+                newer.state !== observation.state ||
+                newer.viewDigest !== observation.viewDigest,
+            );
+        };
         for (const id of record.observationIds) {
           const { observation } = yield* get(job.id, id);
           if (
             observation.policyDigest !== record.policyDigest ||
             observation.configurationDigest !== record.configurationDigest ||
             (observation.taskId !== null && observation.taskId !== task.id) ||
-            latest.get(observation.materialId) !== id
+            superseded(observation)
           )
             return yield* error("body-observation-mismatch");
           yield* originBytes(observation, job, task);

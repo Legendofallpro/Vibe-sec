@@ -228,8 +228,7 @@ const authorize = (
  * sequential; only separate candidates overlap. The durable store still enforces every aggregate
  * request, time, reserve and intervention limit, so this changes dispatch overlap alone.
  */
-// Sequential until concurrent input preparation is fixed (read-view-entry-invalid under overlap).
-export const MAX_CONCURRENT_CANDIDATE_CHAINS = 1;
+export const MAX_CONCURRENT_CANDIDATE_CHAINS = 2;
 const candidateGroups = (candidates: ReadonlyArray<C.Candidate>) => {
   const groups = new Map<string, C.Candidate[]>();
   for (const candidate of candidates) {
