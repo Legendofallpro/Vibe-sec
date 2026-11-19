@@ -9,6 +9,7 @@ import {
   normalizeRunSummary,
   renderComparisonHtml,
   renderComparisonMarkdown,
+  splitPlainClaims,
 } from "./demo-compare.ts";
 
 const fixture = (name: string): unknown =>
@@ -111,5 +112,23 @@ describe("demo comparison", () => {
       ),
     ).toBe(2);
     expect(countPlainClaims("")).toBe(0);
+  });
+});
+
+describe("splitPlainClaims formats", () => {
+  it("treats Issue headings and bold numbered items as separate claims", () => {
+    const output = [
+      "## Review",
+      "### Issue 1 — Possible 100× billing error",
+      "detail a",
+      "### Issue 2 — Unbounded seats",
+      "detail b",
+      "**3. Missing tests**",
+      "detail c",
+    ].join("\n");
+    const claims = splitPlainClaims(output);
+    expect(claims).toHaveLength(3);
+    expect(claims[0]).toContain("detail a");
+    expect(claims[2]).toContain("detail c");
   });
 });

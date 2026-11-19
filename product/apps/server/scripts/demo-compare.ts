@@ -152,8 +152,13 @@ const code = (value: string): string => `\`${value}\``;
  */
 export const splitPlainClaims = (output: string): ReadonlyArray<string> => {
   const lines = output.split(/\r?\n/);
+  // "### 1. …", "### Issue 1 — …" and "**1. …**" all open a numbered issue.
   const headingIndexes = lines.flatMap((line, index) =>
-    /^#{1,6}\s+\d+[.)]\s+\S/.test(line) ? [index] : [],
+    /^(?:#{1,6}\s+(?:issue\s+)?\d+\s*[.):\u2014-]|\*\*\s*(?:issue\s+)?\d+\s*[.):\u2014-])\s*\S/i.test(
+      line,
+    )
+      ? [index]
+      : [],
   );
   if (headingIndexes.length > 0)
     return headingIndexes.map((start, position) =>
