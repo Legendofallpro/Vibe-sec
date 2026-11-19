@@ -12,6 +12,7 @@ import { securityCoverageView } from "./security/CoverageView.ts";
 import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as Capabilities from "./ReviewCapabilityStore.ts";
 import * as Evidence from "./ManagedEvidence.ts";
+import * as Reproducing from "./ReproducingEvidence.ts";
 import * as Result from "./worker/VitestResult.ts";
 import * as Policy from "./EvidencePolicy.ts";
 import { handoffsFromEvents } from "./security/deep/DeepSecurityHandoff.ts";
@@ -478,6 +479,9 @@ const make = Effect.gen(function* () {
         const group = events.findLast(
           (event) => event.type === "candidate.grouped" && event.payload.findingId === candidate.id,
         );
+        const reproducingTest = decision
+          ? yield* Reproducing.fromDecision(store, job, decision)
+          : null;
         return {
           candidate,
           decision: decision ?? null,
@@ -488,6 +492,7 @@ const make = Effect.gen(function* () {
             challenge?.role === "challenge" ? (challenge.semanticAssessment ?? null) : null,
           protectionAssessment: yield* readProtectionAssessment(candidate),
           groupedCandidateIds: group?.payload.duplicateFindingIds ?? [],
+          ...(reproducingTest ? { reproducingTest } : {}),
         };
       }),
     );
@@ -1037,6 +1042,49 @@ const make = Effect.gen(function* () {
           ...(Array.isArray(decision?.limitations) ? decision.limitations.map(prose) : []),
           "",
         );
+        const reproducing = finding.reproducingTest as C.JsonObject | undefined;
+        if (reproducing) {
+          lines.push(
+            "#### Test the reviewer ran — fails on this change, passes before it",
+            `Test path: ${prose(reproducing.testPath ?? "not recorded")}.`,
+          );
+          const runtime = reproducing.runtime as C.JsonObject | null;
+          if (runtime) {
+            const command = runtime.command as string[] | null;
+            lines.push(
+              `Command: ${command ? command.map(prose).join(" ") : "not recorded"}.`,
+              `Runtime: Node ${prose(runtime.nodeVersion ?? "not recorded")}, Vitest ${prose(runtime.vitestVersion ?? "not recorded")}, image ${prose(runtime.imageId ?? "not recorded")}, ${prose(runtime.architecture ?? "not recorded")}.`,
+            );
+          } else lines.push("Command and runtime: not recorded.");
+          const writeOutcome = (label: string, value: C.JsonObject | null) => {
+            if (!value) {
+              lines.push(`${label}: not recorded.`);
+              return;
+            }
+            lines.push(
+              `${label}: ${prose(value.status)}${value.exitCode === null ? "" : ` (exit code ${prose(value.exitCode)})`}. Case: ${prose(value.testName)}. Observation: ${prose(value.observationId)}.`,
+            );
+            for (const failure of (value.failureMessages as string[] | undefined) ?? [])
+              lines.push(`Assertion: ${prose(failure)}`);
+          };
+          writeOutcome(
+            "Outcome on this change",
+            (reproducing.onChange as C.JsonObject | null) ?? null,
+          );
+          writeOutcome(
+            "Outcome on the base snapshot",
+            (reproducing.onBase as C.JsonObject | null) ?? null,
+          );
+          for (const reason of (reproducing.missing as string[] | undefined) ?? [])
+            lines.push(`Not recorded: ${prose(reason)}`);
+          if (typeof reproducing.testSource === "string")
+            lines.push(
+              "Recorded test source (secrets masked):",
+              ...literalBlock(reproducing.testSource, "text"),
+            );
+          else lines.push("Recorded test source: withheld or unavailable.");
+          lines.push("");
+        }
         writeRecord("Recorded finding and evidence references", finding);
         const protection = finding.protectionAssessment as C.JsonObject | null;
         if (protection) {

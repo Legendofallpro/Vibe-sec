@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as C from "@t3tools/contracts";
 import * as Policy from "./EvidencePolicy.ts";
+import * as Projection from "./FindingProjection.ts";
 import * as Reports from "./ReportRenderer.ts";
 import * as Source from "./SourceAccess.ts";
 import * as Tools from "./runners/ReviewTools.ts";
@@ -52,6 +53,7 @@ const fixture = async (
     retainBaseDocument?: boolean;
     type?: C.Candidate["type"];
     interpretation?: C.SemanticAssessment["interpretation"];
+    testText?: string;
   } = {},
 ) => {
   const rig = await makeReviewRig();
@@ -190,10 +192,11 @@ const fixture = async (
     const content = {
       path: "check.test.ts",
       text:
+        options.testText ??
         "import { expect, test } from 'vitest'; test('empty returns array', () => expect(empty()).toEqual([]));" +
-        (controlCases
-          ? "test('known array passes oracle', () => expect([]).toEqual([])); test('known null is detected', () => expect(() => expect(null).toEqual([])).toThrow());"
-          : ""),
+          (controlCases
+            ? "test('known array passes oracle', () => expect([]).toEqual([])); test('known null is detected', () => expect(() => expect(null).toEqual([])).toThrow());"
+            : ""),
     };
     const sourceId = Schema.decodeUnknownSync(C.ArtifactId)(`check-source-${suffix}`);
     await rig.run(
@@ -471,6 +474,28 @@ const fixture = async (
         Effect.provideService(Policy.EvidenceReview, { reviewId: job.id }),
       ),
     );
+  const render = (format: "json" | "markdown") =>
+    rig.run(
+      Effect.gen(function* () {
+        const renderer = yield* Reports.ReportRenderer;
+        return yield* renderer.render(job, format);
+      }).pipe(
+        Effect.provide(
+          Reports.layer.pipe(
+            Layer.provide(Configuration.layer),
+            Layer.provide(PreparationRig.legacyReportStoreLayer),
+            Layer.provide(CapabilityStore.layer.pipe(Layer.provide(Configuration.layer))),
+          ),
+        ),
+      ),
+    );
+  const project = (observationIds = observations.map((item) => item.id)) =>
+    rig.run(
+      Effect.gen(function* () {
+        const projection = yield* Projection.FindingProjection;
+        return yield* projection.apply(job.id, job.snapshotId, observationIds);
+      }).pipe(Effect.provide(Projection.layer)),
+    );
   return {
     rig,
     job,
@@ -484,6 +509,8 @@ const fixture = async (
     assessment,
     publication,
     decide,
+    render,
+    project,
   };
 };
 
@@ -1120,6 +1147,128 @@ describe("evidence meanings", () => {
         severity: "low",
         observationIds: ["observation-continuing-base", "observation-continuing-current"],
       });
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("reproduced_finding_exports_the_recorded_test_with_both_outcomes", async () => {
+    const test = await fixture({ registered: true, interpretation: "supports_claim" });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "handoff-base");
+      await test.check(test.job.snapshotId, false, "handoff-current");
+      await test.completeRoles();
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Reproduced regression");
+      await test.rig.run(test.rig.store.putDecision(test.job.id, decision));
+      const json = JSON.parse((await test.render("json")).content) as {
+        findings: C.JsonObject[];
+      };
+      const block = json.findings[0]!.reproducingTest as C.ReproducingTest;
+      expect(block.testPath).toBe("check.test.ts");
+      expect(block.testSource).toContain("expect(empty()).toEqual([])");
+      expect(block.runtime).toMatchObject({
+        command: ["node", "/opt/review/run.mjs", "check"],
+        nodeVersion: "v24.13.1",
+        vitestVersion: "4.0.18",
+        architecture: "arm64",
+      });
+      expect(block.onChange).toMatchObject({
+        status: "failed",
+        testName: "empty returns array",
+        failureMessages: ["expected null to deeply equal []"],
+        snapshotId: test.job.snapshotId,
+      });
+      expect(block.onBase).toMatchObject({
+        status: "passed",
+        testName: "empty returns array",
+        snapshotId: test.job.baseSnapshotId,
+      });
+      expect(block.missing).toEqual([]);
+      const markdown = (await test.render("markdown")).content;
+      expect(markdown).toContain("Test the reviewer ran — fails on this change, passes before it");
+      expect(markdown).toContain("Outcome on this change: failed");
+      expect(markdown).toContain("Outcome on the base snapshot: passed");
+      expect(markdown).toContain("Recorded test source (secrets masked)");
+      const [view] = await test.project();
+      expect(view!.reproducingTest).toEqual(block);
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("inconclusive_finding_has_no_reproducing_test_block", async () => {
+    const test = await fixture({ registered: true });
+    try {
+      await test.check(test.job.snapshotId, false, "inconclusive");
+      await test.completeRoles();
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Inconclusive");
+      await test.rig.run(test.rig.store.putDecision(test.job.id, decision));
+      const json = JSON.parse((await test.render("json")).content) as {
+        findings: C.JsonObject[];
+      };
+      expect(json.findings[0]).not.toHaveProperty("reproducingTest");
+      expect((await test.render("markdown")).content).not.toContain("Test the reviewer ran");
+      const [view] = await test.project();
+      expect(view!.reproducingTest).toBeUndefined();
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("missing_recorded_test_source_is_reported_instead_of_omitted", async () => {
+    const test = await fixture({ registered: true, interpretation: "supports_claim" });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "missing-base");
+      await test.check(test.job.snapshotId, false, "missing-current");
+      await test.completeRoles();
+      const decision = await test.decide();
+      await test.rig.run(test.rig.store.putDecision(test.job.id, decision));
+      for (const observation of test.observations)
+        await test.rig.run(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) =>
+              sql`DELETE FROM review_artifacts WHERE id = ${observation.request.sourceArtifactId}`,
+          ),
+        );
+      const json = JSON.parse((await test.render("json")).content) as {
+        findings: C.JsonObject[];
+      };
+      const block = json.findings[0]!.reproducingTest as C.ReproducingTest;
+      expect(block).toBeDefined();
+      expect(block.testSource).toBeNull();
+      expect(block.onChange).toBeNull();
+      expect(block.missing.join(" ")).toContain("unavailable or withheld");
+      expect((await test.render("markdown")).content).toContain(
+        "Recorded test source: withheld or unavailable.",
+      );
+      const [view] = await test.project();
+      expect(view!.reproducingTest?.missing).toEqual(block.missing);
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("secrets_in_recorded_test_source_stay_masked", async () => {
+    const secret = "sk-live-secret-token-value";
+    const test = await fixture({
+      registered: true,
+      interpretation: "supports_claim",
+      testText: `const token = "${secret}";\nimport { expect, test } from 'vitest'; test('empty returns array', () => expect(empty()).toEqual([]));`,
+    });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "secret-base");
+      await test.check(test.job.snapshotId, false, "secret-current");
+      await test.completeRoles();
+      const decision = await test.decide();
+      await test.rig.run(test.rig.store.putDecision(test.job.id, decision));
+      const exported = (await test.render("json")).content;
+      expect(exported).not.toContain(secret);
+      const block = (JSON.parse(exported) as { findings: C.JsonObject[] }).findings[0]!
+        .reproducingTest as C.ReproducingTest;
+      expect(block.testSource).toContain("[redacted]");
+      expect(block.testSource).not.toContain(secret);
+      const [view] = await test.project();
+      expect(view!.reproducingTest?.testSource).toContain("[redacted]");
+      expect(view!.reproducingTest?.testSource).not.toContain(secret);
     } finally {
       await test.rig.dispose();
     }

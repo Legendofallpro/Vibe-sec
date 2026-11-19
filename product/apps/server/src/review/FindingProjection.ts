@@ -2,9 +2,9 @@ import * as NodeCrypto from "node:crypto";
 import { Context, Effect, Layer, Option, Schema } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as C from "@t3tools/contracts";
-import * as F from "../../../../packages/contracts/src/review/freshness.ts";
 import * as Store from "./ReviewStore.ts";
 import * as Protection from "./specialist/ProtectionInvestigator.ts";
+import * as Reproducing from "./ReproducingEvidence.ts";
 import * as Result from "./worker/VitestResult.ts";
 
 const Identity = Schema.Struct({
@@ -15,7 +15,7 @@ const Identity = Schema.Struct({
   requirementIds: Schema.Array(Schema.String),
 });
 const Entry = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("revision"), revision: F.FindingRevision }),
+  Schema.Struct({ kind: Schema.Literal("revision"), revision: C.FindingRevision }),
   Schema.Struct({ kind: Schema.Literal("dismissal"), dismissed: Schema.Boolean }),
 ]);
 const denied = () =>
@@ -42,7 +42,7 @@ const relevantInputs = (snapshot: C.SourceSnapshot) => ({
 export const assessSnapshotApplicability = (
   original: C.SourceSnapshot,
   target: C.SourceSnapshot,
-): F.FindingApplicability => {
+): C.FindingApplicability => {
   if (
     !original.requirementsDigest ||
     !original.configDigest ||
@@ -59,23 +59,23 @@ export class FindingProjection extends Context.Service<
       reviewId: C.ReviewId,
       snapshotId: C.SnapshotId,
       observations: ReadonlyArray<C.ObservationId>,
-    ) => Effect.Effect<ReadonlyArray<F.FindingView>, C.ReviewError>;
+    ) => Effect.Effect<ReadonlyArray<C.FindingView>, C.ReviewError>;
     readonly list: (
       repositoryId: string,
-    ) => Effect.Effect<ReadonlyArray<F.FindingView>, C.ReviewError>;
+    ) => Effect.Effect<ReadonlyArray<C.FindingView>, C.ReviewError>;
     readonly assessApplicability: (
       findingId: C.FindingId,
       snapshotId: C.SnapshotId,
-    ) => Effect.Effect<F.FindingApplicability, C.ReviewError>;
+    ) => Effect.Effect<C.FindingApplicability, C.ReviewError>;
     readonly correct: (
       findingId: C.FindingId,
       reason: string,
       observationIds: ReadonlyArray<C.ObservationId>,
-    ) => Effect.Effect<F.FindingView, C.ReviewError>;
+    ) => Effect.Effect<C.FindingView, C.ReviewError>;
     readonly setDismissed: (
       findingId: C.FindingId,
       dismissed: boolean,
-    ) => Effect.Effect<F.FindingView, C.ReviewError>;
+    ) => Effect.Effect<C.FindingView, C.ReviewError>;
   }
 >()("t3/review/FindingProjection") {}
 
@@ -93,7 +93,7 @@ const make = Effect.gen(function* () {
   const equivalent = Effect.fnUntraced(function* (
     originalId: C.SnapshotId,
     targetId: C.SnapshotId,
-  ): Effect.fn.Return<F.FindingApplicability, C.ReviewError> {
+  ): Effect.fn.Return<C.FindingApplicability, C.ReviewError> {
     const original = yield* store.getSnapshot(originalId);
     const target = yield* store.getSnapshot(targetId);
     if (!original || !target) return "unknown";
@@ -114,8 +114,8 @@ const make = Effect.gen(function* () {
     if (!latest) return yield* denied();
     const target = targetId ?? latest.snapshotId;
     // A delayed historical completion cannot hide an already applicable decision.
-    let applicable: F.FindingRevision | undefined;
-    let applicability: F.FindingApplicability = "historical";
+    let applicable: C.FindingRevision | undefined;
+    let applicability: C.FindingApplicability = "historical";
     for (const revision of revisions) {
       const state = yield* equivalent(revision.snapshotId, target);
       if (state === "current") {
@@ -170,6 +170,22 @@ const make = Effect.gen(function* () {
         if (Option.isSome(decoded)) protection = decoded.value;
       }
     }
+    // Only a reproduced decision carries a hand-off block, and only from observations it cites.
+    let reproducingTest: C.ReproducingTest | undefined;
+    if (applicable && Reproducing.isReproducedState(applicable.decision.evidenceState)) {
+      const job = yield* store.get(applicable.reviewId);
+      const built = job
+        ? yield* Reproducing.fromDecision(store, job, applicable.decision)
+        : ({
+            testPath: null,
+            testSource: null,
+            runtime: null,
+            onChange: null,
+            onBase: null,
+            missing: ["The recorded review for this reproducing test is unavailable."],
+          } satisfies C.ReproducingTest);
+      if (built) reproducingTest = built;
+    }
     return {
       id,
       relatedFindingIds,
@@ -179,7 +195,8 @@ const make = Effect.gen(function* () {
       currentObservationIds,
       currentDecision: applicable?.decision ?? null,
       ...(protection ? { protection } : {}),
-    } satisfies F.FindingView;
+      ...(reproducingTest ? { reproducingTest } : {}),
+    } satisfies C.FindingView;
   });
   const append = (id: C.FindingId, key: string, entry: typeof Entry.Type) =>
     sql`INSERT INTO review_finding_history (finding_id, entry_key, body) VALUES (${id}, ${key}, ${Result.canonicalJson(entry)})`;
