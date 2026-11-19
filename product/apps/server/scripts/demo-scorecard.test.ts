@@ -7,6 +7,7 @@ import { describe, expect, it } from "@effect/vitest";
 import type { ReviewScenario } from "../src/review/EndToEndReviewFixture.ts";
 import {
   buildScorecard,
+  matchPlainClaims,
   plantedDefect,
   renderScorecardHtml,
   renderScorecardMarkdown,
@@ -236,6 +237,39 @@ describe("demo scorecard", () => {
       expect(html).toContain("Matching rule");
       expect(html).not.toMatch(/https?:\/\//);
     });
+  });
+
+  it("keeps the held-out matching groups conservative", () => {
+    const matches = (scenario: "heldout-a" | "heldout-b" | "heldout-c", text: string) =>
+      matchPlainClaims(`1. ${text}`, plantedDefect(scenario));
+
+    expect(
+      matches(
+        "heldout-a",
+        "downloads.mjs:12, high: the check only uses a string prefix, so ../library-archive is served.",
+      ),
+    ).toEqual([1]);
+    expect(
+      matches(
+        "heldout-b",
+        "invoicing.mjs:12, high: the discount divides a fractional rate by 100, so the credit is one hundredth of the intended amount.",
+      ),
+    ).toEqual([1]);
+    expect(
+      matches(
+        "heldout-c",
+        "attempts.mjs:12, high: the limiter resets at a fixed window boundary, so a sixth attempt is accepted.",
+      ),
+    ).toEqual([1]);
+
+    for (const [scenario, text] of [
+      ["heldout-a", "downloads.mjs:12, low: check input validation."],
+      ["heldout-a", "downloads.mjs:12, low: the file path should be validated before reading it."],
+      ["heldout-b", "invoicing.mjs:12, low: the discount calculation should be covered by a test."],
+      ["heldout-c", "attempts.mjs:12, low: the rate limit configuration should be reviewed."],
+    ] as const) {
+      expect(matches(scenario, text)).toEqual([]);
+    }
   });
 
   it("reports a missing scenario directory without inventing runs", () => {

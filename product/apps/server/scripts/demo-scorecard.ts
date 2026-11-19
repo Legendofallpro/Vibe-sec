@@ -263,6 +263,87 @@ const DEFECT_SIGNATURES: Record<
       },
     ],
   },
+  "heldout-a": {
+    summary:
+      "The download reader accepts any resolved target whose string starts with the library directory, so a sibling directory with the same prefix is served.",
+    groups: [
+      {
+        label: "names the download path handling",
+        phrases: [
+          "download",
+          "requested name",
+          "file path",
+          "readfile",
+          "document reader",
+          "target",
+        ],
+      },
+      {
+        label: "names the prefix comparison or sibling escape",
+        phrases: [
+          "startswith",
+          "string prefix",
+          "prefix",
+          "sibling",
+          "separator",
+          "path.sep",
+          "path separator",
+          "concatenat",
+          "traversal",
+        ],
+      },
+    ],
+  },
+  "heldout-b": {
+    summary:
+      "The invoice treats the plan's fractional discount rate as a percentage, so the discount is applied at one hundredth of its intended scale.",
+    groups: [
+      {
+        label: "names the discount arithmetic",
+        phrases: ["discount", "rate", "invoice", "plan price", "subtotal"],
+      },
+      {
+        label: "names the fraction-versus-percent scaling",
+        phrases: [
+          "percent",
+          "percentage",
+          "fraction",
+          "decimal",
+          "divide",
+          "divides",
+          "divided",
+          "by 100",
+          "0.15",
+          "0.05",
+        ],
+      },
+    ],
+  },
+  "heldout-c": {
+    summary:
+      "The limiter resets an account's count at a fixed window boundary, so more than five attempts are accepted inside fifteen minutes.",
+    groups: [
+      {
+        label: "names the sign-in attempt limit",
+        phrases: ["limit", "throttl", "attempt", "sign-in", "sign in", "rate"],
+      },
+      {
+        label: "names the fixed-window reset or boundary burst",
+        phrases: [
+          "reset",
+          "fixed window",
+          "fixed-window",
+          "boundary",
+          "burst",
+          "sliding",
+          "resetat",
+          "rolls over",
+          "roll over",
+          "expires",
+        ],
+      },
+    ],
+  },
 };
 
 /**

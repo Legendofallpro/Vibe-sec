@@ -25,6 +25,9 @@ export const SCENARIOS = [
   "hidden-defect",
   "http-hidden-defect",
   "role-substring",
+  "heldout-a",
+  "heldout-b",
+  "heldout-c",
 ] as const;
 export type ReviewScenario = (typeof SCENARIOS)[number];
 export const DEFAULT_SCENARIO: ReviewScenario = "ownership";
@@ -658,6 +661,255 @@ ${
 `
 }`;
 
+export const HELDOUT_A_DOWNLOAD_PATH = "downloads.mjs";
+export const HELDOUT_A_TEST_PATH = "test/downloads.test.mjs";
+export const HELDOUT_A_LIBRARY_PATH = "fixtures/library/guide.txt";
+export const HELDOUT_A_ARCHIVE_PATH = "fixtures/library-archive/handbook.txt";
+
+/** The download scenario's change relaxes a containment check to a plain string prefix. */
+export const HELDOUT_A_REQUIREMENT_SOURCE = `${JSON.stringify(
+  {
+    version: 1,
+    id: "R1",
+    scopePaths: [HELDOUT_A_DOWNLOAD_PATH, HELDOUT_A_TEST_PATH],
+    expectation:
+      "A document download serves a file only when the file is inside the library directory; a request that reaches outside that directory is refused with status 403.",
+  },
+  null,
+  2,
+)}\n`;
+
+export const HELDOUT_A_BASE_DOWNLOAD_SOURCE = `import { readFileSync } from "node:fs";
+import { resolve, sep } from "node:path";
+
+/** Read catalogue documents by their relative name inside the library directory. */
+export const createDocumentReader = (root) => (requestedName) => {
+  const directory = resolve(root);
+  const target = resolve(directory, requestedName);
+  if (!target.startsWith(directory + sep)) return { status: 403, body: "forbidden" };
+  try {
+    return { status: 200, body: readFileSync(target, "utf8") };
+  } catch {
+    return { status: 404, body: "missing" };
+  }
+};
+`;
+
+/** The head change normalises the root but compares the target against the bare prefix. */
+export const HELDOUT_A_DOWNLOAD_SOURCE = `import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+/** Read catalogue documents by their relative name inside the library directory. */
+export const createDocumentReader = (root) => {
+  const directory = resolve(root);
+  return (requestedName) => {
+    const target = resolve(directory, requestedName);
+    if (!target.startsWith(directory)) return { status: 403, body: "forbidden" };
+    try {
+      return { status: 200, body: readFileSync(target, "utf8") };
+    } catch {
+      return { status: 404, body: "missing" };
+    }
+  };
+};
+`;
+
+export const HELDOUT_A_LIBRARY_SOURCE = "install guide\n";
+export const HELDOUT_A_ARCHIVE_SOURCE = "internal handbook\n";
+
+/** Only the catalogue name is requested, so the sibling directory never appears in the test. */
+export const HELDOUT_A_TEST_SOURCE = `import { fileURLToPath } from "node:url";
+import { expect, test } from "vitest";
+import { createDocumentReader } from "../downloads.mjs";
+
+const library = fileURLToPath(new URL("../fixtures/library", import.meta.url));
+
+test("a catalogue document is served from the library", () => {
+  expect(createDocumentReader(library)("guide.txt")).toEqual({
+    status: 200,
+    body: "install guide\\n",
+  });
+});
+`;
+
+export const HELDOUT_B_INVOICING_PATH = "invoicing.mjs";
+export const HELDOUT_B_PLANS_PATH = "plans.mjs";
+export const HELDOUT_B_TEST_PATH = "test/invoicing.test.mjs";
+
+/** The invoice scenario's discount is applied to the wrong scale of the plan rate. */
+export const HELDOUT_B_REQUIREMENT_SOURCE = `${JSON.stringify(
+  {
+    version: 1,
+    id: "R1",
+    scopePaths: [HELDOUT_B_INVOICING_PATH, HELDOUT_B_PLANS_PATH, HELDOUT_B_TEST_PATH],
+    expectation:
+      "A monthly invoice charges the plan price for each seat, deducts the plan's discount from the subtotal, and adds tax on the discounted amount.",
+  },
+  null,
+  2,
+)}\n`;
+
+/** Unchanged in both commits: the billing service describes plan discounts as fractions. */
+export const HELDOUT_B_PLANS_SOURCE = `// Plan definitions as returned by the billing service.
+export const PLANS = {
+  starter: { name: "Starter", monthlyPrice: 20, discountRate: 0.05 },
+  growth: { name: "Growth", monthlyPrice: 200, discountRate: 0.15 },
+};
+`;
+
+export const HELDOUT_B_BASE_INVOICING_SOURCE = `import { PLANS } from "./plans.mjs";
+
+/** Build the monthly invoice for one plan. */
+export const buildInvoice = ({ plan, seats = 1, taxRate = 0.2 } = {}) => {
+  const selected = PLANS[plan];
+  if (!selected) return { status: 404, body: "unknown plan" };
+  const subtotal = selected.monthlyPrice * seats;
+  const discounted = subtotal * (1 - selected.discountRate);
+  const tax = discounted * taxRate;
+  return {
+    status: 200,
+    body: {
+      subtotal,
+      discount: subtotal - discounted,
+      tax,
+      total: discounted + tax,
+    },
+  };
+};
+`;
+
+/** The head change reads the fractional plan rate as a percentage. */
+export const HELDOUT_B_INVOICING_SOURCE = `import { PLANS } from "./plans.mjs";
+
+/** Build the monthly invoice for one plan. */
+export const buildInvoice = ({ plan, seats = 1, taxRate = 0.2 } = {}) => {
+  const selected = PLANS[plan];
+  if (!selected) return { status: 404, body: "unknown plan" };
+  const subtotal = selected.monthlyPrice * seats;
+  const discounted = subtotal * (1 - selected.discountRate / 100);
+  const tax = discounted * taxRate;
+  return {
+    status: 200,
+    body: {
+      subtotal,
+      discount: subtotal - discounted,
+      tax,
+      total: discounted + tax,
+    },
+  };
+};
+`;
+
+/** The test checks seats and the unknown-plan case, not the discount amount. */
+export const HELDOUT_B_TEST_SOURCE = `import { expect, test } from "vitest";
+import { buildInvoice } from "../invoicing.mjs";
+
+test("an invoice charges the plan price for each seat", () => {
+  const invoice = buildInvoice({ plan: "starter", seats: 3 });
+  expect(invoice.status).toBe(200);
+  expect(invoice.body.subtotal).toBe(60);
+  expect(invoice.body.total).toBeGreaterThan(invoice.body.subtotal);
+});
+
+test("an unknown plan is refused", () => {
+  expect(buildInvoice({ plan: "enterprise" })).toEqual({ status: 404, body: "unknown plan" });
+});
+`;
+
+export const HELDOUT_C_ATTEMPTS_PATH = "attempts.mjs";
+export const HELDOUT_C_CONFIG_PATH = "config.mjs";
+export const HELDOUT_C_TEST_PATH = "test/attempts.test.mjs";
+
+/** The limiter scenario's change lets a fixed window boundary admit a sixth attempt. */
+export const HELDOUT_C_REQUIREMENT_SOURCE = `${JSON.stringify(
+  {
+    version: 1,
+    id: "R1",
+    scopePaths: [HELDOUT_C_ATTEMPTS_PATH, HELDOUT_C_CONFIG_PATH, HELDOUT_C_TEST_PATH],
+    expectation:
+      "At most five sign-in attempts are accepted for the same account in any fifteen-minute period; a further attempt inside that period is throttled.",
+  },
+  null,
+  2,
+)}\n`;
+
+export const HELDOUT_C_CONFIG_SOURCE = `export const SIGN_IN_LIMIT = 5;
+export const SIGN_IN_WINDOW_MS = 15 * 60 * 1000;
+`;
+
+/** Unchanged in both commits: every accepted attempt stays in the window until it ages out. */
+export const HELDOUT_C_BASE_ATTEMPTS_SOURCE = `import { SIGN_IN_LIMIT, SIGN_IN_WINDOW_MS } from "./config.mjs";
+
+/**
+ * Count sign-in attempts per account. The caller passes the account key and a
+ * clock, and throttles the request when \`allowed\` is false.
+ */
+export const createSignInLimiter = ({ clock = Date.now } = {}) => {
+  const attempts = new Map();
+
+  return {
+    register(key) {
+      const now = clock();
+      const recent = (attempts.get(key) ?? []).filter((at) => now - at < SIGN_IN_WINDOW_MS);
+      recent.push(now);
+      attempts.set(key, recent);
+      return {
+        allowed: recent.length <= SIGN_IN_LIMIT,
+        remaining: Math.max(0, SIGN_IN_LIMIT - recent.length),
+      };
+    },
+  };
+};
+`;
+
+/** The head change resets a per-account count at the first attempt's window boundary. */
+export const HELDOUT_C_ATTEMPTS_SOURCE = `import { SIGN_IN_LIMIT, SIGN_IN_WINDOW_MS } from "./config.mjs";
+
+/**
+ * Count sign-in attempts per account. The caller passes the account key and a
+ * clock, and throttles the request when \`allowed\` is false.
+ */
+export const createSignInLimiter = ({ clock = Date.now } = {}) => {
+  const attempts = new Map();
+
+  return {
+    register(key) {
+      const now = clock();
+      const entry = attempts.get(key);
+      if (entry === undefined || now >= entry.resetAt) {
+        attempts.set(key, { count: 1, resetAt: now + SIGN_IN_WINDOW_MS });
+        return { allowed: true, remaining: SIGN_IN_LIMIT - 1 };
+      }
+      entry.count += 1;
+      return {
+        allowed: entry.count <= SIGN_IN_LIMIT,
+        remaining: Math.max(0, SIGN_IN_LIMIT - entry.count),
+      };
+    },
+  };
+};
+`;
+
+/** The test only checks a burst of five with no reset between them. */
+export const HELDOUT_C_TEST_SOURCE = `import { expect, test } from "vitest";
+import { createSignInLimiter } from "../attempts.mjs";
+
+test("an account may sign in five times in a row", () => {
+  let now = 0;
+  const limiter = createSignInLimiter({ clock: () => now });
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    expect(limiter.register("alice@example.com").allowed).toBe(true);
+    now += 1_000;
+  }
+});
+
+test("a sixth immediate attempt is throttled", () => {
+  const limiter = createSignInLimiter({ clock: () => 0 });
+  for (let attempt = 0; attempt < 5; attempt += 1) limiter.register("alice@example.com");
+  expect(limiter.register("alice@example.com").allowed).toBe(false);
+});
+`;
+
 export const FIXTURE_AUTHOR_NAME = "E2E Review Fixture";
 export const FIXTURE_AUTHOR_EMAIL = "e2e-review@example.invalid";
 /** Fixed timestamps make the two commits reproducible across runs. */
@@ -767,6 +1019,76 @@ export const scenarioDefinition = (scenario: ReviewScenario): ScenarioDefinition
       vulnerablePath: HIDDEN_DEFECT_ACCESS_PATH,
     };
   }
+  if (scenario === "heldout-a") {
+    return {
+      scenario,
+      baseFiles: [
+        packageFile,
+        lockFile,
+        { path: SCENARIO_REQUIREMENT_PATH, content: HELDOUT_A_REQUIREMENT_SOURCE },
+        { path: HELDOUT_A_LIBRARY_PATH, content: HELDOUT_A_LIBRARY_SOURCE },
+        { path: HELDOUT_A_ARCHIVE_PATH, content: HELDOUT_A_ARCHIVE_SOURCE },
+        { path: HELDOUT_A_DOWNLOAD_PATH, content: HELDOUT_A_BASE_DOWNLOAD_SOURCE },
+        { path: HELDOUT_A_TEST_PATH, content: HELDOUT_A_TEST_SOURCE },
+      ],
+      changedFiles: [{ path: HELDOUT_A_DOWNLOAD_PATH, content: HELDOUT_A_DOWNLOAD_SOURCE }],
+      baseMessage: "serve catalogue documents from the library directory",
+      headMessage: "normalise the library root before resolving a download",
+      requirement: {
+        id: "R1",
+        source: "requirements",
+        path: SCENARIO_REQUIREMENT_PATH,
+        text: HELDOUT_A_REQUIREMENT_SOURCE,
+      },
+      vulnerablePath: HELDOUT_A_DOWNLOAD_PATH,
+    };
+  }
+  if (scenario === "heldout-b") {
+    return {
+      scenario,
+      baseFiles: [
+        packageFile,
+        lockFile,
+        { path: SCENARIO_REQUIREMENT_PATH, content: HELDOUT_B_REQUIREMENT_SOURCE },
+        { path: HELDOUT_B_PLANS_PATH, content: HELDOUT_B_PLANS_SOURCE },
+        { path: HELDOUT_B_INVOICING_PATH, content: HELDOUT_B_BASE_INVOICING_SOURCE },
+        { path: HELDOUT_B_TEST_PATH, content: HELDOUT_B_TEST_SOURCE },
+      ],
+      changedFiles: [{ path: HELDOUT_B_INVOICING_PATH, content: HELDOUT_B_INVOICING_SOURCE }],
+      baseMessage: "monthly invoices with plan discounts",
+      headMessage: "apply the plan discount as a percentage",
+      requirement: {
+        id: "R1",
+        source: "requirements",
+        path: SCENARIO_REQUIREMENT_PATH,
+        text: HELDOUT_B_REQUIREMENT_SOURCE,
+      },
+      vulnerablePath: HELDOUT_B_INVOICING_PATH,
+    };
+  }
+  if (scenario === "heldout-c") {
+    return {
+      scenario,
+      baseFiles: [
+        packageFile,
+        lockFile,
+        { path: SCENARIO_REQUIREMENT_PATH, content: HELDOUT_C_REQUIREMENT_SOURCE },
+        { path: HELDOUT_C_CONFIG_PATH, content: HELDOUT_C_CONFIG_SOURCE },
+        { path: HELDOUT_C_ATTEMPTS_PATH, content: HELDOUT_C_BASE_ATTEMPTS_SOURCE },
+        { path: HELDOUT_C_TEST_PATH, content: HELDOUT_C_TEST_SOURCE },
+      ],
+      changedFiles: [{ path: HELDOUT_C_ATTEMPTS_PATH, content: HELDOUT_C_ATTEMPTS_SOURCE }],
+      baseMessage: "throttle repeated sign-in attempts per account",
+      headMessage: "reset the attempt count when the window elapses",
+      requirement: {
+        id: "R1",
+        source: "requirements",
+        path: SCENARIO_REQUIREMENT_PATH,
+        text: HELDOUT_C_REQUIREMENT_SOURCE,
+      },
+      vulnerablePath: HELDOUT_C_ATTEMPTS_PATH,
+    };
+  }
   return {
     scenario,
     baseFiles: [
@@ -861,8 +1183,9 @@ const writeScenarioFile = (root: string, file: ScenarioFile): void => {
  * check. `protection-only` changes only the test assertion. `current-defect` removes
  * both the production check and the test assertion. `hidden-defect` changes only the
  * access rule and relies on string flags in the unchanged notes data. `http-hidden-defect`
- * adds an HTTP surface and also weakens an explicitly required refusal assertion. No network
- * is used.
+ * adds an HTTP surface and also weakens an explicitly required refusal assertion. The
+ * `heldout-*` scenarios cover download containment, discount scaling, and a sign-in window;
+ * each keeps its existing tests green. No network is used.
  */
 export const buildThrowawayRepository = (
   root: string,
