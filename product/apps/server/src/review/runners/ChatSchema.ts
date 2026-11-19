@@ -60,12 +60,16 @@ const optionalShapes = () => {
   if (!Array.isArray(semantic.anyOf)) throw unsupported();
   const assessment = semantic.anyOf.find((node) => object(node).type === "object");
   const controls = object(object(assessment).properties).controls;
+  const objections = object(challenge.objections);
+  const objection = object(object(objections.items).properties);
   return new Map<string, C.JsonObject[string]>([
     ["discovery:/candidates/*/semanticLocation", anchor!],
     ["undefined:/semanticLocation", anchor!],
     ["investigation:/impactAssessment", investigation.impactAssessment!],
     ["challenge:/semanticAssessment", challenge.semanticAssessment!],
     ["challenge:/semanticAssessment/controls", controls!],
+    ["challenge:/narrowedClaim", challenge.narrowedClaim!],
+    ["challenge:/objections/*/classification", objection.classification!],
   ]);
 };
 

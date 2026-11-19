@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import * as Store from "./ReviewStore.ts";
 import * as Source from "./SourceAccess.ts";
 import * as Evidence from "./ManagedEvidence.ts";
+import * as Narrowed from "./NarrowedClaim.ts";
 import * as Tools from "./runners/ReviewTools.ts";
 import * as Result from "./worker/VitestResult.ts";
 
@@ -629,12 +630,47 @@ const make = Effect.gen(function* () {
       limitations.push(
         "Check inputs, setup and meaning are fallible model judgments; an assertion locator is not proof that an assertion ran correctly.",
       );
+    const claimObservations = relevant.map((item) => ({
+      observationId: item.observation.id,
+      sourcePath: item.result.source.path,
+      sourceText: item.sourceText,
+      tests: item.result.tests.tests.map((test) => ({
+        file: test.file,
+        name: test.name,
+        failureMessages: test.failureMessages,
+      })),
+    }));
+    const validNarrowed = challenges.flatMap((artifact) => {
+      const claim = artifact.narrowedClaim ?? null;
+      if (!claim) return [];
+      const validation = Narrowed.validateNarrowedClaim({
+        candidate,
+        assessment: artifact.semanticAssessment ?? null,
+        objections: artifact.objections,
+        narrowedClaim: claim,
+        observations: claimObservations,
+      });
+      if (!validation.valid) {
+        limitations.push(`A narrowed claim was rejected: ${validation.reason}`);
+        return [];
+      }
+      return [{ artifact, claim }];
+    });
+    if (validNarrowed.length > 1)
+      limitations.push("More than one challenge supplied a narrowed claim.");
+    const narrowedClaim = validNarrowed.length === 1 ? validNarrowed[0]!.claim : null;
+    const unresolvedObjections = challenges.some(
+      (artifact) =>
+        artifact.objections.length > 0 &&
+        !validNarrowed.some((entry) => entry.artifact === artifact),
+    );
     const materialConflict =
       candidate.type === "requirement_conflict" ||
       investigations.some(
         (artifact) => artifact.conflicts.length > 0 || artifact.assumptions.length > 0,
       ) ||
-      challenges.some((artifact) => artifact.objections.length > 0) ||
+      unresolvedObjections ||
+      validNarrowed.length > 1 ||
       assessment?.interpretation === "unresolved" ||
       applicability.some((item) => item.state === "conflict");
     let state: C.EvidenceState = "Inconclusive";
@@ -829,6 +865,15 @@ const make = Effect.gen(function* () {
           "No complete bound semantic assessment establishes the claimed violation.",
         );
     }
+    const publishedClaim =
+      narrowedClaim &&
+      (state === "Reproduced regression" || state === "Reproduced requirement violation")
+        ? narrowedClaim
+        : null;
+    if (publishedClaim)
+      limitations.push(
+        "The published claim is narrowed to the cited executed checks; the original recorded claim is retained.",
+      );
     return {
       findingId: candidate.id,
       type: candidate.type,
@@ -837,6 +882,14 @@ const make = Effect.gen(function* () {
       requirementIds: [...requirementIds],
       observationIds: relevant.map((item) => item.observation.id),
       limitations: [...new Set(limitations)],
+      ...(publishedClaim
+        ? {
+            narrowedClaim: {
+              text: publishedClaim.text,
+              observationIds: [...publishedClaim.observationIds],
+            },
+          }
+        : {}),
     } satisfies C.FindingDecision;
   });
   return EvidencePolicy.of({ decide });

@@ -16,6 +16,9 @@ import * as Tools from "./runners/ReviewTools.ts";
 import * as Result from "./worker/VitestResult.ts";
 import { makeReviewRig } from "./testkit/ReviewRig.ts";
 
+type ChallengeArtifact = Extract<C.RoleArtifact, { readonly role: "challenge" }>;
+const decodeObservationId = Schema.decodeUnknownSync(C.ObservationId);
+
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const output = (text: string) => ({ text, bytes: Buffer.byteLength(text), truncated: false });
 const environment = Schema.decodeUnknownSync(Result.RuntimeEnvironment)({
@@ -388,6 +391,10 @@ const fixture = async (
     semanticAssessment: C.SemanticAssessment | null = options.interpretation
       ? assessment(options.interpretation)
       : null,
+    challengeOptions?: {
+      objections?: ChallengeArtifact["objections"];
+      narrowedClaim?: NonNullable<ChallengeArtifact["narrowedClaim"]>;
+    },
   ) => {
     const investigation: C.RoleArtifact = {
       role: "investigation",
@@ -442,20 +449,24 @@ const fixture = async (
     });
     await rig.run(rig.store.putTask(challenge));
     await rig.run(Tools.bindTaskFocus(rig.store, challenge, [candidate.id]));
-    await putOutput(challenge, {
+    const challengeArtifact: ChallengeArtifact = {
       role: "challenge",
       findingId: candidate.id,
       ...(semanticAssessment ? { semanticAssessment } : {}),
-      objections: options.challenge
-        ? [
-            {
-              claim: "The fixture does not exercise the stated condition.",
-              artifactIds: [source.id],
-              observationIds: observations.map((item) => item.id),
-            },
-          ]
-        : [],
-    });
+      ...(challengeOptions?.narrowedClaim ? { narrowedClaim: challengeOptions.narrowedClaim } : {}),
+      objections: challengeOptions
+        ? (challengeOptions.objections ?? [])
+        : options.challenge
+          ? [
+              {
+                claim: "The fixture does not exercise the stated condition.",
+                artifactIds: [source.id],
+                observationIds: observations.map((item) => item.id),
+              },
+            ]
+          : [],
+    };
+    await putOutput(challenge, challengeArtifact);
   };
   const decide = (
     applicability: Policy.RequirementApplicability = publication,
@@ -1280,6 +1291,155 @@ describe("evidence meanings", () => {
       await test.check(test.job.snapshotId, false, "counts-current");
       await test.completeRoles();
       expect((await test.decide()).evidenceState).toBe("Inconclusive");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("scope_only_objections_with_a_valid_narrowed_claim_publish_both_claims", async () => {
+    const test = await fixture({ registered: true });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "narrow-base");
+      await test.check(test.job.snapshotId, false, "narrow-current");
+      const observationIds = test.observations.map((observation) => observation.id);
+      const text = "Empty input returns null; expected array.";
+      await test.completeRoles(test.assessment("supports_claim"), {
+        objections: [
+          {
+            claim: "The claim adds an HTTP exchange that the executed check did not run.",
+            artifactIds: [test.source.id],
+            observationIds,
+            classification: "scope",
+          },
+        ],
+        narrowedClaim: { text, observationIds, resolvesObjections: [0] },
+      });
+      const decision = await test.decide();
+      expect(decision).toMatchObject({
+        evidenceState: "Reproduced regression",
+        narrowedClaim: { text, observationIds },
+      });
+      expect(test.candidate.claim).toBe("Empty input returns null.");
+      expect(decision.limitations.join(" ")).toContain("narrowed to the cited executed checks");
+      await test.rig.run(test.rig.store.putDecision(test.job.id, decision));
+      const json = JSON.parse((await test.render("json")).content) as {
+        findings: C.JsonObject[];
+      };
+      expect((json.findings[0]!.candidate as C.JsonObject).claim).toBe(test.candidate.claim);
+      expect((json.findings[0]!.decision as C.JsonObject).narrowedClaim).toMatchObject({ text });
+      const markdown = (await test.render("markdown")).content;
+      expect(markdown).toContain(text);
+      expect(markdown).toContain(
+        `Original claim (narrowed to the cited executed checks): ${test.candidate.claim}.`,
+      );
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("a_material_objection_stays_inconclusive_even_with_a_narrowed_claim", async () => {
+    const test = await fixture({ registered: true });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "material-base");
+      await test.check(test.job.snapshotId, false, "material-current");
+      const observationIds = test.observations.map((observation) => observation.id);
+      await test.completeRoles(test.assessment("supports_claim"), {
+        objections: [
+          {
+            claim: "The check setup does not exercise the stated condition.",
+            artifactIds: [test.source.id],
+            observationIds,
+            classification: "material",
+          },
+        ],
+        narrowedClaim: {
+          text: "Empty input returns null; expected array.",
+          observationIds,
+          resolvesObjections: [0],
+        },
+      });
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Inconclusive");
+      expect(decision.limitations.join(" ")).toContain("not classified scope");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it.each([
+    ["number", "Empty input returns 403."],
+    ["path", "Empty input returns null at /api/notes."],
+    ["term", "Empty input returns null and grants admin access."],
+  ])("a_narrowed_claim_introducing_a_new_%s_is_rejected", async (kind, text) => {
+    const test = await fixture({ registered: true });
+    try {
+      await test.check(test.job.baseSnapshotId, true, `novel-${kind}-base`);
+      await test.check(test.job.snapshotId, false, `novel-${kind}-current`);
+      const observationIds = test.observations.map((observation) => observation.id);
+      await test.completeRoles(test.assessment("supports_claim"), {
+        objections: [
+          {
+            claim: "The claim states more than the executed check observed.",
+            artifactIds: [test.source.id],
+            observationIds,
+            classification: "scope",
+          },
+        ],
+        narrowedClaim: { text, observationIds, resolvesObjections: [0] },
+      });
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Inconclusive");
+      expect(decision.limitations.join(" ")).toContain(`introduces a ${kind}`);
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("a_narrowed_claim_citing_an_unselected_observation_is_rejected", async () => {
+    const test = await fixture({ registered: true });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "unselected-base");
+      await test.check(test.job.snapshotId, false, "unselected-current");
+      const observationIds = test.observations.map((observation) => observation.id);
+      await test.completeRoles(test.assessment("supports_claim"), {
+        objections: [
+          {
+            claim: "The claim states more than the executed check observed.",
+            artifactIds: [test.source.id],
+            observationIds,
+            classification: "scope",
+          },
+        ],
+        narrowedClaim: {
+          text: "Empty input returns null; expected array.",
+          observationIds: [...observationIds, decodeObservationId("observation-unselected")],
+          resolvesObjections: [0],
+        },
+      });
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Inconclusive");
+      expect(decision.limitations.join(" ")).toContain(
+        "cite only observations named by the supports_claim assessment",
+      );
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("a_scope_objection_without_a_narrowed_claim_remains_blocking", async () => {
+    const test = await fixture({ registered: true });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "unresolved-base");
+      await test.check(test.job.snapshotId, false, "unresolved-current");
+      const observationIds = test.observations.map((observation) => observation.id);
+      await test.completeRoles(test.assessment("supports_claim"), {
+        objections: [
+          {
+            claim: "The claim states more than the executed check observed.",
+            artifactIds: [test.source.id],
+            observationIds,
+            classification: "scope",
+          },
+        ],
+      });
+      const decision = await test.decide();
+      expect(decision.evidenceState).toBe("Inconclusive");
+      expect(decision.limitations.join(" ")).toContain("material objections");
     } finally {
       await test.rig.dispose();
     }
