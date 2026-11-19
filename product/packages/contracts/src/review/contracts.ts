@@ -411,6 +411,24 @@ export const SemanticAssessment = Schema.Struct({
   ),
 });
 export type SemanticAssessment = typeof SemanticAssessment.Type;
+/** A challenge may restate the claim only within the boundary its recorded checks executed. */
+export const NarrowedClaim = Schema.Struct({
+  text: judgmentText,
+  observationIds: Schema.Array(ObservationId).check(Schema.isMinLength(1), Schema.isMaxLength(64)),
+  resolvesObjections: Schema.Array(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(64),
+  ),
+});
+export type NarrowedClaim = typeof NarrowedClaim.Type;
+export const ChallengeObjection = Schema.Struct({
+  claim: Schema.String,
+  artifactIds: Schema.Array(ArtifactId),
+  observationIds: Schema.Array(ObservationId),
+  /** Scope objections are about claim wording; absent means material, which always blocks. */
+  classification: Schema.optionalKey(Schema.Literals(["scope", "material"])),
+});
+export type ChallengeObjection = typeof ChallengeObjection.Type;
 // Strict model output prevents worker evidence being accepted as extra model fields.
 const roleArtifactShape = Schema.Union([
   Schema.Struct({
@@ -445,13 +463,8 @@ const roleArtifactShape = Schema.Union([
     role: Schema.Literal("challenge"),
     findingId: FindingId,
     semanticAssessment: Schema.optionalKey(Schema.NullOr(SemanticAssessment)),
-    objections: Schema.Array(
-      Schema.Struct({
-        claim: Schema.String,
-        artifactIds: Schema.Array(ArtifactId),
-        observationIds: Schema.Array(ObservationId),
-      }),
-    ),
+    narrowedClaim: Schema.optionalKey(Schema.NullOr(NarrowedClaim)),
+    objections: Schema.Array(ChallengeObjection),
   }),
   Schema.Struct({
     role: Schema.Literal("reporting"),
@@ -518,6 +531,16 @@ export const FindingDecision = Schema.Struct({
   requirementIds: Schema.Array(Schema.String),
   observationIds: Schema.Array(ObservationId),
   limitations: Schema.Array(Schema.String),
+  /** Present only when the challenge narrowed an overstated claim to the cited executed checks. */
+  narrowedClaim: Schema.optionalKey(
+    Schema.Struct({
+      text: judgmentText,
+      observationIds: Schema.Array(ObservationId).check(
+        Schema.isMinLength(1),
+        Schema.isMaxLength(64),
+      ),
+    }),
+  ),
 });
 export const ReviewPageResult = Schema.Struct({
   jobs: Schema.Array(ReviewJob),

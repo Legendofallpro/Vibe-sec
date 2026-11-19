@@ -1033,8 +1033,17 @@ const make = Effect.gen(function* () {
         const candidate = finding.candidate as C.JsonObject;
         const decision = finding.decision as C.JsonObject | null;
         const impact = finding.potentialImpact as C.JsonObject;
+        const narrowedClaim =
+          decision && isJsonObject(decision.narrowedClaim) ? decision.narrowedClaim : null;
+        const claim =
+          narrowedClaim && typeof narrowedClaim.text === "string"
+            ? narrowedClaim.text
+            : candidate.claim;
         lines.push(
-          `### ${prose(candidate.claim)}`,
+          `### ${prose(claim)}`,
+          ...(narrowedClaim
+            ? [`Original claim (narrowed to the cited executed checks): ${prose(candidate.claim)}.`]
+            : []),
           `${prose(candidate.path)}:${prose(candidate.line)}`,
           `Evidence: ${prose(decision?.evidenceState ?? "Inconclusive")}.`,
           `Estimated potential impact: ${prose(impact.severity)}${impact.impact ? ` — ${prose(impact.impact)}` : " (assessment unavailable)"}.`,
