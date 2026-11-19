@@ -2120,12 +2120,24 @@ const make = Effect.gen(function* () {
       ),
     );
   });
+  // Drain observes review-owned pipelines, not retained capacity. A terminal review whose remote
+  // stop is still unknown keeps its active slot and pendingOwned task reserved; if drain waited for
+  // that acknowledgement (as active.size===0 did) an uncertain dispatch would hang the engine
+  // forever. A finished pipeline is therefore drained while retained capacity stays reserved, and
+  // only an actual acknowledgement may free it.
+  const quiescent = () => [...active.values()].every((running) => running.pipelineFinished);
+  const settleIdle = Effect.suspend(() =>
+    quiescent() ? Deferred.succeed(idle, undefined) : Effect.void,
+  );
   const finish = Effect.fnUntraced(
     function* (job: C.ReviewJob) {
       const running = active.get(job.id);
       if (!running) return;
       running.pipelineFinished = true;
-      if (running.pendingOwned.size > 0) return;
+      if (running.pendingOwned.size > 0) {
+        yield* settleIdle;
+        return;
+      }
       const current = yield* store.get(job.id);
       if (current?.state === "cancelling") yield* store.updateJob(job.id, { state: "cancelled" });
       yield* running.execution.secretPreparation.close();
@@ -2208,15 +2220,16 @@ const make = Effect.gen(function* () {
           );
           yield* Effect.forkIn(work, scope);
         }
-        if (active.size === 0 && waiting.size === 0) yield* Deferred.succeed(idle, undefined);
+        if (quiescent()) yield* Deferred.succeed(idle, undefined);
       }),
     );
   const enqueue = Effect.fnUntraced(function* (job: C.ReviewJob, frozen: FrozenExecution) {
     yield* scheduler.withPermits(1)(
-      Effect.sync(() => {
+      Effect.gen(function* () {
         if (waiting.has(job.id) || active.has(job.id)) return;
-        if (waiting.size === 0 && active.size === 0)
-          idle = Deferred.makeUnsafe<void, C.ReviewError>();
+        // A retained job can keep the engine non-empty after drain completed. New accepted work
+        // reopens the idle gate before it is queued so a later drain observes this generation.
+        if (yield* Deferred.isDone(idle)) idle = Deferred.makeUnsafe<void, C.ReviewError>();
         waiting.set(job.id, { job, execution: frozen });
       }),
     );

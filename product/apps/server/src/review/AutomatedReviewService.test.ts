@@ -2818,6 +2818,64 @@ describe("automated review engine", () => {
       }),
   );
 
+  it.effect("uncertain owned stop lets drain finish while its capacity stays reserved", () =>
+    Effect.gen(function* () {
+      // Live run (19 November): an uncertain remote dispatch recorded review.finished, but the
+      // engine kept waiting for an owned stop acknowledgement that never came. The review is
+      // terminal and drain must observe that; the unacknowledged slot stays reserved.
+      const test = yield* nativeSetup({
+        io: { closeFailure: { effect: "closeEndpoint", mode: "fail" } },
+      });
+      const owner = { ...principal, repositories: ["repo", "repo-two", "repo-three"] };
+      try {
+        const first = yield* test.service.create(test.input, owner, "uncertain-drain-one");
+        yield* test.finished(first.id);
+        const second = yield* test.service.create(
+          { ...test.input, repositoryId: "repo-two" },
+          owner,
+          "uncertain-drain-two",
+        );
+        yield* test.finished(second.id);
+        const third = yield* test.service.create(
+          { ...test.input, repositoryId: "repo-three" },
+          owner,
+          "uncertain-drain-three",
+        );
+        // Both retained reviews still own one of the two active slots, so the third cannot start.
+        expect((yield* test.service.inspect(third.id, owner)).state).toBe("queued");
+        expect(yield* test.store.listTasks(third.id)).toEqual([]);
+
+        const drain = yield* Effect.forkChild(test.service.drain());
+        // Bounded by TestClock, not a wall-clock wait: five simulated seconds is ample for the
+        // terminal pipeline to settle, and the original hang still fails the poll.
+        for (let tick = 0; tick < 5 && drain.pollUnsafe() === undefined; tick++) {
+          yield* TestClock.adjust("1 second");
+          yield* Effect.yieldNow;
+        }
+        expect(drain.pollUnsafe()).toBeDefined();
+        yield* Fiber.join(drain);
+
+        for (const job of [first, second]) {
+          expect((yield* test.store.listAttempts(job.id))[0]).toMatchObject({
+            state: "uncertain",
+            remoteStop: "unknown",
+          });
+          expect(
+            (yield* test.store.events(job.id)).find(
+              (event) =>
+                event.type === "task.limited" && event.payload.code === "UNCERTAIN_DISPATCH",
+            )?.payload,
+          ).toMatchObject({ remoteStop: "unknown" });
+          expect((yield* test.service.inspect(job.id, owner)).state).toBe("interrupted");
+        }
+        // The retained capacity was never silently released: the queued review still has no task.
+        expect(yield* test.store.listTasks(third.id)).toEqual([]);
+      } finally {
+        yield* test.dispose();
+      }
+    }),
+  );
+
   it.live("native contract intent is required before capture for primary and fallback routes", () =>
     Effect.gen(function* () {
       for (const placement of ["primary", "fallback"] as const) {
