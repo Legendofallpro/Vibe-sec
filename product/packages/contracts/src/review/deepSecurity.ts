@@ -96,6 +96,15 @@ export const deepSecurityAttemptState = (input: {
 export const DeepSecurityAvailability = Schema.Literals(["disabled", "unavailable", "ready"]);
 export type DeepSecurityAvailability = typeof DeepSecurityAvailability.Type;
 
+/** Why an attempt was kept back instead of contacting the service. It carries no endpoint. */
+export const DeepSecurityAttemptReason = Schema.Literals([
+  "service-identity-missing",
+  "service-identity-changed",
+  "target-identity-missing",
+  "target-identity-changed",
+]);
+export type DeepSecurityAttemptReason = typeof DeepSecurityAttemptReason.Type;
+
 export const DeepSecurityAttemptStatus = Schema.Struct({
   attemptId: DeepSecurityAttemptId,
   phase: DeepSecurityAttemptPhase,
@@ -103,6 +112,8 @@ export const DeepSecurityAttemptStatus = Schema.Struct({
   flowRef: Schema.NullOr(bounded(128)),
   /** True only after a read-back confirmed the attempt is terminal. */
   capacityReleased: Schema.Boolean,
+  /** Set when the attempt was quarantined without contacting the service. */
+  reason: Schema.optionalKey(DeepSecurityAttemptReason),
 }).check(Schema.makeFilter((status) => !status.capacityReleased || status.phase === "finished"));
 export type DeepSecurityAttemptStatus = typeof DeepSecurityAttemptStatus.Type;
 

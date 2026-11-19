@@ -32,6 +32,11 @@ const request = decodeRequest({
   budgets: { deadlineMs: 60_000, outputBytes: 2048, modelRequests: { mode: "unknown-internal" } },
 });
 
+const identity = {
+  serviceIdentity: `sha256:${"a".repeat(64)}`,
+  targetIdentity: "snapshot:snapshot-1/target:target-1",
+};
+
 const fixture = (
   setting: string | null,
   mode: "none" | "many" | "finished" | "broken" | "read-failure" = "many",
@@ -65,7 +70,10 @@ const fixture = (
       if (mode === "many" || mode === "finished") {
         for (let index = 0; index < (mode === "many" ? 3 : 1); index++) {
           const attemptId = C.DeepSecurityAttemptId.make(`attempt-${index}`);
-          yield* attempts.begin({ ...request, attemptId, marker: `vibesec-attempt:${attemptId}` });
+          yield* attempts.begin(
+            { ...request, attemptId, marker: `vibesec-attempt:${attemptId}` },
+            identity,
+          );
           yield* attempts.append({
             attemptId,
             phase: mode === "finished" ? "finished" : "running",

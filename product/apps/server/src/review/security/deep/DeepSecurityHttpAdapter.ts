@@ -48,6 +48,10 @@ import {
 import * as Store from "./DeepSecurityAttemptStore.ts";
 import { maskSecrets } from "./DeepSecurityMasking.ts";
 import * as Protocol from "./DeepSecurityProtocol.ts";
+import {
+  deepSecurityServiceIdentity,
+  deepSecurityTargetIdentity,
+} from "./DeepSecurityServiceIdentity.ts";
 import * as Containers from "../../worker/ContainerController.ts";
 import * as Worker from "./DeepSecurityWorker.ts";
 
@@ -60,6 +64,8 @@ export interface DeepSecuritySettings {
    * create is attempted, so an attempt fails closed instead of guessing a model route.
    */
   readonly provider?: string | undefined;
+  /** Declared image digest. Absent means the profile is unpinned and must not be used. */
+  readonly imageDigest?: string | undefined;
   readonly requestTimeoutMs: number;
   readonly pollIntervalMs: number;
   readonly maxPollFailures: number;
@@ -79,6 +85,7 @@ export const resolveDeepSecuritySettings = (input: {
   readonly enabled: boolean;
   readonly baseUrl: string | undefined;
   readonly apiToken: Redacted.Redacted<string> | undefined;
+  readonly imageDigest?: string | undefined;
 }): Option.Option<DeepSecuritySettings> => {
   if (!input.enabled || input.baseUrl === undefined) return Option.none();
   const parsed = URL.parse(input.baseUrl);
@@ -95,6 +102,7 @@ export const resolveDeepSecuritySettings = (input: {
   return Option.some({
     baseUrl: `${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/$/, "")}`,
     apiToken: input.apiToken,
+    imageDigest: input.imageDigest,
     requestTimeoutMs: 10_000,
     pollIntervalMs: 2_000,
     maxPollFailures: 5,
@@ -119,6 +127,8 @@ const LOST: Outcome = { _tag: "Lost" };
 interface AttemptRecord {
   readonly request: C.DeepSecurityRequest;
   readonly lock: Semaphore.Semaphore;
+  readonly serviceIdentity: string | null;
+  readonly targetIdentity: string | null;
   status: C.DeepSecurityAttemptStatus;
   startedAt: number;
 }
@@ -177,10 +187,36 @@ const make = Effect.gen(function* () {
   if (Option.isNone(durable) || Option.isNone(shared)) return Worker.disabledWorker;
   const store = durable.value;
   const capacity = shared.value;
+  const identity = deepSecurityServiceIdentity({
+    baseUrl: settings.baseUrl,
+    provider: settings.provider,
+    imageDigest: settings.imageDigest,
+  });
+  const targetIdentityOf = (request: C.DeepSecurityRequest) =>
+    deepSecurityTargetIdentity({
+      targetId: request.targetId,
+      snapshotId: request.snapshotId,
+    });
   const attempts = new Map<string, AttemptRecord>();
   const registry = Semaphore.makeUnsafe(1);
   const storage = (cause: Store.DeepSecurityStoreError) =>
     new Worker.DeepSecurityServiceError({ reason: "storage", cause });
+
+  /**
+   * A historical row has no identity and a changed profile no longer matches its own. Both must
+   * stop all contact without closing the attempt, so capacity stays reserved for an operator.
+   */
+  const identityProblem = (record: AttemptRecord): C.DeepSecurityAttemptReason | null => {
+    if (record.serviceIdentity === null) return "service-identity-missing";
+    if (identity.digest === null || record.serviceIdentity !== identity.digest) {
+      return "service-identity-changed";
+    }
+    if (record.targetIdentity === null) return "target-identity-missing";
+    if (record.targetIdentity !== targetIdentityOf(record.request)) {
+      return "target-identity-changed";
+    }
+    return null;
+  };
 
   const send = (method: "GET" | "POST" | "PUT", path: string, body: unknown, limit: number) => {
     const url = `${settings.baseUrl}${path}`;
@@ -265,7 +301,11 @@ const make = Effect.gen(function* () {
   const setStatus = (
     record: AttemptRecord,
     phase: C.DeepSecurityAttemptPhase,
-    patch: { readonly flowRef?: string | null; readonly capacityReleased?: boolean } = {},
+    patch: {
+      readonly flowRef?: string | null;
+      readonly capacityReleased?: boolean;
+      readonly reason?: C.DeepSecurityAttemptReason;
+    } = {},
   ) =>
     Effect.gen(function* () {
       const next: C.DeepSecurityAttemptStatus = {
@@ -273,6 +313,7 @@ const make = Effect.gen(function* () {
         phase,
         flowRef: patch.flowRef === undefined ? record.status.flowRef : patch.flowRef,
         capacityReleased: patch.capacityReleased ?? false,
+        ...(patch.reason === undefined ? {} : { reason: patch.reason }),
       };
       yield* store.append(next).pipe(Effect.mapError(storage));
       record.status = next;
@@ -286,6 +327,8 @@ const make = Effect.gen(function* () {
       const record: AttemptRecord = {
         request: stored.request,
         lock: Semaphore.makeUnsafe(1),
+        serviceIdentity: stored.serviceIdentity,
+        targetIdentity: stored.targetIdentity,
         status: stored.status,
         startedAt: stored.startedAt,
       };
@@ -320,6 +363,12 @@ const make = Effect.gen(function* () {
 
   const start: Worker.DeepSecurityWorker["Service"]["start"] = (request) =>
     Effect.gen(function* () {
+      // An unpinned image or an incomplete profile is never admitted, even when every other
+      // setting looks usable. Nothing is persisted or sent in that case.
+      const serviceIdentity = identity.digest;
+      if (!identity.available || serviceIdentity === null) {
+        return yield* new Worker.DeepSecurityServiceError({ reason: "configuration" });
+      }
       const found = yield* registry.withPermits(1)(
         Effect.gen(function* () {
           const known = attempts.get(request.attemptId);
@@ -329,6 +378,8 @@ const make = Effect.gen(function* () {
           const record: AttemptRecord = {
             request,
             lock: Semaphore.makeUnsafe(1),
+            serviceIdentity,
+            targetIdentity: targetIdentityOf(request),
             status: {
               attemptId: request.attemptId,
               phase: "planned",
@@ -344,6 +395,16 @@ const make = Effect.gen(function* () {
       const record = found.record;
       return yield* record.lock.withPermits(1)(
         Effect.gen(function* () {
+          if (record.status.phase === "finished") return record.status;
+          // A stored attempt that cannot prove the current profile is never resumed, and is
+          // quarantined without a request. Its slots remain held.
+          const problem = identityProblem(record);
+          if (problem !== null) {
+            if (record.status.phase === "quarantined" && record.status.reason === problem) {
+              return record.status;
+            }
+            return yield* setStatus(record, "quarantined", { reason: problem });
+          }
           // A second start, or one after a restart, never creates again. A `planned` record has
           // not sent a create, so a retried start may safely resume it (for example after the
           // caller was interrupted while it waited for capacity).
@@ -371,7 +432,10 @@ const make = Effect.gen(function* () {
             return yield* abandon(new Worker.DeepSecurityServiceError({ reason: "configuration" }));
           }
           const stored = yield* store
-            .begin(request)
+            .begin(request, {
+              serviceIdentity,
+              targetIdentity: targetIdentityOf(request),
+            })
             .pipe(Effect.mapError(storage), Effect.catch(abandon));
           record.startedAt = stored.startedAt;
           // Both slots first, then the marker-bearing create call. An interruption while queued
@@ -417,6 +481,15 @@ const make = Effect.gen(function* () {
     record.lock.withPermits(1)(
       Effect.gen(function* () {
         if (record.status.phase === "finished") return record.status;
+        // A missing or changed identity is never contacted: not to stop, finish or read back.
+        // Quarantine keeps the full footprint reserved for reconciliation.
+        const problem = identityProblem(record);
+        if (problem !== null) {
+          if (record.status.phase === "quarantined" && record.status.reason === problem) {
+            return record.status;
+          }
+          return yield* setStatus(record, "quarantined", { reason: problem });
+        }
         if (record.status.flowRef === null) {
           if (record.status.phase === "planned" && afterRestart) {
             // The intent is written before the create call, so a planned attempt never sent one.
@@ -481,6 +554,14 @@ const make = Effect.gen(function* () {
             if (!state.first) yield* sleep(settings.pollIntervalMs);
             const next = (status: C.DeepSecurityAttemptStatus, failures: number, done: boolean) =>
               [status, { first: false, failures, done }] as const;
+            const problem = identityProblem(record);
+            if (problem !== null) {
+              const status =
+                record.status.phase === "quarantined" && record.status.reason === problem
+                  ? record.status
+                  : yield* setStatus(record, "quarantined", { reason: problem });
+              return next(status, 0, true);
+            }
             const { phase, flowRef } = record.status;
             if (phase === "finished" || flowRef === null) {
               return next(record.status, 0, true);
@@ -514,6 +595,10 @@ const make = Effect.gen(function* () {
   const collect: Worker.DeepSecurityWorker["Service"]["collect"] = (attemptId, context) =>
     Effect.gen(function* () {
       const record = yield* lookup(attemptId);
+      // Output is never read from a service this attempt no longer belongs to.
+      if (identityProblem(record) !== null) {
+        return yield* new Worker.DeepSecurityServiceError({ reason: "configuration" });
+      }
       const flowRef = record.status.flowRef;
       const limit = record.request.budgets.outputBytes;
       const unreadable = (reason: "transport" | "status" | "malformed") =>

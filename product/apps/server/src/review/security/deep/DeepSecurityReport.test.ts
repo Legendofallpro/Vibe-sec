@@ -78,6 +78,8 @@ const setup = async (options: { readonly attempt: boolean; readonly handoff: boo
       capacityReleased: true,
     },
     startedAt: 1,
+    serviceIdentity: null,
+    targetIdentity: null,
   };
   if (options.handoff) {
     const handoff: C.DeepSecurityHandoff = {

@@ -42,13 +42,17 @@ const status = (
 });
 const encodeRequest = Schema.encodeSync(C.DeepSecurityRequest);
 const good = Schema.encodeSync(Schema.fromJsonString(C.DeepSecurityRequest));
+const identity = {
+  serviceIdentity: `sha256:${"a".repeat(64)}`,
+  targetIdentity: "snapshot:snapshot-1/target:target-1",
+};
 const flip = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.flip(effect);
 
 describe("DeepSecurityAttemptStore", () => {
   it.effect("round-trips intent and the latest status, and lists only open attempts", () =>
     Effect.gen(function* () {
       const store = yield* Store.DeepSecurityAttemptStore;
-      const begun = yield* store.begin(request("a"));
+      const begun = yield* store.begin(request("a"), identity);
       assert.strictEqual(begun.status.phase, "planned");
       yield* store.append(status("a", "creating"));
       yield* store.append(status("a", "running", "12"));
@@ -56,7 +60,9 @@ describe("DeepSecurityAttemptStore", () => {
       assert.deepStrictEqual(got?.request, request("a"));
       assert.deepStrictEqual(got?.status, status("a", "running", "12"));
       assert.strictEqual(got?.startedAt, begun.startedAt);
-      yield* store.begin(request("b"));
+      assert.strictEqual(got?.serviceIdentity, identity.serviceIdentity);
+      assert.strictEqual(got?.targetIdentity, identity.targetIdentity);
+      yield* store.begin(request("b"), identity);
       yield* store.append(status("b", "finished", null, true));
       const listed = yield* store.listOpen();
       assert.deepStrictEqual(
@@ -71,14 +77,15 @@ describe("DeepSecurityAttemptStore", () => {
   it.effect("lists every attempt of one review, finished or not", () =>
     Effect.gen(function* () {
       const store = yield* Store.DeepSecurityAttemptStore;
-      yield* store.begin(request("a"));
-      yield* store.begin(request("b"));
+      yield* store.begin(request("a"), identity);
+      yield* store.begin(request("b"), identity);
       yield* store.append(status("b", "finished", null, true));
       yield* store.begin(
         decodeRequest({
           ...encodeRequest(request("c")),
           reviewId: "other",
         }),
+        identity,
       );
       const listed = yield* store.listForReview(C.ReviewId.make("review-1"));
       assert.deepStrictEqual(
@@ -95,12 +102,12 @@ describe("DeepSecurityAttemptStore", () => {
   it.effect("begin is idempotent for the same intent and refuses a different one", () =>
     Effect.gen(function* () {
       const store = yield* Store.DeepSecurityAttemptStore;
-      yield* store.begin(request("a"));
+      yield* store.begin(request("a"), identity);
       yield* store.append(status("a", "creating"));
-      const again = yield* store.begin(request("a"));
+      const again = yield* store.begin(request("a"), identity);
       assert.strictEqual(again.status.phase, "creating");
       const other = { ...request("a"), reviewId: C.ReviewId.make("review-2") };
-      assert.strictEqual((yield* flip(store.begin(other))).reason, "conflict");
+      assert.strictEqual((yield* flip(store.begin(other, identity))).reason, "conflict");
     }).pipe(Effect.provide(database)),
   );
 
@@ -108,7 +115,7 @@ describe("DeepSecurityAttemptStore", () => {
     Effect.gen(function* () {
       const store = yield* Store.DeepSecurityAttemptStore;
       assert.strictEqual((yield* flip(store.append(status("nope", "running")))).reason, "unknown");
-      yield* store.begin(request("a"));
+      yield* store.begin(request("a"), identity);
       // Capacity may only be released by a finished attempt.
       assert.strictEqual(
         (yield* flip(store.append(status("a", "running", "1", true)))).reason,
@@ -123,7 +130,7 @@ describe("DeepSecurityAttemptStore", () => {
     Effect.gen(function* () {
       const store = yield* Store.DeepSecurityAttemptStore;
       const sql = yield* SqlClient.SqlClient;
-      yield* store.begin(request("a"));
+      yield* store.begin(request("a"), identity);
       yield* store.append(status("a", "creating"));
       for (const operation of [
         sql`UPDATE review_deep_security_transitions SET phase = 'finished'`,
@@ -173,7 +180,7 @@ describe("DeepSecurityAttemptStore", () => {
       );
       yield* transition("after-finish", "running", body("after-finish", "running"));
       yield* transition("orphan", "running", body("orphan", "running"));
-      yield* store.begin(request("fine"));
+      yield* store.begin(request("fine"), identity);
 
       const broken = [
         "garbage",
