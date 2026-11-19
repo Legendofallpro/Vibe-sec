@@ -186,12 +186,51 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
         event.payload.taskId === task.id &&
         event.payload.artifactId === id,
     );
+  // Fixed reasons only. A repair attempt needs to know which rule failed, never model text.
+  const invalidOutput = (reason: string) => Runner.error("INVALID_OUTPUT", reason);
+  const checkKinds = new Set(["check-source", "check-result"]);
+  /** Objection evidence may be a verified snapshot source or a check artifact bound to this review. */
+  const requireEvidence = Effect.fnUntraced(function* (ids: ReadonlyArray<C.ArtifactId>) {
+    for (const id of ids) {
+      const artifact = yield* store.getArtifact(id);
+      if (!artifact) return yield* invalidOutput("The artifact is unknown to this review.");
+      if (checkKinds.has(artifact.kind) && artifact.reviewId !== job.id)
+        return yield* invalidOutput("The check artifact belongs to another review.");
+      if (!granted(id)) return yield* invalidOutput("The artifact is not granted to this task.");
+      if (artifact.kind === "source") {
+        yield* Evidence.verifySourceArtifact(store, job, id).pipe(
+          Effect.mapError(() => invalidOutput("The snapshot source digest does not match.")),
+        );
+        continue;
+      }
+      if (checkKinds.has(artifact.kind)) {
+        const observation = observations.find((entry) =>
+          artifact.kind === "check-result"
+            ? entry.resultArtifactId === id
+            : entry.request.sourceArtifactId === id || entry.request.variantArtifactId === id,
+        );
+        if (!observation)
+          return yield* invalidOutput("The check artifact is not bound to registered evidence.");
+        yield* Evidence.verifyObservation(store, job, observation, task).pipe(
+          Effect.mapError(() =>
+            invalidOutput("The check artifact does not match its registered evidence."),
+          ),
+        );
+        continue;
+      }
+      return yield* invalidOutput("The artifact kind is not allowed for this field.");
+    }
+  });
+  /** Repository-source fields stay strict: check artifacts are not snapshot sources. */
   const requireSources = Effect.fnUntraced(function* (ids: ReadonlyArray<C.ArtifactId>) {
     for (const id of ids) {
-      if (!granted(id))
-        return yield* Runner.error("INVALID_OUTPUT", "The source is not granted to this task.");
+      const artifact = yield* store.getArtifact(id);
+      if (!artifact) return yield* invalidOutput("The artifact is unknown to this review.");
+      if (!granted(id)) return yield* invalidOutput("The artifact is not granted to this task.");
+      if (artifact.kind !== "source")
+        return yield* invalidOutput("The artifact kind is not allowed for this field.");
       yield* Evidence.verifySourceArtifact(store, job, id).pipe(
-        Effect.mapError(() => Runner.error("INVALID_OUTPUT", "The source binding is invalid.")),
+        Effect.mapError(() => invalidOutput("The snapshot source digest does not match.")),
       );
     }
   });
@@ -278,12 +317,7 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
       }
     } else {
       for (const objection of artifact.objections) {
-        for (const id of objection.artifactIds)
-          if (!granted(id))
-            return yield* Runner.error(
-              "INVALID_OUTPUT",
-              "The objection references ungranted evidence.",
-            );
+        yield* requireEvidence(objection.artifactIds);
         yield* requireObservations(objection.observationIds);
       }
       const assessment = artifact.semanticAssessment;

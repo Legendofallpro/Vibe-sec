@@ -40,3 +40,13 @@ it("discovery opens the package manifest and lockfile and reports unopened paths
   expect(prompt).toContain("Put every captured path you did not open in unreviewedPaths");
   expect(prompt).toContain("Never list a path as reviewed unless you opened it");
 });
+
+it("challenge separates repository sources from check artifacts", () => {
+  const prompt = buildRoleInstructions({ ...task, role: "challenge" });
+  expect(prompt).toContain(
+    "its sourceArtifactIds may contain only snapshot source artifacts granted to this task",
+  );
+  expect(prompt).toContain(
+    "Each objection may reference only granted snapshot source artifacts or this review's check-source and check-result artifacts",
+  );
+});

@@ -18,6 +18,9 @@ import { makeReviewRig } from "./testkit/ReviewRig.ts";
 
 type ChallengeArtifact = Extract<C.RoleArtifact, { readonly role: "challenge" }>;
 const decodeObservationId = Schema.decodeUnknownSync(C.ObservationId);
+const decodeArtifactId = Schema.decodeUnknownSync(C.ArtifactId);
+const decodeReviewId = Schema.decodeUnknownSync(C.ReviewId);
+const decodeReviewJob = Schema.decodeUnknownSync(C.ReviewJob);
 
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const output = (text: string) => ({ text, bytes: Buffer.byteLength(text), truncated: false });
@@ -394,6 +397,7 @@ const fixture = async (
     challengeOptions?: {
       objections?: ChallengeArtifact["objections"];
       narrowedClaim?: NonNullable<ChallengeArtifact["narrowedClaim"]>;
+      extraContextArtifactIds?: ReadonlyArray<C.ArtifactId>;
     },
   ) => {
     const investigation: C.RoleArtifact = {
@@ -440,9 +444,12 @@ const fixture = async (
       contextArtifactIds: [
         source.id,
         ...documentBindings.map((binding) => binding.sourceArtifactId),
+        ...(challengeOptions?.extraContextArtifactIds ?? []),
         Schema.decodeUnknownSync(C.ArtifactId)("output-investigation"),
         ...observations.flatMap((item) => [
           item.resultArtifactId!,
+          item.request.sourceArtifactId,
+          ...(item.request.variantArtifactId ? [item.request.variantArtifactId] : []),
           Schema.decodeUnknownSync(C.ArtifactId)(`check-request-${item.request.checkId}`),
         ]),
       ],
@@ -468,6 +475,18 @@ const fixture = async (
     };
     await putOutput(challenge, challengeArtifact);
   };
+  const validateChallenge = () =>
+    rig.run(
+      Effect.gen(function* () {
+        const challenge = (yield* rig.store.listTasks(job.id)).find(
+          (task) => task.role === "challenge",
+        )!;
+        const artifact = yield* rig.store.getArtifact(decodeArtifactId("output-challenge"));
+        return yield* Effect.result(
+          Tools.validateFocusedArtifact(rig.store, challenge, artifact!.content),
+        );
+      }),
+    );
   const decide = (
     applicability: Policy.RequirementApplicability = publication,
     observationIds = observations.map((item) => item.id),
@@ -517,6 +536,7 @@ const fixture = async (
     observations,
     check,
     completeRoles,
+    validateChallenge,
     assessment,
     publication,
     decide,
@@ -1796,4 +1816,199 @@ describe("evidence meanings", () => {
       await test.rig.dispose();
     }
   });
+});
+
+describe("challenge evidence references", () => {
+  it("accepts granted check-source and check-result objection references", async () => {
+    const test = await fixture({ registered: true });
+    try {
+      const observation = await test.check(test.job.snapshotId, false, "objection-check");
+      await test.completeRoles(undefined, {
+        objections: [
+          {
+            claim: "The executed check contradicts the stated expectation.",
+            artifactIds: [
+              decodeArtifactId(`check-source-${observation.request.checkId}`),
+              observation.resultArtifactId!,
+            ],
+            observationIds: [observation.id],
+          },
+        ],
+      });
+      expect(await test.validateChallenge()).toMatchObject({ _tag: "Success" });
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+
+  it("names a check artifact from another review", async () => {
+    const test = await fixture({ registered: true });
+    try {
+      const otherReviewId = decodeReviewId("other-review");
+      const otherJob = decodeReviewJob({
+        ...test.job,
+        id: otherReviewId,
+      });
+      await test.rig.accept(otherJob, "other", "other", "digest");
+      const foreign = decodeArtifactId("check-result-other-review");
+      await test.rig.run(
+        test.rig.store.putArtifact({
+          id: foreign,
+          reviewId: otherReviewId,
+          snapshotId: test.job.snapshotId,
+          kind: "check-result",
+          content: {},
+          digest: "foreign",
+        }),
+      );
+      await test.completeRoles(undefined, {
+        objections: [
+          {
+            claim: "A foreign check supposedly contradicts the claim.",
+            artifactIds: [foreign],
+            observationIds: [],
+          },
+        ],
+      });
+      expect(await test.validateChallenge()).toMatchObject({
+        _tag: "Failure",
+        failure: {
+          code: "INVALID_OUTPUT",
+          message: "The check artifact belongs to another review.",
+        },
+      });
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+
+  it("names an ungranted artifact", async () => {
+    const test = await fixture({ registered: true });
+    try {
+      const ungranted = decodeArtifactId("ungranted-source");
+      await test.rig.run(
+        test.rig.store.putArtifact({
+          id: ungranted,
+          reviewId: null,
+          snapshotId: test.job.snapshotId,
+          kind: "source",
+          content: { path: "app.ts", text: "export const empty = () => null;\n" },
+          digest: hash(
+            JSON.stringify({ path: "app.ts", text: "export const empty = () => null;\n" }),
+          ),
+        }),
+      );
+      await test.completeRoles(undefined, {
+        objections: [
+          {
+            claim: "An ungranted source supposedly contradicts the claim.",
+            artifactIds: [ungranted],
+            observationIds: [],
+          },
+        ],
+      });
+      expect(await test.validateChallenge()).toMatchObject({
+        _tag: "Failure",
+        failure: {
+          code: "INVALID_OUTPUT",
+          message: "The artifact is not granted to this task.",
+        },
+      });
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+
+  it("names a tampered snapshot source", async () => {
+    const test = await fixture({ registered: true });
+    try {
+      const tampered = decodeArtifactId("tampered-source");
+      const content = { path: "app.ts", text: "export const empty = () => [];\n" };
+      await test.rig.run(
+        test.rig.store.putArtifact({
+          id: tampered,
+          reviewId: null,
+          snapshotId: test.job.snapshotId,
+          kind: "source",
+          content,
+          digest: hash(JSON.stringify(content)),
+        }),
+      );
+      await test.completeRoles(undefined, {
+        extraContextArtifactIds: [tampered],
+        objections: [
+          {
+            claim: "A changed source supposedly contradicts the claim.",
+            artifactIds: [tampered],
+            observationIds: [],
+          },
+        ],
+      });
+      expect(await test.validateChallenge()).toMatchObject({
+        _tag: "Failure",
+        failure: {
+          code: "INVALID_OUTPUT",
+          message: "The snapshot source digest does not match.",
+        },
+      });
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+
+  it.each(["sourceArtifactIds", "expectationSourceArtifactIds"] as const)(
+    "repository-source-only %s still rejects check artifacts",
+    async (field) => {
+      const test = await fixture({ registered: true, interpretation: "supports_claim" });
+      try {
+        const observation = await test.check(
+          test.job.snapshotId,
+          false,
+          `strict-${field}`,
+          {},
+          1,
+          ["array"],
+          true,
+        );
+        const base = test.assessment("supports_claim");
+        const check = base.checks[0]!;
+        const assessment: C.SemanticAssessment =
+          field === "sourceArtifactIds"
+            ? { ...base, sourceArtifactIds: [observation.resultArtifactId!] }
+            : {
+                ...base,
+                controls: {
+                  positive: {
+                    ...check,
+                    name: "known array passes oracle",
+                    assertion: "expect([]).toEqual([])",
+                    inputs: "A known conforming array",
+                    setup: "A synthetic return value",
+                    expected: "The oracle accepts an array",
+                    expectationSourceArtifactIds: [observation.resultArtifactId!],
+                  },
+                  negative: {
+                    ...check,
+                    name: "known null is detected",
+                    assertion: "expect(() => expect(null).toEqual([])).toThrow()",
+                    inputs: "A known violating null",
+                    setup: "A synthetic violating result",
+                    expected: "The oracle detects null",
+                    expectationSourceArtifactIds: [test.source.id],
+                  },
+                },
+              };
+        await test.completeRoles(assessment);
+        expect(await test.validateChallenge()).toMatchObject({
+          _tag: "Failure",
+          failure: {
+            code: "INVALID_OUTPUT",
+            message: "The artifact kind is not allowed for this field.",
+          },
+        });
+      } finally {
+        await test.rig.dispose();
+      }
+    },
+  );
 });
