@@ -5,6 +5,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import {
+  isDeepSecurityServiceIdentityDigest,
+  isDeepSecurityTargetIdentity,
+} from "./DeepSecurityServiceIdentity.ts";
 
 export class DeepSecurityStoreError extends Schema.TaggedError<DeepSecurityStoreError>()(
   "DeepSecurityStoreError",
@@ -15,11 +19,20 @@ export class DeepSecurityStoreError extends Schema.TaggedError<DeepSecurityStore
   }
 }
 
+/** The immutable service and target identity written with the attempt intent. */
+export interface DeepSecurityAttemptIdentity {
+  readonly serviceIdentity: string;
+  readonly targetIdentity: string;
+}
+
 export interface StoredDeepSecurityAttempt {
   readonly request: C.DeepSecurityRequest;
   readonly status: C.DeepSecurityAttemptStatus;
   /** When the attempt was first recorded. */
   readonly startedAt: number;
+  /** Null for historical rows written before identities were recorded. */
+  readonly serviceIdentity: string | null;
+  readonly targetIdentity: string | null;
 }
 
 export interface OpenDeepSecurityAttempts {
@@ -35,9 +48,10 @@ export interface OpenDeepSecurityAttempts {
 export class DeepSecurityAttemptStore extends Context.Service<
   DeepSecurityAttemptStore,
   {
-    /** Records the intent and a `planned` status before anything external happens. */
+    /** Records the intent, its service identity and a `planned` status before anything external. */
     readonly begin: (
       request: C.DeepSecurityRequest,
+      identity: DeepSecurityAttemptIdentity,
     ) => Effect.Effect<StoredDeepSecurityAttempt, DeepSecurityStoreError>;
     /** Appends a status. A finished attempt accepts nothing more. */
     readonly append: (
@@ -66,6 +80,8 @@ interface AttemptRow {
   readonly review_id: string;
   readonly marker: string;
   readonly body: string;
+  readonly service_identity: string | null;
+  readonly target_identity: string | null;
 }
 interface TransitionRow {
   readonly seq: number;
@@ -92,7 +108,10 @@ const make = Effect.gen(function* () {
     if (
       value.attemptId !== attempt.attempt_id ||
       value.marker !== attempt.marker ||
-      value.reviewId !== attempt.review_id
+      value.reviewId !== attempt.review_id ||
+      (attempt.service_identity !== null &&
+        !isDeepSecurityServiceIdentityDigest(attempt.service_identity)) ||
+      (attempt.target_identity !== null && !isDeepSecurityTargetIdentity(attempt.target_identity))
     ) {
       return null;
     }
@@ -113,13 +132,19 @@ const make = Effect.gen(function* () {
       last = status.value;
     }
     if (first === undefined || last === null) return null;
-    return { request: value, status: last, startedAt: first.at };
+    return {
+      request: value,
+      status: last,
+      startedAt: first.at,
+      serviceIdentity: attempt.service_identity,
+      targetIdentity: attempt.target_identity,
+    };
   };
 
   const load = (attemptId: string) =>
     Effect.gen(function* () {
       const attempts =
-        yield* sql<AttemptRow>`SELECT attempt_id, review_id, marker, body FROM review_deep_security_attempts WHERE attempt_id = ${attemptId}`;
+        yield* sql<AttemptRow>`SELECT attempt_id, review_id, marker, body, service_identity, target_identity FROM review_deep_security_attempts WHERE attempt_id = ${attemptId}`;
       if (attempts[0] === undefined) return null;
       const transitions =
         yield* sql<TransitionRow>`SELECT seq, attempt_id, phase, at, body FROM review_deep_security_transitions WHERE attempt_id = ${attemptId} ORDER BY seq`;
@@ -127,15 +152,27 @@ const make = Effect.gen(function* () {
       return assembled === null ? yield* fail("malformed") : assembled;
     });
 
-  const begin: DeepSecurityAttemptStore["Service"]["begin"] = (request) =>
+  const begin: DeepSecurityAttemptStore["Service"]["begin"] = (request, identity) =>
     sql
       .withTransaction(
         Effect.gen(function* () {
+          if (
+            !isDeepSecurityServiceIdentityDigest(identity.serviceIdentity) ||
+            !isDeepSecurityTargetIdentity(identity.targetIdentity)
+          ) {
+            return yield* fail("malformed");
+          }
           const body = encode(request);
           const existing =
-            yield* sql<AttemptRow>`SELECT attempt_id, review_id, marker, body FROM review_deep_security_attempts WHERE attempt_id = ${request.attemptId}`;
+            yield* sql<AttemptRow>`SELECT attempt_id, review_id, marker, body, service_identity, target_identity FROM review_deep_security_attempts WHERE attempt_id = ${request.attemptId}`;
           if (existing[0] !== undefined) {
-            if (existing[0].body !== body) return yield* fail("conflict");
+            if (
+              existing[0].body !== body ||
+              existing[0].service_identity !== identity.serviceIdentity ||
+              existing[0].target_identity !== identity.targetIdentity
+            ) {
+              return yield* fail("conflict");
+            }
             const stored = yield* load(request.attemptId);
             return stored ?? (yield* fail("malformed"));
           }
@@ -146,9 +183,15 @@ const make = Effect.gen(function* () {
             flowRef: null,
             capacityReleased: false,
           };
-          yield* sql`INSERT INTO review_deep_security_attempts (attempt_id, review_id, marker, body) VALUES (${request.attemptId}, ${request.reviewId}, ${request.marker}, ${body})`;
+          yield* sql`INSERT INTO review_deep_security_attempts (attempt_id, review_id, marker, body, service_identity, target_identity) VALUES (${request.attemptId}, ${request.reviewId}, ${request.marker}, ${body}, ${identity.serviceIdentity}, ${identity.targetIdentity})`;
           yield* sql`INSERT INTO review_deep_security_transitions (attempt_id, phase, at, body) VALUES (${request.attemptId}, ${status.phase}, ${now}, ${encode(status)})`;
-          return { request, status, startedAt: now };
+          return {
+            request,
+            status,
+            startedAt: now,
+            serviceIdentity: identity.serviceIdentity,
+            targetIdentity: identity.targetIdentity,
+          };
         }),
       )
       .pipe(Effect.mapError(mapError));
@@ -175,7 +218,7 @@ const make = Effect.gen(function* () {
   const listOpen: DeepSecurityAttemptStore["Service"]["listOpen"] = () =>
     Effect.gen(function* () {
       const attempts =
-        yield* sql<AttemptRow>`SELECT attempt_id, review_id, marker, body FROM review_deep_security_attempts ORDER BY attempt_id`;
+        yield* sql<AttemptRow>`SELECT attempt_id, review_id, marker, body, service_identity, target_identity FROM review_deep_security_attempts ORDER BY attempt_id`;
       const transitions =
         yield* sql<TransitionRow>`SELECT seq, attempt_id, phase, at, body FROM review_deep_security_transitions ORDER BY seq`;
       const byAttempt = new Map<string, Array<TransitionRow>>();
@@ -199,7 +242,7 @@ const make = Effect.gen(function* () {
   const listForReview: DeepSecurityAttemptStore["Service"]["listForReview"] = (reviewId) =>
     Effect.gen(function* () {
       const attempts =
-        yield* sql<AttemptRow>`SELECT attempt_id, review_id, marker, body FROM review_deep_security_attempts WHERE review_id = ${reviewId} ORDER BY rowid`;
+        yield* sql<AttemptRow>`SELECT attempt_id, review_id, marker, body, service_identity, target_identity FROM review_deep_security_attempts WHERE review_id = ${reviewId} ORDER BY rowid`;
       const found: Array<StoredDeepSecurityAttempt> = [];
       for (const row of attempts) {
         // A row that cannot be trusted fails the whole read rather than being skipped.

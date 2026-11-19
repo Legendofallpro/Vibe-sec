@@ -18,6 +18,7 @@ import * as Migrations from "../../../persistence/Migrations.ts";
 import * as Containers from "../../worker/ContainerController.ts";
 import * as Store from "./DeepSecurityAttemptStore.ts";
 import * as Adapter from "./DeepSecurityHttpAdapter.ts";
+import * as Identity from "./DeepSecurityServiceIdentity.ts";
 import * as Worker from "./DeepSecurityWorker.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -26,11 +27,13 @@ const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown
 const TOKEN = "control-token-canary-7731";
 const LEARNED = "learned-secret-canary-9042";
 const PROVIDER = "registered-provider";
+const IMAGE = `sha256:${"b".repeat(64)}`;
 
 const settings: Adapter.DeepSecuritySettings = {
   baseUrl: "http://deep.test",
   apiToken: Redacted.make(TOKEN),
   provider: PROVIDER,
+  imageDigest: IMAGE,
   requestTimeoutMs: 25,
   pollIntervalMs: 1,
   maxPollFailures: 3,
@@ -55,6 +58,10 @@ interface FakeOptions {
     | "malformed";
   /** Removes the provider from the adapter settings, so a create must not be sent. */
   readonly withoutProvider?: boolean;
+  /** Removes the declared image digest, which must make the profile unavailable. */
+  readonly withoutImage?: boolean;
+  /** A second worker over the same database can present a different endpoint. */
+  readonly baseUrl?: string;
   readonly closeWorks?: boolean;
   /** How many finish calls are acknowledged without effect before one works. */
   readonly ignoreFinishes?: number;
@@ -217,7 +224,9 @@ const makeFake = (options: FakeOptions = {}) => {
             Adapter.DeepSecurityConfig,
             Option.some({
               ...settings,
+              baseUrl: options.baseUrl ?? settings.baseUrl,
               provider: options.withoutProvider ? undefined : settings.provider,
+              imageDigest: options.withoutImage ? undefined : settings.imageDigest,
             }),
           ),
         ),
@@ -251,6 +260,19 @@ const request = (attemptId = "attempt-1"): C.DeepSecurityRequest =>
   });
 
 const attempt = (id = "attempt-1") => C.DeepSecurityAttemptId.make(id);
+const serviceIdentity = (baseUrl = settings.baseUrl) => {
+  const identity = Identity.deepSecurityServiceIdentity({
+    baseUrl,
+    provider: settings.provider,
+    imageDigest: settings.imageDigest,
+  });
+  assert.isNotNull(identity.digest);
+  return identity.digest!;
+};
+const boundIdentity = (request: C.DeepSecurityRequest): Store.DeepSecurityAttemptIdentity => ({
+  serviceIdentity: serviceIdentity(),
+  targetIdentity: Identity.deepSecurityTargetIdentity(request),
+});
 const goodContext: Worker.DeepSecurityCollectContext = {
   targetMatches: true,
   reset: "ok",
@@ -643,14 +665,19 @@ describe("DeepSecurityWorker durable attempts", () => {
       const store = yield* Store.DeepSecurityAttemptStore;
       const sql = yield* SqlClient.SqlClient;
       let seen: ReadonlyArray<string> = [];
-      let intent: unknown = null;
+      const captured: { intent: Store.StoredDeepSecurityAttempt | null } = { intent: null };
       fake.probe.run = Effect.gen(function* () {
         seen = yield* history("attempt-1");
-        intent = (yield* store.get(attempt()))?.request.marker;
+        captured.intent = yield* store.get(attempt());
       }).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie);
       yield* worker.start(request());
       assert.deepStrictEqual(seen, ["planned", "creating"]);
-      assert.strictEqual(intent, "vibesec-attempt:attempt-1");
+      assert.strictEqual(captured.intent?.request.marker, "vibesec-attempt:attempt-1");
+      assert.strictEqual(captured.intent?.serviceIdentity, serviceIdentity());
+      assert.strictEqual(
+        captured.intent?.targetIdentity,
+        Identity.deepSecurityTargetIdentity(request()),
+      );
       yield* Stream.runCollect(worker.progress(attempt()));
       assert.deepStrictEqual(yield* history("attempt-1"), [
         "planned",
@@ -814,7 +841,7 @@ describe("DeepSecurityWorker durable attempts", () => {
       yield* Effect.gen(function* () {
         const store = yield* Store.DeepSecurityAttemptStore;
         for (const id of ["attempt-7", "attempt-8"]) {
-          yield* store.begin(request(id));
+          yield* store.begin(request(id), boundIdentity(request(id)));
           yield* store.append({
             attemptId: attempt(id),
             phase: "creating",
@@ -848,7 +875,7 @@ describe("DeepSecurityWorker durable attempts", () => {
       yield* Effect.gen(function* () {
         const store = yield* Store.DeepSecurityAttemptStore;
         const sql = yield* SqlClient.SqlClient;
-        yield* store.begin(request("attempt-1"));
+        yield* store.begin(request("attempt-1"), boundIdentity(request("attempt-1")));
         yield* sql`INSERT INTO review_deep_security_attempts (attempt_id, review_id, marker, body) VALUES ('broken', 'review-1', 'vibesec-attempt:broken', 'not json')`;
         const worker = yield* Worker.DeepSecurityWorker;
         const recovery = yield* worker.recover();
@@ -876,6 +903,105 @@ describe("DeepSecurityWorker durable attempts", () => {
       assert.strictEqual(error._tag, "DeepSecurityServiceError");
       assert.deepStrictEqual(fake.calls, []);
       assert.strictEqual(yield* freeSlots, 2);
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("refuses an unpinned image and never contacts the service", () => {
+    const fake = makeFake({ withoutImage: true });
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      const error = yield* Effect.flip(worker.start(request()));
+      assert.strictEqual(error._tag, "DeepSecurityServiceError");
+      if (error._tag === "DeepSecurityServiceError") {
+        assert.strictEqual(error.reason, "configuration");
+      }
+      assert.deepStrictEqual(fake.calls, []);
+      assert.strictEqual(yield* freeSlots, 2);
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("persists only the identity digest, never the token or service endpoint", () => {
+    const fake = makeFake();
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      const sql = yield* SqlClient.SqlClient;
+      yield* worker.start(request());
+      const rows = yield* sql<{
+        service_identity: string;
+        target_identity: string;
+        body: string;
+      }>`SELECT service_identity, target_identity, body FROM review_deep_security_attempts`;
+      assert.strictEqual(rows[0]?.service_identity, serviceIdentity());
+      assert.strictEqual(rows[0]?.target_identity, boundIdentity(request()).targetIdentity);
+      assert.isTrue(/^sha256:[0-9a-f]{64}$/.test(rows[0]!.service_identity));
+      assert.notInclude(rows[0]!.service_identity, TOKEN);
+      assert.notInclude(rows[0]!.target_identity, TOKEN);
+      assert.notInclude(rows[0]!.body, TOKEN);
+      assert.notInclude(rows[0]!.body, "deep.test");
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("startup with a changed endpoint makes no request and keeps capacity", () =>
+    Effect.gen(function* () {
+      const directory = yield* Effect.promise(() =>
+        NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "deep-identity-")),
+      );
+      const database = memorySql(NodePath.join(directory, "attempts.sqlite"));
+      const original = makeFake();
+      yield* Effect.gen(function* () {
+        const worker = yield* Worker.DeepSecurityWorker;
+        yield* worker.start(request("attempt-1"));
+      }).pipe(Effect.provide(original.layerOver(database)));
+
+      const changed = makeFake({ baseUrl: "http://other.test" });
+      yield* Effect.gen(function* () {
+        const worker = yield* Worker.DeepSecurityWorker;
+        const store = yield* Store.DeepSecurityAttemptStore;
+        const recovery = yield* worker.recover();
+        assert.deepStrictEqual(
+          recovery.statuses.map((status) => [status.phase, status.reason]),
+          [["quarantined", "service-identity-changed"]],
+        );
+        assert.deepStrictEqual(changed.calls, []);
+        assert.strictEqual(created(original.calls), 1);
+        assert.strictEqual(yield* freeSlots, 0);
+        const stored = yield* store.get(attempt("attempt-1"));
+        assert.strictEqual(stored?.status.phase, "quarantined");
+        assert.strictEqual(stored?.status.reason, "service-identity-changed");
+        assert.isFalse(stored?.status.capacityReleased);
+      }).pipe(Effect.provide(changed.layerOver(database)));
+      yield* Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true }));
+    }),
+  );
+
+  it.live("keeps a historical attempt without identity readable and uncontacted", () => {
+    const fake = makeFake();
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const oldRequest = request("old");
+      yield* sql`INSERT INTO review_deep_security_attempts (attempt_id, review_id, marker, body) VALUES ('old', 'review-1', 'vibesec-attempt:old', ${encodeJson(oldRequest)})`;
+      yield* sql`INSERT INTO review_deep_security_transitions (attempt_id, phase, at, body) VALUES ('old', 'planned', 1, ${encodeJson({ attemptId: "old", phase: "planned", flowRef: null, capacityReleased: false })})`;
+      const store = yield* Store.DeepSecurityAttemptStore;
+      const worker = yield* Worker.DeepSecurityWorker;
+      const recovery = yield* worker.recover();
+      assert.deepStrictEqual(
+        recovery.statuses.map((status) => [status.phase, status.reason]),
+        [["quarantined", "service-identity-missing"]],
+      );
+      assert.deepStrictEqual(fake.calls, []);
+      assert.strictEqual(yield* freeSlots, 0);
+
+      const stored = yield* store.get(attempt("old"));
+      assert.strictEqual(stored?.request.marker, "vibesec-attempt:old");
+      assert.isNull(stored?.serviceIdentity);
+      assert.isNull(stored?.targetIdentity);
+      assert.strictEqual(stored?.status.phase, "quarantined");
+      assert.deepStrictEqual(
+        (yield* store.listForReview(C.ReviewId.make("review-1"))).map(
+          (entry) => entry.request.attemptId,
+        ),
+        ["old"],
+      );
     }).pipe(Effect.provide(fake.layer));
   });
 });

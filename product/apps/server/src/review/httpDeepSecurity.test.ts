@@ -31,6 +31,10 @@ const decodeLead = Schema.decodeSync(C.DeepSecurityLead);
 const decodeView = Schema.decodeUnknownSync(C.DeepSecurityJobView);
 
 const TOKEN = "http-deep-token-canary-8842";
+const identity = (snapshotId: string) => ({
+  serviceIdentity: `sha256:${"a".repeat(64)}`,
+  targetIdentity: `snapshot:${snapshotId}/target:target-1`,
+});
 
 class TestApi extends HttpApi.make("environment")
   .add(C.EnvironmentHttpApi.groups.auth)
@@ -210,6 +214,7 @@ it.live("lists a job's attempts and unverified leads only with the job's read gr
               modelRequests: { mode: "unknown-internal" },
             },
           }),
+          identity(job.snapshotId),
         ),
       );
       const claim = "CONFIRMED vulnerability: GET /notes/42 as bob leaks alice's note";
@@ -309,6 +314,7 @@ it.live("public_dto_has_no_endpoint_or_path", () =>
               modelRequests: { mode: "unknown-internal" },
             },
           }),
+          identity(job.snapshotId),
         ),
       );
       yield* fixture.run(

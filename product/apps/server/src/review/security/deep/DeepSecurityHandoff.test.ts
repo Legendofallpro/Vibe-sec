@@ -20,6 +20,8 @@ const reportLayer = Reports.layer.pipe(
 );
 const decodeRequest = Schema.decodeSync(C.DeepSecurityRequest);
 const decodeJson = Schema.decodeUnknownSync(C.JsonObject);
+const serviceIdentity = `sha256:${"a".repeat(64)}`;
+const targetIdentity = (snapshotId: string) => `snapshot:${snapshotId}/target:target-1`;
 const decodeLead = Schema.decodeSync(C.DeepSecurityLead);
 
 const lead = (claim: string, endpoint = "/notes/42") =>
@@ -65,6 +67,7 @@ const setup = async () => {
               modelRequests: { mode: "unknown-internal" },
             },
           }),
+          { serviceIdentity, targetIdentity: targetIdentity(snapshotId) },
         );
       }).pipe(Effect.provide(layers)),
     );
