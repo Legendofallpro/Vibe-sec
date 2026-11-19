@@ -228,7 +228,8 @@ const authorize = (
  * sequential; only separate candidates overlap. The durable store still enforces every aggregate
  * request, time, reserve and intervention limit, so this changes dispatch overlap alone.
  */
-export const MAX_CONCURRENT_CANDIDATE_CHAINS = 2;
+// Sequential: overlapping chains hit SQLite "database is locked" in a live run (19 Nov); revisit after the demo.
+export const MAX_CONCURRENT_CANDIDATE_CHAINS = 1;
 const candidateGroups = (candidates: ReadonlyArray<C.Candidate>) => {
   const groups = new Map<string, C.Candidate[]>();
   for (const candidate of candidates) {
