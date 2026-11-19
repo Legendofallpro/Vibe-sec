@@ -10,7 +10,8 @@ import {
   resolveDeepSecuritySettings,
   type DeepSecuritySettings,
 } from "./DeepSecurityHttpAdapter.ts";
-import { qualification } from "./DeepSecurityQualification.ts";
+import { deepSecurityUnmetRequirements, qualification } from "./DeepSecurityQualification.ts";
+import { deepSecurityServiceIdentity } from "./DeepSecurityServiceIdentity.ts";
 
 /** Where the service token lives in the credential store. The saved row only names this. */
 const CREDENTIAL_REF = C.ConnectionId.make("deep-security-service");
@@ -71,6 +72,29 @@ const make = Effect.gen(function* () {
     return yield* credentials.resolveExact(CREDENTIAL_REF);
   }).pipe(Effect.catch(() => Effect.succeed({ state: "unavailable" as const })));
 
+  const requirementsFor = (
+    baseUrl: string | null,
+    credential: "none" | "stored" | "unavailable",
+  ) => {
+    const identity =
+      baseUrl === null
+        ? null
+        : deepSecurityServiceIdentity({ baseUrl, provider: undefined, imageDigest: undefined });
+    const endpoint =
+      baseUrl === null
+        ? "missing"
+        : identity !== null && identity.endpointOrigin !== null
+          ? "valid"
+          : "invalid";
+    return deepSecurityUnmetRequirements({
+      endpoint,
+      credential,
+      // There is no saved model route in this preview, so identity.provider stays empty.
+      modelRouteConfigured: identity !== null && identity.provider.length > 0,
+      image: identity === null ? "unpinned" : identity.image.state,
+    });
+  };
+
   const statusOf = Effect.fnUntraced(function* (stored: StoredSettings | null) {
     if (stored === null)
       return {
@@ -80,20 +104,23 @@ const make = Effect.gen(function* () {
         ready: false,
         qualificationReason: qualification.reason,
         appliesOn: "restart" as const,
+        unmetRequirements: requirementsFor(null, "none"),
       };
     const state = yield* credentialState;
+    const credential =
+      state.state === "present"
+        ? ("stored" as const)
+        : state.state === "absent"
+          ? ("none" as const)
+          : ("unavailable" as const);
     return {
       enabled: stored.enabled,
       baseUrl: stored.baseUrl,
-      credential:
-        state.state === "present"
-          ? ("stored" as const)
-          : state.state === "absent"
-            ? ("none" as const)
-            : ("unavailable" as const),
+      credential,
       ready: false,
       qualificationReason: qualification.reason,
       appliesOn: "restart" as const,
+      unmetRequirements: requirementsFor(stored.baseUrl, credential),
     };
   });
 

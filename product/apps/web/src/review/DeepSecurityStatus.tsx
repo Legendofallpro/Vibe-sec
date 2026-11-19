@@ -1,4 +1,62 @@
 import * as C from "@t3tools/contracts";
+import { Badge } from "~/components/ui/badge";
+import { Switch } from "~/components/ui/switch";
+
+/** Renders the server-derived reasons. A client never adds, removes or invents one. */
+function DeepSecurityRequirements({
+  requirements,
+}: {
+  requirements: ReadonlyArray<C.DeepSecurityRequirement>;
+}) {
+  if (requirements.length === 0) return null;
+  return (
+    <div>
+      <p>Deep security is unavailable because these requirements are unmet:</p>
+      <ul aria-label="Unmet deep security requirements">
+        {requirements.map((requirement) => (
+          <li key={requirement.code}>
+            {requirement.message} <span>({requirement.code})</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/**
+ * The owner settings view. The option stays non-selectable while the server reports any unmet
+ * requirement; ordinary source review is unaffected.
+ */
+export function DeepSecuritySettingsOption({
+  status,
+  unavailable = false,
+}: {
+  status: C.DeepSecuritySettingsStatus | null;
+  unavailable?: boolean;
+}) {
+  const requirements = status?.unmetRequirements ?? [];
+  const selectable = status !== null && status.ready && requirements.length === 0;
+  return (
+    <section aria-label="Deep security settings">
+      <h3>Deep security</h3>
+      <div className="flex items-center gap-2">
+        <Switch aria-label="PentAGI deep security worker" checked={false} disabled={!selectable} />
+        <span>PentAGI deep security worker</span>
+        <Badge variant={selectable ? "success" : "warning"}>
+          {selectable ? "Available" : "Unavailable"}
+        </Badge>
+      </div>
+      <p>
+        This option cannot be selected in this preview. Ordinary source review, findings and
+        automatic feedback remain available.
+      </p>
+      {unavailable && (
+        <p role="status">Deep security availability could not be read from this server.</p>
+      )}
+      {status && <DeepSecurityRequirements requirements={requirements} />}
+    </section>
+  );
+}
 
 /**
  * Presents the external attempt separately from the source review. Nothing here can complete or
@@ -6,6 +64,7 @@ import * as C from "@t3tools/contracts";
  */
 export function DeepSecurityStatus({ view }: { view: C.DeepSecurityJobView }) {
   const activity = view.attempts.length > 0 || view.handoffs.length > 0;
+  const requirements = view.unmetRequirements ?? [];
   if (!activity && view.availability === "disabled")
     return (
       <section aria-label="Deep security">
@@ -14,6 +73,8 @@ export function DeepSecurityStatus({ view }: { view: C.DeepSecurityJobView }) {
           Deep security testing is off. No deep security attempt runs for this review, and no
           controls are shown.
         </p>
+        <DeepSecurityRequirements requirements={requirements} />
+        <p>Ordinary source review remains available without deep security testing.</p>
       </section>
     );
   if (!activity && view.availability === "unavailable")
@@ -23,6 +84,8 @@ export function DeepSecurityStatus({ view }: { view: C.DeepSecurityJobView }) {
         <p>
           Deep security status is unavailable. No deep security attempt is shown for this review.
         </p>
+        <DeepSecurityRequirements requirements={requirements} />
+        <p>Ordinary source review remains available without deep security testing.</p>
       </section>
     );
   if (!activity) return null;
@@ -36,6 +99,12 @@ export function DeepSecurityStatus({ view }: { view: C.DeepSecurityJobView }) {
       )}
       {view.availability === "unavailable" && (
         <p>Deep security availability could not be read. Recorded attempts remain visible.</p>
+      )}
+      {view.availability !== "ready" && (
+        <>
+          <DeepSecurityRequirements requirements={requirements} />
+          <p>Ordinary source review remains available without deep security testing.</p>
+        </>
       )}
       {incomplete && (
         <p role="status">

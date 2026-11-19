@@ -10,6 +10,8 @@ import * as Settings from "../../ReviewSettingsService.ts";
 import * as Service from "./DeepSecuritySettingsService.ts";
 
 const TOKEN = "deep-token-canary-5521";
+const codes = (status: C.DeepSecuritySettingsStatus) =>
+  status.unmetRequirements?.map((requirement) => requirement.code);
 
 /** The credential store is faked in memory; the real one is the macOS keyring. */
 const makeFixture = (options: { readonly credentials?: "ok" | "broken" } = {}) => {
@@ -53,7 +55,9 @@ describe("DeepSecuritySettingsService", () => {
     const fixture = makeFixture();
     return Effect.gen(function* () {
       const settings = yield* Service.DeepSecuritySettingsService;
-      assert.deepStrictEqual(yield* settings.status(), {
+      const status = yield* settings.status();
+      const { unmetRequirements, ...rest } = status;
+      assert.deepStrictEqual(rest, {
         enabled: false,
         baseUrl: null,
         credential: "none",
@@ -61,6 +65,16 @@ describe("DeepSecuritySettingsService", () => {
         qualificationReason: "protocol-unqualified",
         appliesOn: "restart",
       });
+      assert.deepStrictEqual(codes(status), [
+        "endpoint-missing",
+        "credential-missing",
+        "model-route-missing",
+        "image-unpinned",
+        "runtime-unqualified",
+        "network-confinement-unproven",
+        "cleanup-unproven",
+      ]);
+      assert.isTrue(unmetRequirements!.every((requirement) => requirement.message.length > 0));
       assert.isTrue(Option.isNone(yield* settings.resolve()));
       assert.strictEqual(fixture.reads(), 0);
     }).pipe(Effect.provide(fixture.layer));
@@ -75,7 +89,8 @@ describe("DeepSecuritySettingsService", () => {
         baseUrl: "http://deep.test:8080/",
         token: TOKEN,
       });
-      assert.deepStrictEqual(saved, {
+      const { unmetRequirements, ...storedStatus } = saved;
+      assert.deepStrictEqual(storedStatus, {
         enabled: true,
         baseUrl: "http://deep.test:8080/",
         credential: "stored",
@@ -83,11 +98,22 @@ describe("DeepSecuritySettingsService", () => {
         qualificationReason: "protocol-unqualified",
         appliesOn: "restart",
       });
+      // A configured profile still lacks the model route; the image is not pinned.
+      assert.deepStrictEqual(codes(saved), [
+        "model-route-missing",
+        "image-unpinned",
+        "runtime-unqualified",
+        "network-confinement-unproven",
+        "cleanup-unproven",
+      ]);
       assert.strictEqual(fixture.secrets.get("deep-security-service"), TOKEN);
       const sql = yield* SqlClient.SqlClient;
       const rows = yield* sql`SELECT body FROM review_deep_security_settings`;
       assert.notInclude(JSON.stringify(rows), TOKEN);
-      assert.notInclude(JSON.stringify(yield* settings.status()), TOKEN);
+      const serialized = JSON.stringify(yield* settings.status());
+      assert.notInclude(serialized, TOKEN);
+      assert.notInclude(JSON.stringify(unmetRequirements), "deep.test");
+      assert.notInclude(JSON.stringify(unmetRequirements), "8080");
       const resolved = yield* settings.resolve();
       assert.isTrue(Option.isNone(resolved));
     }).pipe(Effect.provide(fixture.layer));
@@ -146,9 +172,31 @@ describe("DeepSecuritySettingsService", () => {
       const settings = yield* Service.DeepSecuritySettingsService;
       const sql = yield* SqlClient.SqlClient;
       yield* sql`INSERT INTO review_deep_security_settings VALUES (1, '{"enabled":true,"baseUrl":"http://deep.test","credentialRef":"deep-security-service"}')`;
-      assert.strictEqual((yield* settings.status()).credential, "unavailable");
+      const status = yield* settings.status();
+      assert.strictEqual(status.credential, "unavailable");
+      assert.include(codes(status)!, "credential-unavailable");
       const resolved = yield* settings.resolve();
       assert.isTrue(Option.isNone(resolved));
+    }).pipe(Effect.provide(fixture.layer));
+  });
+
+  it.effect("reports a saved endpoint that cannot produce a service identity", () => {
+    const fixture = makeFixture();
+    return Effect.gen(function* () {
+      const settings = yield* Service.DeepSecuritySettingsService;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO review_deep_security_settings VALUES (1, '{"enabled":true,"baseUrl":"file:///x","credentialRef":"deep-security-service"}')`;
+      const status = yield* settings.status();
+      assert.deepStrictEqual(codes(status), [
+        "endpoint-invalid",
+        "credential-missing",
+        "model-route-missing",
+        "image-unpinned",
+        "runtime-unqualified",
+        "network-confinement-unproven",
+        "cleanup-unproven",
+      ]);
+      assert.notInclude(JSON.stringify(status.unmetRequirements), "file:///x");
     }).pipe(Effect.provide(fixture.layer));
   });
 });

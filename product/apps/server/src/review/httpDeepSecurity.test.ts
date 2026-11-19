@@ -138,7 +138,8 @@ it.live("only an owner can read or change the setting, and the token is never ec
       expect(saved.status).toBe(200);
       const savedText = yield* Effect.promise(() => saved.text());
       expect(savedText).not.toContain(TOKEN);
-      expect(JSON.parse(savedText)).toEqual({
+      const savedStatus = JSON.parse(savedText) as C.DeepSecuritySettingsStatus;
+      expect(savedStatus).toMatchObject({
         enabled: true,
         baseUrl: "http://deep.test:8080",
         credential: "stored",
@@ -146,6 +147,13 @@ it.live("only an owner can read or change the setting, and the token is never ec
         qualificationReason: "protocol-unqualified",
         appliesOn: "restart",
       });
+      expect(savedStatus.unmetRequirements?.map((requirement) => requirement.code)).toEqual([
+        "model-route-missing",
+        "image-unpinned",
+        "runtime-unqualified",
+        "network-confinement-unproven",
+        "cleanup-unproven",
+      ]);
       const status = yield* fixture.send(
         "GET",
         "/api/reviews/settings/deep-security",
@@ -335,6 +343,7 @@ it.live("public_dto_has_no_endpoint_or_path", () =>
         "availability",
         "handoffs",
         "reviewId",
+        "unmetRequirements",
       ]);
       expect(Object.keys(parsed.attempts[0]).sort()).toEqual([
         "attemptId",

@@ -4,12 +4,14 @@ import { createRoot } from "react-dom/client";
 import { expect, it } from "vite-plus/test";
 import * as C from "@t3tools/contracts";
 import { Schema } from "effect";
-import { DeepSecurityStatus } from "./DeepSecurityStatus";
+import { DeepSecuritySettingsOption, DeepSecurityStatus } from "./DeepSecurityStatus";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 const decodeView = Schema.decodeSync(C.DeepSecurityJobView);
 const decodeHandoff = Schema.decodeSync(C.DeepSecurityHandoff);
+const decodeRequirement = Schema.decodeSync(C.DeepSecurityRequirement);
+const decodeSettingsStatus = Schema.decodeSync(C.DeepSecuritySettingsStatus);
 type JobAttempt = C.DeepSecurityJobView["attempts"][number];
 const attempt = (
   attemptId: string,
@@ -26,7 +28,8 @@ const view = (
   attempts: ReadonlyArray<JobAttempt>,
   availability: C.DeepSecurityAvailability = "ready",
   handoffs: ReadonlyArray<C.DeepSecurityHandoff> = [],
-) => decodeView({ reviewId: "review-1", availability, attempts, handoffs });
+  unmetRequirements: ReadonlyArray<C.DeepSecurityRequirement> = [],
+) => decodeView({ reviewId: "review-1", availability, attempts, handoffs, unmetRequirements });
 
 const render = async (value: C.DeepSecurityJobView) => {
   const container = document.createElement("div");
@@ -84,6 +87,67 @@ it("disabled is stated plainly and renders no controls", async () => {
     expect(rendered.container.querySelector("button,input,select")).toBeNull();
   } finally {
     await rendered.dispose();
+  }
+});
+
+it("lists the server-derived reasons and keeps ordinary review available", async () => {
+  const requirements = [
+    decodeRequirement({
+      code: "image-unpinned",
+      message: "The deep security service image is not pinned to a digest.",
+    }),
+    decodeRequirement({
+      code: "cleanup-unproven",
+      message: "Owned sandbox cleanup has not been proven.",
+    }),
+  ];
+  const rendered = await render(view([], "unavailable", [], requirements));
+  try {
+    expect(rendered.container.textContent).toContain(
+      "The deep security service image is not pinned to a digest.",
+    );
+    expect(rendered.container.textContent).toContain("Owned sandbox cleanup has not been proven.");
+    expect(rendered.container.textContent).toContain("image-unpinned");
+    expect(rendered.container.textContent).toContain(
+      "Ordinary source review remains available without deep security testing.",
+    );
+  } finally {
+    await rendered.dispose();
+  }
+});
+
+it("keeps the settings option non-selectable while a requirement is unmet", async () => {
+  const status = decodeSettingsStatus({
+    enabled: true,
+    baseUrl: "http://deep.test:8080",
+    credential: "stored",
+    ready: false,
+    qualificationReason: "protocol-unqualified",
+    appliesOn: "restart",
+    unmetRequirements: [
+      {
+        code: "model-route-missing",
+        message: "No model route is configured for the deep security worker.",
+      },
+      {
+        code: "runtime-unqualified",
+        message: "The PentAGI runtime is not installed and qualified.",
+      },
+    ],
+  });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  await act(async () => root.render(<DeepSecuritySettingsOption status={status} />));
+  try {
+    expect(container.textContent).toContain(
+      "No model route is configured for the deep security worker.",
+    );
+    expect(container.textContent).toContain("The PentAGI runtime is not installed and qualified.");
+    expect(container.textContent).toContain("Ordinary source review, findings");
+    const control = container.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    expect(control?.disabled).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
   }
 });
 

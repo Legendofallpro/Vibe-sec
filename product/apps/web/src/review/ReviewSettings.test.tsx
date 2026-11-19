@@ -193,6 +193,25 @@ const fixture = Effect.fn(function* (
                   ...(connection.routing ? { routing: connection.routing } : {}),
                 })),
             };
+      } else if (url.pathname.endsWith("/settings/deep-security")) {
+        response = {
+          enabled: false,
+          baseUrl: null,
+          credential: "none",
+          ready: false,
+          qualificationReason: "protocol-unqualified",
+          appliesOn: "restart",
+          unmetRequirements: [
+            {
+              code: "model-route-missing",
+              message: "No model route is configured for the deep security worker.",
+            },
+            {
+              code: "runtime-unqualified",
+              message: "The PentAGI runtime is not installed and qualified.",
+            },
+          ],
+        };
       } else if (
         url.pathname.includes("/settings/connections/") &&
         url.pathname.endsWith("/retire")
@@ -474,6 +493,39 @@ it.live(
         }
       });
     }).pipe(Effect.scoped),
+);
+
+it.live("shows the deep security option with every server-derived reason unmet", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture();
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+        );
+        await waitForText(container, "No model route is configured for the deep security worker.");
+        expect(container.textContent).toContain(
+          "The PentAGI runtime is not installed and qualified.",
+        );
+        expect(container.textContent).toContain("Ordinary source review, findings");
+        const control = container.querySelector<HTMLInputElement>(
+          '[aria-label="Deep security settings"] input[type="checkbox"]',
+        );
+        expect(control?.disabled).toBe(true);
+        expect(
+          transport.calls.some((call) =>
+            call.url.pathname.endsWith("/api/reviews/settings/deep-security"),
+          ),
+        ).toBe(true);
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
 );
 
 it.live.each([
