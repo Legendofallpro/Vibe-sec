@@ -129,6 +129,11 @@ export const fingerprint = (parts: readonly string[]): string =>
  * With that flag omitted, findings stay on exit 0. Exit 1 is a real failure.
  * `--metrics=off` and `--disable-version-check` keep the scan off the network.
  * `/rules` is our rule set, not a Semgrep-maintained pack.
+ * Semgrep ships a default ignore list that skips test directories and files
+ * such as `test/*.test.mjs`, and it also reads any `.semgrepignore` in the
+ * snapshot. `--x-ignore-semgrepignore-files` disables both, so every captured
+ * path is scanned. An empty ignore file would only add no patterns; it does
+ * not remove Semgrep's built-in list.
  */
 export const semgrepArgv = (): readonly string[] => [
   "semgrep",
@@ -136,6 +141,7 @@ export const semgrepArgv = (): readonly string[] => [
   "--metrics=off",
   "--quiet",
   "--json",
+  "--x-ignore-semgrepignore-files",
   "--config",
   "/rules",
   "/snapshot",
@@ -155,7 +161,15 @@ const skippedFrom = (value: unknown): string | null => {
 export const parseSemgrep = (stdout: string): ParsedReport => {
   const value = parseJson(stdout);
   if (!isRecord(value) || !Array.isArray(value.results))
-    return { ok: false, unreadable: 0, version: null, alerts: [], skippedPaths: [], scannedPaths: [], errors: [] };
+    return {
+      ok: false,
+      unreadable: 0,
+      version: null,
+      alerts: [],
+      skippedPaths: [],
+      scannedPaths: [],
+      errors: [],
+    };
   const alerts: RawAlert[] = [];
   let unreadable = 0;
   for (const result of value.results) {

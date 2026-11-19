@@ -738,6 +738,7 @@ it.effect("production containers use the qualified scanner invocation", () =>
           expect(args.some((arg) => arg.includes("/rules,readonly"))).toBe(true);
         }
         expect(semgrep).toContain("HOME=/tmp");
+        expect(semgrep).toContain("--x-ignore-semgrepignore-files");
         expect(semgrep!.join(" ")).not.toContain("--error");
         expect(osv).toContain("HOME=/osv-home");
         expect(osv).toContain("--offline");
