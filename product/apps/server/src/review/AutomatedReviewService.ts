@@ -222,6 +222,12 @@ const authorize = (
     : Effect.fail(
         error("FORBIDDEN", "The principal is not authorized for this repository and operation."),
       );
+/**
+ * How many candidate investigation/challenge chains may be in flight at once. Each chain stays
+ * sequential; only separate candidates overlap. The durable store still enforces every aggregate
+ * request, time, reserve and intervention limit, so this changes dispatch overlap alone.
+ */
+export const MAX_CONCURRENT_CANDIDATE_CHAINS = 2;
 const candidateGroups = (candidates: ReadonlyArray<C.Candidate>) => {
   const groups = new Map<string, C.Candidate[]>();
   for (const candidate of candidates) {
@@ -318,7 +324,8 @@ const make = Effect.gen(function* () {
     {
       job: C.ReviewJob;
       controller: AbortController;
-      currentTask: C.TaskId | null;
+      /** Tasks in this review that may still accept retained input or owned resources. */
+      currentTasks: Set<C.TaskId>;
       pendingOwned: Set<C.TaskId>;
       pipelineFinished: boolean;
       nativeSettlementFailed: boolean;
@@ -1194,7 +1201,7 @@ const make = Effect.gen(function* () {
     );
     const running = active.get(job.id);
     if (!running) return yield* error("TASK_DENIED", "The review is not active.");
-    running.currentTask = task.id;
+    running.currentTasks.add(task.id);
     const ownedAck = yield* Deferred.make<void>();
     let retained = false;
     let acknowledged = false;
@@ -1211,7 +1218,7 @@ const make = Effect.gen(function* () {
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
         sealed = true;
-        running.currentTask = null;
+        running.currentTasks.delete(task.id);
         yield* releaseAggregate;
       }),
     );
@@ -1222,7 +1229,7 @@ const make = Effect.gen(function* () {
             registeredTask !== task.id ||
             sealed ||
             taskSignal.aborted ||
-            running.currentTask !== task.id ||
+            !running.currentTasks.has(task.id) ||
             active.get(job.id) !== running ||
             running.pipelineFinished ||
             running.inputStopUnknown
@@ -1256,7 +1263,7 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           if (
             registeredTask !== task.id ||
-            running.currentTask !== task.id ||
+            !running.currentTasks.has(task.id) ||
             active.get(job.id) !== running ||
             running.pipelineFinished ||
             retained ||
@@ -1655,7 +1662,7 @@ const make = Effect.gen(function* () {
                 deadlineExpired ||
                 Date.now() >= deadline ||
                 active.get(job.id) !== running ||
-                running.currentTask !== task.id
+                !running.currentTasks.has(task.id)
               )
                 throw Runner.error(
                   "INPUT_STOP_UNAVAILABLE",
@@ -1716,7 +1723,7 @@ const make = Effect.gen(function* () {
       Effect.ensuring(
         Effect.gen(function* () {
           sealed = true;
-          running.currentTask = null;
+          running.currentTasks.delete(task.id);
           yield* releaseAggregate;
         }),
       ),
@@ -1890,6 +1897,18 @@ const make = Effect.gen(function* () {
         );
       }
     });
+    /**
+     * One candidate's chain. Limits, stop state and preparation folds stay shared with the review.
+     * A stop observed by another chain only blocks this chain's later roles; work already in flight
+     * settles normally so its task, attempt and limit records stay intact.
+     */
+    const runCandidateChain = (candidate: C.Candidate) =>
+      Effect.gen(function* () {
+        yield* attemptRole("investigation", [candidate.id]);
+        yield* foldPreparation;
+        yield* attemptRole("challenge", [candidate.id]);
+        yield* foldPreparation;
+      });
     const time = yield* remaining(job, undefined, false).pipe(Effect.result);
     const timer =
       time._tag === "Success" ? setTimeout(() => controller.abort(), time.success.jobMs) : null;
@@ -1959,6 +1978,7 @@ const make = Effect.gen(function* () {
       // Snapshot once after triage; new candidates then use ordinary immutable single-candidate tasks.
       const groups = candidateGroups(yield* store.listCandidates(job.id));
       const primaryIds: C.FindingId[] = [];
+      const scheduled: C.Candidate[] = [];
       for (const group of groups) {
         const candidate = group[0]!;
         primaryIds.push(candidate.id);
@@ -1977,10 +1997,18 @@ const make = Effect.gen(function* () {
           yield* record(job, "review.limited", { code: "CANDIDATE_LIMIT" });
           break;
         }
-        yield* attemptRole("investigation", [candidate.id]);
-        yield* foldPreparation;
-        yield* attemptRole("challenge", [candidate.id]);
-        yield* foldPreparation;
+        scheduled.push(candidate);
+      }
+      // Each chain is sequential, but separate candidates may investigate and challenge at once.
+      // Everything they share (deadline, request budget, reporting reserve, stop state) is unchanged
+      // and enforced against the durable store, so overlap only shortens the critical path.
+      yield* Effect.forEach(scheduled, runCandidateChain, {
+        concurrency: MAX_CONCURRENT_CANDIDATE_CHAINS,
+        discard: true,
+      });
+      // Protection and evidence decisions stay in candidate order so the recorded decision sequence
+      // does not depend on which concurrent chain happened to finish first.
+      for (const candidate of scheduled) {
         // A protection candidate reuses its investigation task and recorded check sources, so the
         // specialist runs under the same limits and the ordinary check dispatch.
         let protectionTask: C.RoleTask | null = null;
@@ -2184,7 +2212,7 @@ const make = Effect.gen(function* () {
           active.set(current.id, {
             job: current,
             controller,
-            currentTask: null,
+            currentTasks: new Set(),
             pendingOwned: new Set(),
             pipelineFinished: false,
             nativeSettlementFailed: false,
