@@ -6,6 +6,7 @@ import * as Manager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as Review from "../../orchestration-v2/ProviderReview.ts";
 import * as Store from "../ReviewStore.ts";
 import * as Input from "../input/ModelInput.ts";
+import * as ChatSchema from "./ChatSchema.ts";
 import * as Host from "./ReviewMcpHost.ts";
 import * as RoleInstructions from "./RoleInstructions.ts";
 import * as Runner from "./ReviewRunner.ts";
@@ -362,6 +363,12 @@ const make = Effect.gen(function* () {
             task,
             Effect.gen(function* () {
               const artifact = yield* Runner.parseFinalArtifact(output).pipe(
+                // Same reviewed omission marker the chat routes translate: `controls: null` means absent.
+                Effect.map((value) =>
+                  value !== null && typeof value === "object" && !Array.isArray(value)
+                    ? ChatSchema.mapArtifact(value as C.JsonObject, task.role)
+                    : value,
+                ),
                 Effect.flatMap((value) => Tools.validateFocusedArtifact(store, task, value)),
               );
               yield* assertNoAllocatedValue(artifact);
