@@ -95,7 +95,12 @@ export const fixtureModel = (fixture: FreeModelFixture) => `${fixture.providerID
 export const GO_MODEL_FLAG = "T3_REVIEW_E2E_GO_MODEL";
 export const GO_ACCOUNT_ROOT = `${SCRATCH_PARENT}/go-account`;
 export const GO_ACCOUNT_DB = `${GO_ACCOUNT_ROOT}/account.db`;
-export const GO_MODELS = ["deepseek-v4.1-flash", "deepseek-v4-pro"] as const;
+export const GO_MODELS = [
+  "deepseek-v4.1-flash",
+  "deepseek-v4-pro",
+  "qwen3.8-flash",
+  "glm-5.3-flash",
+] as const;
 export const goFixture = (id: (typeof GO_MODELS)[number]): FreeModelFixture =>
   Object.freeze({ providerID: "opencode-go", id, name: id });
 
