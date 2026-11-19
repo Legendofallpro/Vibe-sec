@@ -34,13 +34,9 @@ it("the repair prompt states the fixed reason and requires only the JSON object"
   expect(prompt).toContain("reply with only the JSON object; no Markdown, no commentary");
 });
 
-it("small discovery scopes require every captured file to be opened and reviewed", () => {
+it("discovery opens the package manifest and lockfile and reports unopened paths", () => {
   const prompt = buildRoleInstructions(task);
-  expect(prompt).toContain("at most 20 paths");
-  expect(prompt).toContain("call snapshot.read for every one of them");
-  expect(prompt).toContain("including manifests and lockfiles");
-  expect(prompt).toContain("list each one in reviewedPaths");
-  expect(prompt).toContain("more than 20");
-  expect(prompt).toContain("put every captured path you did not open in unreviewedPaths");
+  expect(prompt).toContain("root package manifest and lockfile");
+  expect(prompt).toContain("Put every captured path you did not open in unreviewedPaths");
   expect(prompt).toContain("Never list a path as reviewed unless you opened it");
 });
