@@ -151,6 +151,12 @@ export const scannerTriage = Effect.fnUntraced(function* (
   yield* store.validateScannerTriage(task, []);
   return true;
 });
+/** Code text with layout removed: whitespace runs collapse, and none survives next to punctuation. */
+const sameCode = (text: string) =>
+  text
+    .replace(/\s+/g, " ")
+    .replace(/\s*([()[\]{},.;:=+\-*/<>!?&|])\s*/g, "$1")
+    .trim();
 /** Apply the same recorded focus and grants to final output, including optional model judgments. */
 export const validateFocusedArtifact = Effect.fnUntraced(function* (
   store: Store.ReviewStore["Service"],
@@ -373,7 +379,8 @@ export const validateFocusedArtifact = Effect.fnUntraced(function* (
             return yield* unbound(
               "every requirementId must be one the check request's assertions were registered for.",
             );
-          if (!verified.sourceText.includes(check.assertion))
+          // Layout may differ (a wrapped expect(...) restated on one line); the characters may not.
+          if (!sameCode(verified.sourceText).includes(sameCode(check.assertion)))
             return yield* unbound(
               "assertion must be copied verbatim from the checked test source.",
             );

@@ -1182,6 +1182,54 @@ describe("evidence meanings", () => {
       await test.rig.dispose();
     }
   });
+  it("a_reflowed_assertion_still_binds_to_the_checked_source", async () => {
+    const test = await fixture({ registered: true, interpretation: "supports_claim" });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "reflowed-base");
+      await test.check(test.job.snapshotId, false, "reflowed-current");
+      const reflowed = test.assessment("supports_claim");
+      await test.completeRoles({
+        ...reflowed,
+        checks: reflowed.checks.map((check) => ({
+          ...check,
+          assertion: "expect( empty() )\n      .toEqual( [ ] )",
+        })),
+      });
+      expect((await test.decide()).evidenceState).toBe("Reproduced regression");
+    } finally {
+      await test.rig.dispose();
+    }
+  });
+  it("a_changed_assertion_is_still_rejected_after_layout_is_ignored", async () => {
+    const test = await fixture({ registered: true, interpretation: "supports_claim" });
+    try {
+      await test.check(test.job.baseSnapshotId, true, "changed-base");
+      await test.check(test.job.snapshotId, false, "changed-current");
+      const changed = test.assessment("supports_claim");
+      await test.completeRoles({
+        ...changed,
+        checks: changed.checks.map((check) => ({
+          ...check,
+          assertion: "expect(empty()).toEqual([1])",
+        })),
+      });
+      const challenge = (await test.rig.run(test.rig.store.listTasks(test.job.id))).find(
+        (task) => task.role === "challenge",
+      )!;
+      const output = await test.rig.run(
+        test.rig.store.getArtifact(Schema.decodeUnknownSync(C.ArtifactId)("output-challenge")),
+      );
+      await expect(
+        test.rig.run(Tools.validateFocusedArtifact(test.rig.store, challenge, output!.content)),
+      ).rejects.toMatchObject({
+        code: "INVALID_OUTPUT",
+        message:
+          "The named case or assertion is not unambiguously bound to the witness: assertion must be copied verbatim from the checked test source.",
+      });
+    } finally {
+      await test.rig.dispose();
+    }
+  });
   it("reproduced_finding_exports_the_recorded_test_with_both_outcomes", async () => {
     const test = await fixture({ registered: true, interpretation: "supports_claim" });
     try {
