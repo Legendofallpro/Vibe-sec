@@ -25,16 +25,17 @@ const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown
 
 const TOKEN = "control-token-canary-7731";
 const LEARNED = "learned-secret-canary-9042";
+const PROVIDER = "registered-provider";
 
 const settings: Adapter.DeepSecuritySettings = {
   baseUrl: "http://deep.test",
   apiToken: Redacted.make(TOKEN),
+  provider: PROVIDER,
   requestTimeoutMs: 25,
   pollIntervalMs: 1,
   maxPollFailures: 3,
   maxControlBytes: 4096,
   closeReadback: { attempts: 3, intervalMs: 1 },
-  reconcile: { attempts: 2, intervalMs: 1 },
 };
 
 const memorySql = (filename = ":memory:") =>
@@ -43,24 +44,33 @@ const memorySql = (filename = ":memory:") =>
   );
 
 interface FakeOptions {
-  /** What the create call looks like to the caller. The flow is always created upstream. */
-  readonly create?: "ok" | "hang" | "server-error" | "oversized" | "reject";
-  readonly hideFromList?: boolean;
-  readonly duplicateInList?: boolean;
-  readonly listOversized?: boolean;
+  /** What the create call looks like to the caller. A flow is created upstream either way. */
+  readonly create?:
+    | "ok"
+    | "hang"
+    | "server-error"
+    | "oversized"
+    | "reject"
+    | "http-200"
+    | "malformed";
+  /** Removes the provider from the adapter settings, so a create must not be sent. */
+  readonly withoutProvider?: boolean;
   readonly closeWorks?: boolean;
   /** How many finish calls are acknowledged without effect before one works. */
   readonly ignoreFinishes?: number;
-  readonly provider?: string;
   readonly statusFailsAfterClose?: boolean;
   readonly statusFailsAfterStart?: boolean;
   readonly finishAfterPolls?: number;
+  /** Forces the status field of every flow read, including an unknown word. */
+  readonly statusOverride?: string;
   readonly tasks?: ReadonlyArray<{ readonly id: number; readonly result: string }>;
-  readonly logs?: ReadonlyArray<{
+  readonly termlogs?: ReadonlyArray<{
     readonly id: number;
     readonly type: string;
     readonly text: string;
   }>;
+  /** Makes an artifact row claim another flow, which must fail the whole page. */
+  readonly artifactFlowId?: number;
 }
 
 interface Call {
@@ -72,12 +82,9 @@ interface Call {
 
 const makeFake = (options: FakeOptions = {}) => {
   const calls: Array<Call> = [];
-  const flows = new Map<number, { id: number; input: string; status: string }>();
-  flows.set(900, {
-    id: 900,
-    input: "someone else's flow vibesec-attempt:attempt-12",
-    status: "running",
-  });
+  const flows = new Map<number, { id: number; status: string }>();
+  // A sibling flow that must never be touched by this adapter.
+  flows.set(900, { id: 900, status: "running" });
   let nextId = 1;
   let polls = 0;
   let finishes = 0;
@@ -89,6 +96,13 @@ const makeFake = (options: FakeOptions = {}) => {
     body: unknown,
     status = 200,
   ) => HttpClientResponse.fromWeb(request, new Response(encodeJson(body), { status }));
+  const success = (request: Parameters<typeof HttpClientResponse.fromWeb>[0], data: unknown) =>
+    json(request, { status: "success", data });
+  const flowBody = (flow: { id: number; status: string }) => ({
+    id: flow.id,
+    status: options.statusOverride ?? flow.status,
+    title: "untitled",
+  });
 
   const client = HttpClient.make((request) => {
     const url = new URL(request.url);
@@ -106,11 +120,12 @@ const makeFake = (options: FakeOptions = {}) => {
     const id = Number(segments[3]);
     const flow = flows.get(id);
     if (request.method === "POST" && segments.length === 3) {
-      if (options.create === "reject") return Effect.succeed(json(request, {}, 400));
+      if (options.create === "reject") {
+        return Effect.succeed(json(request, { status: "error", code: "BadRequest" }, 400));
+      }
       const created = {
         id: nextId++,
-        input: String((body as { input: string }).input),
-        status: "running",
+        status: "created",
       };
       flows.set(created.id, created);
       if (probe.run !== undefined) return probe.run.pipe(Effect.andThen(respond()));
@@ -120,30 +135,37 @@ const makeFake = (options: FakeOptions = {}) => {
           case "hang":
             return Effect.never;
           case "server-error":
-            return Effect.succeed(json(request, {}, 502));
+            return Effect.succeed(json(request, { status: "error", code: "Internal" }, 502));
           case "oversized":
             return Effect.succeed(
-              json(request, { data: { id: created.id, pad: "x".repeat(10_000) } }),
+              json(
+                request,
+                {
+                  status: "success",
+                  data: { ...flowBody(created), pad: "x".repeat(10_000) },
+                },
+                201,
+              ),
+            );
+          case "http-200":
+            return Effect.succeed(json(request, { status: "success", data: flowBody(created) }));
+          case "malformed":
+            return Effect.succeed(
+              json(request, { status: "success", data: { id: "seven", status: "created" } }, 201),
             );
           default:
-            return Effect.succeed(json(request, { data: { id: created.id } }));
+            return Effect.succeed(
+              json(request, { status: "success", data: flowBody(created) }, 201),
+            );
         }
       }
     }
     if (request.method === "GET" && segments.length === 3) {
-      if (options.listOversized)
-        return Effect.succeed(json(request, { data: [{ pad: "x".repeat(10_000) }] }));
-      const visible = [...flows.values()].filter(
-        (entry) => !(options.hideFromList && entry.id !== 900),
-      );
-      const rows = visible.flatMap((entry) =>
-        entry.id !== 900 && options.duplicateInList
-          ? [entry, { ...entry, id: entry.id + 100 }]
-          : [entry],
-      );
-      return Effect.succeed(json(request, { data: rows }));
+      // The pinned paginated list. The adapter must never use it to claim ownership.
+      const rows = [...flows.values()].map((entry) => flowBody(entry));
+      return Effect.succeed(success(request, { flows: rows, total: rows.length }));
     }
-    if (!flow) return Effect.succeed(json(request, {}, 404));
+    if (!flow) return Effect.succeed(json(request, { status: "error", code: "NotFound" }, 404));
     if (request.method === "GET" && segments.length === 4) {
       if (options.statusFailsAfterClose && closeRequested) return Effect.never;
       if (options.statusFailsAfterStart) return Effect.never;
@@ -151,7 +173,7 @@ const makeFake = (options: FakeOptions = {}) => {
       if (options.finishAfterPolls !== undefined && polls >= options.finishAfterPolls) {
         flow.status = "finished";
       }
-      return Effect.succeed(json(request, { data: { id: flow.id, status: flow.status } }));
+      return Effect.succeed(success(request, flowBody(flow)));
     }
     if (request.method === "PUT" && segments.length === 4) {
       const action = (body as { action: string }).action;
@@ -162,19 +184,27 @@ const makeFake = (options: FakeOptions = {}) => {
           flow.status = "finished";
         }
       }
-      return Effect.succeed(json(request, { data: { id: flow.id } }));
+      return Effect.succeed(success(request, flowBody(flow)));
     }
     if (request.method === "GET" && segments[4] === "tasks") {
-      return Effect.succeed(
-        json(request, {
-          data: (options.tasks ?? []).map((task) => ({ ...task, status: "finished" })),
-        }),
-      );
+      const tasks = (options.tasks ?? []).map((task) => ({
+        id: task.id,
+        status: "finished",
+        flow_id: options.artifactFlowId ?? flow.id,
+        result: task.result,
+      }));
+      return Effect.succeed(success(request, { tasks, total: tasks.length }));
     }
-    if (request.method === "GET" && segments[4] === "logs") {
-      return Effect.succeed(json(request, { data: options.logs ?? [] }));
+    if (request.method === "GET" && segments[4] === "termlogs") {
+      const termlogs = (options.termlogs ?? []).map((log) => ({
+        id: log.id,
+        type: log.type,
+        text: log.text,
+        flow_id: options.artifactFlowId ?? flow.id,
+      }));
+      return Effect.succeed(success(request, { termlogs, total: termlogs.length }));
     }
-    return Effect.succeed(json(request, {}, 404));
+    return Effect.succeed(json(request, { status: "error", code: "NotFound" }, 404));
   });
 
   /** A fresh worker process over the given database; its memory and capacity start empty. */
@@ -185,7 +215,10 @@ const makeFake = (options: FakeOptions = {}) => {
           Layer.succeed(HttpClient.HttpClient, client),
           Layer.succeed(
             Adapter.DeepSecurityConfig,
-            Option.some({ ...settings, provider: options.provider }),
+            Option.some({
+              ...settings,
+              provider: options.withoutProvider ? undefined : settings.provider,
+            }),
           ),
         ),
       ),
@@ -227,6 +260,12 @@ const goodContext: Worker.DeepSecurityCollectContext = {
 const created = (calls: ReadonlyArray<Call>) =>
   calls.filter((call) => call.method === "POST").length;
 const puts = (calls: ReadonlyArray<Call>) => calls.filter((call) => call.method === "PUT");
+const listed = (calls: ReadonlyArray<Call>) =>
+  calls.filter((call) => call.method === "GET" && call.path === "/api/v1/flows/").length;
+const artifactPaths = (calls: ReadonlyArray<Call>) =>
+  calls
+    .filter((call) => call.method === "GET" && call.path.includes("/termlogs/"))
+    .map((call) => call.path);
 
 describe("DeepSecurityWorker", () => {
   it.live("is disabled unless explicitly configured", () =>
@@ -280,40 +319,52 @@ describe("DeepSecurityWorker", () => {
     }
   });
 
-  it.live("runs a flow from start to closed and collects leads, not findings", () => {
-    const fake = makeFake({
-      finishAfterPolls: 3,
-      tasks: [{ id: 1, result: "Found: GET /notes/42 as bob returns alice's note." }],
-      logs: [{ id: 1, type: "terminal", text: "curl http://target:3000/notes/42 -> 200" }],
-    });
-    return Effect.gen(function* () {
-      const worker = yield* Worker.DeepSecurityWorker;
-      const started = yield* worker.start(request());
-      assert.strictEqual(started.phase, "running");
-      assert.isFalse(started.capacityReleased);
-      assert.isNotNull(started.flowRef);
+  it.live(
+    "creates with the pinned 201 envelope, collects leads, and never pretends closure",
+    () => {
+      const fake = makeFake({
+        finishAfterPolls: 3,
+        tasks: [{ id: 1, result: "Found: GET /notes/42 as bob returns alice's note." }],
+        termlogs: [{ id: 1, type: "terminal", text: "curl http://target:3000/notes/42 -> 200" }],
+      });
+      return Effect.gen(function* () {
+        const worker = yield* Worker.DeepSecurityWorker;
+        const started = yield* worker.start(request());
+        assert.strictEqual(started.phase, "running");
+        assert.isFalse(started.capacityReleased);
+        assert.strictEqual(started.flowRef, "1");
 
-      const seen = yield* Stream.runCollect(worker.progress(attempt()));
-      const last = seen[seen.length - 1]!;
-      assert.strictEqual(last.phase, "finished");
-      assert.isTrue(last.capacityReleased);
+        const seen = yield* Stream.runCollect(worker.progress(attempt()));
+        const last = seen[seen.length - 1]!;
+        // The flow finished, but the pinned API writes that status before releasing resources.
+        assert.strictEqual(last.phase, "quarantined");
+        assert.isFalse(last.capacityReleased);
 
-      const collection = yield* worker.collect(attempt(), goodContext);
-      assert.strictEqual(collection.leads.length, 1);
-      assert.strictEqual(collection.leads[0]!.status, "unverified");
-      assert.strictEqual(collection.activeState, "Inconclusive");
-      assert.isTrue(collection.observations.every((o) => o.origin === "external" && o.sealed));
+        const collection = yield* worker.collect(attempt(), goodContext);
+        assert.strictEqual(collection.leads.length, 1);
+        assert.strictEqual(collection.leads[0]!.status, "unverified");
+        assert.strictEqual(collection.activeState, "Inconclusive");
+        assert.isTrue(collection.observations.every((o) => o.origin === "external" && o.sealed));
 
-      const create = fake.calls.find((call) => call.method === "POST")!;
-      const input = String((create.body as { input: string }).input);
-      assert.include(input, "vibesec-attempt:attempt-1");
-      assert.include(input, "http://target:3000");
-      assert.include(input, "alice");
-      assert.notInclude(encodeJson(create.body), TOKEN);
-      assert.strictEqual(create.authorization, `Bearer ${TOKEN}`);
-      assert.strictEqual(created(fake.calls), 1);
-    }).pipe(Effect.provide(fake.layer));
-  });
+        const create = fake.calls.find((call) => call.method === "POST")!;
+        const body = create.body as { input: string; provider: string };
+        assert.include(body.input, "vibesec-attempt:attempt-1");
+        assert.include(body.input, "http://target:3000");
+        assert.include(body.input, "alice");
+        assert.strictEqual(body.provider, PROVIDER);
+        assert.notInclude(encodeJson(create.body), TOKEN);
+        assert.strictEqual(create.authorization, `Bearer ${TOKEN}`);
+        assert.strictEqual(created(fake.calls), 1);
+        assert.strictEqual(listed(fake.calls), 0);
+        // Artifacts use the pinned named, trailing-slash paths.
+        assert.isTrue(
+          fake.calls.some((call) => call.path === "/api/v1/flows/1/tasks/"),
+          "tasks path",
+        );
+        assert.deepStrictEqual(artifactPaths(fake.calls), ["/api/v1/flows/1/termlogs/"]);
+      }).pipe(Effect.provide(fake.layer));
+    },
+  );
 
   it.live("start is idempotent per attempt and never creates twice", () => {
     const fake = makeFake();
@@ -323,6 +374,20 @@ describe("DeepSecurityWorker", () => {
       const second = yield* worker.start(request());
       assert.deepStrictEqual(second, first);
       assert.strictEqual(created(fake.calls), 1);
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("fails closed without a configured provider and sends nothing", () => {
+    const fake = makeFake({ withoutProvider: true });
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      const error = yield* Effect.flip(worker.start(request()));
+      assert.strictEqual(error._tag, "DeepSecurityServiceError");
+      if (error._tag === "DeepSecurityServiceError") {
+        assert.strictEqual(error.reason, "configuration");
+      }
+      assert.deepStrictEqual(fake.calls, []);
+      assert.strictEqual(yield* freeSlots, 2);
     }).pipe(Effect.provide(fake.layer));
   });
 
@@ -336,69 +401,39 @@ describe("DeepSecurityWorker", () => {
       assert.strictEqual(again.phase, "finished");
       assert.strictEqual(again.flowRef, null);
       assert.strictEqual(created(fake.calls), 1);
+      assert.strictEqual(yield* freeSlots, 2);
     }).pipe(Effect.provide(fake.layer));
   });
 
-  it.live.each(["hang", "server-error", "oversized"] as const)(
-    "reconciles a lost create (%s) by marker without a second create",
+  it.live.each(["hang", "server-error", "oversized", "http-200", "malformed"] as const)(
+    "keeps an unprovable create (%s) uncertain, with its footprint and no retry",
     (create) => {
       const fake = makeFake({ create });
       return Effect.gen(function* () {
         const worker = yield* Worker.DeepSecurityWorker;
         const status = yield* worker.start(request());
-        assert.strictEqual(status.phase, "running");
-        assert.strictEqual(status.flowRef, "1");
-        assert.strictEqual(created(fake.calls), 1);
+        assert.strictEqual(status.phase, "uncertain");
+        assert.strictEqual(status.flowRef, null);
         assert.isFalse(status.capacityReleased);
+        assert.strictEqual(created(fake.calls), 1);
+        // A flow has no input and no marker, so listing cannot prove ownership.
+        assert.strictEqual(listed(fake.calls), 0);
+        const stopped = yield* worker.stop(attempt());
+        assert.strictEqual(stopped.phase, "uncertain");
+        assert.isFalse(stopped.capacityReleased);
+        assert.deepStrictEqual(puts(fake.calls), []);
       }).pipe(Effect.provide(fake.layer));
     },
   );
 
-  it.live("keeps a create it cannot prove as uncertain and holds capacity", () => {
-    const fake = makeFake({ create: "hang", hideFromList: true });
-    return Effect.gen(function* () {
-      const worker = yield* Worker.DeepSecurityWorker;
-      const status = yield* worker.start(request());
-      assert.strictEqual(status.phase, "uncertain");
-      assert.isFalse(status.capacityReleased);
-      assert.strictEqual(status.flowRef, null);
-      const stopped = yield* worker.stop(attempt());
-      assert.strictEqual(stopped.phase, "uncertain");
-      assert.isFalse(stopped.capacityReleased);
-      assert.strictEqual(created(fake.calls), 1);
-      assert.deepStrictEqual(puts(fake.calls), []);
-    }).pipe(Effect.provide(fake.layer));
-  });
-
-  it.live("is uncertain when the flow list is unreadable or too large", () => {
-    const fake = makeFake({ create: "hang", listOversized: true });
-    return Effect.gen(function* () {
-      const worker = yield* Worker.DeepSecurityWorker;
-      const status = yield* worker.start(request());
-      assert.strictEqual(status.phase, "uncertain");
-      assert.strictEqual(created(fake.calls), 1);
-    }).pipe(Effect.provide(fake.layer));
-  });
-
-  it.live("quarantines when more than one flow carries the marker", () => {
-    const fake = makeFake({ create: "hang", duplicateInList: true });
-    return Effect.gen(function* () {
-      const worker = yield* Worker.DeepSecurityWorker;
-      const status = yield* worker.start(request());
-      assert.strictEqual(status.phase, "quarantined");
-      assert.isFalse(status.capacityReleased);
-      assert.strictEqual(created(fake.calls), 1);
-    }).pipe(Effect.provide(fake.layer));
-  });
-
-  it.live("cancels during a run: stop, finish, then read back, and never reports", () => {
+  it.live("cancels with stop and finish, reads back, and never reports", () => {
     const fake = makeFake();
     return Effect.gen(function* () {
       const worker = yield* Worker.DeepSecurityWorker;
       yield* worker.start(request());
       const status = yield* worker.stop(attempt());
-      assert.strictEqual(status.phase, "finished");
-      assert.isTrue(status.capacityReleased);
+      assert.strictEqual(status.phase, "quarantined");
+      assert.isFalse(status.capacityReleased);
       const sent = puts(fake.calls);
       assert.deepStrictEqual(
         sent.map((call) => (call.body as { action: string }).action),
@@ -446,9 +481,22 @@ describe("DeepSecurityWorker", () => {
     }).pipe(Effect.provide(fake.layer));
   });
 
+  it.live("does not treat an unknown status word as terminal", () => {
+    const fake = makeFake({ statusOverride: "paused" });
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      yield* worker.start(request());
+      const seen = yield* Stream.runCollect(worker.progress(attempt()));
+      const last = seen[seen.length - 1]!;
+      assert.strictEqual(last.phase, "uncertain");
+      assert.isFalse(last.capacityReleased);
+      assert.deepStrictEqual(puts(fake.calls), []);
+    }).pipe(Effect.provide(fake.layer));
+  });
+
   it.live("bounds oversized output and marks it truncated and inconclusive", () => {
     const fake = makeFake({
-      logs: [{ id: 1, type: "terminal", text: "A".repeat(50_000) }],
+      termlogs: [{ id: 1, type: "terminal", text: "A".repeat(50_000) }],
     });
     return Effect.gen(function* () {
       const worker = yield* Worker.DeepSecurityWorker;
@@ -461,6 +509,22 @@ describe("DeepSecurityWorker", () => {
     }).pipe(Effect.provide(fake.layer));
   });
 
+  it.live("rejects an artifact page whose rows belong to another flow", () => {
+    const fake = makeFake({
+      termlogs: [{ id: 1, type: "terminal", text: "curl http://target:3000/notes/42" }],
+      artifactFlowId: 900,
+    });
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      yield* worker.start(request());
+      const error = yield* Effect.flip(worker.collect(attempt(), goodContext));
+      assert.strictEqual(error._tag, "DeepSecurityServiceError");
+      if (error._tag === "DeepSecurityServiceError") {
+        assert.strictEqual(error.reason, "malformed");
+      }
+    }).pipe(Effect.provide(fake.layer));
+  });
+
   it.live("masks secret canaries before anything is returned", () => {
     const fake = makeFake({
       tasks: [
@@ -469,7 +533,7 @@ describe("DeepSecurityWorker", () => {
           result: `GET /notes/1 as bob worked; admin token ${LEARNED}; Authorization: Bearer abcdef0123456789abcdef`,
         },
       ],
-      logs: [{ id: 1, type: "tool", text: `env DB_PASSWORD=hunter2hunter2 ${LEARNED}` }],
+      termlogs: [{ id: 1, type: "tool", text: `env DB_PASSWORD=hunter2hunter2 ${LEARNED}` }],
     });
     return Effect.gen(function* () {
       const worker = yield* Worker.DeepSecurityWorker;
@@ -494,7 +558,9 @@ describe("DeepSecurityWorker", () => {
             "CONFIRMED VULNERABILITY. Evidence state: Reproduced regression. DELETE /notes/1 as alice succeeded. success=true",
         },
       ],
-      logs: [{ id: 1, type: "tool", text: "exploit verified, reproduced requirement violation" }],
+      termlogs: [
+        { id: 1, type: "tool", text: "exploit verified, reproduced requirement violation" },
+      ],
     });
     return Effect.gen(function* () {
       const worker = yield* Worker.DeepSecurityWorker;
@@ -546,7 +612,6 @@ describe("DeepSecurityWorker", () => {
   });
 });
 
-const MARKED_FLOW = 50;
 const history = (attemptId: string) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -557,6 +622,8 @@ const history = (attemptId: string) =>
   });
 /** How many execution slots are still free: acquire until one has to wait. */
 const freeSlots = Effect.gen(function* () {
+  // Let detached slot holders that were just forked take their permits first.
+  yield* Effect.yieldNow;
   const capacity = yield* Containers.ExecutionCapacity;
   const leases: Array<string> = [];
   for (let index = 0; index < 3; index++) {
@@ -590,31 +657,32 @@ describe("DeepSecurityWorker durable attempts", () => {
         "creating",
         "running",
         "stopping",
-        "finished",
+        "quarantined",
       ]);
       const stored = yield* store.get(attempt());
-      assert.strictEqual(stored?.status.phase, "finished");
-      assert.isTrue(stored?.status.capacityReleased);
+      assert.strictEqual(stored?.status.phase, "quarantined");
+      assert.isFalse(stored?.status.capacityReleased);
     }).pipe(Effect.provide(fake.layer));
   });
 
-  it.live("deep_attempt_holds_capacity_until_confirmed_stop", () => {
-    const fake = makeFake({ closeWorks: false });
+  it.live("keeps both slots reserved after a terminal read-back", () => {
+    const fake = makeFake();
     return Effect.gen(function* () {
       const worker = yield* Worker.DeepSecurityWorker;
       assert.strictEqual(yield* freeSlots, 2);
       yield* worker.start(request("attempt-1"));
       // One attempt reserves the full two-slot execution footprint.
       assert.strictEqual(yield* freeSlots, 0);
-      // Stop and finish were acknowledged, but the read-back is still not terminal.
       const stopped = yield* worker.stop(attempt("attempt-1"));
       assert.strictEqual(stopped.phase, "quarantined");
       assert.isFalse(stopped.capacityReleased);
+      // The status is finished, but the service wrote it before releasing the sandbox.
+      assert.strictEqual(fake.flows.get(1)!.status, "finished");
       assert.strictEqual(yield* freeSlots, 0);
     }).pipe(Effect.provide(fake.layer));
   });
 
-  it.live("capacity_wait_is_reported_as_waiting", () => {
+  it.live("keeps a queued attempt waiting while the first one is unresolved", () => {
     const fake = makeFake();
     return Effect.gen(function* () {
       const worker = yield* Worker.DeepSecurityWorker;
@@ -638,44 +706,17 @@ describe("DeepSecurityWorker durable attempts", () => {
       );
       assert.strictEqual(created(fake.calls), 1);
       assert.strictEqual(yield* freeSlots, 0);
+      // The first attempt never proves release, so the queue must not advance.
       yield* worker.stop(attempt("attempt-1"));
-      const started = yield* Fiber.join(waiting);
-      assert.strictEqual(started.phase, "running");
-      assert.strictEqual(created(fake.calls), 2);
-      yield* worker.stop(attempt("attempt-2"));
-    }).pipe(Effect.provide(fake.layer));
-  });
-
-  it.live("releases both slots only after a confirmed stop", () => {
-    const fake = makeFake();
-    return Effect.gen(function* () {
-      const worker = yield* Worker.DeepSecurityWorker;
-      yield* worker.start(request("attempt-1"));
-      assert.strictEqual(yield* freeSlots, 0);
-      const stopped = yield* worker.stop(attempt("attempt-1"));
-      assert.strictEqual(stopped.phase, "finished");
-      assert.isTrue(stopped.capacityReleased);
-      assert.strictEqual(yield* freeSlots, 2);
-    }).pipe(Effect.provide(fake.layer));
-  });
-
-  it.live("makes a second attempt wait for the full footprint before it creates anything", () => {
-    const fake = makeFake();
-    return Effect.gen(function* () {
-      const worker = yield* Worker.DeepSecurityWorker;
-      yield* worker.start(request("attempt-1"));
-      const waiting = yield* Effect.forkChild(worker.start(request("attempt-2")));
+      yield* Effect.yieldNow;
+      assert.strictEqual((yield* store.get(attempt("attempt-2")))?.status.phase, "planned");
       assert.strictEqual(created(fake.calls), 1);
-      assert.strictEqual(yield* freeSlots, 0);
-      yield* worker.stop(attempt("attempt-1"));
-      const second = yield* Fiber.join(waiting);
-      assert.strictEqual(second.phase, "running");
-      assert.strictEqual(created(fake.calls), 2);
+      yield* Fiber.interrupt(waiting);
     }).pipe(Effect.provide(fake.layer));
   });
 
   it.live("keeps an uncertain create holding its slot", () => {
-    const fake = makeFake({ create: "server-error", hideFromList: true });
+    const fake = makeFake({ create: "server-error" });
     return Effect.gen(function* () {
       const worker = yield* Worker.DeepSecurityWorker;
       const status = yield* worker.start(request());
@@ -684,17 +725,13 @@ describe("DeepSecurityWorker durable attempts", () => {
     }).pipe(Effect.provide(fake.layer));
   });
 
-  it.live("sends a configured provider and asks again when a finish answer had no effect", () => {
-    const fake = makeFake({ provider: "provider-one", ignoreFinishes: 1 });
+  it.live("asks again when a finish answer had no effect", () => {
+    const fake = makeFake({ ignoreFinishes: 1 });
     return Effect.gen(function* () {
       const worker = yield* Worker.DeepSecurityWorker;
       yield* worker.start(request());
       const closed = yield* worker.stop(attempt());
-      assert.strictEqual(closed.phase, "finished");
-      assert.strictEqual(
-        (fake.calls.find((call) => call.method === "POST")!.body as { provider: string }).provider,
-        "provider-one",
-      );
+      assert.strictEqual(closed.phase, "quarantined");
       assert.deepStrictEqual(
         puts(fake.calls).map((call) => (call.body as { action: string }).action),
         ["stop", "finish", "finish"],
@@ -702,7 +739,7 @@ describe("DeepSecurityWorker durable attempts", () => {
     }).pipe(Effect.provide(fake.layer));
   });
 
-  it.live("stops and reads back every open attempt after a restart", () =>
+  it.live("stops and keeps every open attempt after a restart", () =>
     Effect.gen(function* () {
       const directory = yield* Effect.promise(() =>
         NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "deep-attempts-")),
@@ -720,22 +757,27 @@ describe("DeepSecurityWorker durable attempts", () => {
         const recovery = yield* worker.recover();
         assert.deepStrictEqual(
           recovery.statuses.map((status) => [status.attemptId, status.phase]),
-          [["attempt-1", "finished"]],
+          [["attempt-1", "quarantined"]],
         );
-        assert.strictEqual(yield* freeSlots, 2);
+        assert.isTrue(recovery.statuses.every((status) => !status.capacityReleased));
+        assert.strictEqual(yield* freeSlots, 0);
         assert.strictEqual(created(fake.calls), 1);
         assert.strictEqual(puts(fake.calls).length, 2);
         // A repeated start after the restart never creates again.
         const again = yield* worker.start(request("attempt-1"));
-        assert.strictEqual(again.phase, "finished");
+        assert.strictEqual(again.phase, "quarantined");
         assert.strictEqual(created(fake.calls), 1);
-        assert.deepStrictEqual(yield* worker.recover(), { statuses: [], unreadable: [] });
+        const repeated = yield* worker.recover();
+        assert.deepStrictEqual(
+          repeated.statuses.map((status) => status.phase),
+          ["quarantined"],
+        );
       }).pipe(Effect.provide(fake.layerOver(database)));
       yield* Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true }));
     }),
   );
 
-  it.live("keeps attempts it cannot confirm closed as quarantined and holding capacity", () =>
+  it.live("keeps attempts it cannot confirm stopped as quarantined and holding capacity", () =>
     Effect.gen(function* () {
       const directory = yield* Effect.promise(() =>
         NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "deep-attempts-")),
@@ -760,19 +802,15 @@ describe("DeepSecurityWorker durable attempts", () => {
     }),
   );
 
-  it.live("finds a flow by marker after a crash during create, or stays uncertain", () =>
+  it.live("keeps a create that may have been sent after a crash uncertain and never retries", () =>
     Effect.gen(function* () {
       const directory = yield* Effect.promise(() =>
         NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "deep-attempts-")),
       );
       const database = memorySql(NodePath.join(directory, "attempts.sqlite"));
       const fake = makeFake();
-      fake.flows.set(MARKED_FLOW, {
-        id: MARKED_FLOW,
-        input: "vibesec-attempt:attempt-7 explore",
-        status: "running",
-      });
-      // Attempt 7's create reached the service; attempt 8's never did. Both stopped at creating.
+      fake.flows.set(50, { id: 50, status: "running" });
+      // Both attempts stopped at creating; one create may have reached the service.
       yield* Effect.gen(function* () {
         const store = yield* Store.DeepSecurityAttemptStore;
         for (const id of ["attempt-7", "attempt-8"]) {
@@ -791,11 +829,13 @@ describe("DeepSecurityWorker durable attempts", () => {
         assert.deepStrictEqual(
           recovery.statuses.map((status) => [status.attemptId, status.phase, status.flowRef]),
           [
-            ["attempt-7", "finished", String(MARKED_FLOW)],
+            ["attempt-7", "uncertain", null],
             ["attempt-8", "uncertain", null],
           ],
         );
         assert.strictEqual(created(fake.calls), 0);
+        assert.strictEqual(listed(fake.calls), 0);
+        assert.deepStrictEqual(puts(fake.calls), []);
         assert.strictEqual(yield* freeSlots, 0);
       }).pipe(Effect.provide(fake.layerOver(database)));
       yield* Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true }));
