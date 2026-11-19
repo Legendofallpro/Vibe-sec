@@ -148,11 +148,7 @@ const harness = (input: {
       ),
     ),
   );
-  const run = (
-    tool: D.DiagnosticTool,
-    advisory: string | null,
-    signal = openSignal,
-  ) =>
+  const run = (tool: D.DiagnosticTool, advisory: string | null, signal = openSignal) =>
     Effect.gen(function* () {
       const diagnostics = yield* Service.DiagnosticService;
       return yield* diagnostics.run(
@@ -288,6 +284,7 @@ it.effect("positive_negative_and_partial_reports_remain_distinct", () =>
     expect(found.errors).toEqual([]);
     expect(positive.calls[0]?.network).toBe("none");
     expect(positive.calls[0]?.argv).toContain("--json");
+    expect(positive.calls[0]?.argv).toContain("--x-ignore-semgrepignore-files");
     expect(positive.calls[0]?.argv).not.toContain("--error");
     expect(positive.calls[0]?.argv.join(" ")).toContain("/rules");
 
@@ -444,6 +441,37 @@ it.effect("files outside JavaScript and TypeScript stay an explicit scope limit"
   }),
 );
 
+it.effect("test files are scanned rather than reported as skipped coverage", () =>
+  Effect.gen(function* () {
+    const files = ["src/app.ts", "test/invoicing.test.mjs"];
+    const scanned = harness({
+      files,
+      script: script(
+        "semgrep-ce",
+        semgrepWithScanned([], ["/snapshot/src/app.ts", "/snapshot/test/invoicing.test.mjs"]),
+        0,
+      ),
+    });
+    const report = yield* scanned.run("semgrep-ce", null);
+    expect(scanned.calls[0]?.argv).toContain("--x-ignore-semgrepignore-files");
+    expect(report.outcome).toBe("completed");
+    expect(report.skippedPaths).toEqual([]);
+
+    // A real skip stays visible: the fix removes the default test exclusion, not skip reporting.
+    const skipped = harness({
+      files,
+      script: script(
+        "semgrep-ce",
+        semgrepReport([], [{ path: "test/invoicing.test.mjs", message: "skipped" }]),
+        0,
+      ),
+    });
+    const limited = yield* skipped.run("semgrep-ce", null);
+    expect(limited.outcome).toBe("partial");
+    expect(limited.skippedPaths).toContain("test/invoicing.test.mjs");
+  }),
+);
+
 it.effect("scanner_path_must_map_to_snapshot", () =>
   Effect.gen(function* () {
     const run = harness({
@@ -560,11 +588,7 @@ it.effect("fingerprint_survives_unrelated_line_shift", () =>
     });
     const versionB = harness({
       files: ["package-lock.json"],
-      script: script(
-        "osv-scanner",
-        osvAtVersion("1.0.1"),
-        1,
-      ),
+      script: script("osv-scanner", osvAtVersion("1.0.1"), 1),
     });
     const samePackage = yield* summaryA.run("osv-scanner", advisoryDigest);
     const renamedSummary = yield* summaryB.run("osv-scanner", advisoryDigest);
@@ -584,11 +608,7 @@ it.effect("secret_masked_in_all_tool_outputs", () =>
           Effect.succeed({
             writeInput: () => Effect.void,
             closeInput: () => Effect.void,
-            stdout: Stream.make(
-              Buffer.from(
-                gitleaksFixture(source, canary),
-              ),
-            ),
+            stdout: Stream.make(Buffer.from(gitleaksFixture(source, canary))),
             stderr: Stream.empty,
             closed: Effect.succeed({ exitCode: 10 }),
             terminate: () => Effect.void,
@@ -768,11 +788,7 @@ it.effect("malformed_entries_do_not_count_as_full_coverage", () =>
 
     const osv = harness({
       files: ["package-lock.json"],
-      script: script(
-        "osv-scanner",
-        partialOsv,
-        Osv.OSV_EXIT.vulnerabilities,
-      ),
+      script: script("osv-scanner", partialOsv, Osv.OSV_EXIT.vulnerabilities),
     });
     const packages = yield* osv.run("osv-scanner", advisoryDigest);
     expect(packages.outcome).toBe("partial");
