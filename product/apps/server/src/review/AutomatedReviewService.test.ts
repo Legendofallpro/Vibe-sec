@@ -191,6 +191,34 @@ const protectionFixtureWorker = (
       return observation;
     }),
 });
+/** Seed two distinct candidates so each receives its own investigation/challenge chain. */
+const seedCandidatePair = (
+  task: C.RoleTask,
+  tools: Runner.ReviewToolPorts,
+  store: Store.ReviewStore["Service"],
+) =>
+  Effect.gen(function* () {
+    const source = yield* tools.invoke("snapshot.read", { snapshot: "task", path: "app.ts" }, task);
+    const sourceArtifactId = decodeArtifactId(source.artifactId);
+    const candidates = [
+      decodeTriageCandidate({
+        ...candidateProposal,
+        id: "parallel-candidate-one",
+        claim: "The first candidate is a real defect.",
+        line: 1,
+        sourceArtifactIds: [sourceArtifactId],
+      }),
+      decodeTriageCandidate({
+        ...candidateProposal,
+        id: "parallel-candidate-two",
+        claim: "The second candidate is a real defect.",
+        line: 2,
+        sourceArtifactIds: [sourceArtifactId],
+      }),
+    ];
+    for (const candidate of candidates) yield* store.putCandidate(task.reviewId, candidate);
+    return candidates;
+  });
 const setup = Effect.fnUntraced(function* (
   options: {
     targetRepositoryId?: string;
@@ -3097,7 +3125,12 @@ describe("automated review engine", () => {
           path,
           content: "export const empty = () => null;\n".repeat(12),
         }));
-        const dispatched: Array<{ role: C.ReviewRole; path: string; line: number }> = [];
+        const dispatched: Array<{
+          readonly role: C.ReviewRole;
+          readonly findingId: C.FindingId;
+          readonly path: string;
+          readonly line: number;
+        }> = [];
         const specs = [
           { path: "z.ts", line: 1, type: "production_defect" as const },
           { path: "app.ts", line: 10, type: "test_protection_loss" as const },
@@ -3148,6 +3181,7 @@ describe("automated review engine", () => {
                   const candidate = candidates[0]!;
                   dispatched.push({
                     role: task.role,
+                    findingId: candidate.id,
                     path: candidate.path,
                     line: candidate.line,
                   });
@@ -3187,19 +3221,36 @@ describe("automated review engine", () => {
             test.service.create(test.input, principal, `order-${reverseIds}`),
           );
           yield* test.run(test.service.drain());
-          expect(dispatched).toEqual([
-            { role: "investigation", path: "app.ts", line: 2 },
-            { role: "challenge", path: "app.ts", line: 2 },
-            { role: "investigation", path: "app.ts", line: 10 },
-            { role: "challenge", path: "app.ts", line: 10 },
-            { role: "investigation", path: "z.ts", line: 1 },
-            { role: "challenge", path: "z.ts", line: 1 },
-            { role: "investigation", path: "app.ts", line: 2 },
-            { role: "challenge", path: "app.ts", line: 2 },
-          ]);
           const events = yield* test.run(test.rig.store.events(job.id));
           const grouped = events.filter((event) => event.type === "candidate.grouped");
-          expect(grouped).toHaveLength(4);
+          const specById = new Map(
+            specs.map((spec, index) => [
+              `ordered-candidate-${reverseIds ? specs.length - index : index + 1}`,
+              spec,
+            ]),
+          );
+          // Concurrent chains still receive the same location round-robin, and each candidate's
+          // investigation still starts before its own challenge. Only the interleaving of the two
+          // chains is no longer fixed.
+          expect(
+            grouped.map((event) => {
+              const spec = specById.get(String(event.payload.findingId))!;
+              return { path: spec.path, line: spec.line };
+            }),
+          ).toEqual([
+            { path: "app.ts", line: 2 },
+            { path: "app.ts", line: 10 },
+            { path: "z.ts", line: 1 },
+            { path: "app.ts", line: 2 },
+          ]);
+          expect(dispatched).toHaveLength(8);
+          for (const findingId of new Set(dispatched.map((entry) => entry.findingId))) {
+            expect(
+              dispatched
+                .filter((entry) => entry.findingId === findingId)
+                .map((entry) => entry.role),
+            ).toEqual(["investigation", "challenge"]);
+          }
           expect(
             grouped.filter((event) => (event.payload.duplicateFindingIds as string[]).length === 1),
           ).toHaveLength(1);
@@ -3210,6 +3261,382 @@ describe("automated review engine", () => {
         } finally {
           yield* test.dispose();
         }
+      }
+    }).pipe(Effect.scoped),
+  );
+  it.live("two_candidate_chains_overlap_investigation_and_challenge", () =>
+    Effect.gen(function* () {
+      const investigations = { count: 0, both: Deferred.makeUnsafe<void>() };
+      const challenges = { count: 0, both: Deferred.makeUnsafe<void>() };
+      const entered: string[] = [];
+      const test = yield* setup({
+        dispatch: (task, tools, input, _signal, store) =>
+          Effect.gen(function* () {
+            yield* store.reserveRequest(task, "responses-request");
+            const completed = (artifact: C.RoleArtifact) => ({
+              status: "completed" as const,
+              artifact,
+              actualConnectionId: task.route.connectionId,
+              actualModel: "observed-model",
+              usage: { controllableRequests: 1 },
+              remoteStop: "confirmed" as const,
+            });
+            if (task.role === "discovery") {
+              const candidates = yield* seedCandidatePair(task, tools, store);
+              return completed({
+                role: "discovery",
+                candidates,
+                reviewedPaths: ["app.ts"],
+                unreviewedPaths: [],
+              });
+            }
+            const candidates = decodeTriageCandidates((yield* input.context(task)).candidates);
+            if (task.role === "investigation" || task.role === "challenge") {
+              expect(candidates).toHaveLength(1);
+              const candidate = candidates[0]!;
+              const gate = task.role === "investigation" ? investigations : challenges;
+              entered.push(`${task.role}:${candidate.id}`);
+              gate.count++;
+              if (gate.count === 2) yield* Deferred.succeed(gate.both, undefined);
+              yield* Deferred.await(gate.both);
+              return completed(
+                task.role === "investigation"
+                  ? {
+                      role: "investigation",
+                      findingId: candidate.id,
+                      requirementIds: [],
+                      sourceArtifactIds: candidate.sourceArtifactIds,
+                      checkRequests: [],
+                      assumptions: [],
+                      conflicts: [],
+                    }
+                  : { role: "challenge", findingId: candidate.id, objections: [] },
+              );
+            }
+            return completed({
+              role: "reporting",
+              narrative: "Both concurrent candidate chains completed.",
+              findingIds: candidates.map((candidate) => candidate.id),
+              observationIds: [],
+            });
+          }),
+      });
+      try {
+        const job = yield* test.run(
+          test.service.create(test.input, principal, "parallel-candidate-chains"),
+        );
+        yield* test.run(test.service.drain());
+        // Each investigation waits for the other before returning, so no challenge can start first.
+        expect(entered.slice(0, 2).every((entry) => entry.startsWith("investigation:"))).toBe(true);
+        expect(entered.slice(2, 4).every((entry) => entry.startsWith("challenge:"))).toBe(true);
+        expect((yield* test.run(test.service.inspect(job.id, principal))).state).toBe("completed");
+        expect(
+          (yield* test.run(test.rig.store.listDecisions(job.id))).map(
+            (decision) => decision.findingId,
+          ),
+        ).toEqual(["parallel-candidate-one", "parallel-candidate-two"]);
+        const events = yield* test.run(test.rig.store.events(job.id));
+        expect(
+          events.filter(
+            (event) => event.type === "task.completed" && event.payload.role === "investigation",
+          ),
+        ).toHaveLength(2);
+        expect(
+          events.filter(
+            (event) => event.type === "task.completed" && event.payload.role === "challenge",
+          ),
+        ).toHaveLength(2);
+        expect(test.calls()).toBe(6);
+      } finally {
+        yield* test.dispose();
+      }
+    }).pipe(Effect.scoped),
+  );
+  it.live("concurrent_candidate_chains_never_exceed_the_shared_request_limit", () =>
+    Effect.gen(function* () {
+      const test = yield* setup({
+        dispatch: (task, tools, input, _signal, store) =>
+          Effect.gen(function* () {
+            yield* store.reserveRequest(task, "responses-request");
+            const completed = (artifact: C.RoleArtifact) => ({
+              status: "completed" as const,
+              artifact,
+              actualConnectionId: task.route.connectionId,
+              actualModel: "observed-model",
+              usage: { controllableRequests: 1 },
+              remoteStop: "confirmed" as const,
+            });
+            if (task.role === "discovery") {
+              const candidates = yield* seedCandidatePair(task, tools, store);
+              return completed({
+                role: "discovery",
+                candidates,
+                reviewedPaths: ["app.ts"],
+                unreviewedPaths: [],
+              });
+            }
+            const candidates = decodeTriageCandidates((yield* input.context(task)).candidates);
+            if (task.role === "investigation") {
+              const candidate = candidates[0]!;
+              return completed({
+                role: "investigation",
+                findingId: candidate.id,
+                requirementIds: [],
+                sourceArtifactIds: candidate.sourceArtifactIds,
+                checkRequests: [],
+                assumptions: [],
+                conflicts: [],
+              });
+            }
+            if (task.role === "challenge") {
+              const candidate = candidates[0]!;
+              return completed({ role: "challenge", findingId: candidate.id, objections: [] });
+            }
+            return completed({
+              role: "reporting",
+              narrative: "The limited review still reports what it recorded.",
+              findingIds: candidates.map((candidate) => candidate.id),
+              observationIds: [],
+            });
+          }),
+      });
+      try {
+        const job = yield* test.run(
+          test.service.create(
+            {
+              ...test.input,
+              limits: { ...test.profile.limits, modelRequests: 4 },
+            },
+            principal,
+            "parallel-request-limit",
+          ),
+        );
+        yield* test.run(test.service.drain());
+        const events = yield* test.run(test.rig.store.events(job.id));
+        // Discovery and both investigations fit. Only one concurrent challenge can reserve the last
+        // request; the other is limited rather than overshooting the aggregate ceiling.
+        expect(events.filter((event) => event.type === "model.request-reserved")).toHaveLength(4);
+        // The losing chain may notice the empty budget before or after it registers a challenge
+        // task; either way the review records one challenge as limited and the other completes.
+        expect(
+          events.filter(
+            (event) =>
+              event.type === "review.limited" &&
+              event.payload.role === "challenge" &&
+              event.payload.code === "REQUEST_LIMIT",
+          ),
+        ).toHaveLength(1);
+        expect(
+          events.filter(
+            (event) => event.type === "task.completed" && event.payload.role === "challenge",
+          ),
+        ).toHaveLength(1);
+        expect((yield* test.run(test.service.inspect(job.id, principal))).state).toBe("partial");
+        const report = JSON.parse(
+          (yield* test.run(test.service.export(job.id, principal, "json"))).content,
+        );
+        expect(
+          (report.missingWork as string[]).some((item) => item.includes("challenge for")),
+        ).toBe(true);
+        expect(test.calls()).toBe(events.filter((event) => event.type === "task.dispatch").length);
+      } finally {
+        yield* test.dispose();
+      }
+    }).pipe(Effect.scoped),
+  );
+  it.live("concurrent_chains_still_hold_the_reporting_reserve", () =>
+    Effect.gen(function* () {
+      let now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const started = Deferred.makeUnsafe<void>();
+      const release = Deferred.makeUnsafe<void>();
+      let investigations = 0;
+      const test = yield* setup({
+        dispatch: (task, tools, input, _signal, store) =>
+          Effect.gen(function* () {
+            yield* store.reserveRequest(task, "responses-request");
+            const completed = (artifact: C.RoleArtifact) => ({
+              status: "completed" as const,
+              artifact,
+              actualConnectionId: task.route.connectionId,
+              actualModel: "observed-model",
+              usage: { controllableRequests: 1 },
+              remoteStop: "confirmed" as const,
+            });
+            if (task.role === "discovery") {
+              const candidates = yield* seedCandidatePair(task, tools, store);
+              return completed({
+                role: "discovery",
+                candidates,
+                reviewedPaths: ["app.ts"],
+                unreviewedPaths: [],
+              });
+            }
+            const candidates = decodeTriageCandidates((yield* input.context(task)).candidates);
+            if (task.role === "investigation") {
+              const candidate = candidates[0]!;
+              investigations++;
+              if (investigations === 2) yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(release);
+              return completed({
+                role: "investigation",
+                findingId: candidate.id,
+                requirementIds: [],
+                sourceArtifactIds: candidate.sourceArtifactIds,
+                checkRequests: [],
+                assumptions: [],
+                conflicts: [],
+              });
+            }
+            if (task.role === "challenge") {
+              const candidate = candidates[0]!;
+              return completed({ role: "challenge", findingId: candidate.id, objections: [] });
+            }
+            return completed({
+              role: "reporting",
+              narrative: "The reporting reserve stayed available.",
+              findingIds: candidates.map((candidate) => candidate.id),
+              observationIds: [],
+            });
+          }),
+      });
+      try {
+        const job = yield* test.run(
+          test.service.create(
+            {
+              ...test.input,
+              limits: {
+                ...test.profile.limits,
+                jobMs: 300000,
+                taskMs: 200000,
+                preparationMs: 30000,
+              },
+            },
+            principal,
+            "parallel-reporting-reserve",
+          ),
+        );
+        yield* test.run(Deferred.await(started));
+        // Both chains already began. Advancing the shared clock leaves less than one minimum round
+        // before the reporting reserve, so challenge must stop while reporting still runs.
+        now += 120000;
+        yield* test.run(Deferred.succeed(release, undefined));
+        yield* test.run(test.service.drain());
+        const events = yield* test.run(test.rig.store.events(job.id));
+        expect(
+          events.filter(
+            (event) => event.type === "task.dispatch" && event.payload.role === "challenge",
+          ),
+        ).toHaveLength(0);
+        expect(
+          events.filter(
+            (event) =>
+              event.type === "review.limited" && event.payload.code === "REPORTING_RESERVE_HELD",
+          ),
+        ).toHaveLength(2);
+        expect(
+          events.some(
+            (event) => event.type === "task.completed" && event.payload.role === "reporting",
+          ),
+        ).toBe(true);
+        expect((yield* test.run(test.service.inspect(job.id, principal))).state).toBe("partial");
+      } finally {
+        clock.mockRestore();
+        yield* test.dispose();
+      }
+    }).pipe(Effect.scoped),
+  );
+  it.live("an_uncertain_candidate_chain_does_not_corrupt_the_other", () =>
+    Effect.gen(function* () {
+      const both = Deferred.makeUnsafe<void>();
+      let investigations = 0;
+      const test = yield* setup({
+        dispatch: (task, tools, input, _signal, store) =>
+          Effect.gen(function* () {
+            yield* store.reserveRequest(task, "responses-request");
+            const completed = (artifact: C.RoleArtifact) => ({
+              status: "completed" as const,
+              artifact,
+              actualConnectionId: task.route.connectionId,
+              actualModel: "observed-model",
+              usage: { controllableRequests: 1 },
+              remoteStop: "confirmed" as const,
+            });
+            if (task.role === "discovery") {
+              const candidates = yield* seedCandidatePair(task, tools, store);
+              return completed({
+                role: "discovery",
+                candidates,
+                reviewedPaths: ["app.ts"],
+                unreviewedPaths: [],
+              });
+            }
+            const candidates = decodeTriageCandidates((yield* input.context(task)).candidates);
+            if (task.role === "investigation") {
+              const candidate = candidates[0]!;
+              investigations++;
+              if (investigations === 2) yield* Deferred.succeed(both, undefined);
+              yield* Deferred.await(both);
+              if (candidate.line === 1)
+                return {
+                  status: "uncertain" as const,
+                  artifact: null,
+                  actualConnectionId: task.route.connectionId,
+                  actualModel: "observed-model",
+                  usage: { controllableRequests: 1 },
+                  remoteStop: "unknown" as const,
+                };
+              return completed({
+                role: "investigation",
+                findingId: candidate.id,
+                requirementIds: [],
+                sourceArtifactIds: candidate.sourceArtifactIds,
+                checkRequests: [],
+                assumptions: [],
+                conflicts: [],
+              });
+            }
+            if (task.role === "challenge") {
+              const candidate = candidates[0]!;
+              return completed({ role: "challenge", findingId: candidate.id, objections: [] });
+            }
+            return completed({
+              role: "reporting",
+              narrative: "The surviving candidate chain still reports.",
+              findingIds: candidates.map((candidate) => candidate.id),
+              observationIds: [],
+            });
+          }),
+      });
+      try {
+        const job = yield* test.run(
+          test.service.create(test.input, principal, "parallel-uncertain-chain"),
+        );
+        yield* test.run(test.service.drain());
+        const events = yield* test.run(test.rig.store.events(job.id));
+        expect(
+          events.filter(
+            (event) =>
+              event.type === "task.limited" &&
+              event.payload.role === "investigation" &&
+              event.payload.code === "UNCERTAIN_DISPATCH",
+          ),
+        ).toHaveLength(1);
+        const survivor = events.find(
+          (event) => event.type === "task.completed" && event.payload.role === "investigation",
+        );
+        expect(survivor).toBeDefined();
+        const artifact = yield* test.run(
+          test.rig.store.getArtifact(decodeArtifactId(String(survivor!.payload.artifactId))),
+        );
+        expect(artifact?.content).toMatchObject({
+          role: "investigation",
+          findingId: "parallel-candidate-two",
+        });
+        expect(yield* test.run(test.rig.store.listDecisions(job.id))).toHaveLength(2);
+        expect((yield* test.run(test.service.inspect(job.id, principal))).state).toBe("partial");
+      } finally {
+        yield* test.dispose();
       }
     }).pipe(Effect.scoped),
   );
