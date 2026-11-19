@@ -22,8 +22,9 @@ plain prompted review has only claims.
 ## What not to claim
 
 - **Detection superiority.** The recorded counts measure different outcomes,
-  identified versus proved, over different denominators. Do not present them as
-  a detection comparison.
+  identified versus proved, over different denominators. Plain review identified
+  the planted defect in most of its runs. Do not present either set as a
+  detection comparison.
 - **Percentages or rates beyond the recorded counts.** Quote the counts with
   their denominators. Do not derive a rate, an average, a confidence interval,
   or a total that the recording did not produce.
@@ -38,23 +39,33 @@ plain prompted review has only claims.
 
 ## Recorded measurements
 
-Across recorded development runs:
+Five scenarios (`role-substring`, `hidden-defect`, `heldout-a`, `heldout-b`,
+`heldout-c`) were measured end to end with OpenCode Go DeepSeek V4.1 Flash,
+scoring only the `adapted` security method.
 
-- A plain DeepSeek V4.1 Flash review identified the planted defect in 14 of 15
-  runs, executed nothing (0 executed evidence), and produced 40 unverified extra
-  claims.
-- Vibe-sec with the adapted method proved the defect with an executed check in 5
-  of 9 runs and produced 2 unverified extra claims.
-- Vibe-sec reviews took roughly 4–10 minutes; plain reviews took under a minute.
+- A plain DeepSeek V4.1 Flash review ran 15 times, 3 per scenario. It identified
+  the planted defect in 14 of 15 runs, executed no check (0 executed evidence),
+  and produced 40 unverified extra claims. Each run took under a minute.
+- Vibe-sec with the adapted method, engine `8c0441f42`, ran 10 times, 2 per
+  scenario. An executed check proved the defect in 9 of 10 runs, and the runs
+  produced 2 unverified extra claims in total.
+- Vibe-sec with the adapted method, engine `42b00adf2`, ran 10 times, 2 per
+  scenario. An executed check proved the defect in 8 of 10 runs, and 9 of 10
+  runs finished every review step with only coverage gaps disclosed. The runs
+  produced 1 unverified extra claim in total.
+- Vibe-sec reviews took roughly 3 to 15 minutes each, most 5 to 10.
 
-These figures come from separate recorded sets and are not a comparison of
-detection rates.
+`role-substring` was designed after observing the plain review, so it is an
+illustration of the reproduction path, not evidence of a difference.
+`heldout-a`, `heldout-b` and `heldout-c` were written independently and measured
+without tuning on their results.
 
-On `role-substring`, the plain review never confirmed the defect; it at most
-listed `includes` as a possibility. Vibe-sec proved it in 3 of 3 runs. That
-scenario was designed after observing the plain review, so present it as an
-illustration of the reproduction path, not as evidence of a detection
-difference.
+These are development measurements on small synthetic repositories, not a
+benchmark. The scorecards are local outputs outside the repository:
+`output/scorecard-20261119e/` and `output/scorecard-20261120a/`.
+
+The plain and Vibe-sec sets measure different outcomes, identified versus proved,
+over different denominators, so they are not a comparison of detection rates.
 
 ## Pre-demo checklist
 
@@ -175,8 +186,8 @@ enter the printed base commit as **Base ref** and the head commit as
 **Registered document source ID**. Click **Load saved profile**, read the four
 routes and limits, then **Create review**.
 
-Do this first: an adapted detailed review takes roughly 4–10 minutes. Keep the
-review ID.
+Do this first: an adapted detailed review usually takes 5 to 10 minutes and can
+take up to 15. Keep the review ID.
 
 ### 2. Show the plain review while it runs
 
