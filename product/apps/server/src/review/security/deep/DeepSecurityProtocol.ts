@@ -92,6 +92,25 @@ const TermlogPage = Schema.Struct({
 });
 export type TermlogPage = typeof TermlogPage.Type;
 
+/** The page envelope without decoding each row, so one bad row can be omitted and recorded. */
+const RawTaskPage = Schema.Struct({
+  status: Schema.Literal("success"),
+  data: Schema.Struct({
+    tasks: Schema.Array(Schema.Unknown).check(Schema.isMaxLength(MAX_ARTIFACT_PAGE_ITEMS)),
+    total: nonNegativeInt,
+  }),
+});
+const RawTermlogPage = Schema.Struct({
+  status: Schema.Literal("success"),
+  data: Schema.Struct({
+    termlogs: Schema.Array(Schema.Unknown).check(Schema.isMaxLength(MAX_ARTIFACT_PAGE_ITEMS)),
+    total: nonNegativeInt,
+  }),
+});
+
+/** The upstream per-row text bound, so a row over it can be recorded as oversized. */
+export const MAX_ARTIFACT_ROW_BYTES = MAX_ITEM_TEXT;
+
 const decode = <A>(schema: Schema.Decoder<A>, text: string): Option.Option<A> =>
   Schema.decodeUnknownOption(Schema.fromJsonString(schema))(text);
 
@@ -113,3 +132,16 @@ export const decodeTaskPage = (text: string) => decode(TaskPage, text);
 
 /** `GET /api/v1/flows/{id}/termlogs/` */
 export const decodeTermlogPage = (text: string) => decode(TermlogPage, text);
+
+/** The task page with each row left as received, for per-row validation and omission. */
+export const decodeTaskPageRaw = (text: string) =>
+  Option.map(decode(RawTaskPage, text), (page) => page.data.tasks);
+
+/** The termlog page with each row left as received. */
+export const decodeTermlogPageRaw = (text: string) =>
+  Option.map(decode(RawTermlogPage, text), (page) => page.data.termlogs);
+
+const decodeTaskRowOption = Schema.decodeUnknownOption(TaskRow);
+const decodeTermlogRowOption = Schema.decodeUnknownOption(TermlogRow);
+export const decodeTaskRow = (value: unknown) => decodeTaskRowOption(value);
+export const decodeTermlogRow = (value: unknown) => decodeTermlogRowOption(value);

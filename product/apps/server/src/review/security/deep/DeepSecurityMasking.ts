@@ -32,3 +32,17 @@ export const maskSecrets = (
   current = current.replace(assignment, (_whole, key: string) => `${key}${REDACTED}`);
   return { text: current, masked: current !== text };
 };
+
+/** An identifier that masking would change is withheld, never rewritten into a false location. */
+export const containsSecret = (value: string, learnedSecrets: ReadonlyArray<string>): boolean =>
+  maskSecrets(value, learnedSecrets).masked;
+
+const pathToken = /(?:[A-Za-z]:\\|\/)(?:[^\s"'`<>|]+)/g;
+
+/** Paths are withheld as a whole when any path segment would need masking. */
+export const secretBearingPath = (text: string, learnedSecrets: ReadonlyArray<string>): boolean => {
+  for (const match of text.matchAll(pathToken)) {
+    if (match[0] !== undefined && containsSecret(match[0], learnedSecrets)) return true;
+  }
+  return false;
+};

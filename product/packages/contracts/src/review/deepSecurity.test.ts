@@ -160,20 +160,39 @@ describe("DeepSecurityObservation", () => {
     attemptId: "attempt-1",
     snapshotId: "snapshot-1",
     targetId: "target-1",
+    flowId: 7,
+    rowKind: "termlog",
+    rowId: 3,
+    captureOrigin: "pentagi-api",
+    serviceIdentity: digest,
+    targetIdentity: "snapshot:snapshot-1/target:target-1",
     origin: "external",
     kind: "terminal-log",
     contentDigest: digest,
-    bytes: 120,
+    bytes: 32,
     truncated: false,
     sealed: true,
+    text: "curl http://target:3000/notes/42",
     limitations: ["AGENT_AUTHORED"],
   };
 
-  it("is external, sealed and digest-addressed", () => {
-    expect(decodeObservation(observation).origin).toBe("external");
+  it("is external, sealed and digest-addressed to one upstream row", () => {
+    expect(decodeObservation(observation).captureOrigin).toBe("pentagi-api");
+    expect(decodeObservation(observation).rowKind).toBe("termlog");
     expect(() => decodeObservation({ ...observation, origin: "managed" })).toThrow();
     expect(() => decodeObservation({ ...observation, sealed: false })).toThrow();
     expect(() => decodeObservation({ ...observation, contentDigest: "abc" })).toThrow();
+    expect(() => decodeObservation({ ...observation, captureOrigin: "logs" })).toThrow();
+    expect(() => decodeObservation({ ...observation, rowKind: "report" })).toThrow();
+    expect(() => decodeObservation({ ...observation, serviceIdentity: "service" })).toThrow();
+    // The byte length addresses the sealed text, so the record cannot disagree with itself.
+    expect(() => decodeObservation({ ...observation, bytes: 120 })).toThrow();
+  });
+
+  it("keeps prose and terminal output as separate kinds", () => {
+    expect(decodeObservation(observation).kind).toBe("terminal-log");
+    expect(decodeObservation({ ...observation, kind: "report" }).kind).toBe("report");
+    expect(() => decodeObservation({ ...observation, kind: "finding" })).toThrow();
   });
 
   it("requires a limitation when output was truncated", () => {
@@ -183,6 +202,30 @@ describe("DeepSecurityObservation", () => {
     expect(
       decodeObservation({ ...observation, truncated: true, limitations: ["TRUNCATED"] }).truncated,
     ).toBe(true);
+  });
+
+  it("allows a null row id only for an unparsed bounded read", () => {
+    expect(decodeObservation({ ...observation, rowId: null }).rowId).toBeNull();
+    expect(() => decodeObservation({ ...observation, rowId: 0 })).toThrow();
+  });
+});
+
+describe("DeepSecurityObservationOmission", () => {
+  const omission = {
+    attemptId: "attempt-1",
+    flowId: 7,
+    rowKind: "task",
+    rowId: 3,
+    reason: "secret-bearing-path",
+  };
+  const decodeOmission = Schema.decodeUnknownSync(DeepSecurity.DeepSecurityObservationOmission, {
+    onExcessProperty: "error",
+  });
+
+  it("records why a row was not retained and carries no row text", () => {
+    expect(decodeOmission(omission)).toMatchObject(omission);
+    expect(() => decodeOmission({ ...omission, reason: "secret" })).toThrow();
+    expect(() => decodeOmission({ ...omission, text: "leaked" })).toThrow();
   });
 });
 

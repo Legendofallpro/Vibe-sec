@@ -42,12 +42,13 @@ import * as HttpClientRequest from "effect/unstable/http/HttpClientRequest";
 import type * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
 import {
   mapDeepSecurityOutput,
-  sealObservations,
-  type CollectedItem,
+  sealCollectedRows,
+  type DeepSecuritySealedRows,
+  type DeepSecurityUpstreamRow,
 } from "./DeepSecurityEvidence.ts";
 import * as Store from "./DeepSecurityAttemptStore.ts";
-import { maskSecrets } from "./DeepSecurityMasking.ts";
 import * as Protocol from "./DeepSecurityProtocol.ts";
+import { STREAM_LIMIT } from "../../worker/VitestResult.ts";
 import {
   deepSecurityServiceIdentity,
   deepSecurityTargetIdentity,
@@ -595,29 +596,58 @@ const make = Effect.gen(function* () {
   const collect: Worker.DeepSecurityWorker["Service"]["collect"] = (attemptId, context) =>
     Effect.gen(function* () {
       const record = yield* lookup(attemptId);
+      // Output is never read for a review that does not own this attempt.
+      if (record.request.reviewId !== context.reviewId) {
+        return yield* new Worker.DeepSecurityServiceError({ reason: "configuration" });
+      }
       // Output is never read from a service this attempt no longer belongs to.
       if (identityProblem(record) !== null) {
         return yield* new Worker.DeepSecurityServiceError({ reason: "configuration" });
       }
-      const flowRef = record.status.flowRef;
-      const limit = record.request.budgets.outputBytes;
-      const unreadable = (reason: "transport" | "status" | "malformed") =>
-        new Worker.DeepSecurityServiceError({ reason });
-      const raw: Array<CollectedItem> = [];
-      let terminal = false;
-      const flowId = flowRef === null ? null : Number(flowRef);
-      if (flowRef !== null && (flowId === null || !Number.isSafeInteger(flowId) || flowId <= 0)) {
-        return yield* unreadable("malformed");
+      const serviceIdentity = record.serviceIdentity;
+      const targetIdentity = record.targetIdentity;
+      if (serviceIdentity === null || targetIdentity === null) {
+        return yield* new Worker.DeepSecurityServiceError({ reason: "configuration" });
       }
+      const flowRef = record.status.flowRef;
+      // The request's own output budget can never exceed the review's 1 MiB per-stream bound.
+      const limit = Math.min(record.request.budgets.outputBytes, STREAM_LIMIT);
+      const unreadable = (reason: "transport" | "status" | "malformed" | "configuration") =>
+        new Worker.DeepSecurityServiceError({ reason });
+      let terminal = false;
+      let rows: ReadonlyArray<DeepSecurityUpstreamRow> = [];
+      let flowId: number | null = null;
+
+      const idOf = (raw: unknown): number | null => {
+        if (raw === null || typeof raw !== "object") return null;
+        const value = (raw as { readonly id?: unknown }).id;
+        return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+      };
+      const oversized = (raw: unknown, field: "result" | "text"): boolean => {
+        if (raw === null || typeof raw !== "object") return false;
+        const value = (raw as Record<string, unknown>)[field];
+        return (
+          typeof value === "string" && Buffer.byteLength(value) > Protocol.MAX_ARTIFACT_ROW_BYTES
+        );
+      };
+
       if (flowRef !== null) {
+        const parsedFlow = Number(flowRef);
+        if (!Number.isSafeInteger(parsedFlow) || parsedFlow <= 0) {
+          return yield* unreadable("malformed");
+        }
+        const ownedFlow = parsedFlow;
+        flowId = ownedFlow;
         const seen = yield* readStatus(flowRef);
         terminal = Option.isSome(seen) && seen.value.terminal;
-        const stream = <A>(
+
+        const readRows = (
           path: string,
-          decode: (text: string) => Option.Option<A>,
-          fallback: CollectedItem["kind"],
-          items: (data: A) => ReadonlyArray<CollectedItem> | null,
-        ) =>
+          rowKind: C.DeepSecurityUpstreamRowKind,
+          fallbackKind: C.DeepSecurityObservationKind,
+          decodePage: (text: string) => Option.Option<ReadonlyArray<unknown>>,
+          toRow: (raw: unknown, flow: number) => DeepSecurityUpstreamRow | "foreign",
+        ): Effect.Effect<ReadonlyArray<DeepSecurityUpstreamRow>, Worker.DeepSecurityServiceError> =>
           Effect.gen(function* () {
             const outcome = yield* send(
               "GET",
@@ -627,46 +657,116 @@ const make = Effect.gen(function* () {
             );
             if (outcome._tag === "Lost") return yield* unreadable("transport");
             if (outcome.status !== 200) return yield* unreadable("status");
-            const parsed = decodeOutcome(outcome, 200, decode);
+            const parsed = decodeOutcome(outcome, 200, decodePage);
             if (Option.isSome(parsed)) {
-              const collected = items(parsed.value);
-              // A row that belongs to another flow makes the whole page untrustworthy.
-              return collected === null ? yield* unreadable("malformed") : collected;
+              const collected: Array<DeepSecurityUpstreamRow> = [];
+              for (const rawRow of parsed.value) {
+                const row = toRow(rawRow, ownedFlow);
+                // A row that belongs to another flow makes the whole page untrustworthy.
+                if (row === "foreign") return yield* unreadable("malformed");
+                collected.push(row);
+              }
+              return collected;
             }
             // Output cut at the limit can no longer be parsed, so keep the bounded raw text.
             if (outcome.truncated) {
-              return [{ kind: fallback, text: outcome.text, truncated: true }];
+              return [
+                {
+                  rowKind,
+                  rowId: null,
+                  flowId: ownedFlow,
+                  kind: fallbackKind,
+                  identifiers: [],
+                  text: outcome.text,
+                  truncated: true,
+                },
+              ];
             }
             return yield* unreadable("malformed");
           });
-        raw.push(
-          ...(yield* stream("tasks/", Protocol.decodeTaskPage, "report", (data) =>
-            data.data.tasks.every((task) => task.flow_id === flowId)
-              ? data.data.tasks.flatMap((task): Array<CollectedItem> =>
-                  task.result.length > 0
-                    ? [{ kind: "report", text: task.result, truncated: false }]
-                    : [],
-                )
-              : null,
+
+        rows = [
+          ...(yield* readRows(
+            "tasks/",
+            "task",
+            "report",
+            Protocol.decodeTaskPageRaw,
+            (raw, flow) => {
+              const decoded = Protocol.decodeTaskRow(raw);
+              if (Option.isNone(decoded)) {
+                return {
+                  rowKind: "task",
+                  rowId: idOf(raw),
+                  flowId: flow,
+                  kind: "report",
+                  identifiers: [],
+                  text: "",
+                  invalid: oversized(raw, "result") ? "oversized" : "malformed",
+                };
+              }
+              const task = decoded.value;
+              if (task.flow_id !== flow) return "foreign";
+              return {
+                rowKind: "task",
+                rowId: task.id,
+                flowId: flow,
+                kind: "report",
+                identifiers: [],
+                text: task.result,
+              };
+            },
           )),
-          ...(yield* stream("termlogs/", Protocol.decodeTermlogPage, "terminal-log", (data) =>
-            data.data.termlogs.every((log) => log.flow_id === flowId)
-              ? data.data.termlogs.map((log): CollectedItem => ({
-                  kind: log.type === "terminal" ? "terminal-log" : "tool-trace",
-                  text: log.text,
-                  truncated: false,
-                }))
-              : null,
+          ...(yield* readRows(
+            "termlogs/",
+            "termlog",
+            "terminal-log",
+            Protocol.decodeTermlogPageRaw,
+            (raw, flow) => {
+              const decoded = Protocol.decodeTermlogRow(raw);
+              if (Option.isNone(decoded)) {
+                return {
+                  rowKind: "termlog",
+                  rowId: idOf(raw),
+                  flowId: flow,
+                  kind: "tool-trace",
+                  identifiers: [],
+                  text: "",
+                  invalid: oversized(raw, "text") ? "oversized" : "malformed",
+                };
+              }
+              const log = decoded.value;
+              if (log.flow_id !== flow) return "foreign";
+              return {
+                rowKind: "termlog",
+                rowId: log.id,
+                flowId: flow,
+                kind: log.type === "terminal" ? "terminal-log" : "tool-trace",
+                identifiers: [log.type],
+                text: log.text,
+              };
+            },
           )),
-        );
+        ];
       }
-      // Seal before anything is stored or mapped.
-      const items = raw.map((item): CollectedItem => {
-        const sealed = maskSecrets(item.text, context.learnedSecrets);
-        return { ...item, text: sealed.text, masked: sealed.masked };
-      });
+
+      // Seal every row before anything is stored or mapped.
+      const sealed: DeepSecuritySealedRows =
+        flowId === null
+          ? { items: [], observations: [], omissions: [], rejected: null }
+          : sealCollectedRows({
+              attempt: record.request,
+              ownerReviewId: context.reviewId,
+              flowId,
+              serviceIdentity,
+              targetIdentity,
+              learnedSecrets: context.learnedSecrets,
+              byteLimit: limit,
+              rows,
+            });
+      if (sealed.rejected !== null) return yield* unreadable("configuration");
+
       const mapped = mapDeepSecurityOutput({
-        items,
+        items: sealed.items,
         context: {
           terminal,
           targetMatches: context.targetMatches,
@@ -675,22 +775,36 @@ const make = Effect.gen(function* () {
           actorIds: record.request.scope.actorIds,
         },
       });
-      const observations = sealObservations({
-        attemptId: record.request.attemptId,
-        snapshotId: record.request.snapshotId,
-        targetId: record.request.targetId,
-        items,
-      });
+      const limitations = new Set<C.DeepSecurityLimitation>(mapped.limitations);
+      if (
+        sealed.omissions.some(
+          (omission) => omission.reason === "oversized" || omission.reason === "stream-limit",
+        )
+      ) {
+        limitations.add("TRUNCATED");
+      }
+      if (
+        sealed.omissions.some(
+          (omission) =>
+            omission.reason === "secret-bearing-identifier" ||
+            omission.reason === "secret-bearing-path",
+        )
+      ) {
+        limitations.add("SECRET_MASKED");
+      }
+      // Any refused row leaves collection incomplete; a quiet run can never become clean.
+      const incomplete = sealed.omissions.some((omission) => omission.reason !== "empty");
       return {
         status: record.status,
-        observations,
-        artifacts: observations.map((observation, index) => ({
+        observations: sealed.observations,
+        omissions: sealed.omissions,
+        artifacts: sealed.observations.map((observation, index) => ({
           observationId: observation.id,
-          text: items[index]!.text,
+          text: sealed.items[index]!.text,
         })),
         leads: mapped.leads,
-        activeState: mapped.activeState,
-        limitations: mapped.limitations,
+        activeState: incomplete ? "Inconclusive" : mapped.activeState,
+        limitations: [...limitations],
       };
     });
 

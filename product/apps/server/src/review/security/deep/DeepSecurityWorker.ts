@@ -60,6 +60,8 @@ export type DeepSecurityError =
 
 /** Facts Vibe-sec established itself. The service's own output is never the source of these. */
 export interface DeepSecurityCollectContext {
+  /** The review that is asking. It must own the attempt or nothing is collected. */
+  readonly reviewId: C.ReviewId;
   readonly targetMatches: boolean;
   readonly reset: "ok" | "failed" | "unknown";
   readonly build: "match" | "mismatch" | "unknown";
@@ -75,6 +77,8 @@ export interface DeepSecurityRecovery {
 export interface DeepSecurityCollection {
   readonly status: C.DeepSecurityAttemptStatus;
   readonly observations: ReadonlyArray<C.DeepSecurityObservation>;
+  /** Rows the collection refused or could not retain, with the reason. Carries no row text. */
+  readonly omissions: ReadonlyArray<C.DeepSecurityObservationOmission>;
   /** Masked text addressed by the matching observation's digest. */
   readonly artifacts: ReadonlyArray<{
     readonly observationId: C.ObservationId;

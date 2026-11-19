@@ -153,31 +153,86 @@ export const DeepSecurityLead = Schema.Struct({
 });
 export type DeepSecurityLead = typeof DeepSecurityLead.Type;
 
+/** Agent prose and terminal output stay separate, so a trace can never be read as a finding. */
 export const DeepSecurityObservationKind = Schema.Literals([
   "report",
   "tool-trace",
   "terminal-log",
 ]);
+export type DeepSecurityObservationKind = typeof DeepSecurityObservationKind.Type;
 
-/** Sealed, bounded output from the external service. It is context, not proof. */
+/** Which pinned upstream page a row came from. */
+export const DeepSecurityUpstreamRowKind = Schema.Literals(["task", "termlog"]);
+export type DeepSecurityUpstreamRowKind = typeof DeepSecurityUpstreamRowKind.Type;
+
+const OBSERVATION_TEXT_MAX_BYTES = 1024 * 1024;
+const observationText = Schema.String.check(
+  Schema.makeFilter(
+    (value) => new TextEncoder().encode(value).length <= OBSERVATION_TEXT_MAX_BYTES,
+  ),
+);
+
+/**
+ * Sealed, bounded output from the external service. It is context, not proof. Every record names
+ * its attempt, upstream row and capture origin, and carries only the already-masked text.
+ */
 export const DeepSecurityObservation = Schema.Struct({
   id: ObservationId,
   attemptId: DeepSecurityAttemptId,
   snapshotId: SnapshotId,
   targetId: TargetId,
+  /** The pinned flow the row was read from. */
+  flowId: PositiveInt,
+  rowKind: DeepSecurityUpstreamRowKind,
+  /** Null only when a bounded read was cut before the row could be decoded. */
+  rowId: Schema.NullOr(PositiveInt),
+  captureOrigin: Schema.Literal("pentagi-api"),
+  /** The digest of the service profile the attempt was admitted against. */
+  serviceIdentity: sha256Digest,
+  /** The snapshot/target reference bound to the attempt. */
+  targetIdentity: bounded(256),
   origin: Schema.Literal("external"),
   kind: DeepSecurityObservationKind,
   contentDigest: sha256Digest,
   bytes: NonNegativeInt,
   truncated: Schema.Boolean,
   sealed: Schema.Literal(true),
+  /** The masked text the digest addresses. */
+  text: observationText,
   limitations: Schema.Array(DeepSecurityLimitation).check(Schema.isMaxLength(16)),
 }).check(
   Schema.makeFilter(
-    (observation) => !observation.truncated || observation.limitations.includes("TRUNCATED"),
+    (observation) =>
+      (!observation.truncated || observation.limitations.includes("TRUNCATED")) &&
+      observation.bytes === new TextEncoder().encode(observation.text).length,
   ),
 );
 export type DeepSecurityObservation = typeof DeepSecurityObservation.Type;
+
+/** Why a collected row was not retained. A withheld row is never rewritten into another location. */
+export const DeepSecurityObservationOmissionReason = Schema.Literals([
+  "foreign-flow",
+  "foreign-service-identity",
+  "unowned-attempt",
+  "malformed",
+  "oversized",
+  "stream-limit",
+  "secret-bearing-identifier",
+  "secret-bearing-path",
+  "empty",
+]);
+export type DeepSecurityObservationOmissionReason =
+  typeof DeepSecurityObservationOmissionReason.Type;
+
+/** An explicit record of a row that sealing or collection refused. It carries no row text. */
+export const DeepSecurityObservationOmission = Schema.Struct({
+  attemptId: DeepSecurityAttemptId,
+  flowId: PositiveInt,
+  rowKind: DeepSecurityUpstreamRowKind,
+  rowId: Schema.NullOr(PositiveInt),
+  reason: DeepSecurityObservationOmissionReason,
+});
+export type DeepSecurityObservationOmission = typeof DeepSecurityObservationOmission.Type;
 
 /** Never "reproduced": that needs a managed replay this feature does not perform. */
 export const DeepSecurityLeadState = Schema.Literals(["Not reproduced", "Inconclusive"]);

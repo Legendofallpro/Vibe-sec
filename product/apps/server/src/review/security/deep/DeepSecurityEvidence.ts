@@ -2,6 +2,12 @@ import * as NodeCrypto from "node:crypto";
 import { DeepSecurityLead } from "@t3tools/contracts";
 import type * as C from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import { STREAM_LIMIT } from "../../worker/VitestResult.ts";
+import { containsSecret, maskSecrets, secretBearingPath } from "./DeepSecurityMasking.ts";
+import {
+  isDeepSecurityServiceIdentityDigest,
+  isDeepSecurityTargetIdentity,
+} from "./DeepSecurityServiceIdentity.ts";
 
 /**
  * Only these two states are reachable from the deep security worker. A reproduced state needs a
@@ -10,11 +16,56 @@ import * as Schema from "effect/Schema";
 export type DeepSecurityActiveState = Extract<C.EvidenceState, "Not reproduced" | "Inconclusive">;
 
 export interface CollectedItem {
-  readonly kind: typeof C.DeepSecurityObservationKind.Type;
+  readonly kind: C.DeepSecurityObservationKind;
   readonly text: string;
   readonly truncated: boolean;
   /** True when a secret or credential shape was masked out of the text. */
   readonly masked?: boolean;
+}
+
+/** One upstream row as read from the pinned API, before any of it is retained. */
+export interface DeepSecurityUpstreamRow {
+  readonly rowKind: C.DeepSecurityUpstreamRowKind;
+  /** Null only for a bounded read that was cut before the row could be decoded. */
+  readonly rowId: number | null;
+  readonly flowId: number;
+  readonly kind: C.DeepSecurityObservationKind;
+  /** Identifier fields that must not carry a secret, such as a termlog stream type. */
+  readonly identifiers: ReadonlyArray<string>;
+  readonly text: string;
+  /** True when the transport cut the page, so the text is not a complete row. */
+  readonly truncated?: boolean;
+  /** Set when the row itself could not be decoded as a valid bounded row. */
+  readonly invalid?: "malformed" | "oversized";
+}
+
+export interface DeepSecuritySealInput {
+  readonly attempt: Pick<
+    C.DeepSecurityRequest,
+    "attemptId" | "reviewId" | "snapshotId" | "targetId"
+  >;
+  /** The review that claims the attempt. A mismatch rejects every row. */
+  readonly ownerReviewId: C.ReviewId;
+  readonly flowId: number;
+  readonly serviceIdentity: string;
+  readonly targetIdentity: string;
+  readonly learnedSecrets: ReadonlyArray<string>;
+  /** Defaults to the review's 1 MiB per-stream artifact bound. */
+  readonly byteLimit?: number;
+  readonly rows: ReadonlyArray<DeepSecurityUpstreamRow>;
+}
+
+export type DeepSecuritySealRejection =
+  | "unowned-attempt"
+  | "foreign-service-identity"
+  | "foreign-target-identity";
+
+export interface DeepSecuritySealedRows {
+  readonly items: ReadonlyArray<CollectedItem>;
+  readonly observations: ReadonlyArray<C.DeepSecurityObservation>;
+  readonly omissions: ReadonlyArray<C.DeepSecurityObservationOmission>;
+  /** Set when the whole attempt does not belong to this review or service profile. */
+  readonly rejected: DeepSecuritySealRejection | null;
 }
 
 /** Facts Vibe-sec established about the run itself, never taken from the worker's output. */
@@ -128,27 +179,103 @@ export const mapDeepSecurityOutput = (input: {
   };
 };
 
-/** Seals collected output as digest-addressed context. It never changes a finding. */
-export const sealObservations = (input: {
-  readonly attemptId: string;
-  readonly snapshotId: string;
-  readonly targetId: string;
-  readonly items: ReadonlyArray<CollectedItem>;
-}): ReadonlyArray<C.DeepSecurityObservation> =>
-  input.items.map((item, index) => ({
-    id: `${input.attemptId}-${item.kind}-${index}` as C.ObservationId,
-    attemptId: input.attemptId as C.DeepSecurityAttemptId,
-    snapshotId: input.snapshotId as C.SnapshotId,
-    targetId: input.targetId as C.TargetId,
-    origin: "external",
-    kind: item.kind,
-    contentDigest: sha256Digest(item.text),
-    bytes: Buffer.byteLength(item.text),
-    truncated: item.truncated,
-    sealed: true,
-    limitations: [
-      "AGENT_AUTHORED",
-      ...(item.truncated ? (["TRUNCATED"] as const) : []),
-      ...(item.masked ? (["SECRET_MASKED"] as const) : []),
-    ],
-  }));
+const truncateUtf8 = (text: string, limit: number): string => {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= limit) return text;
+  let end = Math.max(0, limit);
+  // Never split a multi-byte sequence: back up to the start of the cut character.
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString("utf8");
+};
+
+/**
+ * Seals collected upstream rows before retention: membership and identifiers are checked first,
+ * then learned secrets and credential shapes are masked, then the per-stream artifact bound is
+ * applied. A row that cannot be retained is recorded as an omission rather than rewritten. Sealed
+ * text is context for investigation; nothing here can raise an evidence state.
+ */
+export const sealCollectedRows = (input: DeepSecuritySealInput): DeepSecuritySealedRows => {
+  if (input.attempt.reviewId !== input.ownerReviewId) {
+    return { items: [], observations: [], omissions: [], rejected: "unowned-attempt" };
+  }
+  if (!isDeepSecurityServiceIdentityDigest(input.serviceIdentity)) {
+    return { items: [], observations: [], omissions: [], rejected: "foreign-service-identity" };
+  }
+  if (!isDeepSecurityTargetIdentity(input.targetIdentity)) {
+    return { items: [], observations: [], omissions: [], rejected: "foreign-target-identity" };
+  }
+  const byteLimit = input.byteLimit ?? STREAM_LIMIT;
+  const remaining = new Map<C.DeepSecurityUpstreamRowKind, number>([
+    ["task", byteLimit],
+    ["termlog", byteLimit],
+  ]);
+  const items: Array<CollectedItem> = [];
+  const observations: Array<C.DeepSecurityObservation> = [];
+  const omissions: Array<C.DeepSecurityObservationOmission> = [];
+  const omit = (row: DeepSecurityUpstreamRow, reason: C.DeepSecurityObservationOmissionReason) => {
+    omissions.push({
+      attemptId: input.attempt.attemptId,
+      flowId: input.flowId,
+      rowKind: row.rowKind,
+      rowId: row.rowId,
+      reason,
+    });
+  };
+  for (const row of input.rows) {
+    if (row.flowId !== input.flowId) {
+      omit(row, "foreign-flow");
+      continue;
+    }
+    if (row.invalid !== undefined) {
+      omit(row, row.invalid);
+      continue;
+    }
+    if (row.identifiers.some((value) => containsSecret(value, input.learnedSecrets))) {
+      omit(row, "secret-bearing-identifier");
+      continue;
+    }
+    if (secretBearingPath(row.text, input.learnedSecrets)) {
+      omit(row, "secret-bearing-path");
+      continue;
+    }
+    if (row.text.length === 0) {
+      omit(row, "empty");
+      continue;
+    }
+    const available = remaining.get(row.rowKind) ?? 0;
+    if (available <= 0) {
+      omit(row, "stream-limit");
+      continue;
+    }
+    const sealed = maskSecrets(row.text, input.learnedSecrets);
+    const truncated = row.truncated === true || Buffer.byteLength(sealed.text) > available;
+    const text = truncateUtf8(sealed.text, available);
+    remaining.set(row.rowKind, Math.max(0, available - Buffer.byteLength(text)));
+    const limitations: Array<C.DeepSecurityLimitation> = ["AGENT_AUTHORED"];
+    if (truncated) limitations.push("TRUNCATED");
+    if (sealed.masked) limitations.push("SECRET_MASKED");
+    const id = `${input.attempt.attemptId}-${row.rowKind}-${row.rowId ?? "stream"}-${observations.length}`;
+    items.push({ kind: row.kind, text, truncated, masked: sealed.masked });
+    observations.push({
+      id: id as C.ObservationId,
+      attemptId: input.attempt.attemptId,
+      snapshotId: input.attempt.snapshotId,
+      targetId: input.attempt.targetId,
+      flowId: input.flowId,
+      rowKind: row.rowKind,
+      rowId: row.rowId,
+      captureOrigin: "pentagi-api",
+      serviceIdentity: input.serviceIdentity,
+      targetIdentity: input.targetIdentity,
+      origin: "external",
+      kind: row.kind,
+      contentDigest: sha256Digest(text),
+      bytes: Buffer.byteLength(text),
+      truncated,
+      sealed: true,
+      text,
+      limitations,
+    });
+  }
+  return { items, observations, omissions, rejected: null };
+};

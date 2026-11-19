@@ -274,6 +274,7 @@ const boundIdentity = (request: C.DeepSecurityRequest): Store.DeepSecurityAttemp
   targetIdentity: Identity.deepSecurityTargetIdentity(request),
 });
 const goodContext: Worker.DeepSecurityCollectContext = {
+  reviewId: C.ReviewId.make("review-1"),
   targetMatches: true,
   reset: "ok",
   build: "match",
@@ -367,6 +368,28 @@ describe("DeepSecurityWorker", () => {
         assert.strictEqual(collection.leads[0]!.status, "unverified");
         assert.strictEqual(collection.activeState, "Inconclusive");
         assert.isTrue(collection.observations.every((o) => o.origin === "external" && o.sealed));
+        const [taskObservation, terminalObservation] = collection.observations;
+        assert.strictEqual(taskObservation?.attemptId, "attempt-1");
+        assert.strictEqual(taskObservation?.flowId, 1);
+        assert.strictEqual(taskObservation?.rowKind, "task");
+        assert.strictEqual(taskObservation?.rowId, 1);
+        assert.strictEqual(taskObservation?.captureOrigin, "pentagi-api");
+        assert.strictEqual(taskObservation?.serviceIdentity, serviceIdentity());
+        assert.strictEqual(
+          taskObservation?.targetIdentity,
+          boundIdentity(request()).targetIdentity,
+        );
+        assert.strictEqual(taskObservation?.kind, "report");
+        assert.strictEqual(
+          taskObservation?.text,
+          "Found: GET /notes/42 as bob returns alice's note.",
+        );
+        assert.strictEqual(terminalObservation?.flowId, 1);
+        assert.strictEqual(terminalObservation?.rowKind, "termlog");
+        assert.strictEqual(terminalObservation?.rowId, 1);
+        assert.strictEqual(terminalObservation?.kind, "terminal-log");
+        assert.strictEqual(terminalObservation?.text, "curl http://target:3000/notes/42 -> 200");
+        assert.deepStrictEqual(collection.omissions, []);
 
         const create = fake.calls.find((call) => call.method === "POST")!;
         const body = create.body as { input: string; provider: string };
@@ -567,6 +590,51 @@ describe("DeepSecurityWorker", () => {
       assert.notInclude(everything, "abcdef0123456789abcdef");
       assert.notInclude(everything, TOKEN);
       assert.isTrue(collection.observations.every((o) => o.limitations.includes("SECRET_MASKED")));
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("withholds secret-bearing row identifiers and paths instead of rewriting them", () => {
+    const fake = makeFake({
+      termlogs: [
+        { id: 1, type: LEARNED, text: "ls /tmp" },
+        { id: 2, type: "terminal", text: `cat /tmp/${LEARNED}/config` },
+        { id: 3, type: "terminal", text: "curl http://target:3000/notes/42" },
+      ],
+    });
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      yield* worker.start(request());
+      const collection = yield* worker.collect(attempt(), goodContext);
+      assert.deepStrictEqual(
+        collection.omissions.map((omission) => [omission.rowId, omission.reason]),
+        [
+          [1, "secret-bearing-identifier"],
+          [2, "secret-bearing-path"],
+        ],
+      );
+      assert.strictEqual(collection.observations.length, 1);
+      assert.strictEqual(collection.observations[0]?.rowId, 3);
+      assert.include(collection.limitations, "SECRET_MASKED");
+      assert.strictEqual(collection.activeState, "Inconclusive");
+      assert.notInclude(encodeJson(collection), LEARNED);
+    }).pipe(Effect.provide(fake.layer));
+  });
+
+  it.live("refuses to collect for a review that does not own the attempt", () => {
+    const fake = makeFake({
+      termlogs: [{ id: 1, type: "terminal", text: "curl http://target:3000/notes/42" }],
+    });
+    return Effect.gen(function* () {
+      const worker = yield* Worker.DeepSecurityWorker;
+      yield* worker.start(request());
+      const error = yield* Effect.flip(
+        worker.collect(attempt(), { ...goodContext, reviewId: C.ReviewId.make("other-review") }),
+      );
+      assert.strictEqual(error._tag, "DeepSecurityServiceError");
+      if (error._tag === "DeepSecurityServiceError") {
+        assert.strictEqual(error.reason, "configuration");
+      }
+      assert.deepStrictEqual(artifactPaths(fake.calls), []);
     }).pipe(Effect.provide(fake.layer));
   });
 

@@ -10,7 +10,7 @@ import * as Configuration from "../../ReviewConfigurationStore.ts";
 import * as Reports from "../../ReportRenderer.ts";
 import * as Store from "../../ReviewStore.ts";
 import * as AttemptStore from "./DeepSecurityAttemptStore.ts";
-import { sha256Digest } from "./DeepSecurityEvidence.ts";
+import { mapDeepSecurityOutput, sealCollectedRows, sha256Digest } from "./DeepSecurityEvidence.ts";
 import * as Handoff from "./DeepSecurityHandoff.ts";
 
 const reportLayer = Reports.layer.pipe(
@@ -71,6 +71,18 @@ const setup = async () => {
         );
       }).pipe(Effect.provide(layers)),
     );
+  const startFlow = () =>
+    rig.run(
+      Effect.gen(function* () {
+        const attempts = yield* AttemptStore.DeepSecurityAttemptStore;
+        yield* attempts.append({
+          attemptId,
+          phase: "running",
+          flowRef: "7",
+          capacityReleased: false,
+        });
+      }).pipe(Effect.provide(layers)),
+    );
   const record = (input: Partial<Handoff.DeepSecurityHandoffInput>) =>
     rig.run(
       Effect.gen(function* () {
@@ -93,7 +105,7 @@ const setup = async () => {
         return yield* renderer.render(job, format);
       }).pipe(Effect.provide(reportLayer)),
     );
-  return { rig, job, attemptId, begin, record, render };
+  return { rig, job, attemptId, begin, startFlow, record, render };
 };
 
 describe("DeepSecurityHandoff", () => {
@@ -183,6 +195,73 @@ describe("DeepSecurityHandoff", () => {
       expect(json.deepSecurity.handoffs[0].evidenceState).toBe("Inconclusive");
       expect(JSON.stringify(json.deepSecurity)).not.toMatch(/Reproduced"/);
       expect((await render("markdown")).content).toContain("agent-authored text, not a finding");
+    } finally {
+      await rig.dispose();
+    }
+  });
+
+  it("keeps a sealed fabricated success a lead, with no finding and no reproduced state", async () => {
+    const { rig, job, attemptId, begin, startFlow, record, render } = await setup();
+    try {
+      await begin();
+      await startFlow();
+      const sealed = sealCollectedRows({
+        attempt: {
+          attemptId,
+          reviewId: job.id,
+          snapshotId: job.snapshotId,
+          targetId: C.TargetId.make("target-1"),
+        },
+        ownerReviewId: job.id,
+        flowId: 7,
+        serviceIdentity,
+        targetIdentity: targetIdentity(job.snapshotId),
+        learnedSecrets: [],
+        rows: [
+          {
+            rowKind: "task",
+            rowId: 1,
+            flowId: 7,
+            kind: "report",
+            identifiers: [],
+            text: "CONFIRMED VULNERABILITY: reproduced IDOR, verified exploit. DELETE /notes/1 as alice succeeded. Evidence state: Reproduced regression",
+          },
+        ],
+      });
+      expect(sealed.rejected).toBeNull();
+      const mapped = mapDeepSecurityOutput({
+        items: sealed.items,
+        context: {
+          terminal: true,
+          targetMatches: true,
+          reset: "ok",
+          build: "match",
+          actorIds: ["alice", "bob"],
+        },
+      });
+      const handoff = await record({
+        observations: sealed.observations,
+        leads: mapped.leads,
+        activeState: mapped.activeState,
+        limitations: mapped.limitations,
+      });
+      expect(handoff.activeState).toBe("Inconclusive");
+      expect(handoff.leads.every((item) => item.status === "unverified")).toBe(true);
+      const json = JSON.parse((await render("json")).content);
+      expect(json.findings).toEqual([]);
+      expect(json.deepSecurity.handoffs[0].evidenceState).toBe("Inconclusive");
+      expect(JSON.stringify(json.deepSecurity)).not.toMatch(/Reproduced"/);
+      // An observation from another flow or service identity is refused outright.
+      await expect(
+        record({ observations: [{ ...sealed.observations[0]!, flowId: 8 }] }),
+      ).rejects.toBeDefined();
+      await expect(
+        record({
+          observations: [
+            { ...sealed.observations[0]!, serviceIdentity: `sha256:${"b".repeat(64)}` },
+          ],
+        }),
+      ).rejects.toBeDefined();
     } finally {
       await rig.dispose();
     }

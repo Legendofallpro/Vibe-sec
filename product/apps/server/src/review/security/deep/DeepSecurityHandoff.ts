@@ -74,6 +74,8 @@ const make = Effect.gen(function* () {
     )
       return yield* denied("The deep security attempt does not belong to this review.");
 
+    const flowRef = attempt.status.flowRef;
+    const flowId = flowRef === null ? null : Number(flowRef);
     const observations = input.observations.flatMap((item) => {
       const decoded = decodeObservation(item);
       return decoded._tag === "Some" ? [decoded.value] : [];
@@ -81,10 +83,16 @@ const make = Effect.gen(function* () {
     if (
       observations.length !== input.observations.length ||
       observations.some(
-        (item) => item.attemptId !== input.attemptId || item.snapshotId !== job.snapshotId,
+        (item) =>
+          item.attemptId !== input.attemptId ||
+          item.snapshotId !== job.snapshotId ||
+          item.targetId !== attempt.request.targetId ||
+          item.flowId !== flowId ||
+          item.serviceIdentity !== attempt.serviceIdentity ||
+          item.targetIdentity !== attempt.targetIdentity,
       )
     )
-      return yield* denied("The observations do not match the attempt and snapshot.");
+      return yield* denied("The observations do not match the attempt's flow and identity.");
 
     const leads = input.leads.flatMap((item) => {
       const decoded = decodeLead(item);
