@@ -3317,7 +3317,10 @@ describe("automated review engine", () => {
           test.service.create(test.input, principal, "completed-unknown"),
         );
         yield* test.run(test.service.drain());
-        expect((yield* test.run(test.service.inspect(job.id, principal))).state).toBe("partial");
+        const inspected = yield* test.run(test.service.inspect(job.id, principal));
+        expect(inspected.state).toBe("partial");
+        expect(inspected.partialReason?.kind).toBe("work_incomplete");
+        expect(inspected.partialReason?.codes).toContain("RUNNER_INCOMPLETE");
         expect(test.calls()).toBe(1);
         expect((yield* test.run(test.rig.store.listAttempts(job.id)))[0]).toMatchObject({
           state: "uncertain",
@@ -3339,11 +3342,20 @@ describe("automated review engine", () => {
       try {
         const job = yield* test.run(test.service.create(test.input, principal, "unreviewed"));
         yield* test.run(test.service.drain());
-        expect((yield* test.run(test.service.inspect(job.id, principal))).state).toBe("partial");
+        const inspected = yield* test.run(test.service.inspect(job.id, principal));
+        expect(inspected.state).toBe("partial");
+        expect(inspected.partialReason?.kind).toBe("coverage_gaps_only");
+        expect(inspected.partialReason?.codes).toContain("UNREVIEWED_SCOPE");
         const report = JSON.parse(
           (yield* test.run(test.service.export(job.id, principal, "json"))).content,
         );
+        expect(report.partialReason.kind).toBe("coverage_gaps_only");
+        expect(report.partialReason.codes).toContain("UNREVIEWED_SCOPE");
+        expect(report.state).toBe("partial");
         expect(report.scope.unreviewedPaths).toContain("app.ts");
+        expect(
+          (yield* test.run(test.service.export(job.id, principal, "markdown"))).content,
+        ).toContain("Partial: all review steps finished; coverage gaps disclosed below.");
       } finally {
         yield* test.dispose();
       }

@@ -17,6 +17,7 @@ import * as Source from "./SourceAccess.ts";
 import * as Policy from "./EvidencePolicy.ts";
 import * as Reproducing from "./ReproducingEvidence.ts";
 import * as Reports from "./ReportRenderer.ts";
+import { derivePartialReason } from "./PartialReason.ts";
 import * as Runner from "./runners/ReviewRunner.ts";
 import * as Tools from "./runners/ReviewTools.ts";
 import * as Worker from "./worker/ManagedWorker.ts";
@@ -305,7 +306,17 @@ const make = Effect.gen(function* () {
       Effect.map((values) => values.flatMap((value) => (value ? [value.root] : []))),
     );
   const publicJob = (job: C.ReviewJob) =>
-    rootsFor(job).pipe(Effect.flatMap((roots) => strict(C.ReviewJob, publicValue(job, roots))));
+    Effect.gen(function* () {
+      const roots = yield* rootsFor(job);
+      const partialReason =
+        job.state === "partial"
+          ? derivePartialReason(job.state, yield* store.events(job.id))
+          : undefined;
+      return yield* strict(
+        C.ReviewJob,
+        publicValue(partialReason ? { ...job, partialReason } : job, roots),
+      );
+    });
   const budget = yield* Runner.RequestBudget.pipe(
     Effect.provide(requestBudgetLayer),
     Effect.provideService(Store.ReviewStore, store),

@@ -695,6 +695,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
         <section className="flex flex-col gap-3">
           <h2 className="font-semibold">Review {selected}</h2>
           <p aria-live="polite">State: {job?.state ?? "loading"}</p>
+          {job?.partialReason && <p>{C.partialReasonText(job.partialReason)}</p>}
           {reportFacts.missingWork.length > 0 && (
             <details aria-label="Recorded missing work">
               <summary>Recorded missing work ({reportFacts.missingWork.length})</summary>

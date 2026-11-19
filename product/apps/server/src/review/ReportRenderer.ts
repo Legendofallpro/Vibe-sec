@@ -18,6 +18,7 @@ import * as Policy from "./EvidencePolicy.ts";
 import { handoffsFromEvents } from "./security/deep/DeepSecurityHandoff.ts";
 import * as DeepAttempts from "./security/deep/DeepSecurityAttemptStore.ts";
 import * as Protection from "./specialist/ProtectionInvestigator.ts";
+import { derivePartialReason } from "./PartialReason.ts";
 
 const decodeProtectionAssessment = Schema.decodeUnknownEffect(C.ProtectionAssessment, {
   onExcessProperty: "error",
@@ -309,6 +310,7 @@ const make = Effect.gen(function* () {
     if (!snapshot || !base)
       return yield* error("EVIDENCE_DENIED", "The report snapshots are unavailable.");
     const events = yield* store.events(job.id);
+    const partialReason = derivePartialReason(job.state, events);
     const tasks = yield* store.listTasks(job.id);
     const attempts = yield* store.listAttempts(job.id);
     const providerConnections = new Set<C.ConnectionId>();
@@ -713,6 +715,7 @@ const make = Effect.gen(function* () {
         version: 1,
         reviewId: job.id,
         state: job.state,
+        ...(partialReason ? { partialReason } : {}),
         mode: job.input.mode,
         repositoryId: job.input.repositoryId,
         snapshotId: job.snapshotId,
@@ -927,6 +930,7 @@ const make = Effect.gen(function* () {
       const lines = [
         `# Review ${prose(json.reviewId)}`,
         `State: ${prose(json.state)}. Profile: ${prose(publicProfile.id)} v${prose(publicProfile.version)}.`,
+        ...(partialReason ? [C.partialReasonText(partialReason)] : []),
         `Automatic test-protection investigation: ${publicProfile.automaticTestProtection ? "enabled" : "disabled"}.`,
         `No review result certifies repository safety. This report does not certify repository safety.`,
         `Reviewed paths: ${(publicScope.reviewedPaths as string[]).length}; unreviewed paths: ${(publicScope.unreviewedPaths as string[]).length}.`,

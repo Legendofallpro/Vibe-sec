@@ -40,6 +40,19 @@ export const ReviewState = Schema.Literals([
   "failed",
   "interrupted",
 ]);
+/** A partial review is either complete work with disclosed coverage gaps or unfinished work. */
+export const PartialReasonKind = Schema.Literals(["coverage_gaps_only", "work_incomplete"]);
+export type PartialReasonKind = typeof PartialReasonKind.Type;
+export const PartialReason = Schema.Struct({
+  kind: PartialReasonKind,
+  /** Recorded limitation codes behind the summary, in first-recorded order. */
+  codes: Schema.Array(Schema.String),
+});
+export type PartialReason = typeof PartialReason.Type;
+export const partialReasonText = (reason: PartialReason): string =>
+  reason.kind === "coverage_gaps_only"
+    ? "Partial: all review steps finished; coverage gaps disclosed below."
+    : `Partial: some review work did not finish${reason.codes.length ? ` (codes: ${reason.codes.join(", ")})` : ""}.`;
 export const ReviewInput = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("committed"),
@@ -312,6 +325,8 @@ export const ReviewEvent = Schema.Struct({
 export const ReviewJob = Schema.Struct({
   id: ReviewId,
   state: ReviewState,
+  /** Present only while `state` is `partial`; derived from recorded events, never stored. */
+  partialReason: Schema.optionalKey(PartialReason),
   input: CreateReviewInput,
   snapshotId: SnapshotId,
   baseSnapshotId: SnapshotId,
