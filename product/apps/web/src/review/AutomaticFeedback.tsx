@@ -1,5 +1,6 @@
 import type * as C from "@t3tools/contracts";
 import { ProtectionEvidence } from "./ProtectionEvidence";
+import { ReproducingTestEvidence } from "./ReproducingTestEvidence";
 
 const applicabilityLabel: Record<C.FindingApplicability, string> = {
   current: "Current",
@@ -90,6 +91,7 @@ function FindingEntry({ finding }: { finding: C.FindingView }) {
       {finding.relatedFindingIds.length > 0 && (
         <p>Related findings: {finding.relatedFindingIds.join(", ")}</p>
       )}
+      {finding.reproducingTest && <ReproducingTestEvidence test={finding.reproducingTest} />}
       {finding.protection && <ProtectionEvidence protection={finding.protection} />}
     </li>
   );

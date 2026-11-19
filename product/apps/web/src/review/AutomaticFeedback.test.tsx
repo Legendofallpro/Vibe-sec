@@ -18,6 +18,36 @@ const decision = (severity: C.FindingDecision["severity"], evidenceState: C.Evid
   observationIds: [],
   limitations: [],
 });
+const reproducingTest = (overrides: Partial<C.ReproducingTest> = {}): C.ReproducingTest => ({
+  testPath: "test/access.test.ts",
+  testSource:
+    "import { expect, test } from 'vitest'; test('denies', () => expect(deny()).toBe(true));",
+  runtime: {
+    command: ["node", "/opt/review/run.mjs", "check"],
+    nodeVersion: "v24.13.1",
+    vitestVersion: "4.0.18",
+    imageId: `sha256:${"a".repeat(64)}`,
+    architecture: "arm64",
+  },
+  onChange: {
+    observationId: C.ObservationId.make("observation-change"),
+    snapshotId: C.SnapshotId.make("snapshot-change"),
+    testName: "denies",
+    status: "failed",
+    exitCode: 1,
+    failureMessages: ["expected false to be true"],
+  },
+  onBase: {
+    observationId: C.ObservationId.make("observation-base"),
+    snapshotId: C.SnapshotId.make("snapshot-base"),
+    testName: "denies",
+    status: "passed",
+    exitCode: 0,
+    failureMessages: [],
+  },
+  missing: [],
+  ...overrides,
+});
 const view = (
   id: string,
   applicability: C.FindingApplicability,
@@ -149,6 +179,68 @@ it("dismissal_is_distinct_from_resolved", async () => {
     expect(evidence.textContent).not.toContain("Dismissed");
     expect(correction.textContent).toContain("Reclassified after recorded evidence review.");
     expect(container.textContent).not.toContain("Dismissed: Contradicted");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("reproducing_test_is_shown_with_recorded_source_and_both_outcomes", async () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    const reproduced = decode({
+      ...view("finding-reproduced", "current", {
+        decisions: [{ severity: "high", evidenceState: "Reproduced regression" }],
+      }),
+      reproducingTest: reproducingTest(),
+    });
+    await act(async () =>
+      root.render(<AutomaticFeedback repositoryId="registered-repo" findings={[reproduced]} />),
+    );
+    const section = container.querySelector('section[aria-label="Reproducing test"]')!;
+    expect(section.textContent).toContain(
+      "Test the reviewer ran — fails on this change, passes before it",
+    );
+    expect(section.textContent).toContain("test/access.test.ts");
+    expect(section.textContent).toContain("Failed on this change (exit code 1)");
+    expect(section.textContent).toContain("Passed on the base snapshot (exit code 0)");
+    expect(section.textContent).toContain("Failing assertion: expected false to be true");
+    expect(section.textContent).toContain("Vitest 4.0.18");
+    expect(section.textContent).toContain("test('denies'");
+    expect(section.querySelector('button[aria-label="Copy test source"]')).not.toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("inconclusive_or_missing_source_reproducing_test_has_no_silent_block", async () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    const inconclusive = view("finding-inconclusive", "current", {
+      decisions: [{ severity: "low", evidenceState: "Inconclusive" }],
+    });
+    await act(async () =>
+      root.render(<AutomaticFeedback repositoryId="registered-repo" findings={[inconclusive]} />),
+    );
+    expect(container.querySelector('section[aria-label="Reproducing test"]')).toBeNull();
+
+    const missing = decode({
+      ...view("finding-missing-source", "current", {
+        decisions: [{ severity: "high", evidenceState: "Reproduced regression" }],
+      }),
+      reproducingTest: reproducingTest({
+        testSource: null,
+        missing: ["The recorded test source is withheld or unavailable."],
+      }),
+    });
+    await act(async () =>
+      root.render(<AutomaticFeedback repositoryId="registered-repo" findings={[missing]} />),
+    );
+    const section = container.querySelector('section[aria-label="Reproducing test"]')!;
+    expect(section.textContent).toContain("Recorded test source: withheld or unavailable.");
+    expect(section.textContent).toContain("The recorded test source is withheld or unavailable.");
+    expect(section.querySelector('button[aria-label="Copy test source"]')).toBeNull();
   } finally {
     await act(async () => root.unmount());
   }
