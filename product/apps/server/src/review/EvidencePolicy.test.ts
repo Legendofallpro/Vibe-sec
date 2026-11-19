@@ -1366,7 +1366,7 @@ describe("evidence meanings", () => {
   it.each([
     ["number", "Empty input returns 403."],
     ["path", "Empty input returns null at /api/notes."],
-    ["term", "Empty input returns null and grants admin access."],
+    ["quoted value", 'Empty input returns null with body "granted".'],
   ])("a_narrowed_claim_introducing_a_new_%s_is_rejected", async (kind, text) => {
     const test = await fixture({ registered: true });
     try {
