@@ -1,33 +1,29 @@
 /*
- * Wire contract with the external service (pinned revision cffed94), from a read-only source
- * analysis. Nothing here was run against a live service.
+ * Wire contract with the external service (pinned revision cffed94), from its retained Go
+ * sources. Nothing here was run against a live service.
  *
- * Confirmed by that analysis
+ * Confirmed by those sources
  * - The API prefix is /api/v1 and the private routes need a token.
- * - Create is POST /flows/ with `input` (plus optional `provider`) and returns a created flow.
- *   Creation is asynchronous: an id is not proof the service finished preparing, and a failed
- *   preparation later shows as a failed flow. There is no client idempotency key, so a lost
- *   answer is reconciled by finding the marker, never by posting again.
- * - Control is PUT /flows/{id} with an `action` of stop, finish, input, rename or report.
- *   Stop keeps the flow and its sandbox for later input; finish cancels, closes tasks and
- *   releases the container, but can report success when a container removal failed. So a
- *   success answer is only an acknowledgement and closure needs a read-back. This adapter
- *   never sends `report`, because that starts new work.
+ * - Create is `POST /flows/` with a required `input` and required `provider`, answers HTTP 201
+ *   with the created flow, and starts preparation asynchronously. There is no client
+ *   idempotency key. A flow has no input field and no immutable marker, so a lost create
+ *   cannot be reconciled to a flow: the attempt stays uncertain and is never posted again.
+ * - Control is `PUT /flows/{id}` with an `action` of stop, finish, input, rename or report.
+ *   Stop keeps the flow and its sandbox for later input. Finish cancels, closes tasks and then
+ *   calls `executor.Release`, but the flow status is written `finished` before that release
+ *   and release errors are reported only in the flow's own error. The container listing is
+ *   database-backed. So neither a terminal status nor a container row proves that the owned
+ *   sandbox was actually released. This adapter never releases capacity on that evidence.
  * - Flows left running or waiting are resumed by the service itself on its restart, so an
- *   attempt that was not confirmed closed must be stopped again, not assumed gone.
- * - Task results are prose (success, result, message), not structured findings. Terminal logs
- *   carry a stream type and text. Event subscriptions are lossy, so this adapter only polls.
+ *   attempt that was not confirmed stopped must be stopped again, not assumed gone.
+ * - Task results are prose, not structured findings. Terminal logs carry a stream type and
+ *   text. Event subscriptions are lossy, so this adapter only polls.
  *
- * Not confirmed, so the safest reading is used
- * - The response envelope (`{ data: ... }`), the full status vocabulary, the exact list, task
- *   and log read paths, list paging and the flow field that keeps the first input. Only
- *   "finished" and "failed" count as terminal; every other word, including "waiting", is alive.
- *   A malformed or truncated read is never a terminal state.
- * - The token header. A standard bearer header is assumed.
- * - Whether a flow list is complete. A list with no match is `uncertain`, not "nothing exists".
- * - Whether `provider` is required. It is only sent when configured; a refusal is definite.
- * - Container read-back: the service has a container listing, but its path and shape were not
- *   confirmed, so closure rests on the flow reaching a terminal status after stop and finish.
+ * Used fail-closed because the sources do not establish it
+ * - The token header: a standard bearer header is assumed.
+ * - Closure: an attempt stays `quarantined` and keeps its capacity after a terminal read-back.
+ *   Only a definite refusal or an attempt that never sent a create can be closed.
+ * - `provider` has no configured value here, so no create is attempted without one.
  */
 import * as C from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -39,7 +35,6 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/unstable/http/HttpClient";
@@ -52,6 +47,7 @@ import {
 } from "./DeepSecurityEvidence.ts";
 import * as Store from "./DeepSecurityAttemptStore.ts";
 import { maskSecrets } from "./DeepSecurityMasking.ts";
+import * as Protocol from "./DeepSecurityProtocol.ts";
 import * as Containers from "../../worker/ContainerController.ts";
 import * as Worker from "./DeepSecurityWorker.ts";
 
@@ -59,7 +55,10 @@ export interface DeepSecuritySettings {
   readonly baseUrl: string;
   /** Authenticates Vibe-sec to the service. It is never part of anything sent as input. */
   readonly apiToken: Redacted.Redacted<string> | undefined;
-  /** Optional model provider name for the service. Omitted from the create call when unset. */
+  /**
+   * The registered service provider name required by the pinned create call. Without it no
+   * create is attempted, so an attempt fails closed instead of guessing a model route.
+   */
   readonly provider?: string | undefined;
   readonly requestTimeoutMs: number;
   readonly pollIntervalMs: number;
@@ -67,7 +66,6 @@ export interface DeepSecuritySettings {
   /** Byte limit for small control responses. Output reads use the request's own budget. */
   readonly maxControlBytes: number;
   readonly closeReadback: { readonly attempts: number; readonly intervalMs: number };
-  readonly reconcile: { readonly attempts: number; readonly intervalMs: number };
 }
 
 /** None means the feature is off. It is the default. */
@@ -102,33 +100,11 @@ export const resolveDeepSecuritySettings = (input: {
     maxPollFailures: 5,
     maxControlBytes: 64 * 1024,
     closeReadback: { attempts: 5, intervalMs: 1_000 },
-    reconcile: { attempts: 3, intervalMs: 1_000 },
   });
 };
 
-// Wire shapes for an external autonomous security-testing service over its HTTP API.
-const Created = Schema.Struct({ data: Schema.Struct({ id: Schema.Int }) });
-const FlowStatus = Schema.Struct({
-  data: Schema.Struct({ id: Schema.Int, status: Schema.String }),
-});
-const FlowList = Schema.Struct({
-  data: Schema.Array(
-    Schema.Struct({
-      id: Schema.Int,
-      title: Schema.optional(Schema.NullOr(Schema.String)),
-      input: Schema.optional(Schema.NullOr(Schema.String)),
-    }),
-  ),
-});
-const TaskList = Schema.Struct({
-  data: Schema.Array(Schema.Struct({ result: Schema.optional(Schema.NullOr(Schema.String)) })),
-});
-const LogList = Schema.Struct({
-  data: Schema.Array(Schema.Struct({ type: Schema.String, text: Schema.String })),
-});
-
 /** Anything not listed here is treated as still alive. */
-const TERMINAL_STATUSES = new Set(["finished", "failed"]);
+const TERMINAL_STATUSES = Protocol.TERMINAL_FLOW_STATUSES;
 
 type Outcome =
   | { readonly _tag: "Lost" }
@@ -170,12 +146,14 @@ const readBounded = (response: HttpClientResponse.HttpClientResponse, limit: num
     }),
   );
 
-const parse = <A>(schema: Schema.Decoder<A>, outcome: Outcome) =>
-  outcome._tag !== "Response" || outcome.status !== 200 || outcome.truncated
-    ? Option.none<A>()
-    : Schema.decodeUnknownOption(Schema.fromJsonString(schema))(outcome.text);
-
-const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const decodeOutcome = <A>(
+  outcome: Outcome,
+  expectedStatus: number,
+  decode: (text: string) => Option.Option<A>,
+) =>
+  outcome._tag === "Response" && outcome.status === expectedStatus && !outcome.truncated
+    ? decode(outcome.text)
+    : Option.none<A>();
 
 const buildInput = (request: C.DeepSecurityRequest) =>
   [
@@ -329,33 +307,10 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  /** Looks for exactly one flow carrying the marker. It never creates anything. */
-  const reconcile = (record: AttemptRecord) =>
-    Effect.gen(function* () {
-      const marker = new RegExp(`${escapeRegExp(record.request.marker)}(?![A-Za-z0-9_-])`);
-      for (let round = 0; round < settings.reconcile.attempts; round++) {
-        if (round > 0) yield* sleep(settings.reconcile.intervalMs);
-        const listed = parse(
-          FlowList,
-          yield* send("GET", "/api/v1/flows/", undefined, settings.maxControlBytes),
-        );
-        if (Option.isNone(listed)) continue;
-        const matches = listed.value.data.filter(
-          (row) => marker.test(row.input ?? "") || marker.test(row.title ?? ""),
-        );
-        if (matches.length > 1) return yield* setStatus(record, "quarantined");
-        if (matches[0] !== undefined) {
-          return yield* setStatus(record, "running", { flowRef: String(matches[0].id) });
-        }
-      }
-      // Zero matches is not proof that a late create will never appear.
-      return yield* setStatus(record, "uncertain");
-    });
-
   const readStatus = (flowRef: string) =>
     send("GET", `/api/v1/flows/${flowRef}`, undefined, settings.maxControlBytes).pipe(
       Effect.map((outcome) => {
-        const parsed = parse(FlowStatus, outcome);
+        const parsed = decodeOutcome(outcome, 200, Protocol.decodeFlow);
         if (Option.isNone(parsed) || String(parsed.value.data.id) !== flowRef) {
           return Option.none<{ readonly terminal: boolean }>();
         }
@@ -409,6 +364,12 @@ const make = Effect.gen(function* () {
           });
           const abandon = <E>(error: E) =>
             Effect.suspend(() => closeWithoutStart.pipe(Effect.andThen(Effect.fail(error))));
+          // The pinned create requires a registered provider. Without one nothing is attempted,
+          // because a create that cannot name its model route is not a valid admitted attempt.
+          const provider = settings.provider?.trim();
+          if (provider === undefined || provider.length === 0 || provider.length > 70) {
+            return yield* abandon(new Worker.DeepSecurityServiceError({ reason: "configuration" }));
+          }
           const stored = yield* store
             .begin(request)
             .pipe(Effect.mapError(storage), Effect.catch(abandon));
@@ -423,13 +384,10 @@ const make = Effect.gen(function* () {
           const outcome = yield* send(
             "POST",
             "/api/v1/flows/",
-            {
-              input: buildInput(request),
-              ...(settings.provider === undefined ? {} : { provider: settings.provider }),
-            },
+            { input: buildInput(request), provider },
             settings.maxControlBytes,
           );
-          const created = parse(Created, outcome);
+          const created = decodeOutcome(outcome, 201, Protocol.decodeCreatedFlow);
           if (Option.isSome(created)) {
             return yield* setStatus(record, "running", { flowRef: String(created.value.data.id) });
           }
@@ -441,12 +399,20 @@ const make = Effect.gen(function* () {
               httpStatus: outcome.status,
             });
           }
-          return yield* reconcile(record);
+          // A flow carries no input and no immutable marker, so a lost or unreadable create
+          // answer cannot be tied to a flow. Never post again: hold the attempt and its slots
+          // as uncertain until an operator reconciles them.
+          return yield* setStatus(record, "uncertain");
         }),
       );
     });
 
-  /** Stop, finish, then read back. Only a terminal read-back closes the attempt. */
+  /**
+   * Stop, finish, then read back. A terminal status is not closure: the pinned service writes
+   * it before `executor.Release`, and a failed release leaves no trace in the status. So a
+   * stopped attempt stays `quarantined` and keeps its slots; only a definite refusal or an
+   * attempt that never sent a create is `finished` with its capacity released.
+   */
   const close = (record: AttemptRecord, afterRestart = false) =>
     record.lock.withPermits(1)(
       Effect.gen(function* () {
@@ -456,16 +422,15 @@ const make = Effect.gen(function* () {
             // The intent is written before the create call, so a planned attempt never sent one.
             return yield* setStatus(record, "finished", { capacityReleased: true });
           }
-          if (
-            !afterRestart &&
-            (record.status.phase === "planned" || record.status.phase === "creating")
-          ) {
-            return record.status;
+          if (record.status.phase === "creating" || record.status.phase === "uncertain") {
+            // The create may have reached the service and cannot be reconciled to a flow.
+            return yield* setStatus(record, "uncertain");
           }
-          const reconciled = yield* reconcile(record);
-          if (reconciled.flowRef === null) return reconciled;
+          if (!afterRestart) return record.status;
+          // A stored phase with no flow and no create attempt cannot be tied to a flow either.
+          return yield* setStatus(record, "uncertain");
         }
-        const flowRef = record.status.flowRef!;
+        const flowRef = record.status.flowRef;
         yield* setStatus(record, "stopping");
         // No report call: that would start new work while cancelling.
         yield* send(
@@ -480,15 +445,13 @@ const make = Effect.gen(function* () {
           { action: "finish" },
           settings.maxControlBytes,
         );
-        let alive = false;
+        let readBack = false;
         for (let round = 0; round < settings.closeReadback.attempts; round++) {
           if (round > 0) yield* sleep(settings.closeReadback.intervalMs);
           const seen = yield* readStatus(flowRef);
           if (Option.isSome(seen)) {
-            if (seen.value.terminal) {
-              return yield* setStatus(record, "finished", { capacityReleased: true });
-            }
-            alive = true;
+            readBack = true;
+            if (seen.value.terminal) break;
             // A lost finish answer is asked again; the service answers success either way.
             if (round < settings.closeReadback.attempts - 1) {
               yield* send(
@@ -498,11 +461,11 @@ const make = Effect.gen(function* () {
                 settings.maxControlBytes,
               );
             }
-          } else {
-            alive = false;
           }
         }
-        return yield* setStatus(record, alive ? "quarantined" : "uncertain");
+        // Either the flow is still alive or it is terminal without proof of resource release.
+        // Both keep the full footprint reserved.
+        return yield* setStatus(record, readBack ? "quarantined" : "uncertain");
       }),
     );
 
@@ -557,14 +520,18 @@ const make = Effect.gen(function* () {
         new Worker.DeepSecurityServiceError({ reason });
       const raw: Array<CollectedItem> = [];
       let terminal = false;
+      const flowId = flowRef === null ? null : Number(flowRef);
+      if (flowRef !== null && (flowId === null || !Number.isSafeInteger(flowId) || flowId <= 0)) {
+        return yield* unreadable("malformed");
+      }
       if (flowRef !== null) {
         const seen = yield* readStatus(flowRef);
         terminal = Option.isSome(seen) && seen.value.terminal;
         const stream = <A>(
           path: string,
-          schema: Schema.Decoder<A>,
+          decode: (text: string) => Option.Option<A>,
           fallback: CollectedItem["kind"],
-          items: (data: A) => ReadonlyArray<CollectedItem>,
+          items: (data: A) => ReadonlyArray<CollectedItem> | null,
         ) =>
           Effect.gen(function* () {
             const outcome = yield* send(
@@ -575,8 +542,12 @@ const make = Effect.gen(function* () {
             );
             if (outcome._tag === "Lost") return yield* unreadable("transport");
             if (outcome.status !== 200) return yield* unreadable("status");
-            const parsed = parse(schema, outcome);
-            if (Option.isSome(parsed)) return items(parsed.value);
+            const parsed = decodeOutcome(outcome, 200, decode);
+            if (Option.isSome(parsed)) {
+              const collected = items(parsed.value);
+              // A row that belongs to another flow makes the whole page untrustworthy.
+              return collected === null ? yield* unreadable("malformed") : collected;
+            }
             // Output cut at the limit can no longer be parsed, so keep the bounded raw text.
             if (outcome.truncated) {
               return [{ kind: fallback, text: outcome.text, truncated: true }];
@@ -584,17 +555,23 @@ const make = Effect.gen(function* () {
             return yield* unreadable("malformed");
           });
         raw.push(
-          ...(yield* stream("tasks", TaskList, "report", (data) =>
-            data.data.flatMap((task) =>
-              task.result ? [{ kind: "report" as const, text: task.result, truncated: false }] : [],
-            ),
+          ...(yield* stream("tasks/", Protocol.decodeTaskPage, "report", (data) =>
+            data.data.tasks.every((task) => task.flow_id === flowId)
+              ? data.data.tasks.flatMap((task): Array<CollectedItem> =>
+                  task.result.length > 0
+                    ? [{ kind: "report", text: task.result, truncated: false }]
+                    : [],
+                )
+              : null,
           )),
-          ...(yield* stream("logs", LogList, "terminal-log", (data) =>
-            data.data.map((log) => ({
-              kind: log.type === "terminal" ? ("terminal-log" as const) : ("tool-trace" as const),
-              text: log.text,
-              truncated: false,
-            })),
+          ...(yield* stream("termlogs/", Protocol.decodeTermlogPage, "terminal-log", (data) =>
+            data.data.termlogs.every((log) => log.flow_id === flowId)
+              ? data.data.termlogs.map((log): CollectedItem => ({
+                  kind: log.type === "terminal" ? "terminal-log" : "tool-trace",
+                  text: log.text,
+                  truncated: false,
+                }))
+              : null,
           )),
         );
       }

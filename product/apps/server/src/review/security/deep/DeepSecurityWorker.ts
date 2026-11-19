@@ -36,7 +36,14 @@ export class DeepSecurityUnknownAttemptError extends Schema.TaggedError<DeepSecu
 export class DeepSecurityServiceError extends Schema.TaggedError<DeepSecurityServiceError>()(
   "DeepSecurityServiceError",
   {
-    reason: Schema.Literals(["transport", "status", "malformed", "storage", "capacity"]),
+    reason: Schema.Literals([
+      "transport",
+      "status",
+      "malformed",
+      "storage",
+      "capacity",
+      "configuration",
+    ]),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
