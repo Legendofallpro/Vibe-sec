@@ -50,6 +50,8 @@ export type RunState = (typeof RUN_STATES)[number];
 
 export type ExecutedEvidence = "proven" | "not proven" | "no executed evidence" | "not recorded";
 
+export type PartialReason = "coverage_gaps_only" | "work_incomplete";
+
 export class DemoScorecardError extends Error {
   constructor(detail: string) {
     super(detail);
@@ -77,6 +79,8 @@ export interface RunScore {
   readonly index: number;
   readonly path: string;
   readonly state: RunState;
+  /** Vibe-sec partial runs only: split by the limitations recorded in the run summary. */
+  readonly partialReason: PartialReason | null;
   readonly notes: ReadonlyArray<string>;
   /** Plain claims or Vibe-sec findings recorded by the run. */
   readonly claimCount: number | null;
@@ -94,6 +98,10 @@ export interface Aggregate {
   readonly attempted: number;
   readonly finished: number;
   readonly partial: number;
+  /** Partial Vibe-sec runs whose recorded limitations contain no task/candidate limit. */
+  readonly partialCoverageGaps: number;
+  /** Partial Vibe-sec runs with a recorded task/candidate limit, or no recorded limitations. */
+  readonly partialWorkIncomplete: number;
   readonly failed: number;
   readonly identified: number;
   readonly proven: number;
@@ -415,6 +423,7 @@ const failedRun = (input: {
   index: input.index,
   path: input.path,
   state: "failed",
+  partialReason: null,
   notes: [input.note],
   claimCount: null,
   matchedLabels: [],
@@ -473,6 +482,7 @@ const scorePlainRecording = (input: {
     index: input.index,
     path: input.path,
     state: classification.state,
+    partialReason: null,
     notes: classification.notes,
     claimCount: view.claimCount,
     matchedLabels: matched.map((claimNumber) => `claim ${claimNumber}`),
@@ -513,6 +523,19 @@ const classifyVibesecRun = (
   return { state: "partial", notes: [`run state ${view.state}`] };
 };
 
+const workIncompleteLimitation = (limitation: string): boolean =>
+  /^(?:task|candidate|finding)\.limited(?::|\s|$)/.test(limitation);
+
+/**
+ * The summary records report limitations as `<event type>: <code>`. A task/candidate limit means
+ * planned work did not finish; without one, a partial run finished its steps and disclosed gaps.
+ */
+const classifyPartialReason = (view: VibesecView, state: RunState): PartialReason | null => {
+  if (state !== "partial") return null;
+  if (!view.limitationsRecorded) return "work_incomplete";
+  return view.limitations.some(workIncompleteLimitation) ? "work_incomplete" : "coverage_gaps_only";
+};
+
 const scoreVibesecRecording = (input: {
   readonly scenario: ReviewScenario;
   readonly defect: PlantedDefect;
@@ -530,25 +553,35 @@ const scoreVibesecRecording = (input: {
     });
   }
   const classification = classifyVibesecRun(view);
+  const partialReason = classifyPartialReason(view, classification.state);
   const matched = matchVibesecFindings(view.findings, input.defect);
   const proven = matched.some((index) => isReproducedState(view.findings[index]!.evidenceState));
   const findingCount = view.findingsRecorded ? view.findings.length : null;
   const inconclusiveProtections = view.findings.filter(
     (finding) => finding.protection?.kind === "inconclusive",
   ).length;
+  const partialNotes =
+    partialReason === "coverage_gaps_only"
+      ? ["all steps finished; coverage gaps disclosed"]
+      : partialReason === "work_incomplete"
+        ? ["work incomplete"]
+        : [];
   return {
     scenario: input.scenario,
     system: "vibesec",
     index: input.index,
     path: input.path,
     state: classification.state,
-    notes:
-      inconclusiveProtections === 0
-        ? classification.notes
+    partialReason,
+    notes: [
+      ...classification.notes,
+      ...partialNotes,
+      ...(inconclusiveProtections === 0
+        ? []
         : [
-            ...classification.notes,
             `${inconclusiveProtections} inconclusive protection ${inconclusiveProtections === 1 ? "assessment" : "assessments"}`,
-          ],
+          ]),
+    ],
     claimCount: findingCount,
     matchedLabels: matched.map(
       (index) => view.findings[index]!.findingId ?? `finding ${index + 1}`,
@@ -572,6 +605,8 @@ export const aggregateRuns = (runs: ReadonlyArray<RunScore>): Aggregate => ({
   attempted: runs.length,
   finished: runs.filter((run) => run.state === "finished").length,
   partial: runs.filter((run) => run.state === "partial").length,
+  partialCoverageGaps: runs.filter((run) => run.partialReason === "coverage_gaps_only").length,
+  partialWorkIncomplete: runs.filter((run) => run.partialReason === "work_incomplete").length,
   failed: runs.filter((run) => run.state === "failed").length,
   identified: runs.filter((run) => run.identified).length,
   proven: runs.filter((run) => run.executedEvidence === "proven").length,
@@ -783,11 +818,15 @@ const inconclusiveText = (aggregate: Aggregate): string =>
     ? "not recorded"
     : `${aggregate.inconclusiveProtections} recorded`;
 
+const partialSplitText = (system: ScorecardSystem, count: number): string =>
+  system === "plain" ? "not applicable" : `${count}`;
+
 const aggregateRow = (system: ScorecardSystem, aggregate: Aggregate): ReadonlyArray<string> => [
   system === "plain" ? "Plain model review" : "Vibe-sec",
   `${aggregate.attempted}`,
   `${aggregate.finished}`,
-  `${aggregate.partial}`,
+  partialSplitText(system, aggregate.partialCoverageGaps),
+  partialSplitText(system, aggregate.partialWorkIncomplete),
   `${aggregate.failed}`,
   identifiedText(aggregate),
   provenText(aggregate, system),
@@ -801,7 +840,8 @@ const AGGREGATE_HEADERS = [
   "System",
   "Attempted",
   "Finished",
-  "Partial",
+  "Steps finished, gaps disclosed",
+  "Work incomplete",
   "Failed",
   "Identified",
   "Proven by executed evidence",
@@ -871,6 +911,7 @@ const scoringNotes = (): ReadonlyArray<string> => [
   "An attempted run is a numbered recording or a numbered gap between the first and highest recording. A missing `plain-<n>.json`, a `vibesec-<n>` directory without `run-summary.json`, a missing `run-summary.json`, and an unreadable file all count as failed attempts in the denominator.",
   "Plain finished: output recorded, exit status 0, not timed out, not truncated. Plain partial: output recorded but the exit status is not recorded or the output was truncated. Plain failed: missing or unreadable recording, no output, timeout, no exit status, or a non-zero exit code.",
   "Vibe-sec finished: job state `completed` with findings recorded. Partial: `partial`/`interrupted`, findings recorded without a job state, or another non-failed state. Failed: `failed`, `cancelled`, `uncertain`, `queued`, `running`, `cancelling`, `blocked`, missing findings, a missing adapted run, or an unreadable summary.",
+  "Vibe-sec partial runs are split by the limitations recorded in the run summary. A `task.limited`, `candidate.limited` or `finding.limited` entry means work did not finish; a partial run with recorded limitations and none of those entries is shown as steps finished with coverage gaps disclosed. A partial run with no recorded limitations counts as work incomplete rather than claiming every step finished. Plain partial runs remain visible in the per-run state column; the split applies only to Vibe-sec.",
   "Identified: at least one claim or finding matches every defect group under the matching rule below. Every attempted run stays in the denominator, so a failed or partial run that identifies nothing lowers the identified count.",
   'Proven by executed evidence: a Vibe-sec finding only when its recorded evidence state is `Reproduced regression`, `Reproduced requirement violation`, or `Observed loss of test protection`. Plain reviews execute no check, so their executed evidence is always shown as "no executed evidence", not as a matching failure.',
   "Unverified extra claims: plain claims and Vibe-sec findings that do not match the planted defect. They are not labelled false; the files do not establish whether they are true.",

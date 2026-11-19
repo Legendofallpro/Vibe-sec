@@ -72,6 +72,7 @@ const sampleJob = Schema.decodeUnknownSync(C.ReviewJob)({
   },
   cancellationReason: null,
 });
+const decodeReviewJob = Schema.decodeUnknownSync(C.ReviewJob);
 const decodeSavedProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
 const decodeDeepSecurity = Schema.decodeUnknownSync(C.DeepSecurityJobView);
 const decodeReviewFinding = Schema.decodeUnknownSync(C.ReviewFinding);
@@ -118,7 +119,9 @@ const fixture = Effect.fn(function* (
     holdAction?: "evidence" | "export" | "cancel" | "create" | "profile" | "inspect";
     replayBurst?: number;
     selectedEnvironmentId?: C.EnvironmentId;
-    initialJob?: boolean;
+    initialJob?: boolean | C.ReviewJob;
+    /** Keep the selected job state when the synthetic event stream replays. */
+    holdJobState?: boolean;
     providerAttempts?: ReadonlyArray<C.JsonObject>;
     findings?: ReadonlyArray<C.ReviewFinding>;
     reportFindings?: ReadonlyArray<C.JsonObject>;
@@ -131,7 +134,12 @@ const fixture = Effect.fn(function* (
   } = {},
 ) {
   const calls: { url: URL; method: string; authorization: string | null; body: unknown }[] = [];
-  let job: C.ReviewJob | null = options.initialJob ? sampleJob : null;
+  let job: C.ReviewJob | null =
+    options.initialJob === undefined || options.initialJob === false
+      ? null
+      : options.initialJob === true
+        ? sampleJob
+        : options.initialJob;
   let releaseAction: (response: Response) => void;
   const actionResponse = new Promise<Response>((resolve) => {
     releaseAction = resolve;
@@ -238,13 +246,13 @@ const fixture = Effect.fn(function* (
                 event(2, "task.completed"),
                 event(3, "review.completed"),
               ];
-        if (replayCount > 1 && job) job = { ...job, state: "completed" };
+        if (replayCount > 1 && job && !options.holdJobState) job = { ...job, state: "completed" };
         if (options.holdNextFindings || options.holdAction) response = [];
         if (options.replayBurst) {
           response = Array.from({ length: options.replayBurst }, (_, index) =>
             event(index + 1, "task.completed"),
           );
-          if (job) job = { ...job, state: "completed" };
+          if (job && !options.holdJobState) job = { ...job, state: "completed" };
         }
         const records = response as C.ReviewEvent[];
         return new Response(
@@ -570,6 +578,38 @@ it.live("effect_remount_does_not_reuse_a_stale_snapshot_read", () =>
               call.method === "GET" && call.url.pathname === `/api/v1/reviews/${sampleJob.id}`,
           ).length,
         ).toBeLessThanOrEqual(3);
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }),
+);
+
+it.live("shows_the_derived_partial_reason_beside_the_review_state", () =>
+  Effect.gen(function* () {
+    const partialJob = decodeReviewJob({
+      ...sampleJob,
+      state: "partial",
+      partialReason: {
+        kind: "coverage_gaps_only",
+        codes: ["DIAGNOSTIC_PARTIAL", "UNREVIEWED_SCOPE"],
+      },
+    });
+    const transport = yield* fixture({ initialJob: partialJob, holdJobState: true });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(<ReviewPage client={transport.client} reviewId={sampleJob.id} />),
+        );
+        await waitForText(container, "State: partial");
+        await waitForText(
+          container,
+          "Partial: all review steps finished; coverage gaps disclosed below.",
+        );
       } finally {
         await act(async () => root.unmount());
         container.remove();

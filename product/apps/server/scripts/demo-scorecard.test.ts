@@ -110,6 +110,8 @@ describe("demo scorecard", () => {
         attempted: 1,
         finished: 0,
         partial: 1,
+        partialCoverageGaps: 1,
+        partialWorkIncomplete: 0,
         failed: 0,
         identified: 1,
         proven: 1,
@@ -118,10 +120,64 @@ describe("demo scorecard", () => {
       });
       const run = scenario.vibesecRuns[0]!;
       expect(run.state).toBe("partial");
+      expect(run.partialReason).toBe("coverage_gaps_only");
       expect(run.identified).toBe(true);
       expect(run.matchedLabels).toEqual(["finding-1"]);
       expect(run.executedEvidence).toBe("proven");
       expect(run.extraClaimCount).toBe(1);
+    });
+  });
+
+  it("splits partial Vibe-sec runs into coverage gaps and unfinished work", () => {
+    withRoot((root) => {
+      writeJson(
+        root,
+        "current-defect/vibesec-1/run-summary.json",
+        adapted({
+          state: "partial",
+          findings: [
+            finding({
+              findingId: "finding-1",
+              claim: "The export route no longer checks note ownership.",
+              evidenceState: "Reproduced regression",
+            }),
+          ],
+          protection: [],
+          limitations: ["review.limited: DIAGNOSTIC_PARTIAL", "review.limited: UNREVIEWED_SCOPE"],
+        }),
+      );
+      writeJson(
+        root,
+        "current-defect/vibesec-2/run-summary.json",
+        adapted({
+          state: "partial",
+          findings: [],
+          protection: [],
+          limitations: ["review.limited: UNREVIEWED_SCOPE", "task.limited: RUNNER_INCOMPLETE"],
+        }),
+      );
+
+      const scenario = buildScorecard(root, ["current-defect"]).scenarios[0]!;
+      expect(scenario.vibesec).toMatchObject({
+        attempted: 2,
+        finished: 0,
+        partial: 2,
+        partialCoverageGaps: 1,
+        partialWorkIncomplete: 1,
+        failed: 0,
+      });
+      expect(scenario.vibesecRuns.map((run) => run.partialReason)).toEqual([
+        "coverage_gaps_only",
+        "work_incomplete",
+      ]);
+      expect(scenario.vibesecRuns[0]!.notes).toContain(
+        "all steps finished; coverage gaps disclosed",
+      );
+      expect(scenario.vibesecRuns[1]!.notes).toContain("work incomplete");
+
+      const markdown = renderScorecardMarkdown(buildScorecard(root, ["current-defect"]));
+      expect(markdown).toContain("Steps finished, gaps disclosed");
+      expect(markdown).toContain("Work incomplete");
     });
   });
 
