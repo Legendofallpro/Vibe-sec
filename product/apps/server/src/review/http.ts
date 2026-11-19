@@ -15,6 +15,7 @@ import { securityCoverageView } from "./security/CoverageView.ts";
 import * as Store from "./ReviewStore.ts";
 import * as AttemptStore from "./security/deep/DeepSecurityAttemptStore.ts";
 import { handoffsFromEvents } from "./security/deep/DeepSecurityHandoff.ts";
+import * as DeepQualification from "./security/deep/DeepSecurityQualification.ts";
 import * as DeepSettings from "./security/deep/DeepSecuritySettingsService.ts";
 
 const publicField = Schema.is(C.ReviewHttpField);
@@ -506,6 +507,9 @@ export const deepSecurityHttpApiLayer = HttpApiBuilder.group(
                 startedAt: attempt.startedAt,
               })),
               handoffs: handoffsFromEvents(events),
+              // Read-granted clients get the same server-derived list as the owner settings view.
+              unmetRequirements:
+                status?.unmetRequirements ?? DeepQualification.qualification.unmetRequirements,
             };
           }),
         ),

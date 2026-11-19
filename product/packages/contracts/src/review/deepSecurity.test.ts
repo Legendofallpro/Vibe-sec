@@ -279,6 +279,17 @@ describe("DeepSecuritySettingsStatus", () => {
       "enabled",
       "qualificationReason",
       "ready",
+      "unmetRequirements",
     ]);
+  });
+
+  it("decodes a server-derived unmet requirement and rejects an unknown code", () => {
+    const decode = Schema.decodeUnknownSync(DeepSecurity.DeepSecurityRequirement, {
+      onExcessProperty: "error",
+    });
+    expect(decode({ code: "image-unpinned", message: "Image digest is not pinned." }).code).toBe(
+      "image-unpinned",
+    );
+    expect(() => decode({ code: "made-up", message: "No." })).toThrow();
   });
 });

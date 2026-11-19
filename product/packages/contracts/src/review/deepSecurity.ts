@@ -96,6 +96,32 @@ export const deepSecurityAttemptState = (input: {
 export const DeepSecurityAvailability = Schema.Literals(["disabled", "unavailable", "ready"]);
 export type DeepSecurityAvailability = typeof DeepSecurityAvailability.Type;
 
+/**
+ * Why the optional deep security worker cannot be selected. The server derives these from its
+ * own qualification, identity and settings state; clients never invent or complete the list.
+ */
+export const DeepSecurityRequirementCode = Schema.Literals([
+  "settings-unavailable",
+  "endpoint-missing",
+  "endpoint-invalid",
+  "credential-missing",
+  "credential-unavailable",
+  "model-route-missing",
+  "image-unpinned",
+  "image-invalid",
+  "runtime-unqualified",
+  "network-confinement-unproven",
+  "cleanup-unproven",
+]);
+export type DeepSecurityRequirementCode = typeof DeepSecurityRequirementCode.Type;
+
+/** A stable code and short owner-facing text. It carries no endpoint, path or credential. */
+export const DeepSecurityRequirement = Schema.Struct({
+  code: DeepSecurityRequirementCode,
+  message: bounded(200),
+});
+export type DeepSecurityRequirement = typeof DeepSecurityRequirement.Type;
+
 /** Why an attempt was kept back instead of contacting the service. It carries no endpoint. */
 export const DeepSecurityAttemptReason = Schema.Literals([
   "service-identity-missing",
@@ -279,6 +305,10 @@ export const DeepSecuritySettingsStatus = Schema.Struct({
   ready: Schema.Boolean,
   qualificationReason: Schema.Literal("protocol-unqualified"),
   appliesOn: Schema.Literal("restart"),
+  /** Every requirement the server sees as unmet. Empty only if the worker becomes qualified. */
+  unmetRequirements: Schema.optionalKey(
+    Schema.Array(DeepSecurityRequirement).check(Schema.isMaxLength(16)),
+  ),
 });
 export type DeepSecuritySettingsStatus = typeof DeepSecuritySettingsStatus.Type;
 
@@ -295,5 +325,9 @@ export const DeepSecurityJobView = Schema.Struct({
   availability: DeepSecurityAvailability,
   attempts: Schema.Array(DeepSecurityJobAttempt),
   handoffs: Schema.Array(DeepSecurityHandoff),
+  /** The same server-derived list the owner settings view shows, safe for any read grant. */
+  unmetRequirements: Schema.optionalKey(
+    Schema.Array(DeepSecurityRequirement).check(Schema.isMaxLength(16)),
+  ),
 });
 export type DeepSecurityJobView = typeof DeepSecurityJobView.Type;

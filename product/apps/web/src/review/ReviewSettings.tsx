@@ -13,6 +13,7 @@ import {
 } from "react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
+import { DeepSecuritySettingsOption } from "./DeepSecurityStatus";
 import { ReviewClient } from "./ReviewClient";
 import { ProviderModelPicker } from "../components/chat/ProviderModelPicker";
 import { useEnvironment } from "../state/environments";
@@ -264,6 +265,9 @@ export function ReviewSettings({
             ? `Selected T3 instance ${selectedInstance} is unavailable. Choose an available instance explicitly.`
             : null;
   const [settings, setSettings] = useState<C.PublicReviewSettingsV2 | null>(null);
+  const [deepSecuritySettings, setDeepSecuritySettings] =
+    useState<C.DeepSecuritySettingsStatus | null>(null);
+  const [deepSecuritySettingsError, setDeepSecuritySettingsError] = useState(false);
   const [projects, setProjects] = useState<ReadonlyArray<{ id: C.ProjectId; title: string }>>([]);
   const [notice, setNotice] = useState("");
   const [preparedRevision, setPreparedRevision] = useState<string | null>(null);
@@ -330,6 +334,8 @@ export function ReviewSettings({
     // oxlint-disable-next-line react/set-state-in-effect -- Clear the previous environment's private settings before painting a new connection.
     setInspections({});
     setSettings(null);
+    setDeepSecuritySettings(null);
+    setDeepSecuritySettingsError(false);
     setPreparedRevision(null);
     setProjects([]);
     setEditing(null);
@@ -371,6 +377,21 @@ export function ReviewSettings({
             "Owner access and a connected selected environment are required for review setup.",
           );
       });
+    return () => {
+      active = false;
+    };
+  }, [client, environmentId]);
+  useEffect(() => {
+    if (client.environmentId !== environmentId) return;
+    let active = true;
+    void client.deepSecuritySettings().then(
+      (status) => {
+        if (active) setDeepSecuritySettings(status);
+      },
+      () => {
+        if (active) setDeepSecuritySettingsError(true);
+      },
+    );
     return () => {
       active = false;
     };
@@ -558,6 +579,10 @@ export function ReviewSettings({
             remove={(repositoryId, profileId) =>
               client.removeTargetProfile(repositoryId, profileId)
             }
+          />
+          <DeepSecuritySettingsOption
+            status={deepSecuritySettings}
+            unavailable={deepSecuritySettingsError}
           />
           <section>
             <h3>Availability</h3>

@@ -257,6 +257,13 @@ export class ReviewClient {
       (client, headers) => client.deepSecurityJob({ headers, params: { reviewId } }),
     );
   }
+  deepSecuritySettings() {
+    return this.deepSecurityRequest(
+      "GET",
+      "/api/reviews/settings/deep-security",
+      (client, headers) => client.deepSecurityStatus({ headers }),
+    );
+  }
   replay(reviewId: C.ReviewId, afterSequence: number) {
     return this.request(
       "GET",
