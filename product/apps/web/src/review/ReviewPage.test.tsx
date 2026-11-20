@@ -1946,6 +1946,10 @@ it.live("create_retains_the_optional_target_profile_selection", () =>
   }).pipe(Effect.scoped),
 );
 
+const reproducedFailureMessage =
+  "AssertionError: expected { status: 200, ...(1) } to deeply equal { status: 403, body: 'denied' }\n" +
+  "    at file:///opt/review/node_modules/@vitest/runner/dist/chunk-hooks.js:1:1\n" +
+  "    at file:///opt/review/node_modules/@vitest/runner/dist/tasks.js:2:2";
 const reproducedReviewFinding = decodeReviewFinding({
   findingId: "reproduced-finding",
   type: "production_defect",
@@ -1971,7 +1975,7 @@ const reproducedReviewFinding = decodeReviewFinding({
       testName: "denies",
       status: "failed",
       exitCode: 1,
-      failureMessages: ["expected false to be true"],
+      failureMessages: [reproducedFailureMessage],
     },
     onBase: {
       observationId: "observation-base",
@@ -2014,12 +2018,22 @@ it.live("detailed_review_page_shows_the_reproducing_test_for_a_reproduced_findin
         expect(findings.textContent).toContain("Test path: test/access.test.ts");
         expect(findings.textContent).toContain("Failed on this change (exit code 1)");
         expect(findings.textContent).toContain("Passed on the base snapshot (exit code 0)");
-        expect(findings.textContent).toContain("Failing assertion: expected false to be true");
         expect(findings.textContent).toContain("Inconclusive · severity low");
         const blocks = container.querySelectorAll('section[aria-label="Reproducing test"]');
         expect(blocks).toHaveLength(1);
-        expect(blocks[0]!.textContent).toContain("test('denies'");
-        expect(blocks[0]!.querySelector('button[aria-label="Copy test source"]')).not.toBeNull();
+        const block = blocks[0]!;
+        const assertion = block.querySelector('[aria-label="Failing assertion"]')!;
+        expect(assertion.textContent).toContain(
+          "Failing assertion: AssertionError: expected { status: 200, ...(1) } to deeply equal { status: 403, body: 'denied' }",
+        );
+        expect(assertion.textContent).not.toContain("node_modules/@vitest");
+        const disclosure = block.querySelector("details")!;
+        expect(disclosure.open).toBe(false);
+        expect(disclosure.querySelector("summary")!.textContent).toBe("Full failure output");
+        expect(disclosure.textContent).toContain(reproducedFailureMessage);
+        expect(disclosure.textContent).toContain("at file:///opt/review/node_modules/@vitest/");
+        expect(block.textContent).toContain("test('denies'");
+        expect(block.querySelector('button[aria-label="Copy test source"]')).not.toBeNull();
       } finally {
         await act(async () => root.unmount());
         container.remove();
