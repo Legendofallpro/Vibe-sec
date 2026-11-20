@@ -87,10 +87,10 @@ function DiagramNode({
   );
 }
 
-function Arrow() {
+function Arrow({ down = false }: { down?: boolean }) {
   return (
-    <span aria-hidden className="self-center px-1 text-lg text-muted-foreground">
-      →
+    <span aria-hidden className="self-center px-1 text-lg leading-none text-muted-foreground">
+      {down ? "↓" : "→"}
     </span>
   );
 }
@@ -119,11 +119,11 @@ export function VibeSecPipelineDiagram({
   const reproduced = findings.filter((finding) => finding.evidenceState.startsWith("Reproduced"));
   return (
     <figure aria-label="Vibe-sec review flow" className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-stretch gap-1">
+      <div className="flex flex-col items-stretch gap-1">
         <DiagramNode tone="plain" title="Change" detail="frozen snapshot · secrets masked" />
         {stages.map((stage) => (
-          <div key={stage.key} className="flex items-stretch">
-            <Arrow />
+          <div key={stage.key} className="flex flex-col items-stretch">
+            <Arrow down />
             <DiagramNode
               key={`${stage.key}-${stage.status}`}
               tone={stageTone(stage)}
@@ -160,8 +160,8 @@ export function VibeSecPipelineDiagram({
             </DiagramNode>
           </div>
         ))}
-        <div className="flex items-stretch">
-          <Arrow />
+        <div className="flex flex-col items-stretch">
+          <Arrow down />
           <DiagramNode
             key={`findings-${reviewDone}-${reproduced.length}`}
             tone={!reviewDone ? "waiting" : reproduced.length > 0 ? "done" : "plain"}
