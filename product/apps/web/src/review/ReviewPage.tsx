@@ -2,35 +2,29 @@ import * as C from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { Schema } from "effect";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
-import rehypeSanitize from "rehype-sanitize";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { randomUUID } from "../lib/utils";
 import { useEnvironments } from "../state/environments";
+import { ComparisonView } from "./ComparisonView";
 import { ReviewClient, readProviderReviewAttempts } from "./ReviewClient";
 import { DeepSecurityStatus } from "./DeepSecurityStatus";
 import { ReproducingTestEvidence } from "./ReproducingTestEvidence";
+import { ReviewMarkdown } from "./ReviewMarkdown";
 import { SecurityCoverage } from "./SecurityCoverage";
+
+export { ReviewMarkdown };
 
 type SavedRoute = C.SavedReviewProfile["routes"]["discovery"];
 const terminalStates = new Set(["completed", "partial", "cancelled", "failed", "interrupted"]);
 const text = (form: FormData, field: string) => String(form.get(field) ?? "");
 const decodeCreateInput = Schema.decodeUnknownSync(C.CreateReviewInput);
 const isReportObject = Schema.is(C.JsonObject);
-const markdownComponents: Components = { img: ({ alt }) => <span>{alt}</span> };
 const hashText = async (value: string) =>
   Array.from(
     new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))),
     (byte) => byte.toString(16).padStart(2, "0"),
   ).join("");
-export function ReviewMarkdown({ children }: { children: string }) {
-  return (
-    <ReactMarkdown skipHtml rehypePlugins={[rehypeSanitize]} components={markdownComponents}>
-      {children}
-    </ReactMarkdown>
-  );
-}
 
 /** Candidate descriptions supplement, but never override, the recorded finding decisions. */
 function readReportFacts(report: C.ReviewExport | null) {
@@ -165,6 +159,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   const [busy, setBusy] = useState(false);
   const [retained, setRetained] = useState(false);
   const [reconnect, setReconnect] = useState(0);
+  const [comparisonOpen, setComparisonOpen] = useState(false);
   const pending = useRef<{ client: ReviewClient; input: C.CreateReviewInput; key: string } | null>(
     null,
   );
@@ -287,6 +282,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     setDeepSecurity(null);
     setDeepSecurityUnavailable(false);
     setError("");
+    setComparisonOpen(false);
     return () => {
       generation.current++;
       viewGeneration.current++;
@@ -813,10 +809,30 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
               ))}
             </ol>
           </details>
+          {job?.input.input.kind === "committed" && (
+            <Button variant="outline" onClick={() => setComparisonOpen((value) => !value)}>
+              {comparisonOpen ? "Hide comparison" : "Compare with plain AI review"}
+            </Button>
+          )}
+          {job?.input.input.kind === "committed" && comparisonOpen && (
+            <ComparisonView
+              key={job.id}
+              client={client}
+              reviewId={job.id}
+              events={events}
+              findings={findings}
+              findingDescriptions={findingDescriptions}
+              vibeSecState={job.state}
+            />
+          )}
           <h3 className="font-semibold">Recorded findings</h3>
           <ul aria-label="Recorded findings">
             {findings.map((finding) => (
-              <li key={finding.findingId} className="mb-3 rounded-md border p-3">
+              <li
+                key={finding.findingId}
+                id={`review-finding-${finding.findingId}`}
+                className="mb-3 rounded-md border p-3"
+              >
                 <p className="font-medium">
                   {finding.evidenceState} · severity {finding.severity}
                 </p>

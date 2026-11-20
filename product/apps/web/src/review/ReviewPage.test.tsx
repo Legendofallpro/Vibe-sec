@@ -159,7 +159,8 @@ const fixture = Effect.fn(function* (
     remoteHttpClientLayer(async (input, init) => {
       const request = new Request(input, init);
       const url = new URL(request.url);
-      const body: unknown = request.method === "POST" ? await request.json() : null;
+      const bodyText = request.method === "POST" ? await request.text() : "";
+      const body: unknown = bodyText ? JSON.parse(bodyText) : null;
       calls.push({
         url,
         method: request.method,
@@ -292,6 +293,25 @@ const fixture = Effect.fn(function* (
           attempts: [],
           handoffs: [],
         };
+      } else if (url.pathname.endsWith("/plain-baseline")) {
+        response =
+          request.method === "POST"
+            ? {
+                reviewId: C.ReviewId.make(url.pathname.split("/")[4]!),
+                state: "running",
+                model: "owner-model",
+                baseRef: "main",
+                headRef: "feature",
+                startedAt: "2026-10-14T00:00:00Z",
+                finishedAt: null,
+                durationMs: null,
+                exitCode: null,
+                timedOut: false,
+                truncated: false,
+                output: null,
+                failure: null,
+              }
+            : null;
       } else if (url.pathname.endsWith("/findings")) {
         if (options.holdNextFindings && url.pathname.includes("/review-next/")) await nextFindings;
         response =
@@ -514,6 +534,36 @@ it.live(
         }
       });
     }).pipe(Effect.scoped),
+);
+
+it.live("compare_view_starts_the_plain_baseline_with_a_post_for_a_committed_review", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture({ initialJob: true, holdJobState: true });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(<ReviewPage client={transport.client} reviewId={sampleJob.id} />),
+        );
+        await waitForText(container, "Compare with plain AI review");
+        await act(async () => button(container, "Compare with plain AI review").click());
+        await waitForText(container, "Run plain review");
+        await act(async () => button(container, "Run plain review").click());
+        await waitForText(container, "The plain review is running");
+        const request = transport.calls.find(
+          (call) =>
+            call.method === "POST" &&
+            call.url.pathname === `/api/v1/reviews/${sampleJob.id}/plain-baseline`,
+        );
+        expect(request).toBeDefined();
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
 );
 
 it.live("event_replay_coalesces_snapshot_reads_and_still_renders_the_latest_state", () =>

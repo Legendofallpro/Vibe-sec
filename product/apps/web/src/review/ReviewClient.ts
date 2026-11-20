@@ -204,6 +204,20 @@ export class ReviewClient {
       (client, headers) => client.findings({ headers, params: { reviewId } }),
     );
   }
+  plainBaseline(reviewId: C.ReviewId) {
+    return this.request(
+      "GET",
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/plain-baseline`,
+      (client, headers) => client.plainBaseline({ headers, params: { reviewId } }),
+    );
+  }
+  startPlainBaseline(reviewId: C.ReviewId) {
+    return this.request(
+      "POST",
+      `/api/v1/reviews/${encodeURIComponent(reviewId)}/plain-baseline`,
+      (client, headers) => client.startPlainBaseline({ headers, params: { reviewId } }),
+    );
+  }
   findingViews(repositoryId: string) {
     return this.request("GET", "/api/v1/review-findings", (client, headers) =>
       client.findingViews({ headers, query: { repositoryId } }),
