@@ -550,6 +550,17 @@ it.live("compare_view_starts_the_plain_baseline_with_a_post_for_a_committed_revi
         await waitForText(container, "Compare with plain AI review");
         await act(async () => button(container, "Compare with plain AI review").click());
         await waitForText(container, "Run plain review");
+        const comparison = container.querySelector('[aria-label="Compare with plain AI review"]')!;
+        const stateLine = container.querySelector('[aria-live="polite"]')!;
+        expect(
+          stateLine.compareDocumentPosition(comparison) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+        const preparation = Array.from(container.querySelectorAll("summary")).find((element) =>
+          element.textContent?.includes("Recorded review progress"),
+        )!;
+        expect(
+          comparison.compareDocumentPosition(preparation) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
         await act(async () => button(container, "Run plain review").click());
         await waitForText(container, "The plain review is running");
         const request = transport.calls.find(

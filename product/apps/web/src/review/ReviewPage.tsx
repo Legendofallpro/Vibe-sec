@@ -691,6 +691,26 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
         <section className="flex flex-col gap-3">
           <h2 className="font-semibold">Review {selected}</h2>
           <p aria-live="polite">State: {job?.state ?? "loading"}</p>
+          {job?.input.input.kind === "committed" && (
+            <div className="flex w-full min-w-0 flex-col gap-3">
+              <div>
+                <Button variant="outline" onClick={() => setComparisonOpen((value) => !value)}>
+                  {comparisonOpen ? "Hide comparison" : "Compare with plain AI review"}
+                </Button>
+              </div>
+              {comparisonOpen && (
+                <ComparisonView
+                  key={job.id}
+                  client={client}
+                  reviewId={job.id}
+                  events={events}
+                  findings={findings}
+                  findingDescriptions={findingDescriptions}
+                  vibeSecState={job.state}
+                />
+              )}
+            </div>
+          )}
           {job?.partialReason && <p>{C.partialReasonText(job.partialReason)}</p>}
           {reportFacts.missingWork.length > 0 && (
             <details aria-label="Recorded missing work">
@@ -809,22 +829,6 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
               ))}
             </ol>
           </details>
-          {job?.input.input.kind === "committed" && (
-            <Button variant="outline" onClick={() => setComparisonOpen((value) => !value)}>
-              {comparisonOpen ? "Hide comparison" : "Compare with plain AI review"}
-            </Button>
-          )}
-          {job?.input.input.kind === "committed" && comparisonOpen && (
-            <ComparisonView
-              key={job.id}
-              client={client}
-              reviewId={job.id}
-              events={events}
-              findings={findings}
-              findingDescriptions={findingDescriptions}
-              vibeSecState={job.state}
-            />
-          )}
           <h3 className="font-semibold">Recorded findings</h3>
           <ul aria-label="Recorded findings">
             {findings.map((finding) => (

@@ -31,13 +31,18 @@ const baseline = (overrides: Partial<C.PlainBaseline> = {}): C.PlainBaseline =>
     ...overrides,
   });
 
-const event = (sequence: number, type: string, payload: C.JsonObject = {}): C.ReviewEvent =>
+const event = (
+  sequence: number,
+  type: string,
+  payload: C.JsonObject = {},
+  at = `2026-10-14T00:00:${String(sequence).padStart(2, "0")}Z`,
+): C.ReviewEvent =>
   decodeEvent({
     reviewId,
     sequence,
     type,
     payload,
-    at: `2026-10-14T00:00:${String(sequence).padStart(2, "0")}Z`,
+    at,
   });
 
 const reproduced = decodeFinding({
@@ -189,22 +194,39 @@ it("shows the recorded failure reason when the plain review fails", async () => 
   }
 });
 
-it("summarizes zero plain checks against the recorded Vibe-sec checks and reproduced findings", async () => {
+it("summarizes the stages, plain output and reproduced findings from recorded events", async () => {
   const finished = baseline({
     output: "### Issue 1: Missing ownership check\n\n**2.** A second unverified claim.",
   });
   const plainBaseline = vi.fn(async () => finished);
   const events = [
     event(1, "review.accepted"),
-    event(2, "task.dispatch", { role: "discovery", taskId: "task-discovery" }),
-    event(3, "task.completed", { role: "discovery", taskId: "task-discovery" }),
-    event(4, "check.requested", { checkId: "check-1" }),
+    event(
+      2,
+      "task.dispatch",
+      { role: "discovery", taskId: "task-discovery" },
+      "2026-10-14T00:00:00Z",
+    ),
+    event(
+      3,
+      "task.completed",
+      { role: "discovery", taskId: "task-discovery" },
+      "2026-10-14T00:01:14Z",
+    ),
+    event(4, "check.requested", { checkId: "check-1", taskId: "task-investigation" }),
     event(5, "check.completed", { checkId: "check-1", outcome: "completed" }),
-    event(6, "check.requested", { checkId: "check-2" }),
+    event(6, "check.requested", { checkId: "check-2", taskId: "task-investigation" }),
     event(7, "check.completed", { checkId: "check-2" }),
-    event(8, "task.dispatch", { role: "investigation", taskId: "task-investigation" }),
-    event(9, "task.completed", { role: "investigation", taskId: "task-investigation" }),
-    event(10, "review.finished", { state: "completed" }),
+    event(8, "task.dispatch", {
+      role: "investigation",
+      taskId: "task-investigation",
+    }),
+    event(9, "task.completed", {
+      role: "investigation",
+      taskId: "task-investigation",
+    }),
+    event(10, "task.dispatch", { role: "challenge", taskId: "task-challenge" }),
+    event(11, "review.finished", { state: "completed" }),
   ];
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -221,20 +243,43 @@ it("summarizes zero plain checks against the recorded Vibe-sec checks and reprod
         />,
       ),
     );
-    await waitForText(container, "At a glance");
-    const steps = container.querySelector('[aria-label="Recorded Vibe-sec steps"]')!;
-    expect(steps.textContent).toContain("discovery task dispatched");
-    expect(steps.textContent).toContain("investigation task completed");
-    expect(steps.textContent).toContain("check ran · completed");
-    expect(steps.textContent).toContain("check ran");
+    await waitForText(container, "2 numbered issues");
+
+    const stages = container.querySelector('[aria-label="Vibe-sec stages"]')!;
+    expect(stages.textContent).toContain("Discovery · done · 1 m 14 s");
+    expect(stages.textContent).toContain("Investigation · done · 2 checks ran");
+    expect(stages.textContent).toContain("Challenge · running");
+    expect(stages.textContent).toContain("Reporting · waiting");
+    expect(stages.textContent).not.toContain("task-discovery");
+    expect(stages.textContent).not.toContain("check-1");
+
+    const recorded = Array.from(container.querySelectorAll("details")).find((element) =>
+      element.textContent?.includes("Recorded steps"),
+    )!;
+    expect(recorded.open).toBe(false);
+    expect(recorded.textContent).toContain("discovery task dispatched");
+    expect(recorded.textContent).toContain("task-discovery");
+    expect(recorded.textContent).toContain("check ran");
+
+    const plain = container.querySelector('[aria-label="Plain AI review"]')!;
+    expect(plain.textContent).toContain("2 numbered issues");
+    expect(plain.textContent).toContain("Executed checks: 0 (plain review runs nothing).");
+    expect(plain.querySelector('[aria-label="Plain review output"]')?.textContent).toContain(
+      "Missing ownership check",
+    );
+
     const findings = container.querySelector('[aria-label="Compared findings"]')!;
-    expect(findings.textContent).toContain("Reproduced regression · severity high");
-    expect(findings.textContent).toContain(
+    const [firstFinding, secondFinding] = Array.from(findings.querySelectorAll("li"));
+    expect(firstFinding!.textContent?.startsWith("Reproduced regression")).toBe(true);
+    expect(firstFinding!.textContent).toContain(
       "A string false flag admits another user's private note.",
     );
-    expect(findings.textContent).toContain("Inconclusive · severity low");
-    expect(findings.textContent).toContain("The handler may leak a secret.");
-    expect(findings.textContent).toContain("Read the recorded reproducing test");
+    expect(firstFinding!.textContent).toContain("Proven by an executed test");
+    expect(firstFinding!.querySelector("a")?.getAttribute("href")).toBe(
+      "#review-finding-reproduced-finding",
+    );
+    expect(secondFinding!.textContent?.startsWith("Inconclusive")).toBe(true);
+
     const summary = container.querySelector('[aria-label="Comparison summary"]')!;
     expect(summary.textContent).toContain("Executed checks: 0 (plain review runs nothing).");
     expect(summary.textContent).toContain("2 completed checks");
@@ -242,6 +287,47 @@ it("summarizes zero plain checks against the recorded Vibe-sec checks and reprod
     expect(summary.textContent).toContain("2 recorded findings");
     expect(summary.textContent).toContain("Proven by an executed check: none");
     expect(summary.textContent).toContain("Proven by an executed check: 1 reproduced finding");
+
+    const columns = container.querySelector('[aria-label="Plain AI review"]')!.parentElement!;
+    expect(
+      summary.compareDocumentPosition(columns) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("shows a limited task with its recorded code and waiting values before both reviews finish", async () => {
+  const running = baseline({ state: "running", output: null, durationMs: null, finishedAt: null });
+  const events = [
+    event(1, "task.dispatch", { role: "reporting", taskId: "task-reporting" }),
+    event(2, "task.limited", {
+      role: "reporting",
+      taskId: "task-reporting",
+      code: "REPORT_INCOMPLETE",
+    }),
+  ];
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <ComparisonView
+          client={{ plainBaseline: vi.fn(async () => running), startPlainBaseline: vi.fn() }}
+          reviewId={reviewId}
+          events={events}
+          findings={[]}
+          findingDescriptions={descriptions}
+          vibeSecState="running"
+        />,
+      ),
+    );
+    await waitForText(container, "The plain review is running");
+    const stages = container.querySelector('[aria-label="Vibe-sec stages"]')!;
+    expect(stages.textContent).toContain("Reporting · limited (REPORT_INCOMPLETE)");
+    const summary = container.querySelector('[aria-label="Comparison summary"]')!;
+    expect(summary.textContent).toContain("waiting");
+    expect(summary.textContent).not.toContain("0 recorded findings");
   } finally {
     await act(async () => root.unmount());
   }

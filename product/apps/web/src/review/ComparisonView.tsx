@@ -1,6 +1,8 @@
 import type * as C from "@t3tools/contracts";
 import { useEffect, useRef, useState } from "react";
+import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
+import { ScrollArea } from "../components/ui/scroll-area";
 import {
   Table,
   TableBody,
@@ -89,6 +91,138 @@ export function countCompletedChecks(events: ReadonlyArray<C.ReviewEvent>): numb
   return completed.size;
 }
 
+const reviewRoles = ["discovery", "investigation", "challenge", "reporting"] as const;
+const roleLabels: Record<C.ReviewRole, string> = {
+  discovery: "Discovery",
+  investigation: "Investigation",
+  challenge: "Challenge",
+  reporting: "Reporting",
+};
+const stageVariants = {
+  done: "success",
+  limited: "warning",
+  running: "info",
+  waiting: "outline",
+} as const;
+
+const isReviewRole = (value: string | null): value is C.ReviewRole =>
+  value !== null && (reviewRoles as ReadonlyArray<string>).includes(value);
+
+export type ComparisonStage = {
+  readonly key: C.ReviewRole;
+  readonly label: string;
+  readonly status: keyof typeof stageVariants;
+  readonly detail: string | null;
+  readonly limitation: string | null;
+};
+
+type StageFacts = {
+  firstDispatchAt: number;
+  lastCompletionAt: number;
+  latest: "task.dispatch" | "task.completed" | "task.limited" | null;
+  limitation: string | null;
+  completedChecks: Set<string>;
+};
+
+const newStageFacts = (): StageFacts => ({
+  firstDispatchAt: Number.POSITIVE_INFINITY,
+  lastCompletionAt: Number.NEGATIVE_INFINITY,
+  latest: null,
+  limitation: null,
+  completedChecks: new Set(),
+});
+
+/**
+ * Reduces recorded task and check events to one row per role stage. Durations come from the
+ * recorded dispatch and completion times; everything else is left waiting or running rather than
+ * inferred from the review state.
+ */
+export function comparisonStages(
+  events: ReadonlyArray<C.ReviewEvent>,
+): ReadonlyArray<ComparisonStage> {
+  const taskRoles = new Map<string, C.ReviewRole>();
+  const checkTasks = new Map<string, string>();
+  for (const event of events) {
+    const taskId = textValue(event.payload, "taskId");
+    if (event.type === "task.dispatch" && taskId) {
+      const role = textValue(event.payload, "role");
+      if (isReviewRole(role)) taskRoles.set(taskId, role);
+    }
+    if (event.type === "check.requested" && taskId) {
+      const checkId = textValue(event.payload, "checkId");
+      if (checkId) checkTasks.set(checkId, taskId);
+    }
+  }
+
+  const facts = new Map<C.ReviewRole, StageFacts>(
+    reviewRoles.map((role) => [role, newStageFacts()]),
+  );
+  for (const event of events) {
+    const declaredRole = textValue(event.payload, "role");
+    const taskId = textValue(event.payload, "taskId");
+    const checkId = textValue(event.payload, "checkId");
+    const producerTaskId =
+      taskId ?? (event.type === "check.completed" && checkId ? checkTasks.get(checkId) : undefined);
+    const role = isReviewRole(declaredRole)
+      ? declaredRole
+      : producerTaskId
+        ? taskRoles.get(producerTaskId)
+        : undefined;
+    if (!role) continue;
+    const stage = facts.get(role);
+    if (!stage) continue;
+    if (event.type === "task.dispatch") {
+      const at = Date.parse(event.at);
+      if (Number.isFinite(at)) stage.firstDispatchAt = Math.min(stage.firstDispatchAt, at);
+      stage.latest = "task.dispatch";
+    } else if (event.type === "task.completed") {
+      const at = Date.parse(event.at);
+      if (Number.isFinite(at)) stage.lastCompletionAt = Math.max(stage.lastCompletionAt, at);
+      stage.latest = "task.completed";
+    } else if (event.type === "task.limited") {
+      stage.latest = "task.limited";
+      stage.limitation = textValue(event.payload, "code") ?? "unavailable";
+    } else if (event.type === "check.completed") {
+      const checkId = textValue(event.payload, "checkId");
+      stage.completedChecks.add(checkId ?? String(event.sequence));
+    }
+  }
+
+  return reviewRoles.map((role) => {
+    const stage = facts.get(role) ?? newStageFacts();
+    const label = roleLabels[role];
+    if (stage.latest === null) {
+      return { key: role, label, status: "waiting", detail: null, limitation: null };
+    }
+    if (stage.latest === "task.limited") {
+      return {
+        key: role,
+        label,
+        status: "limited",
+        detail: null,
+        limitation: stage.limitation,
+      };
+    }
+    if (stage.latest === "task.dispatch") {
+      return { key: role, label, status: "running", detail: null, limitation: null };
+    }
+    const details: string[] = [];
+    if (stage.completedChecks.size > 0) {
+      details.push(`${plural(stage.completedChecks.size, "check")} ran`);
+    } else if (Number.isFinite(stage.firstDispatchAt) && Number.isFinite(stage.lastCompletionAt)) {
+      details.push(formatDuration(stage.lastCompletionAt - stage.firstDispatchAt));
+    }
+    if (stage.limitation) details.push(`limited (${stage.limitation})`);
+    return {
+      key: role,
+      label,
+      status: "done",
+      detail: details.length > 0 ? details.join(" · ") : null,
+      limitation: stage.limitation,
+    };
+  });
+}
+
 const isReproduced = (finding: C.ReviewFinding) => finding.evidenceState.startsWith("Reproduced");
 
 const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? "" : "s"}`;
@@ -97,9 +231,9 @@ const formatDuration = (durationMs: number): string => {
   if (!Number.isFinite(durationMs) || durationMs < 0) return "not recorded";
   if (durationMs < 1_000) return `${Math.round(durationMs)} ms`;
   const seconds = Math.round(durationMs / 1_000);
-  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 60) return `${seconds} s`;
   const minutes = Math.floor(seconds / 60);
-  return `${minutes}m ${seconds % 60}s`;
+  return `${minutes} m ${seconds % 60} s`;
 };
 
 const formatTime = (at: string): string => {
@@ -223,25 +357,86 @@ export function ComparisonView({
   };
 
   const steps = comparisonSteps(events);
+  const stages = comparisonStages(events);
   const completedChecks = countCompletedChecks(events);
   const reproducedFindings = findings.filter(isReproduced);
   const vibeSecDone = terminalStates.has(vibeSecState);
-  const bothDone = baseline?.state === "finished" && vibeSecDone;
+  const plainDone = baseline?.state === "finished";
   const numberedIssues =
-    baseline?.state === "finished" && baseline.output !== null
-      ? countNumberedIssues(baseline.output)
-      : 0;
+    plainDone && baseline.output !== null ? countNumberedIssues(baseline.output) : 0;
+  const plainElapsedSummary =
+    plainDone && baseline
+      ? plainElapsed(baseline)
+      : baseline?.state === "failed"
+        ? "not recorded"
+        : loading || running
+          ? "waiting"
+          : "not recorded";
+  const plainResultsSummary = plainDone
+    ? `${numberedIssues} numbered issues`
+    : baseline?.state === "failed"
+      ? "plain review failed"
+      : loading || running
+        ? "waiting"
+        : "not recorded";
 
   return (
-    <section aria-label="Compare with plain AI review" className="flex flex-col gap-4">
+    <section
+      aria-label="Compare with plain AI review"
+      className="flex w-full min-w-0 flex-col gap-4"
+    >
       <h3 className="font-semibold">Compare with plain AI review</h3>
       {error && <p role="alert">{error}</p>}
-      <div className="grid gap-4 md:grid-cols-2">
+      <section aria-label="Comparison summary">
+        <h4 className="font-semibold">At a glance</h4>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead />
+              <TableHead>Plain AI review</TableHead>
+              <TableHead>Vibe-sec</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            <TableRow>
+              <TableHead>Elapsed</TableHead>
+              <TableCell>{plainElapsedSummary}</TableCell>
+              <TableCell>{vibeSecDone ? recordedElapsed(events, true) : "waiting"}</TableCell>
+            </TableRow>
+            <TableRow>
+              <TableHead>Results</TableHead>
+              <TableCell>{plainResultsSummary}</TableCell>
+              <TableCell>
+                {vibeSecDone ? plural(findings.length, "recorded finding") : "waiting"}
+              </TableCell>
+            </TableRow>
+            <TableRow>
+              <TableHead>Executed checks</TableHead>
+              <TableCell>Executed checks: 0 (plain review runs nothing).</TableCell>
+              <TableCell>
+                {vibeSecDone ? plural(completedChecks, "completed check") : "waiting"}
+              </TableCell>
+            </TableRow>
+            <TableRow>
+              <TableHead>Proven by an executed check</TableHead>
+              <TableCell>Proven by an executed check: none</TableCell>
+              <TableCell>
+                {vibeSecDone
+                  ? `Proven by an executed check: ${plural(reproducedFindings.length, "reproduced finding")}`
+                  : "waiting"}
+              </TableCell>
+            </TableRow>
+          </TableBody>
+        </Table>
+      </section>
+      <div className="grid w-full min-w-0 grid-cols-1 items-start gap-4 md:grid-cols-2">
         <section
           aria-label="Plain AI review"
           className="flex min-w-0 flex-col gap-2 rounded-md border p-3"
         >
           <h4 className="font-semibold">Plain AI review (same model, no tools run)</h4>
+          {plainDone && <p>{numberedIssues} numbered issues</p>}
+          <p>Executed checks: 0 (plain review runs nothing).</p>
           {loading ? (
             <p>Loading the recorded plain review…</p>
           ) : baseline ? (
@@ -255,16 +450,21 @@ export function ComparisonView({
               {baseline.state === "failed" && (
                 <p role="alert">Failure: {baseline.failure ?? "No failure detail was recorded."}</p>
               )}
-              {baseline.state === "finished" && (
+              {plainDone && (
                 <>
-                  <p>{numberedIssues} numbered issues</p>
                   {baseline.truncated && (
                     <p>The recorded output was truncated at the capture limit.</p>
                   )}
                   {baseline.output !== null ? (
-                    <div className="min-w-0">
-                      <ReviewMarkdown>{baseline.output}</ReviewMarkdown>
-                    </div>
+                    <ScrollArea
+                      aria-label="Plain review output"
+                      scrollFade
+                      className="h-auto max-h-[28rem] min-h-0"
+                    >
+                      <div className="min-w-0 p-1">
+                        <ReviewMarkdown>{baseline.output}</ReviewMarkdown>
+                      </div>
+                    </ScrollArea>
                   ) : (
                     <p>No output was recorded.</p>
                   )}
@@ -279,7 +479,6 @@ export function ComparisonView({
               </Button>
             </>
           )}
-          <p>Executed checks: 0 (plain review runs nothing).</p>
         </section>
         <section
           aria-label="Vibe-sec review"
@@ -288,24 +487,46 @@ export function ComparisonView({
           <h4 className="font-semibold">Vibe-sec</h4>
           <p>State: {vibeSecState}</p>
           <p>Executed checks: {completedChecks}</p>
-          {steps.length > 0 ? (
-            <ol aria-label="Recorded Vibe-sec steps" className="flex flex-col gap-1">
-              {steps.map((step) => (
-                <li key={step.key}>
-                  <time dateTime={step.at}>{formatTime(step.at)}</time> · {step.label}
-                  {step.detail ? ` · ${step.detail}` : ""}
-                </li>
-              ))}
-            </ol>
-          ) : (
-            <p>No recorded steps yet.</p>
-          )}
+          <ol aria-label="Vibe-sec stages" className="flex flex-col gap-1">
+            {stages.map((stage) => (
+              <li key={stage.key} className="flex flex-wrap items-center gap-1.5">
+                <span className="font-medium">{stage.label}</span>
+                <span aria-hidden>{" · "}</span>
+                <Badge variant={stageVariants[stage.status]}>
+                  {stage.status === "limited"
+                    ? `limited (${stage.limitation ?? "unavailable"})`
+                    : stage.status}
+                </Badge>
+                {(stage.status === "done" || stage.status === "limited") && stage.detail && (
+                  <>
+                    <span aria-hidden>{" · "}</span>
+                    <span>{stage.detail}</span>
+                  </>
+                )}
+              </li>
+            ))}
+          </ol>
+          <details>
+            <summary>Recorded steps ({steps.length})</summary>
+            {steps.length > 0 ? (
+              <ol aria-label="Recorded Vibe-sec steps" className="flex flex-col gap-1">
+                {steps.map((step) => (
+                  <li key={step.key}>
+                    <time dateTime={step.at}>{formatTime(step.at)}</time> · {step.label}
+                    {step.detail ? ` · ${step.detail}` : ""}
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p>No recorded steps yet.</p>
+            )}
+          </details>
           <h5 className="font-semibold">Findings</h5>
           {findings.length > 0 ? (
             <ul aria-label="Compared findings" className="flex flex-col gap-2">
               {findings.map((finding) => (
                 <li key={finding.findingId}>
-                  <p>
+                  <p className="font-medium">
                     {finding.evidenceState} · severity {finding.severity}
                   </p>
                   <p>
@@ -314,9 +535,12 @@ export function ComparisonView({
                   </p>
                   {isReproduced(finding) &&
                     (finding.reproducingTest ? (
-                      <a href={`#review-finding-${finding.findingId}`}>
-                        Read the recorded reproducing test
-                      </a>
+                      <p>
+                        Proven by an executed test ·{" "}
+                        <a href={`#review-finding-${finding.findingId}`}>
+                          Open the reproducing test
+                        </a>
+                      </p>
                     ) : (
                       <p>Reproducing test not recorded.</p>
                     ))}
@@ -328,45 +552,6 @@ export function ComparisonView({
           )}
         </section>
       </div>
-      {bothDone && (
-        <section aria-label="Comparison summary">
-          <h4 className="font-semibold">At a glance</h4>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead />
-                <TableHead>Plain AI review</TableHead>
-                <TableHead>Vibe-sec</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              <TableRow>
-                <TableHead>Elapsed</TableHead>
-                <TableCell>{plainElapsed(baseline)}</TableCell>
-                <TableCell>{recordedElapsed(events, vibeSecDone)}</TableCell>
-              </TableRow>
-              <TableRow>
-                <TableHead>Results</TableHead>
-                <TableCell>{numberedIssues} numbered issues</TableCell>
-                <TableCell>{plural(findings.length, "recorded finding")}</TableCell>
-              </TableRow>
-              <TableRow>
-                <TableHead>Executed checks</TableHead>
-                <TableCell>Executed checks: 0 (plain review runs nothing).</TableCell>
-                <TableCell>{plural(completedChecks, "completed check")}</TableCell>
-              </TableRow>
-              <TableRow>
-                <TableHead>Proven by an executed check</TableHead>
-                <TableCell>Proven by an executed check: none</TableCell>
-                <TableCell>
-                  Proven by an executed check:{" "}
-                  {plural(reproducedFindings.length, "reproduced finding")}
-                </TableCell>
-              </TableRow>
-            </TableBody>
-          </Table>
-        </section>
-      )}
     </section>
   );
 }
