@@ -5331,3 +5331,14 @@ it.live(
       }
     }).pipe(Effect.scoped),
 );
+
+it("a missing native contract intent tells the user to load the saved profile", () => {
+  const mapped = Http.failure({
+    code: "NATIVE_CONTRACT_INTENT",
+    message: "Review start intent must match the selected profile's native contract.",
+    retry: "none",
+  } as never);
+  expect(mapped.message).toBe(
+    "Load the saved profile version with Load saved profile, then create the review.",
+  );
+});

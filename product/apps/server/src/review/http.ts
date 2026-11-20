@@ -38,6 +38,8 @@ const messageByCode: Readonly<Record<string, string>> = {
   CAPTURE_SETTINGS_UNSUPPORTED: "Use the supported source capture settings.",
   SOURCE_NOT_ACTIVATED: "An owner must activate review source storage in Settings.",
   CREDENTIAL_UNAVAILABLE: "An owner must check the selected connection credential in Settings.",
+  NATIVE_CONTRACT_INTENT:
+    "Load the saved profile version with Load saved profile, then create the review.",
 };
 export const failure = (cause: C.ReviewError) => {
   const code = /^[A-Za-z0-9._-]{1,128}$/.test(cause.code) ? cause.code : "REVIEW_UNAVAILABLE";
