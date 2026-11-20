@@ -49,10 +49,10 @@ scoring only the `adapted` security method.
 - Vibe-sec with the adapted method, engine `8c0441f42`, ran 10 times, 2 per
   scenario. An executed check proved the defect in 9 of 10 runs, and the runs
   produced 2 unverified extra claims in total.
-- Vibe-sec with the adapted method, engine `42b00adf2`, ran 10 times, 2 per
-  scenario. An executed check proved the defect in 8 of 10 runs, and 9 of 10
+- Vibe-sec with the adapted method, engine `42b00adf2`, ran 15 times, 3 per
+  scenario. An executed check proved the defect in 11 of 15 runs, and 13 of 15
   runs finished every review step with only coverage gaps disclosed. The runs
-  produced 1 unverified extra claim in total.
+  produced 3 unverified extra claims in total.
 - Vibe-sec reviews took roughly 3 to 15 minutes each, most 5 to 10.
 
 `role-substring` was designed after observing the plain review, so it is an
