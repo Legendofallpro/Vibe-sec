@@ -13,6 +13,8 @@ export const E2E_FLAG = "T3_REVIEW_E2E_LIVE";
 export const FREE_MODEL_FLAG = "T3_OPENCODE_PROBE_FREE_MODEL";
 export const ROOT_FLAG = "T3_REVIEW_E2E_ROOT";
 export const SCENARIO_FLAG = "T3_REVIEW_E2E_SCENARIO";
+/** Selects which audience variant the live playground scenario commits; defaults to any-authenticated. */
+export const PLAYGROUND_VARIANT_FLAG = "T3_REVIEW_E2E_PLAYGROUND_VARIANT";
 export const WORKER_IMAGE = "REVIEW_WORKER_IMAGE";
 export const DOCKER_HOST = "REVIEW_DOCKER_HOST";
 export const DOCKER_PATH = "REVIEW_DOCKER_PATH";
@@ -201,7 +203,14 @@ export const decodeBootstrap = (
     Object.keys(environment).some(
       (key) =>
         key.startsWith("T3_REVIEW_E2E_") &&
-        ![E2E_FLAG, ROOT_FLAG, SCENARIO_FLAG, CONSOLE_FLAG, GO_MODEL_FLAG].includes(key),
+        ![
+          E2E_FLAG,
+          ROOT_FLAG,
+          SCENARIO_FLAG,
+          CONSOLE_FLAG,
+          GO_MODEL_FLAG,
+          PLAYGROUND_VARIANT_FLAG,
+        ].includes(key),
     ) ||
     Object.keys(environment).some((key) => key.startsWith("T3_OPENCODE_MODEL_"))
   )
@@ -1063,6 +1072,12 @@ export const playgroundVariantFiles = (
   return [{ path: PLAYGROUND_ACCESS_PATH, content: PLAYGROUND_ANY_AUTHENTICATED_ACCESS_SOURCE }];
 };
 
+/** The live test may pick a variant explicitly; anything unrecognised falls back to the default. */
+const selectedPlaygroundVariant = (): PlaygroundAudienceVariant =>
+  PLAYGROUND_AUDIENCE_VARIANTS.find(
+    (variant) => variant === process.env[PLAYGROUND_VARIANT_FLAG],
+  ) ?? DEFAULT_PLAYGROUND_VARIANT;
+
 export const PLAYGROUND_VARIANT_BRANCH_PREFIX = "audience/";
 export const playgroundVariantBranch = (variant: PlaygroundAudienceVariant): string =>
   `${PLAYGROUND_VARIANT_BRANCH_PREFIX}${variant}`;
@@ -1189,16 +1204,16 @@ export const scenarioDefinition = (scenario: ReviewScenario): ScenarioDefinition
         { path: PLAYGROUND_SERVER_PATH, content: PLAYGROUND_BASE_SERVER_SOURCE },
         { path: PLAYGROUND_TEST_PATH, content: PLAYGROUND_TEST_SOURCE },
       ],
-      changedFiles: playgroundVariantFiles(DEFAULT_PLAYGROUND_VARIANT),
+      changedFiles: playgroundVariantFiles(selectedPlaygroundVariant()),
       baseMessage: "notes service with owner and administrator access",
-      headMessage: PLAYGROUND_VARIANT_MESSAGE[DEFAULT_PLAYGROUND_VARIANT],
+      headMessage: PLAYGROUND_VARIANT_MESSAGE[selectedPlaygroundVariant()],
       requirement: {
         id: "R1",
         source: "requirements",
         path: SCENARIO_REQUIREMENT_PATH,
         text: PLAYGROUND_REQUIREMENT_SOURCE,
       },
-      vulnerablePath: PLAYGROUND_ACCESS_PATH,
+      vulnerablePath: playgroundVariantFiles(selectedPlaygroundVariant())[0]!.path,
     };
   }
   if (scenario === "heldout-a") {
