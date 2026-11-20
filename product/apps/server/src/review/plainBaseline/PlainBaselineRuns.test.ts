@@ -3,7 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
-import { Deferred, Effect } from "effect";
+import { Effect } from "effect";
 import * as Runs from "./PlainBaselineRuns.ts";
 import type * as Plain from "./PlainReview.ts";
 
@@ -48,18 +48,21 @@ describe("plain baseline runs", () => {
   it.live("runs once, reports running, then keeps the finished record on disk", () =>
     Effect.gen(function* () {
       const directory = yield* temporaryDirectory;
-      const release = yield* Deferred.make<void>();
+      let release = () => {};
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
       let calls = 0;
       const runs = Runs.make(directory, async (options) => {
         calls += 1;
         expect(options).toMatchObject({ repo: "/repo", base: "base", head: "head" });
-        await Effect.runPromise(Deferred.await(release));
+        await released;
         return record();
       });
       const started = yield* runs.start(input);
       expect(started.state).toBe("running");
       expect((yield* runs.start(input)).state).toBe("running");
-      yield* Deferred.succeed(release, undefined);
+      release();
       const finished = yield* settled(runs, input.reviewId);
       expect(finished).toMatchObject({
         state: "finished",
