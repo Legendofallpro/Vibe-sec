@@ -20,7 +20,7 @@ const outcomeLabel = (
   return `${status} ${where}${outcome.exitCode === null ? "" : ` (exit code ${outcome.exitCode})`}. Case: ${outcome.testName}.`;
 };
 
-const firstFailureLine = (message: string): string => message.split("\n").at(0) ?? message;
+export const firstFailureLine = (message: string): string => message.split("\n").at(0) ?? message;
 
 function CodeBlock({ children, label }: { children: string; label?: string }) {
   return (
