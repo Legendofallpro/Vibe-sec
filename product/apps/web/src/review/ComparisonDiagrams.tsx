@@ -64,11 +64,13 @@ function DiagramNode({
   tone,
   title,
   detail,
+  showMark = true,
   children,
 }: {
   tone: NodeTone;
   title: string;
   detail?: string | null;
+  showMark?: boolean;
   children?: ReactNode;
 }) {
   return (
@@ -80,7 +82,7 @@ function DiagramNode({
       )}
     >
       <span className="font-semibold">{title}</span>
-      {toneMarks[tone] && <span className="text-xs">{toneMarks[tone]}</span>}
+      {showMark && toneMarks[tone] && <span className="text-xs">{toneMarks[tone]}</span>}
       {detail && <span className="text-xs">{detail}</span>}
       {children}
     </div>
@@ -211,7 +213,7 @@ export function PlainPipelineDiagram({ state }: { state: C.PlainBaseline["state"
 const outcomeSymbol = (status: C.ReproducingTestOutcome["status"]) =>
   status === "passed" ? "✓" : "✗";
 
-/** Before and after outcomes of the recorded reproducing test, side by side. */
+/** Before and after outcomes of the recorded reproducing test, one row each. */
 export function ProofDiagram({ test }: { test: C.ReproducingTest }) {
   const caseName = test.onChange?.testName ?? test.onBase?.testName ?? null;
   const failure =
@@ -222,21 +224,24 @@ export function ProofDiagram({ test }: { test: C.ReproducingTest }) {
     <div className="flex flex-wrap items-stretch gap-1">
       <DiagramNode tone="plain" title={label} />
       <Arrow />
-      <DiagramNode tone="plain" title={caseName ?? "Recorded test case"} />
-      <Arrow />
       {outcome ? (
         <DiagramNode
           tone={outcome.status === "passed" ? "done" : "failed"}
           title={`${outcomeSymbol(outcome.status)} ${outcome.status}`}
           detail={`${outcome.exitCode === null ? "" : `exit ${outcome.exitCode} · `}${meaning}`}
+          showMark={false}
         />
       ) : (
-        <DiagramNode tone="waiting" title="Not recorded" />
+        <DiagramNode tone="waiting" title="Not recorded" showMark={false} />
       )}
     </div>
   );
   return (
     <figure aria-label="Proof diagram" className="flex flex-col gap-2">
+      <figcaption className="text-xs">
+        Test the reviewer ran:{" "}
+        <span className="font-medium">{caseName ?? "recorded test case"}</span>
+      </figcaption>
       {row(
         "Before this change",
         test.onBase,
@@ -248,12 +253,12 @@ export function ProofDiagram({ test }: { test: C.ReproducingTest }) {
         test.onChange?.status === "failed" ? "requirement broken" : "as recorded",
       )}
       {failure && (
-        <figcaption className="text-xs">
+        <p className="text-xs">
           Failing assertion: <code className="font-mono">{firstFailureLine(failure)}</code>
-        </figcaption>
+        </p>
       )}
       {test.missing.length > 0 && (
-        <figcaption className="text-xs">Not recorded: {test.missing.join("; ")}</figcaption>
+        <p className="text-xs">Not recorded: {test.missing.join("; ")}</p>
       )}
     </figure>
   );

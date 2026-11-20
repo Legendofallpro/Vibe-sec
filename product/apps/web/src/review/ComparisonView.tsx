@@ -611,20 +611,20 @@ export function ComparisonView({
                     )}
                     {finding.reproducingTest && proof ? (
                       <div className="flex flex-col gap-1">
-                        {(proof.outcomeLine || proof.testName) && (
+                        {!showDiagrams && (proof.outcomeLine || proof.testName) && (
                           <p>
                             {proof.outcomeLine}
                             {proof.outcomeLine && proof.testName ? " · " : ""}
                             {proof.testName ? `Case: ${proof.testName}` : ""}
                           </p>
                         )}
-                        {proof.assertion && (
+                        {!showDiagrams && proof.assertion && (
                           <p>
                             Failing assertion:{" "}
                             <code className="font-mono text-xs">{proof.assertion}</code>
                           </p>
                         )}
-                        {proof.missing.length > 0 && (
+                        {!showDiagrams && proof.missing.length > 0 && (
                           <p>Not recorded: {proof.missing.join("; ")}</p>
                         )}
                         <p>
