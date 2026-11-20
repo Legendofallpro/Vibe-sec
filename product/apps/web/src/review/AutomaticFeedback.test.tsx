@@ -18,6 +18,10 @@ const decision = (severity: C.FindingDecision["severity"], evidenceState: C.Evid
   observationIds: [],
   limitations: [],
 });
+const failureMessage =
+  "AssertionError: expected { status: 200, ...(1) } to deeply equal { status: 403, body: 'denied' }\n" +
+  "    at file:///opt/review/node_modules/@vitest/runner/dist/chunk-hooks.js:1:1\n" +
+  "    at file:///opt/review/node_modules/@vitest/runner/dist/tasks.js:2:2";
 const reproducingTest = (overrides: Partial<C.ReproducingTest> = {}): C.ReproducingTest => ({
   testPath: "test/access.test.ts",
   testSource:
@@ -35,7 +39,7 @@ const reproducingTest = (overrides: Partial<C.ReproducingTest> = {}): C.Reproduc
     testName: "denies",
     status: "failed",
     exitCode: 1,
-    failureMessages: ["expected false to be true"],
+    failureMessages: [failureMessage],
   },
   onBase: {
     observationId: C.ObservationId.make("observation-base"),
@@ -204,7 +208,16 @@ it("reproducing_test_is_shown_with_recorded_source_and_both_outcomes", async () 
     expect(section.textContent).toContain("test/access.test.ts");
     expect(section.textContent).toContain("Failed on this change (exit code 1)");
     expect(section.textContent).toContain("Passed on the base snapshot (exit code 0)");
-    expect(section.textContent).toContain("Failing assertion: expected false to be true");
+    const assertion = section.querySelector('[aria-label="Failing assertion"]')!;
+    expect(assertion.textContent).toContain(
+      "Failing assertion: AssertionError: expected { status: 200, ...(1) } to deeply equal { status: 403, body: 'denied' }",
+    );
+    expect(assertion.textContent).not.toContain("node_modules/@vitest");
+    const disclosure = section.querySelector("details")!;
+    expect(disclosure.open).toBe(false);
+    expect(disclosure.querySelector("summary")!.textContent).toBe("Full failure output");
+    expect(disclosure.textContent).toContain(failureMessage);
+    expect(disclosure.textContent).toContain("at file:///opt/review/node_modules/@vitest/");
     expect(section.textContent).toContain("Vitest 4.0.18");
     expect(section.textContent).toContain("test('denies'");
     expect(section.querySelector('button[aria-label="Copy test source"]')).not.toBeNull();
