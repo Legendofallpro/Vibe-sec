@@ -6,6 +6,8 @@ import { HttpApiBuilder } from "effect/unstable/httpapi";
 import * as Config from "../config.ts";
 import * as Auth from "../auth/EnvironmentAuth.ts";
 import * as Engine from "./AutomatedReviewService.ts";
+import * as PlainBaselines from "./plainBaseline/PlainBaselineRuns.ts";
+import * as Configuration from "./ReviewConfigurationStore.ts";
 import * as FindingProjectionService from "./FindingProjection.ts";
 import * as Authority from "./ReviewAuthority.ts";
 import * as Settings from "./ReviewSettingsService.ts";
@@ -156,6 +158,17 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
               retry: "none",
             }),
           );
+    const configuration = yield* Configuration.ReviewConfigurationStore;
+    const serverConfig = yield* Config.ServerConfig;
+    // Comparison only: the same change, reviewed by the same model without Vibe-sec.
+    const plainBaselines = PlainBaselines.make(`${serverConfig.stateDir}/review-plain-baselines`);
+    const plainBaselineUnavailable = (message: string) =>
+      new C.ReviewError({
+        code: "PLAIN_BASELINE_UNAVAILABLE",
+        message,
+        field: null,
+        retry: "none",
+      });
     const auth = yield* Auth.EnvironmentAuth;
     const streamError = (code: string) =>
       new C.ReviewError({
@@ -291,6 +304,36 @@ export const reviewHttpApiLayer = HttpApiBuilder.group(
           authority
             .forJob(params.reviewId, "read")
             .pipe(Effect.flatMap((principal) => reviews.findings(params.reviewId, principal))),
+        ),
+      )
+      .handle("startPlainBaseline", ({ params }) =>
+        mutation(
+          Effect.gen(function* () {
+            yield* authority.forJob(params.reviewId, "create");
+            const job = yield* store.get(params.reviewId);
+            if (!job) return yield* plainBaselineUnavailable("The review does not exist.");
+            if (job.input.input.kind !== "committed")
+              return yield* plainBaselineUnavailable(
+                "A plain comparison needs a committed change with base and submitted refs.",
+              );
+            const repository = yield* configuration.getRepository(job.input.repositoryId);
+            if (!repository)
+              return yield* plainBaselineUnavailable("The review repository is unavailable.");
+            return yield* plainBaselines.start({
+              reviewId: job.id,
+              repo: repository.value.projectPath,
+              baseRef: job.input.input.baseRef,
+              headRef: job.input.input.headRef,
+              model: job.profile.routes.discovery.model,
+            });
+          }),
+        ),
+      )
+      .handle("plainBaseline", ({ params }) =>
+        read(
+          authority
+            .forJob(params.reviewId, "read")
+            .pipe(Effect.andThen(plainBaselines.get(params.reviewId))),
         ),
       )
       .handle("findingViews", ({ query }) =>

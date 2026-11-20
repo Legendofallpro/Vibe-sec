@@ -19,6 +19,7 @@ import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
 import * as Review from "./review/contracts.ts";
 import * as ReviewConfiguration from "./review/configuration.ts";
 import * as Freshness from "./review/freshness.ts";
+import * as PlainBaseline from "./review/plainBaseline.ts";
 import * as Monitors from "./review/monitors.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
@@ -956,6 +957,20 @@ class EnvironmentReviewsHttpApi extends HttpApiGroup.make("reviews")
       ...reviewEndpointOptions,
       params: reviewParams,
       success: Schema.Array(Freshness.ReviewFinding),
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("startPlainBaseline", "/api/v1/reviews/:reviewId/plain-baseline", {
+      ...reviewEndpointOptions,
+      params: reviewParams,
+      success: PlainBaseline.PlainBaseline,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("plainBaseline", "/api/v1/reviews/:reviewId/plain-baseline", {
+      ...reviewEndpointOptions,
+      params: reviewParams,
+      success: Schema.NullOr(PlainBaseline.PlainBaseline),
     }),
   )
   .add(
