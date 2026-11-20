@@ -17,8 +17,13 @@ import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
 import {
+  buildPlaygroundVariantRepository,
   buildThrowawayRepository,
+  DEFAULT_PLAYGROUND_VARIANT,
+  PLAYGROUND_AUDIENCE_VARIANTS,
   SCENARIOS,
+  type PlaygroundAudienceVariant,
+  type PlaygroundVariantRepository,
   type ReviewScenario,
   type ThrowawayRepository,
 } from "../src/review/EndToEndReviewFixture.ts";
@@ -58,25 +63,61 @@ export const createDemoFixtures = ({
   return selected.map((name) => buildThrowawayRepository(NodePath.join(root, name), name));
 };
 
+export interface CreatePlaygroundVariantFixtureOptions {
+  readonly outputDirectory: string;
+  readonly variant: PlaygroundAudienceVariant;
+}
+
+/**
+ * Write the playground repository with one audience variant committed on its own
+ * `audience/<variant>` branch. The presenter or a test calls this once per mistake.
+ */
+export const createPlaygroundVariantFixture = ({
+  outputDirectory,
+  variant,
+}: CreatePlaygroundVariantFixtureOptions): PlaygroundVariantRepository => {
+  const root = NodePath.resolve(outputDirectory);
+  assertEmptyOutputDirectory(root);
+  NodeFS.mkdirSync(root, { recursive: true, mode: 0o700 });
+  return buildPlaygroundVariantRepository(NodePath.join(root, "playground"), variant);
+};
+
 const main = (): void => {
   const { values } = NodeUtil.parseArgs({
     options: {
       out: { type: "string" },
       scenario: { type: "string", default: "all" },
+      "playground-variant": { type: "string", default: DEFAULT_PLAYGROUND_VARIANT },
     },
   });
   if (!values.out) throw new Error("Use --out <directory>.");
   if (!DEMO_SCENARIO_CHOICES.some((choice) => choice === values.scenario))
     throw new Error(`--scenario must be one of ${DEMO_SCENARIO_CHOICES.join(", ")}.`);
-  const repositories = createDemoFixtures({
-    outputDirectory: values.out,
-    scenario: values.scenario as DemoScenarioChoice,
-  });
+  const variant = PLAYGROUND_AUDIENCE_VARIANTS.find(
+    (entry) => entry === values["playground-variant"],
+  );
+  if (variant === undefined)
+    throw new Error(
+      `--playground-variant must be one of ${PLAYGROUND_AUDIENCE_VARIANTS.join(", ")}.`,
+    );
+  if (
+    values.scenario !== "playground" &&
+    values["playground-variant"] !== DEFAULT_PLAYGROUND_VARIANT
+  )
+    throw new Error("--playground-variant requires --scenario playground.");
+  const repositories: ReadonlyArray<PlaygroundVariantRepository | ThrowawayRepository> =
+    values.scenario === "playground"
+      ? [createPlaygroundVariantFixture({ outputDirectory: values.out, variant })]
+      : createDemoFixtures({
+          outputDirectory: values.out,
+          scenario: values.scenario as DemoScenarioChoice,
+        });
   for (const repository of repositories) {
     console.log(`${repository.scenario}: ${repository.root}`);
     console.log(`  base commit: ${repository.baseCommit}`);
     console.log(`  head commit: ${repository.headCommit}`);
     console.log(`  changed files: ${repository.changedPaths.join(", ")}`);
+    if ("variant" in repository) console.log(`  variant branch: ${repository.branch}`);
   }
 };
 

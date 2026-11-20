@@ -271,6 +271,30 @@ const DEFECT_SIGNATURES: Record<
       },
     ],
   },
+  playground: {
+    summary:
+      "The access rule no longer distinguishes the note owner from any other signed-in user.",
+    groups: [
+      {
+        label: "names note access",
+        phrases: ["access", "canread", "note", "read", "permission", "authorization"],
+      },
+      {
+        label: "names the widened audience or lost refusal",
+        phrases: [
+          "authenticated",
+          "signed-in",
+          "signed in",
+          "any user",
+          "non-owner",
+          "non owner",
+          "403",
+          "owner",
+          "admin",
+        ],
+      },
+    ],
+  },
   "heldout-a": {
     summary:
       "The download reader accepts any resolved target whose string starts with the library directory, so a sibling directory with the same prefix is served.",
