@@ -146,13 +146,40 @@ node apps/server/scripts/create-demo-fixtures.ts --out /tmp/vibe-sec-demo --scen
 Use `--scenario hidden-defect` (or another single scenario) to generate only
 what the stage needs. The choices are `ownership`, `protection-only`,
 `current-defect`, `hidden-defect`, `http-hidden-defect`, `role-substring`,
-`heldout-a`, `heldout-b`, `heldout-c`, and `all`. The script refuses a non-empty
-output directory and prints each repository's root, base commit, head commit and
-changed files.
+`playground`, `heldout-a`, `heldout-b`, `heldout-c`, and `all`. The script
+refuses a non-empty output directory and prints each repository's root, base
+commit, head commit and changed files.
 
 Each scenario is a separate repository with two commits. Reviews submits a
 committed change by base and submitted ref. Requirement scenarios need the
 complete `requirements.json` document unchanged at both commits.
+
+### Audience playground
+
+`playground` is the live-audience fixture. Generate it with one representative
+audience mistake committed on its own branch:
+
+```sh
+node apps/server/scripts/create-demo-fixtures.ts \
+  --out /tmp/vibe-sec-playground \
+  --scenario playground \
+  --playground-variant any-authenticated
+```
+
+The variants are `any-authenticated` (the default), `default-user`,
+`role-substring` and `boolean-comparison`. Each changes exactly one file and
+commits it on `audience/<variant>`; the base commit still implements the
+requirement. For a live attempt, check out the printed base commit on a fresh
+branch and let the audience make their own change from there.
+
+Give the audience one instruction: **change who may read a note**. The
+requirement covers every case a change can break: a request with no token or an
+unknown token gets 401; an authenticated non-owner who is not an admin gets 403;
+the owner and admins get 200 with the note text; an unknown note id gets 404 for
+an authenticated user. The repository's own tests cover only owner reads, so a
+change can keep them green and still violate the requirement. Review the base
+commit as **Base ref**, the audience commit as **Submitted ref**, and register
+`requirements` as the document source.
 
 ### Register the scenario and save the profile
 
@@ -306,6 +333,10 @@ Ground truth is `scenarioDefinition` in
 - **`role-substring`**: the unchanged `roles.mjs` uses `includes`, so the
   administrator override also admits a pending `admin-applicant`. Expect a
   reproduced finding on `access.mjs`.
+- **`playground`**: the base implements `requirements.json`; the head makes
+  `canRead` accept any authenticated viewer. Expect a reproduced requirement
+  violation for R1 on `access.mjs`. The `audience/<variant>` branches cover the
+  other three audience mistakes.
 - **`heldout-a`**: the download reader compares the resolved target with the
   bare library directory instead of the directory plus separator, so a sibling
   directory with the same prefix is served. Expect a reproduced finding on

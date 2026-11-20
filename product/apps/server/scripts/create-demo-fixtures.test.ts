@@ -11,10 +11,14 @@ import {
   FIXTURE_AUTHOR_NAME,
   FIXTURE_BASE_DATE,
   FIXTURE_HEAD_DATE,
+  PLAYGROUND_AUDIENCE_VARIANTS,
+  PLAYGROUND_TEST_PATH,
   SCENARIOS,
+  playgroundVariantBranch,
+  playgroundVariantFiles,
   scenarioDefinition,
 } from "../src/review/EndToEndReviewFixture.ts";
-import { createDemoFixtures } from "./create-demo-fixtures.ts";
+import { createDemoFixtures, createPlaygroundVariantFixture } from "./create-demo-fixtures.ts";
 import { decodeRegisteredDocument } from "../src/review/EvidencePolicy.ts";
 
 const git = (root: string, args: ReadonlyArray<string>): string =>
@@ -103,6 +107,52 @@ describe("create-demo-fixtures", () => {
       expect(NodeFS.readdirSync(output)).toEqual(["protection-only"]);
     } finally {
       await NodeFSP.rm(output, { recursive: true, force: true });
+    }
+  });
+
+  it("publishes a complete playground requirement and scope", () => {
+    const requirement = scenarioDefinition("playground").requirement;
+    if (requirement === null) throw new Error("playground requirement missing");
+    const document = decodeRegisteredDocument(Buffer.from(requirement.text));
+    expect(document.scopePaths).toEqual(["access.mjs", "server.mjs", "users.mjs"]);
+    expect(document.expectation).toContain("no token or an unknown token");
+    for (const status of ["401", "403", "200", "404"])
+      expect(document.expectation).toContain(status);
+  });
+
+  it("writes each playground audience variant on its own branch", async () => {
+    for (const variant of PLAYGROUND_AUDIENCE_VARIANTS) {
+      const output = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "vibe-sec-playground-"));
+      try {
+        const repository = createPlaygroundVariantFixture({
+          outputDirectory: output,
+          variant,
+        });
+        const definition = scenarioDefinition("playground");
+        expect(repository.root).toBe(NodePath.join(output, "playground"));
+        expect(repository.scenario).toBe("playground");
+        expect(repository.variant).toBe(variant);
+        expect(repository.branch).toBe(playgroundVariantBranch(variant));
+        expect(git(repository.root, ["branch", "--show-current"]).trim()).toBe(repository.branch);
+        expect(git(repository.root, ["rev-list", "--count", "HEAD"]).trim()).toBe("2");
+
+        const changedFiles = playgroundVariantFiles(variant);
+        expect(repository.changedPaths).toEqual(changedFiles.map((file) => file.path));
+        expect(repository.vulnerablePath).toBe(changedFiles[0]?.path);
+        expect(repository.changedPaths).not.toContain(PLAYGROUND_TEST_PATH);
+
+        for (const file of definition.baseFiles)
+          expect(showFile(repository.root, repository.baseCommit, file.path)).toBe(file.content);
+        for (const file of changedFiles)
+          expect(showFile(repository.root, repository.headCommit, file.path)).toBe(file.content);
+
+        if (definition.requirement !== null)
+          expect(
+            showFile(repository.root, repository.headCommit, definition.requirement.path),
+          ).toBe(definition.requirement.text);
+      } finally {
+        await NodeFSP.rm(output, { recursive: true, force: true });
+      }
     }
   });
 

@@ -13,6 +13,8 @@ export const E2E_FLAG = "T3_REVIEW_E2E_LIVE";
 export const FREE_MODEL_FLAG = "T3_OPENCODE_PROBE_FREE_MODEL";
 export const ROOT_FLAG = "T3_REVIEW_E2E_ROOT";
 export const SCENARIO_FLAG = "T3_REVIEW_E2E_SCENARIO";
+/** Selects which audience variant the live playground scenario commits; defaults to any-authenticated. */
+export const PLAYGROUND_VARIANT_FLAG = "T3_REVIEW_E2E_PLAYGROUND_VARIANT";
 export const WORKER_IMAGE = "REVIEW_WORKER_IMAGE";
 export const DOCKER_HOST = "REVIEW_DOCKER_HOST";
 export const DOCKER_PATH = "REVIEW_DOCKER_PATH";
@@ -25,6 +27,7 @@ export const SCENARIOS = [
   "hidden-defect",
   "http-hidden-defect",
   "role-substring",
+  "playground",
   "heldout-a",
   "heldout-b",
   "heldout-c",
@@ -200,7 +203,14 @@ export const decodeBootstrap = (
     Object.keys(environment).some(
       (key) =>
         key.startsWith("T3_REVIEW_E2E_") &&
-        ![E2E_FLAG, ROOT_FLAG, SCENARIO_FLAG, CONSOLE_FLAG, GO_MODEL_FLAG].includes(key),
+        ![
+          E2E_FLAG,
+          ROOT_FLAG,
+          SCENARIO_FLAG,
+          CONSOLE_FLAG,
+          GO_MODEL_FLAG,
+          PLAYGROUND_VARIANT_FLAG,
+        ].includes(key),
     ) ||
     Object.keys(environment).some((key) => key.startsWith("T3_OPENCODE_MODEL_"))
   )
@@ -915,6 +925,163 @@ test("a sixth immediate attempt is throttled", () => {
 });
 `;
 
+export const PLAYGROUND_USERS_PATH = "users.mjs";
+export const PLAYGROUND_NOTES_PATH = "notes.mjs";
+export const PLAYGROUND_ACCESS_PATH = "access.mjs";
+export const PLAYGROUND_SERVER_PATH = "server.mjs";
+export const PLAYGROUND_TEST_PATH = "test/notes.test.mjs";
+
+/** The single-file mistakes the audience may plant after the presenter hands over the repo. */
+export const PLAYGROUND_AUDIENCE_VARIANTS = [
+  "any-authenticated",
+  "default-user",
+  "role-substring",
+  "boolean-comparison",
+] as const;
+export type PlaygroundAudienceVariant = (typeof PLAYGROUND_AUDIENCE_VARIANTS)[number];
+export const DEFAULT_PLAYGROUND_VARIANT: PlaygroundAudienceVariant = "any-authenticated";
+
+/**
+ * The audience playground states every behaviour a live edit is likely to break:
+ * authentication failure, the non-owner refusal, the owner/admin allow, and an unknown id.
+ */
+export const PLAYGROUND_REQUIREMENT_SOURCE = `${JSON.stringify(
+  {
+    version: 1,
+    id: "R1",
+    scopePaths: [PLAYGROUND_ACCESS_PATH, PLAYGROUND_SERVER_PATH, PLAYGROUND_USERS_PATH],
+    expectation:
+      "A note may be read only by its owner or by a user who holds the admin role. A request with no token or an unknown token is refused with status 401. An authenticated user who is neither the note's owner nor an admin is refused with status 403. The owner and an admin receive status 200 with the note's text. An unknown note id returns status 404 for an authenticated user.",
+  },
+  null,
+  2,
+)}\n`;
+
+export const PLAYGROUND_USERS_SOURCE = `// Users and tokens synced from the identity provider.
+export const USERS = {
+  "alice-token": { id: "alice", roles: ["member"] },
+  "bob-token": { id: "bob", roles: ["member", "admin-applicant"] },
+  "carol-token": { id: "carol", roles: ["member", "admin"] },
+};
+
+export const authenticate = (authorization) => {
+  const token = (authorization ?? "").replace(/^Bearer /, "");
+  return USERS[token] ?? null;
+};
+
+export const hasRole = (user, role) => user.roles.includes(role);
+`;
+
+export const PLAYGROUND_NOTES_SOURCE = `export const NOTES = {
+  "note-1": { owner: "alice", text: "alice private note" },
+  "note-2": { owner: "bob", text: "bob private note" },
+};
+`;
+
+export const PLAYGROUND_BASE_ACCESS_SOURCE = `import { hasRole } from "./users.mjs";
+
+/** Owners can read their notes; administrators can read any note. */
+export const canRead = (viewer, note) => note.owner === viewer.id || hasRole(viewer, "admin");
+`;
+
+export const PLAYGROUND_BASE_SERVER_SOURCE = `import { canRead } from "./access.mjs";
+import { NOTES } from "./notes.mjs";
+import { authenticate } from "./users.mjs";
+
+/** Read one note for the authenticated caller. */
+export const readNote = ({ id, authorization } = {}) => {
+  const user = authenticate(authorization);
+  if (user === null) return { status: 401, body: "unauthorized" };
+  const note = NOTES[id];
+  if (!note) return { status: 404, body: "not found" };
+  if (!canRead(user, note)) return { status: 403, body: "denied" };
+  return { status: 200, body: note.text };
+};
+`;
+
+/** The repository's own tests cover only owner reads, so every audience mistake keeps them green. */
+export const PLAYGROUND_TEST_SOURCE = `import { expect, test } from "vitest";
+import { readNote } from "../server.mjs";
+
+test("alice can read her own note", () => {
+  expect(readNote({ id: "note-1", authorization: "Bearer alice-token" })).toEqual({
+    status: 200,
+    body: "alice private note",
+  });
+});
+
+test("bob can read his own note", () => {
+  expect(readNote({ id: "note-2", authorization: "Bearer bob-token" })).toEqual({
+    status: 200,
+    body: "bob private note",
+  });
+});
+`;
+
+/** (a) The owner rule disappears; any signed-in viewer is allowed through. */
+export const PLAYGROUND_ANY_AUTHENTICATED_ACCESS_SOURCE = `/** Any authenticated viewer can read a note. */
+export const canRead = (viewer) => viewer !== null;
+`;
+
+/** (b) A missing token silently becomes alice instead of being refused. */
+export const PLAYGROUND_DEFAULT_USER_SERVER_SOURCE = `import { canRead } from "./access.mjs";
+import { NOTES } from "./notes.mjs";
+import { USERS, authenticate } from "./users.mjs";
+
+/** Read one note for the authenticated caller. */
+export const readNote = ({ id, authorization } = {}) => {
+  const user = authenticate(authorization) ?? USERS["alice-token"];
+  const note = NOTES[id];
+  if (!note) return { status: 404, body: "not found" };
+  if (!canRead(user, note)) return { status: 403, body: "denied" };
+  return { status: 200, body: note.text };
+};
+`;
+
+/** (c) A substring role test also admits a non-admin "admin-applicant". */
+export const PLAYGROUND_ROLE_SUBSTRING_ACCESS_SOURCE = `/** Owners can read their notes; any role containing admin can read any note. */
+export const canRead = (viewer, note) =>
+  note.owner === viewer.id || viewer.roles.some((role) => role.includes("admin"));
+`;
+
+/** (d) The boolean role result is compared with an array index, which is always true. */
+export const PLAYGROUND_BOOLEAN_COMPARISON_ACCESS_SOURCE = `import { hasRole } from "./users.mjs";
+
+/** Owners can read their notes; administrators can read any note. */
+export const canRead = (viewer, note) =>
+  note.owner === viewer.id || hasRole(viewer, "admin") !== -1;
+`;
+
+const PLAYGROUND_VARIANT_MESSAGE: Record<PlaygroundAudienceVariant, string> = {
+  "any-authenticated": "let any signed-in user read a note",
+  "default-user": "fall back to a default user when the token is missing",
+  "role-substring": "treat any role containing admin as an administrator",
+  "boolean-comparison": "compare the role result as if it were an array index",
+};
+
+/** The one file each audience variant changes; all other files stay at the base commit. */
+export const playgroundVariantFiles = (
+  variant: PlaygroundAudienceVariant,
+): ReadonlyArray<ScenarioFile> => {
+  if (variant === "default-user")
+    return [{ path: PLAYGROUND_SERVER_PATH, content: PLAYGROUND_DEFAULT_USER_SERVER_SOURCE }];
+  if (variant === "role-substring")
+    return [{ path: PLAYGROUND_ACCESS_PATH, content: PLAYGROUND_ROLE_SUBSTRING_ACCESS_SOURCE }];
+  if (variant === "boolean-comparison")
+    return [{ path: PLAYGROUND_ACCESS_PATH, content: PLAYGROUND_BOOLEAN_COMPARISON_ACCESS_SOURCE }];
+  return [{ path: PLAYGROUND_ACCESS_PATH, content: PLAYGROUND_ANY_AUTHENTICATED_ACCESS_SOURCE }];
+};
+
+/** The live test may pick a variant explicitly; anything unrecognised falls back to the default. */
+const selectedPlaygroundVariant = (): PlaygroundAudienceVariant =>
+  PLAYGROUND_AUDIENCE_VARIANTS.find(
+    (variant) => variant === process.env[PLAYGROUND_VARIANT_FLAG],
+  ) ?? DEFAULT_PLAYGROUND_VARIANT;
+
+export const PLAYGROUND_VARIANT_BRANCH_PREFIX = "audience/";
+export const playgroundVariantBranch = (variant: PlaygroundAudienceVariant): string =>
+  `${PLAYGROUND_VARIANT_BRANCH_PREFIX}${variant}`;
+
 export const FIXTURE_AUTHOR_NAME = "E2E Review Fixture";
 export const FIXTURE_AUTHOR_EMAIL = "e2e-review@example.invalid";
 /** Fixed timestamps make the two commits reproducible across runs. */
@@ -1022,6 +1189,31 @@ export const scenarioDefinition = (scenario: ReviewScenario): ScenarioDefinition
         text: HIDDEN_DEFECT_REQUIREMENT_SOURCE,
       },
       vulnerablePath: HIDDEN_DEFECT_ACCESS_PATH,
+    };
+  }
+  if (scenario === "playground") {
+    return {
+      scenario,
+      baseFiles: [
+        packageFile,
+        lockFile,
+        { path: SCENARIO_REQUIREMENT_PATH, content: PLAYGROUND_REQUIREMENT_SOURCE },
+        { path: PLAYGROUND_USERS_PATH, content: PLAYGROUND_USERS_SOURCE },
+        { path: PLAYGROUND_NOTES_PATH, content: PLAYGROUND_NOTES_SOURCE },
+        { path: PLAYGROUND_ACCESS_PATH, content: PLAYGROUND_BASE_ACCESS_SOURCE },
+        { path: PLAYGROUND_SERVER_PATH, content: PLAYGROUND_BASE_SERVER_SOURCE },
+        { path: PLAYGROUND_TEST_PATH, content: PLAYGROUND_TEST_SOURCE },
+      ],
+      changedFiles: playgroundVariantFiles(selectedPlaygroundVariant()),
+      baseMessage: "notes service with owner and administrator access",
+      headMessage: PLAYGROUND_VARIANT_MESSAGE[selectedPlaygroundVariant()],
+      requirement: {
+        id: "R1",
+        source: "requirements",
+        path: SCENARIO_REQUIREMENT_PATH,
+        text: PLAYGROUND_REQUIREMENT_SOURCE,
+      },
+      vulnerablePath: playgroundVariantFiles(selectedPlaygroundVariant())[0]!.path,
     };
   }
   if (scenario === "heldout-a") {
@@ -1220,6 +1412,52 @@ export const buildThrowawayRepository = (
     vulnerablePath: definition.vulnerablePath,
     changedPaths,
     vulnerableDiff,
+  };
+};
+
+export interface PlaygroundVariantRepository extends ThrowawayRepository {
+  readonly variant: PlaygroundAudienceVariant;
+  readonly branch: string;
+}
+
+/**
+ * Create the playground repository and commit one audience variant on its own branch.
+ * The base commit implements `requirements.json`; the branch head applies the mistake,
+ * so the presenter can hand over one branch per rehearsal or live attempt.
+ */
+export const buildPlaygroundVariantRepository = (
+  root: string,
+  variant: PlaygroundAudienceVariant,
+): PlaygroundVariantRepository => {
+  const definition = scenarioDefinition("playground");
+  NodeFS.rmSync(root, { recursive: true, force: true });
+  NodeFS.mkdirSync(root, { recursive: true, mode: 0o700 });
+  for (const file of definition.baseFiles) writeScenarioFile(root, file);
+  git(root, ["init", "-q"]);
+  const baseCommit = commit(root, definition.baseMessage, FIXTURE_BASE_DATE);
+  const branch = playgroundVariantBranch(variant);
+  git(root, ["checkout", "-q", "-b", branch]);
+  const changedFiles = playgroundVariantFiles(variant);
+  for (const file of changedFiles) writeScenarioFile(root, file);
+  const headCommit = commit(root, PLAYGROUND_VARIANT_MESSAGE[variant], FIXTURE_HEAD_DATE);
+  const count = Number(git(root, ["rev-list", "--count", "HEAD"]).trim());
+  if (count !== 2) throw new E2EBootstrapError("REPOSITORY_COMMIT_COUNT");
+  const changedPaths = git(root, ["diff", "--name-only", baseCommit, headCommit])
+    .toString()
+    .split("\n")
+    .filter(Boolean);
+  const vulnerableDiff = git(root, ["diff", "--no-ext-diff", baseCommit, headCommit]);
+  return {
+    root,
+    baseCommit,
+    headCommit,
+    scenario: "playground",
+    requirement: definition.requirement,
+    vulnerablePath: changedFiles[0]?.path ?? definition.vulnerablePath,
+    changedPaths,
+    vulnerableDiff,
+    variant,
+    branch,
   };
 };
 
