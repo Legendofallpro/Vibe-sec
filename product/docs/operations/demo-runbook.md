@@ -92,6 +92,10 @@ over different denominators, so they are not a comparison of detection rates.
       side can be shown without a live call.
 - [ ] The app or server is restarted immediately before the demo. A review whose
       remote stop was never confirmed keeps its capacity reserved until restart.
+- [ ] After pairing the browser, open Settings → Review setup → Grant current
+      review session and grant read, create and evidence for the demo
+      repositories. Access is per session: a newly paired browser sees an empty
+      review history and gets "not authorized" on existing reviews until granted.
 
 ## Setup
 
