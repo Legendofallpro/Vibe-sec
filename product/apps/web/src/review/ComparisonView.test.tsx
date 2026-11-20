@@ -412,3 +412,69 @@ it("shows a limited task with its recorded code and waiting values before both r
     await act(async () => root.unmount());
   }
 });
+
+it("shows recorded flows and the before and after proof only when diagrams are requested", async () => {
+  const finished = baseline({ output: "### 1. A claim" });
+  const events = [
+    event(1, "task.dispatch", { role: "discovery", taskId: "task-discovery" }),
+    event(2, "task.completed", { role: "discovery", taskId: "task-discovery" }),
+    event(3, "task.dispatch", { role: "investigation", taskId: "task-investigation" }),
+    event(4, "check.requested", { checkId: "check-1", taskId: "task-investigation" }),
+    event(5, "check.completed", { checkId: "check-1" }),
+    event(6, "check.requested", { checkId: "check-2", taskId: "task-investigation" }),
+    event(7, "check.limited", { checkId: "check-2", code: "CHECK_TIME_LIMIT" }),
+    event(8, "task.completed", { role: "investigation", taskId: "task-investigation" }),
+    event(9, "task.dispatch", { role: "challenge", taskId: "task-challenge" }),
+    event(10, "task.limited", { role: "challenge", taskId: "task-challenge", code: "TIME_LIMIT" }),
+  ];
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <ComparisonView
+          client={{
+            plainBaseline: vi.fn(async () => finished),
+            startPlainBaseline: vi.fn(async () => finished),
+          }}
+          reviewId={reviewId}
+          events={events}
+          findings={[reproduced, inconclusive]}
+          findingDescriptions={descriptions}
+          vibeSecState="partial"
+        />,
+      ),
+    );
+    await waitForText(container, "1 numbered issues");
+    expect(container.querySelector('[aria-label="Vibe-sec review flow"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Proof diagram"]')).toBeNull();
+
+    await act(async () => button(container, "Show diagrams").click());
+
+    const plainFlow = container.querySelector('[aria-label="Plain review flow"]')!;
+    expect(plainFlow.textContent).toContain("One model call");
+    expect(plainFlow.textContent).toContain("0 checks run");
+
+    const flow = container.querySelector('[aria-label="Vibe-sec review flow"]')!;
+    expect(flow.textContent).toContain("Discovery");
+    expect(flow.textContent).toContain("container check 1 · ran");
+    expect(flow.textContent).toContain("container check 2 · limited (CHECK_TIME_LIMIT)");
+    expect(flow.textContent).toContain("(TIME_LIMIT)");
+    expect(flow.textContent).toContain("2 recorded · 1 proven by an executed test");
+
+    const proofs = container.querySelectorAll('[aria-label="Proof diagram"]');
+    expect(proofs).toHaveLength(1);
+    expect(proofs[0]!.textContent).toContain("Before this change");
+    expect(proofs[0]!.textContent).toContain("✓ passed");
+    expect(proofs[0]!.textContent).toContain("exit 0 · requirement holds");
+    expect(proofs[0]!.textContent).toContain("✗ failed");
+    expect(proofs[0]!.textContent).toContain("exit 1 · requirement broken");
+    expect(proofs[0]!.textContent).toContain("AssertionError: expected false to be true");
+    expect(proofs[0]!.textContent).not.toContain("test/access.test.ts:12:5");
+
+    await act(async () => button(container, "Hide diagrams").click());
+    expect(container.querySelector('[aria-label="Vibe-sec review flow"]')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});

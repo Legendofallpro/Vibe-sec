@@ -11,6 +11,12 @@ import {
   TableHeader,
   TableRow,
 } from "../components/ui/table";
+import {
+  PlainPipelineDiagram,
+  ProofDiagram,
+  VibeSecPipelineDiagram,
+  pipelineChecks,
+} from "./ComparisonDiagrams";
 import { firstFailureLine } from "./ReproducingTestEvidence";
 import type { ReviewClient } from "./ReviewClient";
 import { ReviewMarkdown } from "./ReviewMarkdown";
@@ -334,6 +340,7 @@ export function ComparisonView({
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
+  const [showDiagrams, setShowDiagrams] = useState(false);
   const generation = useRef(0);
   const running = baseline?.state === "running";
 
@@ -429,7 +436,12 @@ export function ComparisonView({
       aria-label="Compare with plain AI review"
       className="flex w-full min-w-0 flex-col gap-4"
     >
-      <h3 className="font-semibold">Compare with plain AI review</h3>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-semibold">Compare with plain AI review</h3>
+        <Button variant="outline" size="sm" onClick={() => setShowDiagrams((value) => !value)}>
+          {showDiagrams ? "Hide diagrams" : "Show diagrams"}
+        </Button>
+      </div>
       {error && <p role="alert">{error}</p>}
       <section aria-label="Comparison summary">
         <h4 className="font-semibold">At a glance</h4>
@@ -479,6 +491,7 @@ export function ComparisonView({
           className="flex min-w-0 flex-col gap-2 rounded-md border p-3"
         >
           <h4 className="font-semibold">Plain AI review (same model, no tools run)</h4>
+          {showDiagrams && <PlainPipelineDiagram state={baseline?.state ?? null} />}
           {plainDone && <p>{numberedIssues} numbered issues</p>}
           <p>Executed checks: 0 (plain review runs nothing).</p>
           {loading ? (
@@ -531,7 +544,18 @@ export function ComparisonView({
           <h4 className="font-semibold">Vibe-sec</h4>
           <p>State: {vibeSecState}</p>
           <p>Executed checks: {completedChecks}</p>
-          <ol aria-label="Vibe-sec stages" className="flex flex-col gap-1">
+          {showDiagrams && (
+            <VibeSecPipelineDiagram
+              stages={stages}
+              checks={pipelineChecks(events)}
+              findings={findings}
+              reviewDone={vibeSecDone}
+            />
+          )}
+          <ol
+            aria-label="Vibe-sec stages"
+            className={showDiagrams ? "sr-only" : "flex flex-col gap-1"}
+          >
             {stages.map((stage) => (
               <li key={stage.key} className="flex flex-wrap items-center gap-1.5">
                 <span className="font-medium">{stage.label}</span>
@@ -582,6 +606,9 @@ export function ComparisonView({
                       {findingDescriptions.get(finding.findingId)?.claim ??
                         "Claim not recorded in the review report."}
                     </p>
+                    {showDiagrams && finding.reproducingTest && (
+                      <ProofDiagram test={finding.reproducingTest} />
+                    )}
                     {finding.reproducingTest && proof ? (
                       <div className="flex flex-col gap-1">
                         {(proof.outcomeLine || proof.testName) && (
