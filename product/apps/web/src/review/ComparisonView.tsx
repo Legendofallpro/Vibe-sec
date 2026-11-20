@@ -11,6 +11,7 @@ import {
   TableHeader,
   TableRow,
 } from "../components/ui/table";
+import { firstFailureLine } from "./ReproducingTestEvidence";
 import type { ReviewClient } from "./ReviewClient";
 import { ReviewMarkdown } from "./ReviewMarkdown";
 
@@ -104,6 +105,16 @@ const stageVariants = {
   running: "info",
   waiting: "outline",
 } as const;
+
+const evidenceStateVariants = {
+  "Supported by source evidence": "secondary",
+  "Reproduced regression": "success",
+  "Reproduced requirement violation": "success",
+  "Observed loss of test protection": "warning",
+  Contradicted: "warning",
+  "Not reproduced": "outline",
+  Inconclusive: "warning",
+} as const satisfies Record<C.EvidenceState, "secondary" | "success" | "warning" | "outline">;
 
 const isReviewRole = (value: string | null): value is C.ReviewRole =>
   value !== null && (reviewRoles as ReadonlyArray<string>).includes(value);
@@ -224,6 +235,39 @@ export function comparisonStages(
 }
 
 const isReproduced = (finding: C.ReviewFinding) => finding.evidenceState.startsWith("Reproduced");
+
+const outcomeLine = (
+  outcome: C.ReproducingTestOutcome | null,
+  label: (status: C.ReproducingTestOutcome["status"]) => string,
+): string | null => {
+  if (!outcome) return null;
+  return `${label(outcome.status)}${outcome.exitCode === null ? "" : ` (exit ${outcome.exitCode})`}`;
+};
+
+/**
+ * Reads the recorded outcomes for an inline proof. Absent pieces are left out; the recorded
+ * `missing` reasons stay visible so the view never fills them in.
+ */
+const inlineProof = (test: C.ReproducingTest) => {
+  const outcomes = [
+    outcomeLine(test.onChange, (status) =>
+      status === "failed" ? "Fails on this change" : "Passes on this change",
+    ),
+    outcomeLine(test.onBase, (status) =>
+      status === "passed" ? "Passes before it" : "Fails before it",
+    ),
+  ].filter((line): line is string => line !== null);
+  const failureMessage =
+    test.onChange?.failureMessages.find((message) => message.length > 0) ??
+    test.onBase?.failureMessages.find((message) => message.length > 0) ??
+    null;
+  return {
+    outcomeLine: outcomes.length > 0 ? outcomes.join(" · ") : null,
+    testName: test.onChange?.testName ?? test.onBase?.testName ?? null,
+    assertion: failureMessage === null ? null : firstFailureLine(failureMessage),
+    missing: test.missing,
+  };
+};
 
 const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? "" : "s"}`;
 
@@ -524,28 +568,51 @@ export function ComparisonView({
           <h5 className="font-semibold">Findings</h5>
           {findings.length > 0 ? (
             <ul aria-label="Compared findings" className="flex flex-col gap-2">
-              {findings.map((finding) => (
-                <li key={finding.findingId}>
-                  <p className="font-medium">
-                    {finding.evidenceState} · severity {finding.severity}
-                  </p>
-                  <p>
-                    {findingDescriptions.get(finding.findingId)?.claim ??
-                      "Claim not recorded in the review report."}
-                  </p>
-                  {isReproduced(finding) &&
-                    (finding.reproducingTest ? (
-                      <p>
-                        Proven by an executed test ·{" "}
-                        <a href={`#review-finding-${finding.findingId}`}>
-                          Open the reproducing test
-                        </a>
-                      </p>
-                    ) : (
+              {findings.map((finding) => {
+                const proof = finding.reproducingTest ? inlineProof(finding.reproducingTest) : null;
+                return (
+                  <li key={finding.findingId}>
+                    <p className="flex flex-wrap items-center gap-1.5 font-medium">
+                      <Badge variant={evidenceStateVariants[finding.evidenceState]}>
+                        {finding.evidenceState}
+                      </Badge>
+                      <span>severity {finding.severity}</span>
+                    </p>
+                    <p>
+                      {findingDescriptions.get(finding.findingId)?.claim ??
+                        "Claim not recorded in the review report."}
+                    </p>
+                    {finding.reproducingTest && proof ? (
+                      <div className="flex flex-col gap-1">
+                        {(proof.outcomeLine || proof.testName) && (
+                          <p>
+                            {proof.outcomeLine}
+                            {proof.outcomeLine && proof.testName ? " · " : ""}
+                            {proof.testName ? `Case: ${proof.testName}` : ""}
+                          </p>
+                        )}
+                        {proof.assertion && (
+                          <p>
+                            Failing assertion:{" "}
+                            <code className="font-mono text-xs">{proof.assertion}</code>
+                          </p>
+                        )}
+                        {proof.missing.length > 0 && (
+                          <p>Not recorded: {proof.missing.join("; ")}</p>
+                        )}
+                        <p>
+                          Proven by an executed test ·{" "}
+                          <a href={`#review-finding-${finding.findingId}`}>
+                            Open the reproducing test
+                          </a>
+                        </p>
+                      </div>
+                    ) : isReproduced(finding) ? (
                       <p>Reproducing test not recorded.</p>
-                    ))}
-                </li>
-              ))}
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           ) : (
             <p>No findings recorded.</p>

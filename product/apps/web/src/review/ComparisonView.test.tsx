@@ -57,9 +57,42 @@ const reproduced = decodeFinding({
     testPath: "test/access.test.ts",
     testSource: null,
     runtime: null,
+    onChange: {
+      observationId: "observation-change",
+      snapshotId: "snapshot-change",
+      testName: "rejects a string false flag",
+      status: "failed",
+      exitCode: 1,
+      failureMessages: [
+        "AssertionError: expected false to be true\n    at test/access.test.ts:12:5",
+      ],
+    },
+    onBase: {
+      observationId: "observation-base",
+      snapshotId: "snapshot-base",
+      testName: "rejects a string false flag",
+      status: "passed",
+      exitCode: 0,
+      failureMessages: [],
+    },
+    missing: [],
+  },
+});
+const reproducedMissing = decodeFinding({
+  findingId: "reproduced-missing",
+  type: "production_defect",
+  severity: "medium",
+  evidenceState: "Reproduced requirement violation",
+  requirementIds: [],
+  observationIds: [],
+  limitations: [],
+  reproducingTest: {
+    testPath: "test/access.test.ts",
+    testSource: null,
+    runtime: null,
     onChange: null,
     onBase: null,
-    missing: ["test source withheld"],
+    missing: ["test source withheld", "check output withheld"],
   },
 });
 const inconclusive = decodeFinding({
@@ -270,15 +303,24 @@ it("summarizes the stages, plain output and reproduced findings from recorded ev
 
     const findings = container.querySelector('[aria-label="Compared findings"]')!;
     const [firstFinding, secondFinding] = Array.from(findings.querySelectorAll("li"));
-    expect(firstFinding!.textContent?.startsWith("Reproduced regression")).toBe(true);
+    expect(firstFinding!.querySelector('[data-slot="badge"]')?.textContent).toBe(
+      "Reproduced regression",
+    );
     expect(firstFinding!.textContent).toContain(
       "A string false flag admits another user's private note.",
     );
+    expect(firstFinding!.textContent).toContain("Fails on this change (exit 1)");
+    expect(firstFinding!.textContent).toContain("Passes before it (exit 0)");
+    expect(firstFinding!.textContent).toContain("Case: rejects a string false flag");
+    expect(firstFinding!.textContent).toContain(
+      "Failing assertion: AssertionError: expected false to be true",
+    );
+    expect(firstFinding!.textContent).not.toContain("at test/access.test.ts:12:5");
     expect(firstFinding!.textContent).toContain("Proven by an executed test");
     expect(firstFinding!.querySelector("a")?.getAttribute("href")).toBe(
       "#review-finding-reproduced-finding",
     );
-    expect(secondFinding!.textContent?.startsWith("Inconclusive")).toBe(true);
+    expect(secondFinding!.querySelector('[data-slot="badge"]')?.textContent).toBe("Inconclusive");
 
     const summary = container.querySelector('[aria-label="Comparison summary"]')!;
     expect(summary.textContent).toContain("Executed checks: 0 (plain review runs nothing).");
@@ -292,6 +334,44 @@ it("summarizes the stages, plain output and reproduced findings from recorded ev
     expect(
       summary.compareDocumentPosition(columns) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("states the recorded missing reasons instead of inventing reproducing test outcomes", async () => {
+  const finished = baseline();
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <ComparisonView
+          client={{
+            plainBaseline: vi.fn(async () => finished),
+            startPlainBaseline: vi.fn(async () => finished),
+          }}
+          reviewId={reviewId}
+          events={[]}
+          findings={[reproducedMissing]}
+          findingDescriptions={descriptions}
+          vibeSecState="completed"
+        />,
+      ),
+    );
+    await waitForText(container, "Open the reproducing test");
+    const finding = container.querySelector('[aria-label="Compared findings"] li')!;
+    expect(finding.querySelector('[data-slot="badge"]')?.textContent).toBe(
+      "Reproduced requirement violation",
+    );
+    expect(finding.textContent).toContain(
+      "Not recorded: test source withheld; check output withheld",
+    );
+    expect(finding.textContent).not.toContain("Fails on this change");
+    expect(finding.textContent).not.toContain("Passes before it");
+    expect(finding.querySelector("a")?.getAttribute("href")).toBe(
+      "#review-finding-reproduced-missing",
+    );
   } finally {
     await act(async () => root.unmount());
   }
