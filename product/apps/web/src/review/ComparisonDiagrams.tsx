@@ -133,7 +133,7 @@ function DiagramNode({
       <div className="flex items-center justify-between gap-2">
         <span className="flex min-w-0 items-center gap-2 text-xs font-semibold text-foreground sm:text-sm">
           {Icon && <Icon className={cn("size-3.5 shrink-0", toneIconClasses[tone])} />}
-          <span className="truncate">{title}</span>
+          <span>{title}</span>
         </span>
         {mark && (
           <span
@@ -360,7 +360,7 @@ export function ProofDiagram({ test }: { test: C.ReproducingTest }) {
         ? "done"
         : "failed";
     return (
-      <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1.35fr)] items-center gap-2">
+      <div className="grid grid-cols-1 items-center gap-1.5 sm:grid-cols-[auto_auto_minmax(0,1fr)] sm:gap-2">
         <DiagramNode tone="plain" title={label} />
         <HorizontalConnector tone={outcomeTone} />
         {outcome ? (
