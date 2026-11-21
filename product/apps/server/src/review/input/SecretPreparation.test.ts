@@ -3431,3 +3431,113 @@ it.effect("queued_preparations_are_not_charged_for_waiting_behind_other_scans", 
     }),
   ),
 );
+
+it.effect("preScan_batches_clean_materials_and_falls_back_when_a_secret_is_found", () =>
+  database(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(0);
+      const seeded = yield* seedFor("safe");
+      let calls = 0;
+      const scannedInputs: string[] = [];
+      const childScanning = (
+        onInput: (text: string) => { report: Uint8Array; exitCode: number },
+      ) => {
+        let buffer = Buffer.alloc(0);
+        return {
+          writeInput: (chunk: Uint8Array) =>
+            Effect.sync(() => {
+              buffer = Buffer.concat([buffer, chunk]);
+            }),
+          closeInput: () => Effect.void,
+          stdout: Stream.fromEffect(
+            Effect.sync(() => {
+              const text = buffer.toString("utf8");
+              scannedInputs.push(text);
+              return onInput(text).report;
+            }),
+          ),
+          stderr: Stream.empty,
+          closed: Effect.sync(() => ({ exitCode: onInput(buffer.toString("utf8")).exitCode })),
+          terminate: () => Effect.void,
+          kill: () => Effect.void,
+        };
+      };
+      yield* sessionProgram(
+        Effect.gen(function* () {
+          const session = yield* (yield* Session.SecretPreparationFactory).open(
+            seeded.job,
+            qualified,
+          );
+          const cleanMaterials = yield* Effect.forEach(
+            Array.from({ length: 10 }, (_, index) => index),
+            (index) =>
+              Session.materialFromString(
+                job.id,
+                { kind: "task-text", taskId: task.id, field: `candidate.${index}.claim` },
+                `clean field ${index}`,
+              ),
+          );
+          yield* session.preScan!(
+            cleanMaterials,
+            defaultWindow,
+            new AbortController().signal,
+            sink,
+          );
+          expect(calls).toBe(1);
+          const cleanResults = yield* Effect.forEach(cleanMaterials, (entry) =>
+            session.prepare(entry, defaultWindow, new AbortController().signal, sink),
+          );
+          expect(cleanResults.every((item) => item.state === "prepared")).toBe(true);
+          // All 10 individual prepare() calls reused the single clean pre-scan result.
+          expect(calls).toBe(1);
+
+          const dirtyBatch = yield* Effect.forEach(
+            ["safe one", "secret=top-secret-123", "safe two"],
+            (text, index) =>
+              Session.materialFromString(
+                job.id,
+                { kind: "task-text", taskId: task.id, field: `candidate.${10 + index}.claim` },
+                text,
+              ),
+          );
+          yield* session.preScan!(dirtyBatch, defaultWindow, new AbortController().signal, sink);
+          // Batch scan saw a finding and stayed at 2 calls without poisoning clean cache.
+          expect(calls).toBe(2);
+          const dirtyResults = yield* Effect.forEach(dirtyBatch, (entry) =>
+            session.prepare(entry, defaultWindow, new AbortController().signal, sink),
+          );
+          // Individual fallback scans each of the 3 distinct items (2 -> 5 total calls).
+          expect(calls).toBe(5);
+          expect(dirtyResults.every((item) => item.state === "prepared")).toBe(true);
+          const dirtyView = yield* session.readView(dirtyResults[1]!);
+          expect(dirtyView.text).not.toContain("top-secret-123");
+          expect(dirtyView.text).toBe("*".repeat("secret=top-secret-123".length));
+          yield* session.close();
+        }),
+        {
+          acquire: () =>
+            Effect.sync(() => {
+              calls++;
+              return childScanning((text) =>
+                text.includes("top-secret-123")
+                  ? {
+                      report: Buffer.from(
+                        JSON.stringify([
+                          {
+                            RuleID: "fixture-rule",
+                            Match: "secret=top-secret-123",
+                            Secret: "top-secret-123",
+                          },
+                        ]),
+                      ),
+                      exitCode: 10,
+                    }
+                  : { report: Buffer.from("[]"), exitCode: 0 },
+              );
+            }),
+        },
+      );
+      expect(scannedInputs).toHaveLength(5);
+    }),
+  ),
+);

@@ -185,10 +185,25 @@ export const dockerContainers = (
       ).pipe(Effect.orElseSucceed(() => unavailableResult(request))),
   });
 
+const isBenignSemgrepScopeNotice = (error: string) =>
+  error ===
+    "Semgrep rules cover JavaScript and TypeScript only. Other snapshot files are outside that scope." ||
+  /^\[[\d.]+\]\[WARNING\]:.*--x-/i.test(error);
+
 /** Partial and timed-out scans limit the review. A missing pin or database is recorded and does not. */
 export const coverageWasLimited = (observation: D.DiagnosticObservation) => {
   if (observation.outcome === "completed" || observation.outcome === "cancelled") return false;
-  if (observation.outcome === "partial" || observation.outcome === "timeout") return true;
+  if (observation.outcome === "timeout") return true;
+  if (observation.outcome === "partial") {
+    if (
+      observation.request.tool === "semgrep-ce" &&
+      observation.skippedPaths.length === 0 &&
+      observation.errors.length > 0 &&
+      observation.errors.every(isBenignSemgrepScopeNotice)
+    )
+      return false;
+    return true;
+  }
   return observation.errors.some((error) =>
     /withheld|could not be read|could not be mapped|known secret|could not be stored|JSON report|exited with code|no package sources/i.test(
       error,

@@ -1232,8 +1232,15 @@ it.effect("named_check_cases_are_prepared_before_diagnostics_within_the_scanner_
       const content = view.content as C.JsonObject;
       const tests = content.tests as C.JsonObject;
       const cases = tests.tests as C.JsonObject[];
-      expect(scans[0]).toBe("witness.test.ts");
-      expect(scans[1]).toBe("non-owner private-note denial");
+      const firstScan = scans[0] ?? "";
+      expect(firstScan.indexOf("witness.test.ts")).toBeGreaterThanOrEqual(0);
+      expect(firstScan.indexOf("non-owner private-note denial")).toBeGreaterThan(
+        firstScan.indexOf("witness.test.ts"),
+      );
+      expect(firstScan.indexOf("Incomplete controlled execution.")).toBeGreaterThan(
+        firstScan.indexOf("non-owner private-note denial"),
+      );
+      expect(scans.length).toBeLessThanOrEqual(2);
       expect(cases[0]!.file).toBe("witness.test.ts");
       expect(cases[0]!.name).toBe("non-owner private-note denial");
       expect(cases[0]!.status).toBe("failed");

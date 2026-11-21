@@ -837,3 +837,46 @@ it.effect("cancelling a diagnostic container releases only that lease", () =>
     yield* capacity.releaseContainer(second);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+const decodeDiagnosticObservation = Schema.decodeUnknownSync(C.DiagnosticObservation);
+
+it("treats semgrep JS/TS-only scope notice without skipped files as non-limiting", () => {
+  const baseObservation = decodeDiagnosticObservation({
+    id: "diagnostic-scope-check",
+    request: {
+      tool: "semgrep-ce",
+      snapshotId: "snapshot-1",
+      configurationDigest: "a".repeat(64),
+      advisoryDigest: null,
+    },
+    toolVersion: "1.148.0",
+    imageDigest: "sha256:81474464c1f07483ba0682a44787fd93c91397419762a04abe2bafaae396304b",
+    outcome: "partial",
+    alerts: [],
+    skippedPaths: [],
+    errors: [
+      "Semgrep rules cover JavaScript and TypeScript only. Other snapshot files are outside that scope.",
+      "[00.10][WARNING]: !!! You're using one or more options starting with '--x-'.",
+    ],
+    artifactIds: [],
+  });
+  expect(coverageWasLimited(baseObservation)).toBe(false);
+  expect(
+    coverageWasLimited({
+      ...baseObservation,
+      skippedPaths: ["src/app.js"],
+    }),
+  ).toBe(true);
+  expect(
+    coverageWasLimited({
+      ...baseObservation,
+      errors: ["A JavaScript or TypeScript file was not in the Semgrep scan."],
+    }),
+  ).toBe(true);
+  expect(
+    coverageWasLimited({
+      ...baseObservation,
+      errors: ["A scanner identifier was withheld because it contained protected material."],
+    }),
+  ).toBe(true);
+});

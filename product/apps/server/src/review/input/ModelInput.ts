@@ -265,6 +265,71 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
         cache?.set(material.id, prepared);
         return prepared;
       });
+      const preScanBatch = Effect.fnUntraced(function* (
+        items: ReadonlyArray<{ readonly origin: C.PreparationOriginV1; readonly text: string }>,
+      ) {
+        if (!closed || !preparation.preScan || items.length < 2) return;
+        yield* check(bound);
+        const references = yield* Effect.serviceOption(ProjectionReferences);
+        const cache = references._tag === "Some" ? references.value : null;
+        const materials: Preparation.SecretMaterial[] = [];
+        for (const item of items) {
+          const built = yield* Preparation.materialFromString(
+            bound.reviewId,
+            item.origin,
+            item.text,
+          ).pipe(Effect.result);
+          if (built._tag === "Failure") continue;
+          if (cache?.has(built.success.id)) continue;
+          materials.push(built.success);
+        }
+        if (materials.length < 2) return;
+        yield* preparation.preScan(
+          materials,
+          captured.window,
+          captured.signal,
+          captured.inputOwned,
+        );
+      });
+      const shouldSkipCheckResultKey = (field: string, key: string): boolean => {
+        if (key === "handle") return true;
+        // Verification consumes the complete execution artifact before projection. Models
+        // need normalized test cases and bounded logs, not duplicate reporter JSON,
+        // three copies of the runtime, or the coordinator's command and digest receipts.
+        if (
+          field === "" &&
+          [
+            "reviewId",
+            "taskId",
+            "snapshotId",
+            "snapshotDigest",
+            "environment",
+            "environmentDigest",
+            "preparationPlan",
+            "startedAt",
+            "finishedAt",
+          ].includes(key)
+        )
+          return true;
+        if (
+          /^(?:source|variant|production\[\d+\])$/.test(field) &&
+          ["digest", "contentDigest", "replacedDigest"].includes(key)
+        )
+          return true;
+        if (
+          (field === "preparation" || field === "check") &&
+          ["command", "environment"].includes(key)
+        )
+          return true;
+        if ((field === "preparation.result" || field === "check.result") && key === "text")
+          return true;
+        if (
+          (field === "preparation.integrity" || field === "check.integrity") &&
+          !["completed", "sourceVerified", "reporterComplete", "limit", "setupError"].includes(key)
+        )
+          return true;
+        return false;
+      };
       const grant = Effect.fnUntraced(function* (artifact: Store.StoredArtifact) {
         yield* check(bound);
         yield* store.appendNext(bound.reviewId, {
@@ -476,6 +541,35 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
         const roots = [snapshot?.root, base?.root].filter(
           (root): root is string => typeof root === "string" && root.length > 0,
         );
+        const batchItems: Array<{ readonly origin: C.PreparationOriginV1; readonly text: string }> =
+          [];
+        const collect = (item: unknown, field: string): void => {
+          if (typeof item === "string") {
+            batchItems.push({
+              origin: { kind: "artifact", artifactId: artifact.id, field },
+              text: item,
+            });
+            return;
+          }
+          if (Array.isArray(item)) {
+            item.forEach((child, index) => collect(child, `${field}[${index}]`));
+            return;
+          }
+          if (item !== null && typeof item === "object") {
+            const entries = Object.entries(item);
+            if (artifact.kind === "check-result" && field === "")
+              entries.sort(
+                ([left], [right]) => Number(right === "tests") - Number(left === "tests"),
+              );
+            for (const [key, child] of entries) {
+              if (artifact.kind === "check-result" && shouldSkipCheckResultKey(field, key))
+                continue;
+              collect(child, field ? `${field}.${key}` : key);
+            }
+          }
+        };
+        collect(value, "");
+        yield* preScanBatch(batchItems);
         const walk = (item: unknown, field: string): Effect.Effect<unknown, C.ReviewError> =>
           Effect.gen(function* () {
             if (typeof item === "string") {
@@ -508,53 +602,8 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                   ([left], [right]) => Number(right === "tests") - Number(left === "tests"),
                 );
               for (const [key, child] of entries) {
-                if (artifact.kind === "check-result") {
-                  if (key === "handle") continue;
-                  // Verification consumes the complete execution artifact before projection. Models
-                  // need normalized test cases and bounded logs, not duplicate reporter JSON,
-                  // three copies of the runtime, or the coordinator's command and digest receipts.
-                  if (
-                    field === "" &&
-                    [
-                      "reviewId",
-                      "taskId",
-                      "snapshotId",
-                      "snapshotDigest",
-                      "environment",
-                      "environmentDigest",
-                      "preparationPlan",
-                      "startedAt",
-                      "finishedAt",
-                    ].includes(key)
-                  )
-                    continue;
-                  if (
-                    /^(?:source|variant|production\[\d+\])$/.test(field) &&
-                    ["digest", "contentDigest", "replacedDigest"].includes(key)
-                  )
-                    continue;
-                  if (
-                    (field === "preparation" || field === "check") &&
-                    ["command", "environment"].includes(key)
-                  )
-                    continue;
-                  if (
-                    (field === "preparation.result" || field === "check.result") &&
-                    key === "text"
-                  )
-                    continue;
-                  if (
-                    (field === "preparation.integrity" || field === "check.integrity") &&
-                    ![
-                      "completed",
-                      "sourceVerified",
-                      "reporterComplete",
-                      "limit",
-                      "setupError",
-                    ].includes(key)
-                  )
-                    continue;
-                }
+                if (artifact.kind === "check-result" && shouldSkipCheckResultKey(field, key))
+                  continue;
                 output[key] = yield* walk(child, field ? `${field}.${key}` : key);
               }
               return output;
@@ -632,6 +681,10 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
                 artifactId: artifact.id,
                 fileDigest: file.digest,
               };
+              yield* preScanBatch([
+                { origin: { ...origin, field: "path" }, text: decoded.path },
+                { origin: { ...origin, field: "text" }, text: decoded.text },
+              ]);
               const path = yield* prepare({ ...origin, field: "path" }, decoded.path);
               if (path.text !== decoded.path)
                 return Runner.json({
@@ -777,6 +830,55 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
         const job = yield* check(bound);
         const raw = yield* taskContext(bound, job);
         if (!closed) return raw;
+        const candidates = (yield* store.listCandidates(bound.reviewId)).filter(
+          (candidate) =>
+            !Array.isArray(raw.focus) ||
+            bound.role === "discovery" ||
+            raw.focus.includes(candidate.id),
+        );
+        const batchItems: Array<{ readonly origin: C.PreparationOriginV1; readonly text: string }> =
+          [];
+        for (let index = 0; index < job.input.requirements.length; index++) {
+          const requirement = job.input.requirements[index]!;
+          for (const field of ["id", "source", "revision", "text"] as const)
+            batchItems.push({
+              origin: { kind: "requirement", requirementIndex: index, field },
+              text: requirement[field],
+            });
+        }
+        for (const snapshotId of [bound.snapshotId, job.baseSnapshotId]) {
+          const snapshot = yield* store.getSnapshot(snapshotId);
+          for (const file of snapshot?.files ?? [])
+            batchItems.push({
+              origin: {
+                kind: "source",
+                snapshotId,
+                artifactId: null,
+                fileDigest: file.digest,
+                field: "path",
+              },
+              text: file.path,
+            });
+        }
+        candidates.forEach((candidate, index) => {
+          const prefix = `candidate.${index}`;
+          for (const field of ["claim", "conditions", "expected", "path"] as const)
+            batchItems.push({
+              origin: { kind: "task-text", taskId: bound.id, field: `${prefix}.${field}` },
+              text: candidate[field],
+            });
+          candidate.requirementIds.forEach((requirementId, reqIndex) => {
+            batchItems.push({
+              origin: {
+                kind: "task-text",
+                taskId: bound.id,
+                field: `${prefix}.requirementIds.${reqIndex}`,
+              },
+              text: requirementId,
+            });
+          });
+        });
+        yield* preScanBatch(batchItems);
         const requirements: C.JsonObject[] = [];
         for (let index = 0; index < job.input.requirements.length; index++) {
           const requirement = job.input.requirements[index]!;
@@ -827,12 +929,6 @@ export const layer = (task: C.RoleTask, inputWindow: InputTaskWindow) => {
           }
           return { id: snapshot.id, files, withheld };
         });
-        const candidates = (yield* store.listCandidates(bound.reviewId)).filter(
-          (candidate) =>
-            !Array.isArray(raw.focus) ||
-            bound.role === "discovery" ||
-            raw.focus.includes(candidate.id),
-        );
         const preparedCandidates = yield* Effect.forEach(candidates, (candidate, index) =>
           projectCandidate(candidate, `candidate.${index}`),
         );

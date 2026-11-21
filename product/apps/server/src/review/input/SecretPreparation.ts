@@ -40,6 +40,12 @@ export class SecretPreparation extends Context.Service<
   SecretPreparation,
   {
     readonly mode: "legacy-unprepared" | "closed-model-text-v1";
+    readonly preScan?: (
+      materials: ReadonlyArray<SecretMaterial>,
+      window: PreparationWindow,
+      signal: AbortSignal,
+      inputOwned: InputChildSink,
+    ) => Effect.Effect<void, C.ReviewError>;
     readonly prepare: (
       material: SecretMaterial,
       window: PreparationWindow,
@@ -1246,6 +1252,162 @@ const make = Effect.gen(function* () {
           }),
         );
       });
+    const preScan = (
+      materials: ReadonlyArray<SecretMaterial>,
+      window: PreparationWindow,
+      signal: AbortSignal,
+      inputOwned: InputChildSink,
+    ) =>
+      mutex.withPermit(
+        Effect.gen(function* () {
+          if (
+            materials.length < 2 ||
+            frozen.availability.state !== "qualified-host" ||
+            signal.aborted ||
+            vocabularyLimited ||
+            remaining <= 0
+          )
+            return;
+          const checked = yield* admission(window).pipe(Effect.result);
+          if (checked._tag === "Failure") return;
+          const { task, taskDeadline, jobDeadline } = checked.success;
+          const captured = structuredClone(window);
+          const admittedAt = yield* Clock.currentTimeMillis;
+          const deadline = Math.min(
+            captured.preparationDeadline,
+            taskDeadline,
+            jobDeadline,
+            admittedAt + task.remaining.preparationMs,
+          );
+          if (admittedAt >= deadline) return;
+
+          const candidates: Array<{ readonly digest: string; readonly bytes: Uint8Array }> = [];
+          const seenDigests = new Set<string>();
+          for (const material of materials) {
+            if (signal.aborted || (yield* Clock.currentTimeMillis) >= deadline) return;
+            if (
+              material.bytes.length === 0 ||
+              material.bytes.length > 65536 ||
+              material.bytes.includes(0)
+            )
+              continue;
+            const decodedText = Buffer.from(material.bytes).toString("utf8");
+            if (!Buffer.from(material.bytes).equals(Buffer.from(decodedText))) continue;
+            if (decodedText.split(/\r?\n/).some((line) => Buffer.byteLength(line) > 32768))
+              continue;
+
+            const beforeGuard = yield* Clock.currentTimeMillis;
+            const guarded = yield* Effect.raceFirst(
+              Effect.result(guard.mask(material)).pipe(
+                Effect.map((result) => ({ kind: "masked" as const, result })),
+              ),
+              Effect.raceFirst(
+                cancelled(signal).pipe(Effect.as("cancelled" as const)),
+                Effect.sleep(Math.max(0, deadline - beforeGuard)).pipe(
+                  Effect.as("time-limit" as const),
+                ),
+              ).pipe(Effect.map((reason) => ({ kind: "stopped" as const, reason }))),
+            );
+            if (guarded.kind === "stopped") return;
+            if (guarded.result._tag === "Failure") continue;
+            const masked = guarded.result.success;
+            // Let prepare() handle generation changes and task entry invalidation itself.
+            if (generation !== null && generation !== masked.generationId) return;
+            if (masked.bytes.length === 0 || masked.bytes.length > 65536) continue;
+            const digest = hash(masked.bytes);
+            if (scans.has(digest) || seenDigests.has(digest)) continue;
+            seenDigests.add(digest);
+            candidates.push({ digest, bytes: masked.bytes });
+          }
+
+          const separator = Buffer.from("\n\n");
+          const maxBatchBytes = 49_152;
+          const batches: Array<Array<{ readonly digest: string; readonly bytes: Uint8Array }>> = [];
+          let current: Array<{ readonly digest: string; readonly bytes: Uint8Array }> = [];
+          let currentBytes = 0;
+          for (const item of candidates) {
+            const extra = item.bytes.length + (current.length > 0 ? separator.length : 0);
+            if (current.length > 0 && currentBytes + extra > maxBatchBytes) {
+              batches.push(current);
+              current = [item];
+              currentBytes = item.bytes.length;
+            } else {
+              current.push(item);
+              currentBytes += extra;
+            }
+          }
+          if (current.length > 0) batches.push(current);
+
+          for (const batch of batches) {
+            if (batch.length < 2) continue;
+            if (remaining <= 0 || signal.aborted) break;
+            const availability = frozen.availability;
+            if (availability.state !== "qualified-host") return;
+            const scanStartedAt = yield* Clock.currentTimeMillis;
+            if (scanStartedAt >= deadline) break;
+
+            const joined: Uint8Array[] = [];
+            batch.forEach((item, index) => {
+              if (index > 0) joined.push(separator);
+              joined.push(item.bytes);
+            });
+            const combined = Buffer.concat(joined);
+            const scannedResult = yield* scanner
+              .run(
+                {
+                  reviewId: job.id,
+                  taskId: task.id,
+                  installation: availability.installation,
+                  rules: availability.rules,
+                  input: combined,
+                  deadline: Math.min(deadline, scanStartedAt + 2000, scanStartedAt + remaining),
+                },
+                signal,
+                inputOwned,
+              )
+              .pipe(
+                Effect.result,
+                Effect.ensuring(
+                  Effect.gen(function* () {
+                    remaining = Math.max(
+                      0,
+                      remaining - Math.max(0, (yield* Clock.currentTimeMillis) - scanStartedAt),
+                    );
+                  }),
+                ),
+              );
+            if (scannedResult._tag === "Failure") continue;
+            const scanned = scannedResult.success;
+            if (scanned.reason !== null || scanned.report === null) continue;
+            const parsedResult = yield* parseReport(
+              scanned.report,
+              scanned.exitCode,
+              new Set(availability.rules.descriptors.map((rule) => rule.id)),
+              combined,
+            ).pipe(Effect.result);
+            if (parsedResult._tag === "Failure") continue;
+            const parsed = parsedResult.success;
+            // Clean-only fast path: any finding or error leaves items uncached so prepare() scans individually.
+            if (parsed.reason !== null || parsed.spans.length > 0 || parsed.values.length > 0)
+              continue;
+            const process: C.SecretPreparationObservationV1["process"] = {
+              exitCode: scanned.exitCode,
+              termination: scanned.termination,
+              stdoutBytes: scanned.stdoutBytes,
+              stderrBytes: scanned.stderrBytes,
+              truncated: scanned.truncated,
+            };
+            for (const item of batch) {
+              scans.set(item.digest, {
+                reason: null,
+                spans: [],
+                values: [],
+                process,
+              });
+            }
+          }
+        }),
+      );
     const readView = (material: C.PreparedMaterial) =>
       mutex.withPermit(
         Effect.gen(function* () {
@@ -1484,6 +1646,7 @@ const make = Effect.gen(function* () {
       });
     return SecretPreparation.of({
       mode: "closed-model-text-v1",
+      preScan,
       prepare,
       readView,
       summary: () => store.summary(job.id),
