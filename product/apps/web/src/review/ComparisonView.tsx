@@ -1,4 +1,11 @@
-import type * as C from "@t3tools/contracts";
+import * as C from "@t3tools/contracts";
+import {
+  ArrowRightIcon,
+  InfoIcon,
+  ShieldCheckIcon,
+  TriangleAlertIcon,
+  WorkflowIcon,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -11,6 +18,7 @@ import {
   TableHeader,
   TableRow,
 } from "../components/ui/table";
+import { cn } from "../lib/utils";
 import {
   PlainPipelineDiagram,
   ProofDiagram,
@@ -316,6 +324,14 @@ const recordedElapsed = (events: ReadonlyArray<C.ReviewEvent>, done: boolean): s
   return formatDuration(Math.max(0, (done ? last : Date.now()) - first));
 };
 
+const partialCodeExplanations: Readonly<Record<string, string>> = {
+  DIAGNOSTIC_PARTIAL: "Static scanners covered JS/TS only or lacked a local advisory database.",
+  PREPARATION_SCOPE_WITHHELD:
+    "Secret-masking time budget withheld internal artifact fields from model text.",
+  DIAGNOSTIC_FAILED: "A diagnostic scanner did not complete.",
+  UNREVIEWED_SCOPE: "Some files were outside the reviewed scope.",
+};
+
 /**
  * Side-by-side comparison of one recorded plain model review and the Vibe-sec review. The plain
  * column shows only the recorded output; the Vibe-sec column reads the recorded events and
@@ -328,6 +344,7 @@ export function ComparisonView({
   findings,
   findingDescriptions,
   vibeSecState,
+  partialReason,
 }: {
   client: PlainBaselineClient;
   reviewId: C.ReviewId;
@@ -335,6 +352,7 @@ export function ComparisonView({
   findings: ReadonlyArray<C.ReviewFinding>;
   findingDescriptions: ReadonlyMap<string, FindingDescription>;
   vibeSecState: C.ReviewState;
+  partialReason?: C.PartialReason | undefined;
 }) {
   const [baseline, setBaseline] = useState<C.PlainBaseline | null>(null);
   const [loading, setLoading] = useState(true);
@@ -434,116 +452,294 @@ export function ComparisonView({
   return (
     <section
       aria-label="Compare with plain AI review"
-      className="flex w-full min-w-0 flex-col gap-4"
+      className="flex w-full min-w-0 flex-col gap-5 rounded-xl border border-border bg-card/40 p-4 sm:p-5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="font-semibold">Compare with plain AI review</h3>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 pb-3">
+        <div className="flex flex-col gap-0.5">
+          <h3 className="text-base font-semibold tracking-tight text-foreground">
+            Compare with plain AI review
+          </h3>
+          <p className="text-xs text-muted-foreground">
+            Same change and model — unverified text output beside container-executed reproduction.
+          </p>
+        </div>
         <Button variant="outline" size="sm" onClick={() => setShowDiagrams((value) => !value)}>
+          <WorkflowIcon aria-hidden="true" className="size-3.5" />
           {showDiagrams ? "Hide diagrams" : "Show diagrams"}
         </Button>
       </div>
-      {error && <p role="alert">{error}</p>}
-      <section aria-label="Comparison summary">
-        <h4 className="font-semibold">At a glance</h4>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead />
-              <TableHead>Plain AI review</TableHead>
-              <TableHead>Vibe-sec</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            <TableRow>
-              <TableHead>Elapsed</TableHead>
-              <TableCell>{plainElapsedSummary}</TableCell>
-              <TableCell>{vibeSecDone ? recordedElapsed(events, true) : "waiting"}</TableCell>
-            </TableRow>
-            <TableRow>
-              <TableHead>Results</TableHead>
-              <TableCell>{plainResultsSummary}</TableCell>
-              <TableCell>
-                {vibeSecDone ? plural(findings.length, "recorded finding") : "waiting"}
-              </TableCell>
-            </TableRow>
-            <TableRow>
-              <TableHead>Executed checks</TableHead>
-              <TableCell>Executed checks: 0 (plain review runs nothing).</TableCell>
-              <TableCell>
-                {vibeSecDone ? plural(completedChecks, "completed check") : "waiting"}
-              </TableCell>
-            </TableRow>
-            <TableRow>
-              <TableHead>Proven by an executed check</TableHead>
-              <TableCell>Proven by an executed check: none</TableCell>
-              <TableCell>
-                {vibeSecDone
-                  ? `Proven by an executed check: ${plural(reproducedFindings.length, "reproduced finding")}`
-                  : "waiting"}
-              </TableCell>
-            </TableRow>
-          </TableBody>
-        </Table>
+      {error && (
+        <p
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
+        >
+          {error}
+        </p>
+      )}
+      <section aria-label="Comparison summary" className="flex flex-col gap-2">
+        <h4 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+          At a glance
+        </h4>
+        <div className="overflow-hidden rounded-lg border border-border bg-background/70">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-[30%]" />
+                <TableHead className="w-[35%]">
+                  <span className="text-muted-foreground">Plain AI review</span>
+                </TableHead>
+                <TableHead className="w-[35%]">
+                  <span className="font-semibold text-foreground">Vibe-sec</span>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow>
+                <TableHead>Elapsed</TableHead>
+                <TableCell>
+                  <span className="text-muted-foreground tabular-nums">{plainElapsedSummary}</span>
+                </TableCell>
+                <TableCell>
+                  <span className="font-medium tabular-nums">
+                    {vibeSecDone ? recordedElapsed(events, true) : "waiting"}
+                  </span>
+                </TableCell>
+              </TableRow>
+              <TableRow>
+                <TableHead>Results</TableHead>
+                <TableCell>
+                  <span className="text-muted-foreground tabular-nums">{plainResultsSummary}</span>
+                </TableCell>
+                <TableCell>
+                  <span className="font-medium tabular-nums">
+                    {vibeSecDone ? plural(findings.length, "recorded finding") : "waiting"}
+                  </span>
+                </TableCell>
+              </TableRow>
+              <TableRow>
+                <TableHead>Executed checks</TableHead>
+                <TableCell>
+                  <span className="text-muted-foreground">
+                    Executed checks: 0 (plain review runs nothing).
+                  </span>
+                </TableCell>
+                <TableCell>
+                  <span
+                    className={cn(
+                      "font-medium tabular-nums",
+                      vibeSecDone && completedChecks > 0 && "text-success-foreground",
+                    )}
+                  >
+                    {vibeSecDone ? plural(completedChecks, "completed check") : "waiting"}
+                  </span>
+                </TableCell>
+              </TableRow>
+              <TableRow>
+                <TableHead>Proven by an executed check</TableHead>
+                <TableCell>
+                  <span className="text-muted-foreground">Proven by an executed check: none</span>
+                </TableCell>
+                <TableCell>
+                  <span
+                    className={cn(
+                      "font-medium tabular-nums",
+                      vibeSecDone &&
+                        reproducedFindings.length > 0 &&
+                        "inline-flex rounded bg-success/12 px-2 py-0.5 text-success-foreground",
+                    )}
+                  >
+                    {vibeSecDone
+                      ? `Proven by an executed check: ${plural(reproducedFindings.length, "reproduced finding")}`
+                      : "waiting"}
+                  </span>
+                </TableCell>
+              </TableRow>
+            </TableBody>
+          </Table>
+        </div>
       </section>
       <div className="grid w-full min-w-0 grid-cols-1 items-start gap-4 md:grid-cols-2">
         <section
           aria-label="Plain AI review"
-          className="flex min-w-0 flex-col gap-2 rounded-md border p-3"
+          className="flex min-w-0 flex-col gap-3.5 rounded-xl border border-border bg-background/70 p-4"
         >
-          <h4 className="font-semibold">Plain AI review (same model, no tools run)</h4>
+          <div className="flex flex-col gap-2 border-b border-border/70 pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-sm font-semibold text-foreground">
+                Plain AI review (same model, no tools run)
+              </h4>
+              {baseline && (
+                <Badge
+                  variant={
+                    baseline.state === "finished"
+                      ? "secondary"
+                      : baseline.state === "failed"
+                        ? "warning"
+                        : "info"
+                  }
+                >
+                  State: {baseline.state}
+                </Badge>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5 text-xs text-muted-foreground">
+              <span className="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5">
+                Executed checks: 0 (plain review runs nothing).
+              </span>
+              {plainDone && (
+                <span className="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 font-medium text-foreground tabular-nums">
+                  {numberedIssues} numbered issues
+                </span>
+              )}
+              {baseline && (
+                <>
+                  <span className="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 font-mono text-2xs">
+                    Model: {baseline.model}
+                  </span>
+                  <span className="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 tabular-nums">
+                    Elapsed: {plainElapsed(baseline)}
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
           {showDiagrams && <PlainPipelineDiagram state={baseline?.state ?? null} />}
-          {plainDone && <p>{numberedIssues} numbered issues</p>}
-          <p>Executed checks: 0 (plain review runs nothing).</p>
           {loading ? (
-            <p>Loading the recorded plain review…</p>
+            <p className="text-xs text-muted-foreground">Loading the recorded plain review…</p>
           ) : baseline ? (
             <>
-              <p>State: {baseline.state}</p>
-              <p>Model: {baseline.model}</p>
-              <p>Elapsed: {plainElapsed(baseline)}</p>
               {baseline.state === "running" && (
-                <p>The plain review is running. This view checks for its result every 2 seconds.</p>
+                <p className="rounded-lg border border-info/35 bg-info/8 px-3 py-2 text-xs text-info-foreground">
+                  The plain review is running. This view checks for its result every 2 seconds.
+                </p>
               )}
               {baseline.state === "failed" && (
-                <p role="alert">Failure: {baseline.failure ?? "No failure detail was recorded."}</p>
+                <p
+                  role="alert"
+                  className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
+                >
+                  Failure: {baseline.failure ?? "No failure detail was recorded."}
+                </p>
               )}
               {plainDone && (
-                <>
+                <div className="flex flex-col gap-2">
                   {baseline.truncated && (
-                    <p>The recorded output was truncated at the capture limit.</p>
+                    <p className="rounded-md border border-warning/40 bg-warning-surface px-2.5 py-1.5 text-xs text-warning-foreground">
+                      The recorded output was truncated at the capture limit.
+                    </p>
                   )}
                   {baseline.output !== null ? (
-                    <ScrollArea
-                      aria-label="Plain review output"
-                      scrollFade
-                      className="h-auto max-h-[28rem] min-h-0"
-                    >
-                      <div className="min-w-0 p-1">
-                        <ReviewMarkdown>{baseline.output}</ReviewMarkdown>
-                      </div>
-                    </ScrollArea>
+                    <div className="rounded-lg border border-border/70 bg-muted/15 p-3">
+                      <ScrollArea
+                        aria-label="Plain review output"
+                        scrollFade
+                        className="h-auto max-h-[30rem] min-h-0"
+                      >
+                        <div className="min-w-0 pr-2">
+                          <ReviewMarkdown>{baseline.output}</ReviewMarkdown>
+                        </div>
+                      </ScrollArea>
+                    </div>
                   ) : (
-                    <p>No output was recorded.</p>
+                    <p className="text-xs text-muted-foreground">No output was recorded.</p>
                   )}
-                </>
+                </div>
               )}
             </>
           ) : (
-            <>
-              <p>No plain review has been recorded for this change.</p>
-              <Button variant="outline" disabled={starting} onClick={() => void start()}>
+            <div className="flex flex-col items-start gap-2.5 rounded-lg border border-dashed border-border p-3">
+              <p className="text-xs text-muted-foreground">
+                No plain review has been recorded for this change.
+              </p>
+              <Button variant="outline" size="sm" disabled={starting} onClick={() => void start()}>
                 Run plain review
               </Button>
-            </>
+            </div>
           )}
         </section>
         <section
           aria-label="Vibe-sec review"
-          className="flex min-w-0 flex-col gap-2 rounded-md border p-3"
+          className={cn(
+            "flex min-w-0 flex-col gap-3.5 rounded-xl border bg-background/70 p-4",
+            reproducedFindings.length > 0 ? "border-success/40" : "border-border",
+          )}
         >
-          <h4 className="font-semibold">Vibe-sec</h4>
-          <p>State: {vibeSecState}</p>
-          <p>Executed checks: {completedChecks}</p>
+          <div className="flex flex-col gap-2 border-b border-border/70 pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-sm font-semibold text-foreground">Vibe-sec</h4>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {vibeSecState === "partial" && partialReason?.kind === "coverage_gaps_only" && (
+                  <Badge variant="secondary">All 4 stages finished · coverage gaps disclosed</Badge>
+                )}
+                <Badge
+                  variant={
+                    vibeSecState === "completed"
+                      ? "success"
+                      : vibeSecState === "partial"
+                        ? partialReason?.kind === "coverage_gaps_only"
+                          ? "info"
+                          : "warning"
+                        : vibeSecState === "failed"
+                          ? "error"
+                          : vibeSecState === "running"
+                            ? "info"
+                            : "secondary"
+                  }
+                >
+                  State: {vibeSecState}
+                </Badge>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-1.5 text-xs text-muted-foreground">
+              <span className="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 font-medium text-foreground tabular-nums">
+                Executed checks: {completedChecks}
+              </span>
+              {vibeSecDone && (
+                <span className="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 tabular-nums">
+                  Elapsed: {recordedElapsed(events, true)}
+                </span>
+              )}
+            </div>
+            {vibeSecState === "partial" && partialReason && (
+              <div
+                aria-label="Partial coverage note"
+                className={cn(
+                  "flex items-start gap-2 rounded-lg border px-3 py-2 text-xs",
+                  partialReason.kind === "coverage_gaps_only"
+                    ? "border-info/35 bg-info/8 text-foreground"
+                    : "border-warning/45 bg-warning-surface text-foreground",
+                )}
+              >
+                {partialReason.kind === "coverage_gaps_only" ? (
+                  <InfoIcon className="mt-0.5 size-3.5 shrink-0 text-info-foreground" />
+                ) : (
+                  <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0 text-warning-foreground" />
+                )}
+                <div className="flex min-w-0 flex-col gap-1.5">
+                  <p className="leading-snug">{C.partialReasonText(partialReason)}</p>
+                  {partialReason.codes.length > 0 && (
+                    <ul className="flex flex-col gap-1">
+                      {partialReason.codes.map((code) => (
+                        <li
+                          key={code}
+                          className="flex flex-wrap items-baseline gap-1.5 leading-snug"
+                        >
+                          <code className="shrink-0 rounded border border-border/70 bg-background/70 px-1.5 py-0.5 font-mono text-2xs text-muted-foreground">
+                            {code}
+                          </code>
+                          {partialCodeExplanations[code] && (
+                            <span className="text-muted-foreground">
+                              {partialCodeExplanations[code]}
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
           {showDiagrams && (
             <VibeSecPipelineDiagram
               stages={stages}
@@ -554,12 +750,17 @@ export function ComparisonView({
           )}
           <ol
             aria-label="Vibe-sec stages"
-            className={showDiagrams ? "sr-only" : "flex flex-col gap-1"}
+            className={showDiagrams ? "sr-only" : "flex flex-col gap-1.5"}
           >
             {stages.map((stage) => (
-              <li key={stage.key} className="flex flex-wrap items-center gap-1.5">
-                <span className="font-medium">{stage.label}</span>
-                <span aria-hidden>{" · "}</span>
+              <li
+                key={stage.key}
+                className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/60 bg-muted/20 px-2.5 py-1.5 text-xs"
+              >
+                <span className="font-medium text-foreground">{stage.label}</span>
+                <span aria-hidden className="text-muted-foreground">
+                  {" · "}
+                </span>
                 <Badge variant={stageVariants[stage.status]}>
                   {stage.status === "limited"
                     ? `limited (${stage.limitation ?? "unavailable"})`
@@ -567,83 +768,119 @@ export function ComparisonView({
                 </Badge>
                 {(stage.status === "done" || stage.status === "limited") && stage.detail && (
                   <>
-                    <span aria-hidden>{" · "}</span>
-                    <span>{stage.detail}</span>
+                    <span aria-hidden className="text-muted-foreground">
+                      {" · "}
+                    </span>
+                    <span className="text-muted-foreground tabular-nums">{stage.detail}</span>
                   </>
                 )}
               </li>
             ))}
           </ol>
-          <details>
-            <summary>Recorded steps ({steps.length})</summary>
+          <details className="rounded-lg border border-border/70 bg-muted/15 px-3 py-2 text-xs">
+            <summary className="cursor-pointer font-medium text-foreground">
+              Recorded steps ({steps.length})
+            </summary>
             {steps.length > 0 ? (
-              <ol aria-label="Recorded Vibe-sec steps" className="flex flex-col gap-1">
+              <ol
+                aria-label="Recorded Vibe-sec steps"
+                className="mt-2 flex flex-col gap-1 border-t border-border/60 pt-2 text-muted-foreground"
+              >
                 {steps.map((step) => (
-                  <li key={step.key}>
-                    <time dateTime={step.at}>{formatTime(step.at)}</time> · {step.label}
+                  <li key={step.key} className="tabular-nums">
+                    <time dateTime={step.at} className="font-medium text-foreground/80">
+                      {formatTime(step.at)}
+                    </time>{" "}
+                    · {step.label}
                     {step.detail ? ` · ${step.detail}` : ""}
                   </li>
                 ))}
               </ol>
             ) : (
-              <p>No recorded steps yet.</p>
+              <p className="mt-2 text-muted-foreground">No recorded steps yet.</p>
             )}
           </details>
-          <h5 className="font-semibold">Findings</h5>
-          {findings.length > 0 ? (
-            <ul aria-label="Compared findings" className="flex flex-col gap-2">
-              {findings.map((finding) => {
-                const proof = finding.reproducingTest ? inlineProof(finding.reproducingTest) : null;
-                return (
-                  <li key={finding.findingId}>
-                    <p className="flex flex-wrap items-center gap-1.5 font-medium">
-                      <Badge variant={evidenceStateVariants[finding.evidenceState]}>
-                        {finding.evidenceState}
-                      </Badge>
-                      <span>severity {finding.severity}</span>
-                    </p>
-                    <p>
-                      {findingDescriptions.get(finding.findingId)?.claim ??
-                        "Claim not recorded in the review report."}
-                    </p>
-                    {showDiagrams && finding.reproducingTest && (
-                      <ProofDiagram test={finding.reproducingTest} />
-                    )}
-                    {finding.reproducingTest && proof ? (
-                      <div className="flex flex-col gap-1">
-                        {!showDiagrams && (proof.outcomeLine || proof.testName) && (
-                          <p>
-                            {proof.outcomeLine}
-                            {proof.outcomeLine && proof.testName ? " · " : ""}
-                            {proof.testName ? `Case: ${proof.testName}` : ""}
+          <div className="flex flex-col gap-2">
+            <h5 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+              Findings
+            </h5>
+            {findings.length > 0 ? (
+              <ul aria-label="Compared findings" className="flex flex-col gap-2.5">
+                {findings.map((finding) => {
+                  const proof = finding.reproducingTest
+                    ? inlineProof(finding.reproducingTest)
+                    : null;
+                  const reproduced = isReproduced(finding);
+                  return (
+                    <li
+                      key={finding.findingId}
+                      className={cn(
+                        "flex flex-col gap-2.5 rounded-lg border p-3.5 text-xs sm:text-sm",
+                        reproduced ? "border-success/45 bg-success/5" : "border-border bg-card/60",
+                      )}
+                    >
+                      <p className="flex flex-wrap items-center gap-2 font-medium">
+                        <Badge variant={evidenceStateVariants[finding.evidenceState]}>
+                          {finding.evidenceState}
+                        </Badge>
+                        <span className="rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 text-xs text-muted-foreground">
+                          severity {finding.severity}
+                        </span>
+                      </p>
+                      <p className="leading-relaxed text-foreground/95">
+                        {findingDescriptions.get(finding.findingId)?.claim ??
+                          "Claim not recorded in the review report."}
+                      </p>
+                      {showDiagrams && finding.reproducingTest && (
+                        <ProofDiagram test={finding.reproducingTest} />
+                      )}
+                      {finding.reproducingTest && proof ? (
+                        <div className="flex flex-col gap-1.5 rounded-md border border-border/60 bg-background/60 p-2.5 text-xs">
+                          {!showDiagrams && (proof.outcomeLine || proof.testName) && (
+                            <p className="font-medium text-foreground">
+                              {proof.outcomeLine}
+                              {proof.outcomeLine && proof.testName ? " · " : ""}
+                              {proof.testName ? `Case: ${proof.testName}` : ""}
+                            </p>
+                          )}
+                          {!showDiagrams && proof.assertion && (
+                            <p className="break-words text-muted-foreground">
+                              Failing assertion:{" "}
+                              <code className="font-mono text-xs text-foreground">
+                                {proof.assertion}
+                              </code>
+                            </p>
+                          )}
+                          {!showDiagrams && proof.missing.length > 0 && (
+                            <p className="text-muted-foreground">
+                              Not recorded: {proof.missing.join("; ")}
+                            </p>
+                          )}
+                          <p className="flex flex-wrap items-center gap-1.5 text-success-foreground">
+                            <ShieldCheckIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                            <span>Proven by an executed test · </span>
+                            <a
+                              href={`#review-finding-${finding.findingId}`}
+                              className="inline-flex items-center gap-1 font-medium text-primary underline underline-offset-2 hover:opacity-80"
+                            >
+                              Open the reproducing test
+                              <ArrowRightIcon aria-hidden="true" className="size-3" />
+                            </a>
                           </p>
-                        )}
-                        {!showDiagrams && proof.assertion && (
-                          <p>
-                            Failing assertion:{" "}
-                            <code className="font-mono text-xs">{proof.assertion}</code>
-                          </p>
-                        )}
-                        {!showDiagrams && proof.missing.length > 0 && (
-                          <p>Not recorded: {proof.missing.join("; ")}</p>
-                        )}
-                        <p>
-                          Proven by an executed test ·{" "}
-                          <a href={`#review-finding-${finding.findingId}`}>
-                            Open the reproducing test
-                          </a>
+                        </div>
+                      ) : reproduced ? (
+                        <p className="text-xs text-muted-foreground">
+                          Reproducing test not recorded.
                         </p>
-                      </div>
-                    ) : isReproduced(finding) ? (
-                      <p>Reproducing test not recorded.</p>
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
-            <p>No findings recorded.</p>
-          )}
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="text-xs text-muted-foreground">No findings recorded.</p>
+            )}
+          </div>
         </section>
       </div>
     </section>

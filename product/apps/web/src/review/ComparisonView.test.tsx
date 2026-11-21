@@ -478,3 +478,70 @@ it("shows recorded flows and the before and after proof only when diagrams are r
     await act(async () => root.unmount());
   }
 });
+
+it("explains partial state honestly in the Vibe-sec comparison column", async () => {
+  const finished = baseline({ output: "### 1. A claim" });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <ComparisonView
+          client={{
+            plainBaseline: vi.fn(async () => finished),
+            startPlainBaseline: vi.fn(async () => finished),
+          }}
+          reviewId={reviewId}
+          events={[]}
+          findings={[reproduced]}
+          findingDescriptions={descriptions}
+          vibeSecState="partial"
+          partialReason={{
+            kind: "coverage_gaps_only",
+            codes: ["DIAGNOSTIC_PARTIAL", "PREPARATION_SCOPE_WITHHELD"],
+          }}
+        />,
+      ),
+    );
+    await waitForText(
+      container,
+      "Partial: all review steps finished; coverage gaps disclosed below.",
+    );
+    expect(container.textContent).toContain("All 4 stages finished · coverage gaps disclosed");
+    const note = container.querySelector('[aria-label="Partial coverage note"]')!;
+    expect(note.textContent).toContain("DIAGNOSTIC_PARTIAL");
+    expect(note.textContent).toContain(
+      "Static scanners covered JS/TS only or lacked a local advisory database.",
+    );
+    expect(note.textContent).toContain("PREPARATION_SCOPE_WITHHELD");
+
+    await act(async () =>
+      root.render(
+        <ComparisonView
+          client={{
+            plainBaseline: vi.fn(async () => finished),
+            startPlainBaseline: vi.fn(async () => finished),
+          }}
+          reviewId={reviewId}
+          events={[]}
+          findings={[]}
+          findingDescriptions={descriptions}
+          vibeSecState="partial"
+          partialReason={{
+            kind: "work_incomplete",
+            codes: ["REPORT_INCOMPLETE"],
+          }}
+        />,
+      ),
+    );
+    await waitForText(
+      container,
+      "Partial: some review work did not finish (codes: REPORT_INCOMPLETE).",
+    );
+    expect(container.querySelector('[aria-label="Partial coverage note"]')?.textContent).toContain(
+      "REPORT_INCOMPLETE",
+    );
+  } finally {
+    await act(async () => root.unmount());
+  }
+});

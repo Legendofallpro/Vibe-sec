@@ -490,42 +490,400 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     }
   };
   const setupHref = `/settings/providers?environmentId=${encodeURIComponent(client.environmentId)}`;
-  return (
-    <main className="mx-auto flex w-full min-w-0 max-w-5xl flex-col gap-6 p-6 [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto">
-      <div>
-        <h1 className="text-xl font-semibold">Reviews</h1>
-        <p>
-          Review a committed Node change or saved files.{" "}
-          <a href={setupHref}>Set up review connections and profiles</a>.
-        </p>
-        <p className="text-sm text-muted-foreground">
-          Zero findings do not certify safety. Managed execution and model interpretation are
-          separate; unavailable checks and unknown impact remain visible.
-        </p>
+  const fieldSelectClass =
+    "h-9 w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  const fieldTextareaClass =
+    "w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  const labelClass = "flex flex-col gap-1 text-xs font-medium text-muted-foreground";
+
+  const selectedReviewSection = selected && (
+    <section className="flex flex-col gap-4">
+      <div className="flex flex-col gap-3 rounded-xl border border-border bg-card/50 p-4 sm:p-5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-col gap-1">
+            <h2 className="font-mono text-sm font-semibold text-foreground sm:text-base">
+              Review {selected}
+            </h2>
+            {job && (
+              <p className="text-xs text-muted-foreground">
+                Frozen profile <span className="font-medium text-foreground">{job.profile.id}</span>{" "}
+                version {job.profile.version}; repository{" "}
+                <span className="font-mono">{job.input.repositoryId}</span>.
+              </p>
+            )}
+          </div>
+          <p
+            aria-live="polite"
+            className="shrink-0 rounded-md border border-border bg-muted/40 px-2.5 py-1 text-xs font-medium text-foreground"
+          >
+            State: {job?.state ?? "loading"}
+          </p>
+        </div>
+        {job?.partialReason && (
+          <p
+            className={
+              job.partialReason.kind === "coverage_gaps_only"
+                ? "rounded-lg border border-info/35 bg-info/8 px-3 py-2 text-xs text-foreground"
+                : "rounded-lg border border-warning/45 bg-warning-surface px-3 py-2 text-xs text-foreground"
+            }
+          >
+            {C.partialReasonText(job.partialReason)}
+          </p>
+        )}
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          {job?.input.input.kind === "committed" && (
+            <Button
+              variant={comparisonOpen ? "outline" : "default"}
+              size="sm"
+              onClick={() => setComparisonOpen((value) => !value)}
+            >
+              {comparisonOpen ? "Hide comparison" : "Compare with plain AI review"}
+            </Button>
+          )}
+          <Button variant="outline" size="sm" onClick={() => void download("markdown")}>
+            Export Markdown
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void download("json")}>
+            Export JSON
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setError("");
+              setReconnect((value) => value + 1);
+            }}
+          >
+            Reconnect progress
+          </Button>
+        </div>
+        {job && !terminalStates.has(job.state) && (
+          <form
+            aria-label="Cancel review"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const reason = text(new FormData(event.currentTarget), "reason");
+              void cancel(job.id, reason);
+            }}
+            className="flex flex-wrap items-end gap-2 border-t border-border/60 pt-3"
+          >
+            <label className="flex min-w-[14rem] flex-1 flex-col gap-1 text-xs font-medium text-muted-foreground">
+              Cancellation reason
+              <Input name="reason" required />
+            </label>
+            <Button type="submit" variant="outline" size="sm">
+              Cancel review
+            </Button>
+          </form>
+        )}
       </div>
-      {error && <p role="alert">{error}</p>}
+
+      {job?.input.input.kind === "committed" && comparisonOpen && (
+        <ComparisonView
+          key={job.id}
+          client={client}
+          reviewId={job.id}
+          events={events}
+          findings={findings}
+          findingDescriptions={findingDescriptions}
+          vibeSecState={job.state}
+          partialReason={job.partialReason}
+        />
+      )}
+
+      <section className="flex flex-col gap-3">
+        <h3 className="text-base font-semibold text-foreground">Recorded findings</h3>
+        {findings.length > 0 ? (
+          <ul aria-label="Recorded findings" className="flex flex-col gap-3">
+            {findings.map((finding) => (
+              <li
+                key={finding.findingId}
+                id={`review-finding-${finding.findingId}`}
+                className="flex flex-col gap-2 rounded-xl border border-border bg-card/50 p-4 sm:p-5"
+              >
+                <p className="text-sm font-medium text-foreground">
+                  {finding.evidenceState} · severity {finding.severity}
+                </p>
+                {findingDescriptions.has(finding.findingId) && (
+                  <>
+                    <p className="font-mono text-xs text-muted-foreground">
+                      {findingDescriptions.get(finding.findingId)?.location}
+                    </p>
+                    <p className="text-sm leading-relaxed text-foreground/95">
+                      {findingDescriptions.get(finding.findingId)?.claim}
+                    </p>
+                  </>
+                )}
+                <p className="font-mono text-xs text-muted-foreground">{finding.findingId}</p>
+                {finding.reproducingTest && (
+                  <ReproducingTestEvidence test={finding.reproducingTest} />
+                )}
+                <details className="rounded-md border border-border/70 bg-muted/15 px-3 py-2 text-xs">
+                  <summary className="cursor-pointer font-medium text-foreground">
+                    Recorded decision and evidence references
+                  </summary>
+                  <pre className="mt-2 overflow-x-auto font-mono text-xs">
+                    {JSON.stringify(finding, null, 2)}
+                  </pre>
+                </details>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <ul aria-label="Recorded findings" className="hidden" />
+        )}
+      </section>
+
+      {(reportFacts.missingWork.length > 0 ||
+        preparation ||
+        (job?.profile.securityMethod === "adapted" && coverage) ||
+        deepSecurity ||
+        deepSecurityUnavailable) && (
+        <details className="rounded-xl border border-border bg-card/30 px-4 py-3 text-xs">
+          <summary className="cursor-pointer text-sm font-medium text-foreground">
+            Coverage, security & secret preparation
+          </summary>
+          <div className="mt-3 flex flex-col gap-4 border-t border-border/60 pt-3">
+            {reportFacts.missingWork.length > 0 && (
+              <details
+                aria-label="Recorded missing work"
+                className="rounded-md border border-border/70 bg-background/60 px-3 py-2"
+              >
+                <summary className="cursor-pointer font-medium text-foreground">
+                  Recorded missing work ({reportFacts.missingWork.length})
+                </summary>
+                <ul className="mt-2 list-disc space-y-1 pl-4 text-muted-foreground">
+                  {reportFacts.missingWork.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
+            {job?.profile.securityMethod === "adapted" && coverage && (
+              <SecurityCoverage coverage={coverage} />
+            )}
+            {deepSecurity && <DeepSecurityStatus view={deepSecurity} />}
+            {deepSecurityUnavailable && !deepSecurity && (
+              <section aria-label="Deep security" className="flex flex-col gap-1">
+                <h3 className="text-sm font-semibold text-foreground">Deep security</h3>
+                <p className="text-muted-foreground">
+                  Deep security status is unavailable. No deep security attempt is shown.
+                </p>
+              </section>
+            )}
+            {preparation && (
+              <section
+                aria-label="Recorded secret preparation"
+                className="flex flex-col gap-1.5 rounded-lg border border-border/70 bg-background/60 p-3"
+              >
+                <h3 className="text-sm font-semibold text-foreground">
+                  {preparation.mode === "trusted-static-host-v1"
+                    ? "Static secret preparation · trusted host"
+                    : "Recorded secret preparation"}
+                </h3>
+                <p className="text-muted-foreground">
+                  Rule matches masked; some material withheld. Detection can miss secrets.
+                </p>
+                <p>
+                  {preparation.state === "legacy-unprepared"
+                    ? "Legacy-unprepared: no preparation was selected for this producing review."
+                    : preparation.observationIds.length === 0
+                      ? "No preparation has been recorded. This does not establish a scanner failure."
+                      : `Recorded state: ${preparation.state}. Prepared units: ${preparation.preparedUnits}; withheld units: ${preparation.withheldUnits}.`}
+                </p>
+                {job && (
+                  <p className="text-muted-foreground">
+                    Producing profile: {job.profile.id} version {job.profile.version}; execution:{" "}
+                    {preparation.executionId ?? "not recorded"}; policy:{" "}
+                    {preparation.policyDigest ?? "not recorded"}.
+                  </p>
+                )}
+                <p className="text-muted-foreground">
+                  Recorded size, format, budget and other scope limits:{" "}
+                  {preparation.limitations.join(", ") ||
+                    "See recorded observations; no additional facts recorded."}
+                </p>
+                <details className="mt-1 rounded-md border border-border/60 bg-muted/20 px-3 py-2">
+                  <summary className="cursor-pointer font-medium text-foreground">
+                    Preparation details ({preparation.observationIds.length} observations)
+                  </summary>
+                  <div className="mt-2 flex flex-col gap-1.5">
+                    {preparation.observationIds.map((id) => (
+                      <div key={id} className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-2xs text-muted-foreground">{id}</span>
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() => void showEvidence(`secret-preparation-observation-${id}`)}
+                        >
+                          Read preparation observation {id}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() => void showEvidence(`secret-preparation-view-${id}`)}
+                        >
+                          Read prepared view {id}
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              </section>
+            )}
+          </div>
+        </details>
+      )}
+
+      <details className="rounded-xl border border-border bg-card/30 px-4 py-3 text-xs">
+        <summary className="cursor-pointer text-sm font-medium text-foreground">
+          Technical diagnostics & raw evidence
+        </summary>
+        <div className="mt-3 flex flex-col gap-3 border-t border-border/60 pt-3">
+          {job && (
+            <details className="rounded-md border border-border/70 bg-background/60 px-3 py-2">
+              <summary className="cursor-pointer font-medium text-foreground">
+                Accepted routes, limits and submitted expectations
+              </summary>
+              <pre className="mt-2 overflow-x-auto font-mono text-xs">
+                {JSON.stringify({ profile: job.profile, input: job.input }, null, 2)}
+              </pre>
+            </details>
+          )}
+          <details className="rounded-md border border-border/70 bg-background/60 px-3 py-2">
+            <summary className="cursor-pointer font-medium text-foreground">
+              Recorded review progress ({events.length} events)
+            </summary>
+            <ol
+              aria-label="Recorded review progress"
+              className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2"
+            >
+              {events.map((event) => (
+                <li key={event.sequence} className="flex flex-col gap-1">
+                  <span className="font-medium text-foreground">
+                    {event.sequence}. {event.type}
+                  </span>
+                  <pre className="overflow-x-auto rounded border border-border/60 bg-muted/20 p-2 font-mono text-xs">
+                    {JSON.stringify(event.payload, null, 2)}
+                  </pre>
+                  {typeof event.payload.resultArtifactId === "string" && (
+                    <div>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        onClick={() => void showEvidence(String(event.payload.resultArtifactId))}
+                      >
+                        Read result {event.payload.resultArtifactId}
+                      </Button>
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </details>
+          <form
+            aria-label="Read evidence"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void showEvidence(text(new FormData(event.currentTarget), "artifactId"));
+            }}
+            className="flex flex-wrap items-end gap-2 rounded-md border border-border/70 bg-background/60 p-3"
+          >
+            <label className="flex min-w-[14rem] flex-1 flex-col gap-1 text-xs font-medium text-muted-foreground">
+              Recorded artifact ID
+              <Input name="artifactId" required />
+            </label>
+            <Button type="submit" variant="outline" size="sm">
+              Read evidence
+            </Button>
+          </form>
+          {artifact && (
+            <pre
+              aria-label="Authorized evidence"
+              className="overflow-x-auto rounded-md border border-border bg-muted/20 p-3 font-mono text-xs"
+            >
+              {JSON.stringify(artifact, null, 2)}
+            </pre>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => void download("json", "prepared-view-v1")}
+            >
+              Export prepared view JSON
+            </Button>
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => void download("markdown", "prepared-view-v1")}
+            >
+              Export prepared view Markdown
+            </Button>
+          </div>
+          {report && (
+            <details className="rounded-md border border-border/70 bg-background/60 px-3 py-2">
+              <summary className="cursor-pointer font-medium text-foreground">
+                Provider execution details
+              </summary>
+              <ProviderAttemptSummary report={report} />
+            </details>
+          )}
+        </div>
+      </details>
+
+      {displayedReport && (
+        <article
+          aria-label="Recorded report"
+          className="rounded-xl border border-border bg-card/40 p-4 sm:p-5"
+        >
+          {displayedReport.format === "markdown" ? (
+            <ReviewMarkdown>{displayedReport.content}</ReviewMarkdown>
+          ) : (
+            <details>
+              <summary className="cursor-pointer text-sm font-medium text-foreground">
+                Full recorded report (JSON)
+              </summary>
+              <pre className="mt-2 overflow-x-auto font-mono text-xs">
+                {displayedReport.content}
+              </pre>
+            </details>
+          )}
+        </article>
+      )}
+    </section>
+  );
+
+  const createReviewSection = (
+    <details
+      open={!selected}
+      className="rounded-xl border border-border bg-card/40 px-4 py-3 sm:px-5 sm:py-4"
+    >
+      <summary className="cursor-pointer text-sm font-semibold text-foreground">
+        Create review
+      </summary>
       <form
         aria-label="Create review"
         onSubmit={(event) => {
           event.preventDefault();
           void submit(event.currentTarget);
         }}
-        className="flex flex-col gap-3"
+        className="mt-3 flex flex-col gap-3 border-t border-border/60 pt-3"
       >
         <fieldset disabled={busy || retained} className="grid gap-3 sm:grid-cols-2">
-          <label>
+          <label className={labelClass}>
             Registered repository ID
             <Input name="repositoryId" required />
           </label>
-          <label>
+          <label className={labelClass}>
             Target profile ID (optional)
             <Input name="targetProfileId" />
-            <span>
+            <span className="font-normal text-muted-foreground">
               Use a saved target profile for this repository. Targets are not started by creating a
               review.
             </span>
           </label>
-          <label>
+          <label className={labelClass}>
             Saved profile ID
             <Input
               name="profileId"
@@ -536,7 +894,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
               }}
             />
           </label>
-          <label>
+          <label className={labelClass}>
             Profile version
             <Input
               name="profileVersion"
@@ -550,55 +908,48 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
               }}
             />
           </label>
-          <label>
+          <label className={labelClass}>
             Mode
-            <select name="mode" defaultValue="detailed">
+            <select name="mode" defaultValue="detailed" className={fieldSelectClass}>
               <option value="detailed">Detailed · up to 15 minutes / 24 model requests</option>
               <option value="automatic">Automatic · up to 90 seconds / 6 model requests</option>
             </select>
           </label>
-          <label>
+          <label className={labelClass}>
             Input
-            <select name="kind" defaultValue="committed">
+            <select name="kind" defaultValue="committed" className={fieldSelectClass}>
               <option value="committed">Committed change</option>
               <option value="saved">Saved files · historical continuity unavailable</option>
             </select>
           </label>
-          <label>
+          <label className={labelClass}>
             Base ref
             <Input name="baseRef" required />
           </label>
-          <label>
+          <label className={labelClass}>
             Submitted ref
             <Input name="headRef" />
           </label>
-          <label>
+          <label className={labelClass}>
             Registered document source ID (optional)
             <Input name="sourceId" />
           </label>
-          <label>
+          <div className="hidden sm:block" />
+          <label className={labelClass}>
             Literal manual expectation (optional)
-            <textarea name="manual" rows={3} />
+            <textarea name="manual" rows={3} className={fieldTextareaClass} />
           </label>
-          <label>
+          <label className={labelClass}>
             Excluded relative paths, one per line
-            <textarea name="exclusions" rows={3} />
+            <textarea name="exclusions" rows={3} className={fieldTextareaClass} />
           </label>
         </fieldset>
-        <Button
-          type="button"
-          variant="outline"
-          disabled={busy || retained}
-          onClick={(event) => {
-            const form = event.currentTarget.form;
-            if (form) void loadProfile(form);
-          }}
-        >
-          Load saved profile
-        </Button>
         {startProfile && (
-          <section aria-label="Selected saved profile">
-            <p>
+          <section
+            aria-label="Selected saved profile"
+            className="flex flex-col gap-1 rounded-lg border border-border/70 bg-muted/20 p-3 text-xs"
+          >
+            <p className="font-medium text-foreground">
               Selected environment {client.environmentId} · profile {startProfile.profile.id}{" "}
               version {startProfile.profile.version}
             </p>
@@ -607,7 +958,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
                 route.nativeContract === "native-trusted-host-v1" ||
                 route.fallback?.nativeContract === "native-trusted-host-v1",
             ) && (
-              <p>
+              <p className="text-muted-foreground">
                 Trusted host v1 · runtime, model and role are rechecked when the review starts.
                 Internal requests, cost and detached-process stop unknown. Host and administrator
                 settings trusted; managed execution is separate.
@@ -628,15 +979,26 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
                 return `${assigned.connectionId} · ${assigned.model} · ${assigned.nativeContract === "native-trusted-host-v1" ? "Trusted host v1" : native?.contract === "fixed-policy-v1" ? "Fixed policy v1 · unavailable" : "original contract"} · ${native?.contract === "native-trusted-host-v1" ? native.providerInstanceId : ""} · compatibility: ${compatibility}${connection?.kind === "t3-provider" ? ` · instance ${native?.contract === "native-trusted-host-v1" ? native.providerInstanceId : "unavailable"} · ${connection.availability.code}: ${connection.availability.message}` : ""}`;
               };
               return (
-                <p key={role}>
-                  {role}: {describe(route)}; fallback:{" "}
-                  {route.fallback ? describe(route.fallback) : "None"}
+                <p key={role} className="text-muted-foreground">
+                  <span className="font-medium text-foreground">{role}:</span> {describe(route)};
+                  fallback: {route.fallback ? describe(route.fallback) : "None"}
                 </p>
               );
             })}
           </section>
         )}
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy || retained}
+            onClick={(event) => {
+              const form = event.currentTarget.form;
+              if (form) void loadProfile(form);
+            }}
+          >
+            Load saved profile
+          </Button>
           <Button type="submit" disabled={busy}>
             {retained ? "Retry original Create" : "Create review"}
           </Button>
@@ -656,25 +1018,46 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           )}
         </div>
         {retained && (
-          <p>
+          <p className="text-xs text-muted-foreground">
             The complete prepared document, commits and Create key are retained in this page for
             retry. Keep this page open until the server acknowledges it.
           </p>
         )}
       </form>
-      <section>
-        <h2 className="font-semibold">Review history</h2>
-        <Button variant="outline" onClick={() => void refreshHistory()}>
-          Refresh history
-        </Button>
-        <ul>
+    </details>
+  );
+
+  const historySection = (
+    <details
+      open={!selected}
+      className="rounded-xl border border-border bg-card/40 px-4 py-3 sm:px-5 sm:py-4"
+    >
+      <summary className="cursor-pointer text-sm font-semibold text-foreground">
+        Review history ({history.jobs.length})
+      </summary>
+      <section className="mt-3 flex flex-col gap-3 border-t border-border/60 pt-3">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-foreground">Review history</h2>
+          <Button variant="outline" size="xs" onClick={() => void refreshHistory()}>
+            Refresh history
+          </Button>
+        </div>
+        <ul className="divide-y divide-border/60 rounded-lg border border-border/70 bg-background/60">
           {history.jobs.map((item) => (
-            <li key={item.id}>
-              <button type="button" onClick={() => setSelected(item.id)}>
+            <li
+              key={item.id}
+              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+            >
+              <button
+                type="button"
+                onClick={() => setSelected(item.id)}
+                className="text-left font-mono text-foreground hover:underline"
+              >
                 {item.id} · {item.state} · {item.input.repositoryId}
               </button>
               <a
                 href={`/reviews/${encodeURIComponent(item.id)}?environmentId=${encodeURIComponent(client.environmentId)}`}
+                className="shrink-0 font-medium text-primary underline underline-offset-2 hover:opacity-80"
               >
                 Open review
               </a>
@@ -682,244 +1065,54 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           ))}
         </ul>
         {history.nextCursor && (
-          <Button variant="outline" onClick={() => void moreHistory()}>
-            More reviews
-          </Button>
-        )}
-      </section>
-      {selected && (
-        <section className="flex flex-col gap-3">
-          <h2 className="font-semibold">Review {selected}</h2>
-          <p aria-live="polite">State: {job?.state ?? "loading"}</p>
-          {job?.input.input.kind === "committed" && (
-            <div className="flex w-full min-w-0 flex-col gap-3">
-              <div>
-                <Button variant="outline" onClick={() => setComparisonOpen((value) => !value)}>
-                  {comparisonOpen ? "Hide comparison" : "Compare with plain AI review"}
-                </Button>
-              </div>
-              {comparisonOpen && (
-                <ComparisonView
-                  key={job.id}
-                  client={client}
-                  reviewId={job.id}
-                  events={events}
-                  findings={findings}
-                  findingDescriptions={findingDescriptions}
-                  vibeSecState={job.state}
-                />
-              )}
-            </div>
-          )}
-          {job?.partialReason && <p>{C.partialReasonText(job.partialReason)}</p>}
-          {reportFacts.missingWork.length > 0 && (
-            <details aria-label="Recorded missing work">
-              <summary>Recorded missing work ({reportFacts.missingWork.length})</summary>
-              <ul>
-                {reportFacts.missingWork.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-            </details>
-          )}
-          <Button
-            variant="outline"
-            onClick={() => {
-              setError("");
-              setReconnect((value) => value + 1);
-            }}
-          >
-            Reconnect progress
-          </Button>
-          {job && (
-            <>
-              <p>
-                Frozen profile {job.profile.id} version {job.profile.version}; repository{" "}
-                {job.input.repositoryId}.
-              </p>
-              {preparation && (
-                <section aria-label="Recorded secret preparation">
-                  <h3>
-                    {preparation.mode === "trusted-static-host-v1"
-                      ? "Static secret preparation · trusted host"
-                      : "Recorded secret preparation"}
-                  </h3>
-                  <p>Rule matches masked; some material withheld. Detection can miss secrets.</p>
-                  <p>
-                    {preparation.state === "legacy-unprepared"
-                      ? "Legacy-unprepared: no preparation was selected for this producing review."
-                      : preparation.observationIds.length === 0
-                        ? "No preparation has been recorded. This does not establish a scanner failure."
-                        : `Recorded state: ${preparation.state}. Prepared units: ${preparation.preparedUnits}; withheld units: ${preparation.withheldUnits}.`}
-                  </p>
-                  <p>
-                    Producing profile: {job.profile.id} version {job.profile.version}; execution:{" "}
-                    {preparation.executionId ?? "not recorded"}; policy:{" "}
-                    {preparation.policyDigest ?? "not recorded"}.
-                  </p>
-                  <p>
-                    Recorded size, format, budget and other scope limits:{" "}
-                    {preparation.limitations.join(", ") ||
-                      "See recorded observations; no additional facts recorded."}
-                  </p>
-                  <details>
-                    <summary>
-                      Preparation details ({preparation.observationIds.length} observations)
-                    </summary>
-                    {preparation.observationIds.map((id) => (
-                      <div key={id}>
-                        <span>{id}</span>
-                        <Button
-                          variant="outline"
-                          onClick={() => void showEvidence(`secret-preparation-observation-${id}`)}
-                        >
-                          Read preparation observation {id}
-                        </Button>
-                        <Button
-                          variant="outline"
-                          onClick={() => void showEvidence(`secret-preparation-view-${id}`)}
-                        >
-                          Read prepared view {id}
-                        </Button>
-                      </div>
-                    ))}
-                  </details>
-                </section>
-              )}
-              <details>
-                <summary>Accepted routes, limits and submitted expectations</summary>
-                <pre>{JSON.stringify({ profile: job.profile, input: job.input }, null, 2)}</pre>
-              </details>
-            </>
-          )}
-          {job && !terminalStates.has(job.state) && (
-            <form
-              aria-label="Cancel review"
-              onSubmit={(event) => {
-                event.preventDefault();
-                const reason = text(new FormData(event.currentTarget), "reason");
-                void cancel(job.id, reason);
-              }}
-            >
-              <label>
-                Cancellation reason
-                <Input name="reason" required />
-              </label>
-              <Button type="submit" variant="outline">
-                Cancel review
-              </Button>
-            </form>
-          )}
-          <details>
-            <summary>Recorded review progress ({events.length} events)</summary>
-            <ol aria-label="Recorded review progress">
-              {events.map((event) => (
-                <li key={event.sequence}>
-                  {event.sequence}. {event.type}
-                  <pre>{JSON.stringify(event.payload, null, 2)}</pre>
-                  {typeof event.payload.resultArtifactId === "string" && (
-                    <Button
-                      variant="outline"
-                      onClick={() => void showEvidence(String(event.payload.resultArtifactId))}
-                    >
-                      Read result {event.payload.resultArtifactId}
-                    </Button>
-                  )}
-                </li>
-              ))}
-            </ol>
-          </details>
-          <h3 className="font-semibold">Recorded findings</h3>
-          <ul aria-label="Recorded findings">
-            {findings.map((finding) => (
-              <li
-                key={finding.findingId}
-                id={`review-finding-${finding.findingId}`}
-                className="mb-3 rounded-md border p-3"
-              >
-                <p className="font-medium">
-                  {finding.evidenceState} · severity {finding.severity}
-                </p>
-                {findingDescriptions.has(finding.findingId) && (
-                  <>
-                    <p className="text-sm text-muted-foreground">
-                      {findingDescriptions.get(finding.findingId)?.location}
-                    </p>
-                    <p className="my-2">{findingDescriptions.get(finding.findingId)?.claim}</p>
-                  </>
-                )}
-                <p className="text-sm text-muted-foreground">{finding.findingId}</p>
-                {finding.reproducingTest && (
-                  <ReproducingTestEvidence test={finding.reproducingTest} />
-                )}
-                <details>
-                  <summary>Recorded decision and evidence references</summary>
-                  <pre>{JSON.stringify(finding, null, 2)}</pre>
-                </details>
-              </li>
-            ))}
-          </ul>
-          {job?.profile.securityMethod === "adapted" && coverage && (
-            <SecurityCoverage coverage={coverage} />
-          )}
-          {deepSecurity && <DeepSecurityStatus view={deepSecurity} />}
-          {deepSecurityUnavailable && !deepSecurity && (
-            <section aria-label="Deep security">
-              <h3>Deep security</h3>
-              <p>Deep security status is unavailable. No deep security attempt is shown.</p>
-            </section>
-          )}
-          <form
-            aria-label="Read evidence"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void showEvidence(text(new FormData(event.currentTarget), "artifactId"));
-            }}
-          >
-            <label>
-              Recorded artifact ID
-              <Input name="artifactId" required />
-            </label>
-            <Button type="submit" variant="outline">
-              Read evidence
-            </Button>
-          </form>
-          {artifact && (
-            <pre aria-label="Authorized evidence">{JSON.stringify(artifact, null, 2)}</pre>
-          )}
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" onClick={() => void download("json", "prepared-view-v1")}>
-              Export prepared view JSON
-            </Button>
-            <Button variant="outline" onClick={() => void download("markdown", "prepared-view-v1")}>
-              Export prepared view Markdown
-            </Button>
-            <Button variant="outline" onClick={() => void download("json")}>
-              Export JSON
-            </Button>
-            <Button variant="outline" onClick={() => void download("markdown")}>
-              Export Markdown
+          <div>
+            <Button variant="outline" size="xs" onClick={() => void moreHistory()}>
+              More reviews
             </Button>
           </div>
-          {report && (
-            <details>
-              <summary>Provider execution details</summary>
-              <ProviderAttemptSummary report={report} />
-            </details>
-          )}
-          {displayedReport && (
-            <article aria-label="Recorded report">
-              {displayedReport.format === "markdown" ? (
-                <ReviewMarkdown>{displayedReport.content}</ReviewMarkdown>
-              ) : (
-                <details>
-                  <summary>Full recorded report (JSON)</summary>
-                  <pre>{displayedReport.content}</pre>
-                </details>
-              )}
-            </article>
-          )}
-        </section>
+        )}
+      </section>
+    </details>
+  );
+
+  return (
+    <main className="mx-auto flex w-full min-w-0 max-w-6xl flex-col gap-5 p-6 [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto">
+      <div className="flex flex-col gap-1">
+        <h1 className="text-xl font-semibold tracking-tight text-foreground">Reviews</h1>
+        <p className="text-sm text-foreground/90">
+          Review a committed Node change or saved files.{" "}
+          <a
+            href={setupHref}
+            className="font-medium text-primary underline underline-offset-2 hover:opacity-80"
+          >
+            Set up review connections and profiles
+          </a>
+          .
+        </p>
+        <p className="text-xs text-muted-foreground">
+          Zero findings do not certify safety. Managed execution and model interpretation are
+          separate; unavailable checks and unknown impact remain visible.
+        </p>
+      </div>
+      {error && (
+        <p
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
+        >
+          {error}
+        </p>
+      )}
+      {selected ? (
+        <>
+          {selectedReviewSection}
+          {historySection}
+          {createReviewSection}
+        </>
+      ) : (
+        <>
+          {createReviewSection}
+          {historySection}
+        </>
       )}
     </main>
   );
@@ -940,26 +1133,29 @@ export function ConnectedReviewPage({
   );
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto">
-      <label className="block px-6 pt-6">
-        Review environment
-        <select
-          value={environmentId ?? ""}
-          onChange={(event) =>
-            void navigate({
-              href: `${reviewId ? `/reviews/${encodeURIComponent(reviewId)}` : "/reviews"}?environmentId=${encodeURIComponent(event.target.value)}`,
-            })
-          }
-        >
-          <option value="" disabled>
-            Select an environment
-          </option>
-          {environments.map((environment) => (
-            <option key={environment.environmentId} value={environment.environmentId}>
-              {environment.label}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-card/30 px-6 py-2.5">
+        <label className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+          <span>Review environment</span>
+          <select
+            value={environmentId ?? ""}
+            onChange={(event) =>
+              void navigate({
+                href: `${reviewId ? `/reviews/${encodeURIComponent(reviewId)}` : "/reviews"}?environmentId=${encodeURIComponent(event.target.value)}`,
+              })
+            }
+            className="rounded-md border border-input bg-background px-2.5 py-1 text-xs font-medium text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <option value="" disabled>
+              Select an environment
             </option>
-          ))}
-        </select>
-      </label>
+            {environments.map((environment) => (
+              <option key={environment.environmentId} value={environment.environmentId}>
+                {environment.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
       {client ? (
         <ReviewPage
           key={client.environmentId}
@@ -967,7 +1163,9 @@ export function ConnectedReviewPage({
           {...(reviewId ? { reviewId } : {})}
         />
       ) : (
-        <p>Connect and select an environment to use Reviews.</p>
+        <p className="p-6 text-sm text-muted-foreground">
+          Connect and select an environment to use Reviews.
+        </p>
       )}
     </div>
   );
