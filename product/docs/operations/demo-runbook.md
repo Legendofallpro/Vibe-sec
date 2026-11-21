@@ -1,6 +1,6 @@
 # Review demo runbook
 
-Prepare and run the review demo in a live T3 Code environment. Work from
+Prepare and run the review demo in a live Vibe-sec environment. Work from
 `product/`. The presenter opens a fixture repository generated from this
 checkout's scenario data, then starts a detailed committed review with a local
 OpenCode Go DeepSeek model. Use an environment where you have owner access;
@@ -83,13 +83,22 @@ over different denominators, so they are not a comparison of detection rates.
 - [ ] The demo profile is saved with **Adapted · security coverage**, the exact
       model, the four roles and the detailed limits. Its profile ID and version
       are written down.
-- [ ] A backup adapted run exists on `hidden-defect`, created once with the
-      on-stage flow. Keep its review URL
-      (`/reviews/<review-id>?environmentId=<environment-id>`) and its Markdown
-      export. If the live run fails, open that URL and say it is a recorded
-      earlier run.
-- [ ] A plain recording exists for the same fixture and commits, so the plain
-      side can be shown without a live call.
+- [ ] A backup adapted run exists on `playground` (`audience/any-authenticated`)
+      or `hidden-defect`, created once with the on-stage flow and finished as
+      `State: completed` (pre-recorded playground fallback:
+      `/reviews/39c3fb55-ee1a-4d6c-8556-553f448338ca?environmentId=43838090-2619-4a2c-8364-24f3c0ba79ad`,
+      repository `repository-cb111b1b-3b47-4710-9181-c20b5feb3ce6`, profile
+      `demo-deepseek-adapted` version `1`, base ref
+      `a1b988352399a1e3281950db4dfc66631651376b`, submitted ref
+      `b86b30b53d607c3ec0936fa591e5e0dfd27413f2`, source `requirements`). Keep
+      its review URL (`/reviews/<review-id>?environmentId=<environment-id>`) and
+      its Markdown export. If the live run fails, open that URL and say it is a
+      recorded earlier run.
+- [ ] A plain recording exists for the same fixture and commits (either via
+      **Compare with plain AI review → Run plain review** on the review page,
+      persisted under `.t3/userdata/review-plain-baselines/<review-id>.json`, or
+      via `demo-plain-review.ts`), so the plain side can be shown without a live
+      call.
 - [ ] The app or server is restarted immediately before the demo. A review whose
       remote stop was never confirmed keeps its capacity reserved until restart.
 - [ ] After pairing the browser, open Settings → Review setup → Grant current
@@ -183,7 +192,7 @@ commit as **Base ref**, the audience commit as **Submitted ref**, and register
 
 ### Register the scenario and save the profile
 
-1. Open each fixture repository you will review as a project in T3 Code, so it
+1. Open each fixture repository you will review as a project in Vibe-sec, so it
    appears in the review registration list.
 2. In **Settings → Providers**, enable the local OpenCode instance, point it at
    the OpenCode `2.2.6` binary and sign in. Use **Refresh provider status** and
@@ -222,7 +231,10 @@ take up to 15. Keep the review ID.
 
 ### 2. Show the plain review while it runs
 
-Run the plain review over the same fixture and commits. It executes no check;
+On the open review page, click **Compare with plain AI review** and **Run plain
+review** (and toggle **Show diagrams**) to run and display the plain baseline
+side by side with the live Vibe-sec review. You can also run the plain review
+from the CLI over the same fixture and commits. It executes no check;
 the prompt gives the model the diff and the changed files' full text.
 
 ```sh
