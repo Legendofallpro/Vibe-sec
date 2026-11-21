@@ -31,6 +31,7 @@ function readReportFacts(report: C.ReviewExport | null) {
   const facts = {
     descriptions: new Map<string, { claim: string; location: string }>(),
     missingWork: [] as string[],
+    narrative: [] as string[],
   };
   if (report?.format !== "json") return facts;
   try {
@@ -39,6 +40,10 @@ function readReportFacts(report: C.ReviewExport | null) {
     const body = isReportObject(decoded.report) ? decoded.report : decoded;
     if (Array.isArray(body.missingWork))
       facts.missingWork = body.missingWork.filter(
+        (entry): entry is string => typeof entry === "string",
+      );
+    if (Array.isArray(body.narrative))
+      facts.narrative = body.narrative.filter(
         (entry): entry is string => typeof entry === "string",
       );
     if (!Array.isArray(body.findings)) return facts;
@@ -593,26 +598,55 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
 
       <section className="flex flex-col gap-3">
         <h3 className="text-base font-semibold text-foreground">Recorded findings</h3>
+        {reportFacts.narrative.length > 0 && (
+          <div className="flex flex-col gap-2 rounded-xl border border-border/80 bg-card/40 p-4 text-xs leading-relaxed text-foreground/90 sm:text-sm">
+            <p className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+              Report synthesis
+            </p>
+            {reportFacts.narrative.map((paragraph) => (
+              <p key={paragraph}>{paragraph}</p>
+            ))}
+          </div>
+        )}
         {findings.length > 0 ? (
           <ul aria-label="Recorded findings" className="flex flex-col gap-3">
-            {findings.map((finding) => (
+            {findings.map((finding, index) => (
               <li
                 key={finding.findingId}
                 id={`review-finding-${finding.findingId}`}
-                className="flex flex-col gap-2 rounded-xl border border-border bg-card/50 p-4 sm:p-5"
+                className="flex flex-col gap-2.5 rounded-xl border border-border bg-card/50 p-4 sm:p-5"
               >
-                <p className="text-sm font-medium text-foreground">
-                  {finding.evidenceState} · severity {finding.severity}
-                </p>
-                {findingDescriptions.has(finding.findingId) && (
-                  <>
-                    <p className="font-mono text-xs text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm font-semibold text-foreground">
+                    {finding.evidenceState} · severity {finding.severity}
+                  </p>
+                  {findingDescriptions.get(finding.findingId)?.location && (
+                    <code className="rounded border border-border/70 bg-background/80 px-1.5 py-0.5 font-mono text-xs text-foreground">
                       {findingDescriptions.get(finding.findingId)?.location}
-                    </p>
-                    <p className="text-sm leading-relaxed text-foreground/95">
-                      {findingDescriptions.get(finding.findingId)?.claim}
-                    </p>
-                  </>
+                    </code>
+                  )}
+                  {finding.requirementIds.map((reqId) => (
+                    <span
+                      key={reqId}
+                      className="rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-xs text-foreground/90"
+                    >
+                      {reqId}
+                    </span>
+                  ))}
+                  <span className="rounded border border-border/60 bg-muted/25 px-1.5 py-0.5 text-xs text-muted-foreground">
+                    #{index + 1} · {finding.type.replaceAll("_", " ")}
+                  </span>
+                </div>
+                {findingDescriptions.has(finding.findingId) && (
+                  <p className="text-sm leading-relaxed text-foreground/95">
+                    {findingDescriptions.get(finding.findingId)?.claim}
+                  </p>
+                )}
+                {finding.narrowedClaim?.text && (
+                  <div className="rounded-lg border border-success/35 bg-success/8 px-3 py-2 text-xs leading-relaxed text-foreground/90 sm:text-sm">
+                    <span className="font-semibold text-success-foreground">Verified scope: </span>
+                    {finding.narrowedClaim.text}
+                  </div>
                 )}
                 <p className="font-mono text-xs text-muted-foreground">{finding.findingId}</p>
                 {finding.reproducingTest && (

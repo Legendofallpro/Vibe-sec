@@ -695,6 +695,12 @@ export function ComparisonView({
                 Executed checks: {completedChecks}
               </span>
               {vibeSecDone && (
+                <span className="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 font-medium text-foreground tabular-nums">
+                  {plural(findings.length, "recorded finding")}
+                  {reproducedFindings.length > 0 ? ` (${reproducedFindings.length} proven)` : ""}
+                </span>
+              )}
+              {vibeSecDone && (
                 <span className="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 tabular-nums">
                   Elapsed: {recordedElapsed(events, true)}
                 </span>
@@ -738,6 +744,123 @@ export function ComparisonView({
                   )}
                 </div>
               </div>
+            )}
+          </div>
+          <div className="flex flex-col gap-2">
+            <h5 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+              Findings
+            </h5>
+            {findings.length > 0 ? (
+              <ul aria-label="Compared findings" className="flex flex-col gap-2.5">
+                {findings.map((finding, index) => {
+                  const proof = finding.reproducingTest
+                    ? inlineProof(finding.reproducingTest)
+                    : null;
+                  const reproduced = isReproduced(finding);
+                  const description = findingDescriptions.get(finding.findingId);
+                  return (
+                    <li
+                      key={finding.findingId}
+                      className={cn(
+                        "flex flex-col gap-2.5 rounded-lg border p-3.5 text-xs sm:text-sm",
+                        reproduced ? "border-success/45 bg-success/5" : "border-border bg-card/60",
+                      )}
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                        <Badge variant={evidenceStateVariants[finding.evidenceState]}>
+                          {finding.evidenceState}
+                        </Badge>
+                        <span
+                          className={cn(
+                            "rounded border px-1.5 py-0.5 text-xs font-semibold",
+                            finding.severity === "high"
+                              ? "border-destructive/45 bg-destructive/12 text-destructive-foreground"
+                              : "border-border/70 bg-muted/40 text-muted-foreground",
+                          )}
+                        >
+                          severity {finding.severity}
+                        </span>
+                        {description?.location && (
+                          <code className="rounded border border-border/70 bg-background/80 px-1.5 py-0.5 font-mono text-xs text-foreground">
+                            {description.location}
+                          </code>
+                        )}
+                        {finding.requirementIds.map((reqId) => (
+                          <span
+                            key={reqId}
+                            className="rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-2xs text-foreground/90"
+                          >
+                            {reqId}
+                          </span>
+                        ))}
+                        <span className="rounded border border-border/60 bg-muted/25 px-1.5 py-0.5 text-2xs text-muted-foreground">
+                          #{index + 1} · {finding.type.replaceAll("_", " ")}
+                        </span>
+                      </div>
+                      <p className="leading-relaxed text-foreground/95">
+                        {description?.claim ?? "Claim not recorded in the review report."}
+                      </p>
+                      {finding.narrowedClaim?.text && (
+                        <div className="rounded-md border border-success/35 bg-success/8 px-2.5 py-2 text-xs leading-relaxed text-foreground/90">
+                          <span className="font-semibold text-success-foreground">
+                            Verified scope:{" "}
+                          </span>
+                          {finding.narrowedClaim.text}
+                        </div>
+                      )}
+                      {showDiagrams && finding.reproducingTest && (
+                        <ProofDiagram test={finding.reproducingTest} />
+                      )}
+                      {finding.reproducingTest && proof ? (
+                        <div className="flex flex-col gap-1.5 rounded-md border border-border/60 bg-background/60 p-2.5 text-xs">
+                          {!showDiagrams && (proof.outcomeLine || proof.testName) && (
+                            <p className="font-medium text-foreground">
+                              {proof.outcomeLine}
+                              {proof.outcomeLine && proof.testName ? " · " : ""}
+                              {proof.testName ? `Case: ${proof.testName}` : ""}
+                            </p>
+                          )}
+                          {!showDiagrams && proof.assertion && (
+                            <p className="break-words text-muted-foreground">
+                              Failing assertion:{" "}
+                              <code className="font-mono text-xs text-foreground">
+                                {proof.assertion}
+                              </code>
+                            </p>
+                          )}
+                          {!showDiagrams && proof.missing.length > 0 && (
+                            <p className="text-muted-foreground">
+                              Not recorded: {proof.missing.join("; ")}
+                            </p>
+                          )}
+                          <p className="flex flex-wrap items-center gap-1.5 text-success-foreground">
+                            <ShieldCheckIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                            <span>Proven by an executed test · </span>
+                            <a
+                              href={`#review-finding-${finding.findingId}`}
+                              className="inline-flex items-center gap-1 font-medium text-primary underline underline-offset-2 hover:opacity-80"
+                            >
+                              Open the reproducing test
+                              <ArrowRightIcon aria-hidden="true" className="size-3" />
+                            </a>
+                          </p>
+                        </div>
+                      ) : reproduced ? (
+                        <p className="text-xs text-muted-foreground">
+                          Reproducing test not recorded.
+                        </p>
+                      ) : null}
+                      {finding.limitations.length > 0 && !reproduced && (
+                        <p className="text-2xs text-muted-foreground">
+                          Why inconclusive: {finding.limitations.join(" ")}
+                        </p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <p className="text-xs text-muted-foreground">No findings recorded.</p>
             )}
           </div>
           {showDiagrams && (
@@ -800,87 +923,6 @@ export function ComparisonView({
               <p className="mt-2 text-muted-foreground">No recorded steps yet.</p>
             )}
           </details>
-          <div className="flex flex-col gap-2">
-            <h5 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-              Findings
-            </h5>
-            {findings.length > 0 ? (
-              <ul aria-label="Compared findings" className="flex flex-col gap-2.5">
-                {findings.map((finding) => {
-                  const proof = finding.reproducingTest
-                    ? inlineProof(finding.reproducingTest)
-                    : null;
-                  const reproduced = isReproduced(finding);
-                  return (
-                    <li
-                      key={finding.findingId}
-                      className={cn(
-                        "flex flex-col gap-2.5 rounded-lg border p-3.5 text-xs sm:text-sm",
-                        reproduced ? "border-success/45 bg-success/5" : "border-border bg-card/60",
-                      )}
-                    >
-                      <p className="flex flex-wrap items-center gap-2 font-medium">
-                        <Badge variant={evidenceStateVariants[finding.evidenceState]}>
-                          {finding.evidenceState}
-                        </Badge>
-                        <span className="rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 text-xs text-muted-foreground">
-                          severity {finding.severity}
-                        </span>
-                      </p>
-                      <p className="leading-relaxed text-foreground/95">
-                        {findingDescriptions.get(finding.findingId)?.claim ??
-                          "Claim not recorded in the review report."}
-                      </p>
-                      {showDiagrams && finding.reproducingTest && (
-                        <ProofDiagram test={finding.reproducingTest} />
-                      )}
-                      {finding.reproducingTest && proof ? (
-                        <div className="flex flex-col gap-1.5 rounded-md border border-border/60 bg-background/60 p-2.5 text-xs">
-                          {!showDiagrams && (proof.outcomeLine || proof.testName) && (
-                            <p className="font-medium text-foreground">
-                              {proof.outcomeLine}
-                              {proof.outcomeLine && proof.testName ? " · " : ""}
-                              {proof.testName ? `Case: ${proof.testName}` : ""}
-                            </p>
-                          )}
-                          {!showDiagrams && proof.assertion && (
-                            <p className="break-words text-muted-foreground">
-                              Failing assertion:{" "}
-                              <code className="font-mono text-xs text-foreground">
-                                {proof.assertion}
-                              </code>
-                            </p>
-                          )}
-                          {!showDiagrams && proof.missing.length > 0 && (
-                            <p className="text-muted-foreground">
-                              Not recorded: {proof.missing.join("; ")}
-                            </p>
-                          )}
-                          <p className="flex flex-wrap items-center gap-1.5 text-success-foreground">
-                            <ShieldCheckIcon aria-hidden="true" className="size-3.5 shrink-0" />
-                            <span>Proven by an executed test · </span>
-                            <a
-                              href={`#review-finding-${finding.findingId}`}
-                              className="inline-flex items-center gap-1 font-medium text-primary underline underline-offset-2 hover:opacity-80"
-                            >
-                              Open the reproducing test
-                              <ArrowRightIcon aria-hidden="true" className="size-3" />
-                            </a>
-                          </p>
-                        </div>
-                      ) : reproduced ? (
-                        <p className="text-xs text-muted-foreground">
-                          Reproducing test not recorded.
-                        </p>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            ) : (
-              <p className="text-xs text-muted-foreground">No findings recorded.</p>
-            )}
-          </div>
         </section>
       </div>
     </section>
