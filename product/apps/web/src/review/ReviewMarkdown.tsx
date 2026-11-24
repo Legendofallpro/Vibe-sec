@@ -1,5 +1,6 @@
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeSanitize from "rehype-sanitize";
+import remarkGfm from "remark-gfm";
 
 const markdownComponents: Components = {
   img: ({ alt }) => <span>{alt}</span>,
@@ -25,6 +26,22 @@ const markdownComponents: Components = {
   ul: ({ children }) => <ul className="list-disc space-y-1.5 pl-5">{children}</ul>,
   ol: ({ children }) => <ol className="list-decimal space-y-1.5 pl-5">{children}</ol>,
   li: ({ children }) => <li className="leading-relaxed text-foreground/90">{children}</li>,
+  table: ({ children }) => (
+    <div className="overflow-x-auto rounded-md border border-border">
+      <table className="w-full border-collapse text-left text-xs">{children}</table>
+    </div>
+  ),
+  thead: ({ children }) => <thead className="bg-muted/40">{children}</thead>,
+  th: ({ children }) => (
+    <th className="border-b border-border px-2.5 py-1.5 font-semibold text-foreground">
+      {children}
+    </th>
+  ),
+  td: ({ children }) => (
+    <td className="border-b border-border/50 px-2.5 py-1.5 align-top text-foreground/90">
+      {children}
+    </td>
+  ),
   hr: () => <hr className="my-3 border-border/70" />,
   blockquote: ({ children }) => (
     <blockquote className="border-l-2 border-border pl-3 text-muted-foreground italic">
@@ -58,7 +75,12 @@ const markdownComponents: Components = {
 export function ReviewMarkdown({ children }: { children: string }) {
   return (
     <div className="space-y-2.5 text-xs leading-relaxed sm:text-sm">
-      <ReactMarkdown skipHtml rehypePlugins={[rehypeSanitize]} components={markdownComponents}>
+      <ReactMarkdown
+        skipHtml
+        remarkPlugins={[remarkGfm]}
+        rehypePlugins={[rehypeSanitize]}
+        components={markdownComponents}
+      >
         {children}
       </ReactMarkdown>
     </div>
