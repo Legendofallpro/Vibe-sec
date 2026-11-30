@@ -20,8 +20,8 @@ const profile = {
   version: 1,
   routes: { discovery: route, investigation: route, challenge: route, reporting: route },
   limits: {
-    jobMs: 900000,
-    taskMs: 300000,
+    jobMs: 1200000,
+    taskMs: 420000,
     checkMs: 60000,
     preparationMs: 300000,
     modelRequests: 24,
@@ -243,8 +243,8 @@ describe("saved review configuration", () => {
   });
   it("bounds every limit by the reviewed detailed profile", () => {
     for (const [name, invalid] of [
-      ["jobMs", 900001],
-      ["taskMs", 300001],
+      ["jobMs", 1200001],
+      ["taskMs", 420001],
       ["checkMs", 60001],
       ["preparationMs", 300001],
       ["modelRequests", 25],
@@ -348,4 +348,18 @@ it("security_method_defaults_to_current", () => {
   expect(decode(profile).securityMethod).toBe("current");
   expect(decode({ ...profile, securityMethod: "adapted" }).securityMethod).toBe("adapted");
   expect(() => decode({ ...profile, securityMethod: "unknown" })).toThrow();
+});
+
+it("bounds saved detailed limits at twenty minutes per job and seven per task", () => {
+  const withLimits = (limits: Record<string, number>) => ({
+    ...profile,
+    limits: { ...profile.limits, ...limits },
+  });
+  expect(decode(withLimits({ jobMs: 1200000, taskMs: 420000 })).limits).toMatchObject({
+    jobMs: 1200000,
+    taskMs: 420000,
+  });
+  expect(decode(withLimits({ jobMs: 900000, taskMs: 300000 })).limits.taskMs).toBe(300000);
+  expect(() => decode(withLimits({ jobMs: 1200001 }))).toThrow();
+  expect(() => decode(withLimits({ taskMs: 420001 }))).toThrow();
 });

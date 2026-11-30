@@ -3275,3 +3275,47 @@ it.effect(
       }
     }).pipe(Effect.provide(t3ProgressLayer)),
 );
+
+describe("effective limits", () => {
+  const limits = {
+    jobMs: 1200000,
+    taskMs: 420000,
+    checkMs: 60000,
+    preparationMs: 300000,
+    modelRequests: 24,
+    interventionsPerCandidate: 8,
+  };
+  const jobFor = (mode: "automatic" | "detailed", saved = limits) =>
+    ({
+      input: { mode, limits: null },
+      profile: { limits: saved },
+    }) as unknown as Parameters<typeof Store.effectiveLimits>[0];
+
+  it("caps detailed reviews at twenty minutes and tasks at seven", () => {
+    const effective = Store.effectiveLimits(jobFor("detailed"));
+    expect(effective.jobMs).toBe(1200000);
+    expect(effective.taskMs).toBe(420000);
+    expect(effective.preparationMs).toBe(300000);
+    expect(effective.checkMs).toBe(60000);
+    const over = Store.effectiveLimits(
+      jobFor("detailed", { ...limits, jobMs: 9000000, taskMs: 9000000 }),
+    );
+    expect(over.jobMs).toBe(1200000);
+    expect(over.taskMs).toBe(420000);
+  });
+
+  it("keeps an older saved profile at its stored values", () => {
+    const effective = Store.effectiveLimits(
+      jobFor("detailed", { ...limits, jobMs: 900000, taskMs: 300000 }),
+    );
+    expect(effective.jobMs).toBe(900000);
+    expect(effective.taskMs).toBe(300000);
+  });
+
+  it("keeps automatic reviews at ninety seconds", () => {
+    const effective = Store.effectiveLimits(jobFor("automatic"));
+    expect(effective.jobMs).toBe(90000);
+    expect(effective.taskMs).toBe(90000);
+    expect(effective.modelRequests).toBe(6);
+  });
+});

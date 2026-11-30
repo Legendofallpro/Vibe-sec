@@ -29,8 +29,8 @@ import {
 
 type SavedRoute = C.SavedReviewProfile["routes"]["discovery"];
 const limits: C.ReviewLimits = {
-  jobMs: 900000,
-  taskMs: 300000,
+  jobMs: 1200000,
+  taskMs: 420000,
   checkMs: 60000,
   preparationMs: 300000,
   modelRequests: 24,

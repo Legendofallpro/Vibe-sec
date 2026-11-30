@@ -49,7 +49,7 @@ Each of the four roles (**discovery, investigation, challenge, reporting**) can 
 
 ### Two modes
 
-- **Detailed review:** user-started, thorough. Up to 15 minutes and 24 model requests.
+- **Detailed review:** user-started, thorough. Up to 20 minutes and 24 model requests.
 - **Automatic feedback:** optional per repository. Short focused checks after saves. Up to 90 seconds and 6 model requests.
 
 ### How findings are labelled

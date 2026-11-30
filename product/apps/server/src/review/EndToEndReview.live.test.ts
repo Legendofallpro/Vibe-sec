@@ -694,8 +694,8 @@ describe.runIf(process.env[E2E_FLAG] !== undefined)("opt-in end-to-end live revi
           // The app's detailed-review ceilings (ReviewStore.effectiveLimits), so a live run
           // measures what a developer's detailed review is allowed to do.
           const limits = {
-            jobMs: 900_000,
-            taskMs: 240_000,
+            jobMs: 1_200_000,
+            taskMs: 420_000,
             checkMs: 60_000,
             preparationMs: 240_000,
             modelRequests: 24,

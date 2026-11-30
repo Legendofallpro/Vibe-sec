@@ -366,7 +366,7 @@ const make = Effect.gen(function* () {
       remaining.jobMs,
       bound.task.remaining.jobMs,
       job.profile.limits.jobMs,
-      job.input.mode === "automatic" ? 90000 : 900000,
+      job.input.mode === "automatic" ? 90000 : 1200000,
     );
     const timeLeft = () => Math.max(0, budget - (Date.now() - started));
     if (signal.aborted) outcome = "cancelled";

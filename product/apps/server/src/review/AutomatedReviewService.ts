@@ -378,7 +378,7 @@ const make = Effect.gen(function* () {
     return {
       ...limits,
       jobMs: Math.max(1, jobMs),
-      taskMs: Math.max(1, Math.min(jobMs, taskMs, 300000)),
+      taskMs: Math.max(1, Math.min(jobMs, taskMs, 420000)),
       modelRequests: Math.max(1, limits.modelRequests - requests),
     };
   });

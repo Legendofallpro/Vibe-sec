@@ -1123,7 +1123,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           <label className={labelClass}>
             Mode
             <select name="mode" defaultValue={createDraft.mode} className={fieldSelectClass}>
-              <option value="detailed">Detailed · up to 15 minutes / 24 model requests</option>
+              <option value="detailed">Detailed · up to 20 minutes / 24 model requests</option>
               <option value="automatic">Automatic · up to 90 seconds / 6 model requests</option>
             </select>
           </label>

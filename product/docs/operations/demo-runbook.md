@@ -53,7 +53,7 @@ scoring only the `adapted` security method.
   scenario. An executed check proved the defect in 11 of 15 runs, and 13 of 15
   runs finished every review step with only coverage gaps disclosed. The runs
   produced 3 unverified extra claims in total.
-- Vibe-sec reviews took roughly 3 to 15 minutes each, most 5 to 10.
+- Vibe-sec reviews took roughly 3 to 15 minutes each, most 5 to 10 (measured before the detailed cap rose to 20 minutes).
 
 `role-substring` was designed after observing the plain review, so it is an
 illustration of the reproduction path, not evidence of a difference.
@@ -269,7 +269,7 @@ the reviews page. Prefill fills the form only; it never submits. The form
 remembers the last values per environment, except the submitted ref.
 
 Do this first: an adapted detailed review usually takes 5 to 10 minutes and can
-take up to 15. Keep the review ID.
+take up to 20. Keep the review ID.
 
 ### 2. Show the plain review while it runs
 

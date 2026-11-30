@@ -70,8 +70,8 @@ const route = Schema.Struct({
 export const SavedReviewRoute = Schema.Struct({ ...route.fields, fallback: Schema.NullOr(route) });
 const bounded = (maximum: number) => PositiveInt.check(Schema.isLessThanOrEqualTo(maximum));
 export const SavedReviewLimits = Schema.Struct({
-  jobMs: bounded(900000),
-  taskMs: bounded(300000),
+  jobMs: bounded(1200000),
+  taskMs: bounded(420000),
   checkMs: bounded(60000),
   preparationMs: bounded(300000),
   modelRequests: bounded(24),

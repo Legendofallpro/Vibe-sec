@@ -731,7 +731,7 @@ export const makeTrustedRun =
       );
       yield* Effect.forkChild(
         Effect.sleep(
-          Duration.millis(Math.min(300000, task.remaining.taskMs, task.remaining.jobMs)),
+          Duration.millis(Math.min(420000, task.remaining.taskMs, task.remaining.jobMs)),
         ).pipe(
           Effect.andThen(
             fail(Runner.error("TIME_LIMIT", "The native review task reached its deadline."), null),

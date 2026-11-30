@@ -426,7 +426,7 @@ export const bounded = <A, R>(
           signal.addEventListener("abort", abort, { once: true });
           const timer = setTimeout(
             abort,
-            Math.min(300000, task.remaining.taskMs, task.remaining.jobMs),
+            Math.min(420000, task.remaining.taskMs, task.remaining.jobMs),
           );
           return { controller, abort, timer };
         }),

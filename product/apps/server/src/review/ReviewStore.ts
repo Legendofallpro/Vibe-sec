@@ -395,11 +395,11 @@ export const effectiveLimits = (job: Pick<C.ReviewJob, "input" | "profile">): C.
   const jobMs = Math.min(
     limits.jobMs,
     requested.jobMs,
-    job.input.mode === "automatic" ? 90000 : 900000,
+    job.input.mode === "automatic" ? 90000 : 1200000,
   );
   return {
     jobMs,
-    taskMs: Math.min(limits.taskMs, requested.taskMs, 300000, jobMs),
+    taskMs: Math.min(limits.taskMs, requested.taskMs, 420000, jobMs),
     checkMs: Math.min(limits.checkMs, requested.checkMs, 60000, jobMs),
     preparationMs: Math.min(limits.preparationMs, requested.preparationMs, 300000, jobMs),
     modelRequests: Math.min(
