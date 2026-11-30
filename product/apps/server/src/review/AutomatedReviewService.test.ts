@@ -4893,10 +4893,11 @@ describe("stalled provider call retry", () => {
       );
       expect(run.dispatched("challenge")).toEqual(["initial"]);
       expect(run.events.filter((event) => event.type === "model.request-reserved")).toHaveLength(3);
+      // The unfundable retry is never started; the stalled call's own limit stays on record.
       expect(run.events).toContainEqual(
         expect.objectContaining({
-          type: "review.limited",
-          payload: expect.objectContaining({ role: "challenge", code: "REQUEST_LIMIT" }),
+          type: "task.limited",
+          payload: expect.objectContaining({ role: "challenge", code: "DISPATCHED_TIME_LIMIT" }),
         }),
       );
       expect(run.state).toBe("partial");
