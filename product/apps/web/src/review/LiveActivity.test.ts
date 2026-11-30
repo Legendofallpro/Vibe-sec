@@ -95,3 +95,20 @@ it("starts a new feed entry when a later run shares more files", () => {
     "Shared 2 files with the model",
   ]);
 });
+
+it("keeps one shared-files line when hidden secret scans arrive between file shares", () => {
+  const snapshot = liveSnapshot([
+    event(1, "task.dispatch", { role: "discovery", taskId: "task-1" }),
+    event(2, "task.source-granted", { artifactId: "source-a", taskId: "task-1" }),
+    event(3, "secret-preparation.observed", { observationId: "obs-1" }),
+    event(4, "task.source-granted", { artifactId: "source-b", taskId: "task-1" }),
+    event(5, "provider-review.progress", { phase: "initialized" }),
+    event(6, "secret-preparation.observed", { observationId: "obs-2" }),
+    event(7, "task.source-granted", { artifactId: "source-c", taskId: "task-1" }),
+  ]);
+  expect(snapshot.feed.map((entry) => entry.label)).toEqual([
+    "Shared 3 files with the model",
+    "Discovery started",
+  ]);
+  expect(snapshot.secretScans).toBe(2);
+});

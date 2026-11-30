@@ -99,8 +99,12 @@ export function liveSnapshot(events: ReadonlyArray<C.ReviewEvent>): LiveSnapshot
       firstAt = firstAt === null ? at : Math.min(firstAt, at);
       lastAt = lastAt === null ? at : Math.max(lastAt, at);
     }
-    const push = (label: string) => feed.push({ key: String(event.sequence), at: event.at, label });
-    if (event.type !== "task.source-granted") grantRun = null;
+    // Only a visible entry ends a run of file shares; hidden events (secret scans, provider
+    // progress) arrive between shares and must not split one "Shared n files" line into many.
+    const push = (label: string) => {
+      grantRun = null;
+      feed.push({ key: String(event.sequence), at: event.at, label });
+    };
 
     if (event.type === "requirement.bound") {
       if (requirement === null) {
