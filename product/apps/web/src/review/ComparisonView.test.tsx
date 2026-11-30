@@ -5,6 +5,7 @@ import { expect, it, vi } from "vite-plus/test";
 import * as C from "@t3tools/contracts";
 import { Schema } from "effect";
 import { ComparisonView } from "./ComparisonView";
+import { stageSentences } from "./LiveActivity";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -541,6 +542,201 @@ it("explains partial state honestly in the Vibe-sec comparison column", async ()
     expect(container.querySelector('[aria-label="Partial coverage note"]')?.textContent).toContain(
       "REPORT_INCOMPLETE",
     );
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+const liveEvents = [
+  event(
+    1,
+    "requirement.bound",
+    {
+      applicability: {
+        state: "continuing",
+        base: { path: "requirements.json", scopePaths: ["app.ts", "server.ts"] },
+      },
+    },
+    "2026-10-14T00:00:00Z",
+  ),
+  event(2, "task.dispatch", { role: "discovery", taskId: "task-discovery" }),
+  event(3, "secret-preparation.observed", { observationId: "observation-1" }),
+  event(4, "secret-preparation.observed", { observationId: "observation-2" }),
+  event(5, "task.source-granted", { artifactId: "artifact-a" }),
+  event(6, "task.source-granted", { artifactId: "artifact-b" }),
+  event(7, "task.source-granted", { artifactId: "artifact-a" }),
+  event(8, "model.request-reserved", { requestCount: 1 }),
+  event(9, "model.request-reserved", { requestCount: 2 }),
+  event(10, "candidate.submitted", { findingId: "finding-1" }),
+  event(11, "candidate.submitted", { findingId: "finding-1" }),
+  event(12, "candidate.submitted", { findingId: "finding-2" }),
+  event(13, "check.requested", { checkId: "check-1", findingIds: ["finding-1"] }),
+  event(14, "check.completed", { checkId: "check-1" }),
+  event(15, "check.requested", { checkId: "check-2", findingIds: ["finding-2"] }),
+  event(16, "task.completed", { role: "discovery", taskId: "task-discovery" }),
+];
+
+it("ticks the live clock once per second and freezes it at the recorded duration", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-10-14T00:00:10Z"));
+  const finished = baseline();
+  const events = [
+    event(
+      1,
+      "task.dispatch",
+      { role: "discovery", taskId: "task-discovery" },
+      "2026-10-14T00:00:00Z",
+    ),
+  ];
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const render = (vibeSecState: C.ReviewState, reviewEvents: ReadonlyArray<C.ReviewEvent>) =>
+    root.render(
+      <ComparisonView
+        client={{
+          plainBaseline: vi.fn(async () => finished),
+          startPlainBaseline: vi.fn(async () => finished),
+        }}
+        reviewId={reviewId}
+        events={reviewEvents}
+        findings={[]}
+        findingDescriptions={descriptions}
+        vibeSecState={vibeSecState}
+      />,
+    );
+  try {
+    await act(async () => render("running", events));
+    await waitForText(container, "Elapsed 0:10");
+    expect(container.querySelector('[aria-label="Elapsed"]')?.textContent).toBe("Elapsed 0:10");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(container.querySelector('[aria-label="Elapsed"]')?.textContent).toBe("Elapsed 0:11");
+
+    await act(async () =>
+      render("completed", [
+        ...events,
+        event(2, "review.finished", { state: "completed" }, "2026-10-14T00:00:40Z"),
+      ]),
+    );
+    expect(container.querySelector('[aria-label="Elapsed"]')?.textContent).toBe("0:40");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(container.querySelector('[aria-label="Elapsed"]')?.textContent).toBe("0:40");
+    expect(container.querySelector('[aria-label="Vibe-sec live activity"]')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+  }
+});
+
+it("counts the recorded live activity and collapses source grants into one feed line", async () => {
+  const running = baseline({ state: "running", output: null, durationMs: null, finishedAt: null });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <ComparisonView
+          client={{ plainBaseline: vi.fn(async () => running), startPlainBaseline: vi.fn() }}
+          reviewId={reviewId}
+          events={liveEvents}
+          findings={[]}
+          findingDescriptions={descriptions}
+          vibeSecState="running"
+        />,
+      ),
+    );
+    await waitForText(container, "Latest activity");
+
+    const counters = container.querySelector('[aria-label="Live counters"]')!;
+    expect(counters.textContent).toContain("Requirement: requirements.json (2 files in scope)");
+    expect(counters.textContent).toContain("Secret scans: 2");
+    expect(counters.textContent).toContain("Files shared with the model: 2");
+    expect(counters.textContent).toContain("Model requests: 2");
+    expect(counters.textContent).toContain("Suspected problems: 2");
+    expect(counters.textContent).toContain("Container tests: 1 of 2 ran");
+
+    expect(container.querySelector('[aria-label="Current stage"]')?.textContent).toBe(
+      stageSentences.discovery,
+    );
+
+    const feed = container.querySelector('[aria-label="Latest activity"]')!;
+    const lines = Array.from(feed.querySelectorAll("li")).map((item) => item.textContent ?? "");
+    expect(lines).toHaveLength(6);
+    expect(lines[0]).toContain("Discovery finished");
+    expect(lines[1]).toContain("Container test #2 requested");
+    expect(lines.join(" ")).not.toContain("artifact-a");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("collapses a run of source grants into a single live feed line", async () => {
+  const running = baseline({ state: "running", output: null, durationMs: null, finishedAt: null });
+  const events = [
+    event(1, "task.source-granted", { artifactId: "artifact-a" }),
+    event(2, "task.source-granted", { artifactId: "artifact-b" }),
+    event(3, "task.source-granted", { artifactId: "artifact-b" }),
+    event(4, "task.source-granted", { artifactId: "artifact-c" }),
+  ];
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <ComparisonView
+          client={{ plainBaseline: vi.fn(async () => running), startPlainBaseline: vi.fn() }}
+          reviewId={reviewId}
+          events={events}
+          findings={[]}
+          findingDescriptions={descriptions}
+          vibeSecState="running"
+        />,
+      ),
+    );
+    await waitForText(container, "Shared 3 files with the model");
+    const feed = container.querySelector('[aria-label="Latest activity"]')!;
+    const lines = Array.from(feed.querySelectorAll("li"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.textContent).toContain("Shared 3 files with the model");
+    expect(lines[0]!.textContent).not.toContain("Shared 1 file");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("shows the proof callout at the top of the Vibe-sec column while the review is running", async () => {
+  const running = baseline({ state: "running", output: null, durationMs: null, finishedAt: null });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <ComparisonView
+          client={{ plainBaseline: vi.fn(async () => running), startPlainBaseline: vi.fn() }}
+          reviewId={reviewId}
+          events={liveEvents}
+          findings={[reproduced, inconclusive]}
+          findingDescriptions={descriptions}
+          vibeSecState="running"
+        />,
+      ),
+    );
+    await waitForText(container, "Bug proven by an executed test");
+    const callout = container.querySelector('[aria-label="Bug proven by an executed test"]')!;
+    expect(callout.textContent).toContain("Bug proven by an executed test");
+    expect(callout.textContent).toContain(
+      "A test the reviewer wrote fails on this change and passes before it.",
+    );
+    expect(callout.querySelector("a")?.getAttribute("href")).toBe(
+      "#review-finding-reproduced-finding",
+    );
+    const column = container.querySelector('[aria-label="Vibe-sec review"]')!;
+    expect(column.firstElementChild).toBe(callout);
+    expect(container.querySelector('[aria-label="Vibe-sec live activity"]')).not.toBeNull();
+    expect(container.textContent).toContain("State: running");
   } finally {
     await act(async () => root.unmount());
   }

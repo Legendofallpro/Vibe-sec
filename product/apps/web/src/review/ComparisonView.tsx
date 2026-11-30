@@ -25,6 +25,7 @@ import {
   VibeSecPipelineDiagram,
   pipelineChecks,
 } from "./ComparisonDiagrams";
+import { LiveActivity, ProofCallout } from "./LiveActivity";
 import { firstFailureLine } from "./ReproducingTestEvidence";
 import type { ReviewClient } from "./ReviewClient";
 import { ReviewMarkdown } from "./ReviewMarkdown";
@@ -429,6 +430,7 @@ export function ComparisonView({
   const stages = comparisonStages(events);
   const completedChecks = countCompletedChecks(events);
   const reproducedFindings = findings.filter(isReproduced);
+  const reproducedFinding = reproducedFindings[0] ?? null;
   const vibeSecDone = terminalStates.has(vibeSecState);
   const plainDone = baseline?.state === "finished";
   const numberedIssues =
@@ -664,6 +666,9 @@ export function ComparisonView({
             reproducedFindings.length > 0 ? "border-success/40" : "border-border",
           )}
         >
+          {reproducedFinding && (
+            <ProofCallout key={reproducedFinding.findingId} finding={reproducedFinding} />
+          )}
           <div className="flex flex-col gap-2 border-b border-border/70 pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h4 className="text-sm font-semibold text-foreground">Vibe-sec</h4>
@@ -746,6 +751,7 @@ export function ComparisonView({
               </div>
             )}
           </div>
+          <LiveActivity events={events} done={vibeSecDone} />
           <div className="flex flex-col gap-2">
             <h5 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
               Findings
