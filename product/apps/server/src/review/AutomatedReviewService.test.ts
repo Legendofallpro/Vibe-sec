@@ -1022,6 +1022,10 @@ const setup = Effect.fnUntraced(function* (
 
 // The engine, resolver, accounting, progress store and artifact validators are real.
 // Only host/process/credential/worker ports are synthetic; no listener or child is started.
+const decodeT3Connection = Schema.decodeUnknownSync(
+  Configuration.T3ProviderConnectionConfiguration,
+);
+type T3Behavior = "complete" | "stall" | "stall-with-output" | "stall-unconfirmed" | "fail-other";
 const nativeSetup = Effect.fnUntraced(function* (
   options: {
     manual?: boolean;
@@ -1037,6 +1041,9 @@ const nativeSetup = Effect.fnUntraced(function* (
     fallback?: boolean;
     unavailablePrimary?: boolean;
     uncertainPreflight?: boolean;
+    /** Replace the claude-native connection with a t3-provider one driven by this script. */
+    t3?: (task: C.RoleTask, call: number) => T3Behavior;
+    modelRequests?: number;
     settlementBindingFailure?: boolean;
     transform?: (result: C.RunnerResult) => C.RunnerResult;
     ignoreOwnership?: boolean;
@@ -1187,9 +1194,28 @@ const nativeSetup = Effect.fnUntraced(function* (
     id: "native-profile",
     version: 1,
     routes: { discovery: route, investigation: route, challenge: route, reporting: route },
-    limits: { ...NativeRig.task.remaining, jobMs: 900000, taskMs: 300000, modelRequests: 24 },
+    limits: {
+      ...NativeRig.task.remaining,
+      jobMs: 900000,
+      taskMs: 300000,
+      modelRequests: options.modelRequests ?? 24,
+    },
   });
-  yield* configuration.putConnection({ ...NativeRig.binding, label: "Synthetic trusted host" });
+  yield* configuration.putConnection(
+    options.t3
+      ? decodeT3Connection({
+          id: NativeRig.binding.id,
+          identity: NativeRig.binding.identity,
+          label: "Synthetic t3 provider",
+          kind: "t3-provider",
+          nativeContract: "native-trusted-host-v1",
+          providerInstanceId: "opencode-work",
+          bindingIdentity: "a".repeat(64),
+          reviewProfileId: "profile-v1",
+          bridgeVersion: "t3-review-bridge-v1",
+        })
+      : { ...NativeRig.binding, label: "Synthetic trusted host" },
+  );
   if (options.fallback)
     yield* configuration.putConnection({ ...fallbackBinding, label: "Synthetic fallback" });
   const nativeExecution = options.preparationIO
@@ -1466,13 +1492,166 @@ const nativeSetup = Effect.fnUntraced(function* (
     Layer.provideMerge(external),
     Layer.provideMerge(Containers.capacityLayer),
   );
+  const t3Calls = new Map<string, number>();
+  /** Scripted stand-in for the provider runner. It records the same store facts the real one does. */
+  const t3Run = (
+    script: (task: C.RoleTask, call: number) => T3Behavior,
+    task: C.RoleTask,
+    tools: Runner.ReviewToolPorts,
+    signal: AbortSignal,
+    input: ModelInput.ModelInput["Service"],
+    owned: Runner.OwnedResourceSink | undefined,
+  ) =>
+    Effect.gen(function* () {
+      const budget = yield* Runner.RequestBudget;
+      const key = `${task.reviewId}:${task.role}`;
+      const call = (t3Calls.get(key) ?? 0) + 1;
+      t3Calls.set(key, call);
+      const behavior = script(task, call);
+      const attempt = (yield* store.listAttempts(task.reviewId)).find((a) => a.taskId === task.id)!;
+      const record = (fact: Store.T3ProviderProgress) =>
+        store.recordT3ProviderProgress(task.id, attempt.id, fact);
+      const stopped = yield* Deferred.make<void>();
+      yield* owned!.retainUntil(task.id, Deferred.await(stopped));
+      yield* record({
+        phase: "prepared",
+        driver: C.ProviderDriverKind.make("opencode"),
+        bindingIdentity: "a".repeat(64),
+        reviewProfileId: "profile-v1",
+        bridgeVersion: "t3-review-bridge-v1",
+        inventoryDigest: "b".repeat(64),
+      });
+      yield* budget.reserve(task, "native-dispatch");
+      const reservation = (yield* store.events(task.reviewId)).find(
+        (event) => event.type === "model.request-reserved" && event.payload.taskId === task.id,
+      )!;
+      yield* record({ phase: "dispatch-reserved", reservationSequence: reservation.sequence });
+      yield* record({
+        phase: "initialized",
+        policy: "accepted",
+        observedRuntimeVersion: "2.0.1",
+        actualModel: task.route.model,
+        profileId: "profile-v1",
+        inventoryDigest: "b".repeat(64),
+        qualification: {
+          runtimeVersion: "2.0.1",
+          model: task.route.model,
+          role: task.role,
+          profileId: "profile-v1",
+          evidenceId: "qualified-v2-model",
+        },
+      } as Store.T3ProviderProgress);
+      const close = (confirmed: boolean) =>
+        record({
+          phase: "closed",
+          ownedSession: confirmed ? "stopped" : "unknown",
+          pendingOwnedWork: confirmed ? "none" : "unknown",
+          remoteStop: "unknown",
+          descendants: "unknown",
+          toolAdmission: "closed",
+          toolsDrained: confirmed ? "drained" : "unknown",
+        }).pipe(Effect.andThen(confirmed ? Deferred.succeed(stopped, undefined) : Effect.void));
+      if (behavior === "fail-other") {
+        yield* record({
+          phase: "terminal",
+          reason: "failed",
+          inputTokens: null,
+          outputTokens: null,
+        });
+        yield* close(true);
+        return yield* Runner.error("DISPATCHED_NATIVE_TRANSPORT", "The provider call failed.");
+      }
+      if (behavior !== "complete") {
+        // Fire the task deadline, then settle like the real runner does after the abort.
+        yield* TestClock.adjust("301 seconds");
+        yield* Effect.callback<void>((resume) => {
+          if (signal.aborted) resume(Effect.void);
+          else signal.addEventListener("abort", () => resume(Effect.void), { once: true });
+        });
+        yield* record({
+          phase: "terminal",
+          reason: "unknown",
+          inputTokens: null,
+          outputTokens: behavior === "stall-with-output" ? 12 : null,
+        });
+        yield* close(behavior !== "stall-unconfirmed");
+        return yield* Runner.error("PROVIDER_REVIEW_CANCELLED", "The provider call was aborted.");
+      }
+      yield* record({ phase: "terminal", reason: "completed", inputTokens: 7, outputTokens: 3 });
+      yield* close(true);
+      let artifact: C.RoleArtifact;
+      if (task.role === "discovery") {
+        const source = yield* tools.invoke(
+          "snapshot.read",
+          { snapshot: "task", path: "app.ts" },
+          task,
+        );
+        const candidate = decodeTriageCandidate({
+          ...candidateProposal,
+          id: "stall-candidate",
+          sourceArtifactIds: [decodeArtifactId(source.artifactId)],
+        });
+        yield* store.putCandidate(task.reviewId, candidate);
+        artifact = {
+          role: "discovery",
+          candidates: [candidate],
+          reviewedPaths: ["app.ts"],
+          unreviewedPaths: [],
+        };
+      } else {
+        const candidates = decodeTriageCandidates((yield* input.context(task)).candidates);
+        const candidate = candidates[0];
+        artifact =
+          task.role === "investigation"
+            ? {
+                role: "investigation",
+                findingId: candidate!.id,
+                requirementIds: [],
+                sourceArtifactIds: candidate!.sourceArtifactIds,
+                checkRequests: [],
+                assumptions: [],
+                conflicts: [],
+              }
+            : task.role === "challenge"
+              ? { role: "challenge", findingId: candidate!.id, objections: [] }
+              : {
+                  role: "reporting",
+                  narrative: "Recorded.",
+                  findingIds: candidates.map((item) => item.id),
+                  observationIds: [],
+                };
+      }
+      const saved = (yield* store.listAttempts(task.reviewId)).find((a) => a.id === attempt.id)!;
+      return {
+        status: "completed" as const,
+        artifact,
+        actualConnectionId: task.route.connectionId,
+        actualModel: task.route.model,
+        usage: {
+          controllableDispatches: 1,
+          nativeInternalRequests: "unknown" as const,
+          nativeCost: "unknown" as const,
+          inputTokens: 7,
+          outputTokens: 3,
+        },
+        remoteStop: "unknown" as const,
+        providerReview: saved.providerReview!,
+      } satisfies C.RunnerResult;
+    });
   const dispatchLayer = Layer.effect(
     Engine.RunnerDispatch,
     Effect.gen(function* () {
       const resolved = yield* Resolver.ReviewRunnerResolver;
       return Engine.RunnerDispatch.of({
         run: (task, tools, signal, input, owned) =>
-          resolved.run(task, tools, signal, input, owned).pipe(
+          (options.t3
+            ? (t3Run(options.t3, task, tools, signal, input, owned) as Effect.Effect<
+                C.RunnerResult,
+                C.ReviewError,
+                Runner.RequestBudget
+              >)
+            : resolved.run(task, tools, signal, input, owned)
+          ).pipe(
             Effect.tap(() =>
               Effect.sync(() => {
                 resultDelivered = true;
@@ -4647,6 +4826,83 @@ it.effect(
       }
     }),
 );
+
+const runT3 = (
+  script: (task: C.RoleTask, call: number) => T3Behavior,
+  options: { modelRequests?: number } = {},
+) =>
+  Effect.gen(function* () {
+    const test = yield* nativeSetup({ t3: script, ...options });
+    const job = yield* test.service.create(test.input, principal, "t3-stall");
+    yield* test.service.drain();
+    const events = yield* test.store.events(job.id);
+    const dispatched = (role: C.ReviewRole) =>
+      events
+        .filter((event) => event.type === "task.dispatch" && event.payload.role === role)
+        .map((event) => event.payload.purpose);
+    const state = (yield* test.service.inspect(job.id, principal)).state;
+    yield* test.dispose();
+    return { events, dispatched, state };
+  });
+
+describe("stalled provider call retry", () => {
+  it.effect("retries a confirmed stalled challenge once and then completes", () =>
+    Effect.gen(function* () {
+      const run = yield* runT3((task, call) =>
+        task.role === "challenge" && call === 1 ? "stall" : "complete",
+      );
+      expect(run.dispatched("challenge")).toEqual(["initial", "retry"]);
+      expect(run.dispatched("reporting")).toEqual(["initial"]);
+      expect(run.events).toContainEqual(
+        expect.objectContaining({
+          type: "task.limited",
+          payload: expect.objectContaining({ code: "DISPATCHED_TIME_LIMIT", role: "challenge" }),
+        }),
+      );
+      expect(run.state).toBe("completed");
+    }),
+  );
+  it.effect("does not retry twice and ends partial with the limitation recorded", () =>
+    Effect.gen(function* () {
+      const run = yield* runT3((task) => (task.role === "challenge" ? "stall" : "complete"));
+      expect(run.dispatched("challenge")).toEqual(["initial", "retry"]);
+      expect(
+        run.events.filter(
+          (event) =>
+            event.type === "task.limited" && event.payload.code === "DISPATCHED_TIME_LIMIT",
+        ),
+      ).toHaveLength(2);
+      expect(run.state).toBe("partial");
+    }),
+  );
+  it.effect.each(["stall-with-output", "stall-unconfirmed", "fail-other"] as const)(
+    "does not retry for %s",
+    (behavior) =>
+      Effect.gen(function* () {
+        const run = yield* runT3((task) => (task.role === "challenge" ? behavior : "complete"));
+        expect(run.dispatched("challenge")).toEqual(["initial"]);
+        expect(run.dispatched("reporting")).toEqual([]);
+        expect(run.state).toBe(behavior === "stall-unconfirmed" ? "interrupted" : "partial");
+      }),
+  );
+  it.effect("does not run a retry the request budget cannot fund", () =>
+    Effect.gen(function* () {
+      const run = yield* runT3(
+        (task, call) => (task.role === "challenge" && call === 1 ? "stall" : "complete"),
+        { modelRequests: 3 },
+      );
+      expect(run.dispatched("challenge")).toEqual(["initial"]);
+      expect(run.events.filter((event) => event.type === "model.request-reserved")).toHaveLength(3);
+      expect(run.events).toContainEqual(
+        expect.objectContaining({
+          type: "review.limited",
+          payload: expect.objectContaining({ role: "challenge", code: "REQUEST_LIMIT" }),
+        }),
+      );
+      expect(run.state).toBe("partial");
+    }),
+  );
+});
 
 it.effect(
   "invalid unauthorized and foreign cancellation cannot stop an active original attempt",

@@ -1114,7 +1114,7 @@ const make = Effect.gen(function* () {
     signal: AbortSignal,
     role: C.ReviewRole,
     findingIds: ReadonlyArray<C.FindingId>,
-    purpose: "initial" | "repair" | "fallback",
+    purpose: "initial" | "repair" | "fallback" | "retry",
     route: C.RouteAssignment,
     security: SecurityPlanState | null,
     repairDeadline?: number,
@@ -1503,11 +1503,23 @@ const make = Effect.gen(function* () {
           ...(native === undefined ? {} : { native }),
           remoteStop: t3 || paid ? "unknown" : "confirmed",
         });
+        // A confirmed-stopped provider attempt that ran to the task deadline without producing any
+        // output is a stalled call, not spent work. It alone may be retried once; every other paid
+        // failure keeps the stop below.
+        const stalled =
+          trusted &&
+          providerConfirmed &&
+          provider !== undefined &&
+          !uncertain &&
+          result.failure.code === "DISPATCHED_TIME_LIMIT" &&
+          provider.terminal !== "completed" &&
+          provider.outputTokens === null;
         return {
           artifact: null,
           failure: result.failure,
           deadline,
           interrupted: trusted && uncertain,
+          stalled,
           stop: trusted
             ? uncertain || (paid && !repairable)
             : result.failure.retry === "uncertain" ||
@@ -1791,6 +1803,19 @@ const make = Effect.gen(function* () {
         security,
         outcome.deadline,
       );
+    else if (
+      "stalled" in outcome &&
+      outcome.stalled &&
+      !(yield* store.events(job.id)).some(
+        (event) =>
+          event.type === "task.dispatch" &&
+          event.payload.purpose === "retry" &&
+          event.payload.role === role,
+      )
+    )
+      // One fresh-allocation retry per role. Budget, request and reserve checks run as for any task;
+      // when they cannot fund it the error surfaces and the review ends partial with that record.
+      outcome = yield* runTask(job, frozen, signal, role, findingIds, "retry", route, security);
     return outcome;
   });
   const runPipeline = Effect.fnUntraced(function* (
