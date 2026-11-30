@@ -1,5 +1,5 @@
 import type * as C from "@t3tools/contracts";
-import { ArrowRightIcon, ShieldCheckIcon } from "lucide-react";
+import { ArrowRightIcon, InfoIcon, ShieldCheckIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { cn } from "../lib/utils";
 
@@ -19,6 +19,147 @@ const stringValue = (value: unknown) =>
 
 const stringList = (value: unknown): ReadonlyArray<string> =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+
+const numberValue = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) ? value : null;
+
+/** The two compared snapshots, as recorded on the review's requirement binding. */
+export type SnapshotSides = {
+  readonly base: string | null;
+  readonly submitted: string | null;
+};
+
+/** One completed container test, parsed from its result artifact where the shapes allow it. */
+export type CheckOutcome = {
+  readonly side: "base" | "submitted" | null;
+  readonly exitCode: number | null;
+  readonly passed: number;
+  readonly failed: number;
+  readonly firstTitle: string | null;
+};
+
+type Assertion = { readonly title: string | null; readonly status: string | null };
+
+/** Reads Vitest's raw JSON report from either the managed `check.result` or a top-level `result`. */
+const assertionsFrom = (content: Record<string, unknown>): ReadonlyArray<Assertion> => {
+  const check = objectValue(content.check);
+  const result = objectValue(check?.result) ?? objectValue(content.result);
+  const text = stringValue(result?.text);
+  if (text === null) return [];
+  try {
+    const report = objectValue(JSON.parse(text));
+    const suites = Array.isArray(report?.testResults) ? report.testResults : [];
+    return suites.flatMap((suite) => {
+      const results = objectValue(suite)?.assertionResults;
+      return Array.isArray(results)
+        ? results.map((assertion) => {
+            const record = objectValue(assertion);
+            return {
+              title: stringValue(record?.title) ?? stringValue(record?.fullName),
+              status: stringValue(record?.status),
+            };
+          })
+        : [];
+    });
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * Reads one check-result artifact's outcome without trusting its shape. A result whose snapshot
+ * matches the base ran before the change; the submitted one ran on the change; anything else has
+ * an unknown side. Malformed content yields empty counts rather than an error.
+ */
+export function checkOutcome(artifactContent: unknown, sides: SnapshotSides): CheckOutcome {
+  const content = objectValue(artifactContent) ?? {};
+  const check = objectValue(content.check);
+  const exitCode = numberValue(check?.exitCode) ?? numberValue(content.exitCode);
+  const assertions = assertionsFrom(content);
+  const passed = assertions.filter((assertion) => assertion.status === "passed").length;
+  const failed = assertions.filter((assertion) => assertion.status === "failed").length;
+  const firstTitle = assertions.find((assertion) => assertion.title !== null)?.title ?? null;
+  const snapshotId = stringValue(content.snapshotId);
+  const side =
+    snapshotId !== null && snapshotId === sides.base
+      ? "base"
+      : snapshotId !== null && snapshotId === sides.submitted
+        ? "submitted"
+        : null;
+  return { side, exitCode, passed, failed, firstTitle };
+}
+
+/** Reads the base and submitted snapshot ids from the first requirement binding. */
+export function requirementSides(events: ReadonlyArray<C.ReviewEvent>): SnapshotSides {
+  for (const event of events) {
+    if (event.type !== "requirement.bound") continue;
+    const applicability = objectValue(event.payload.applicability);
+    return {
+      base: stringValue(objectValue(applicability?.base)?.snapshotId),
+      submitted: stringValue(objectValue(applicability?.submitted)?.snapshotId),
+    };
+  }
+  return { base: null, submitted: null };
+}
+
+/** One requested container test, numbered by request order, with its loaded outcome when known. */
+export type LiveCheck = {
+  readonly key: string;
+  readonly index: number;
+  readonly outcome: CheckOutcome | null;
+};
+
+export const checkStatus = (outcome: CheckOutcome): "passed" | "failed" | null =>
+  outcome.exitCode === null ? null : outcome.exitCode === 0 ? "passed" : "failed";
+
+const checkWhere = (outcome: CheckOutcome | null): string =>
+  outcome?.side === "base"
+    ? " before the change"
+    : outcome?.side === "submitted"
+      ? " on this change"
+      : "";
+
+/** The feed line for a completed check; keeps the old wording when the artifact is unavailable. */
+export function checkRanLabel(index: number, outcome: CheckOutcome | null): string {
+  const status = outcome ? checkStatus(outcome) : null;
+  if (!outcome || !status || outcome.exitCode === null) return `Container test #${index} ran`;
+  return `Container test #${index} ran${checkWhere(outcome)}: ${status} (exit ${outcome.exitCode})`;
+}
+
+/** `#k · <side> · passed|failed (exit n)`; the side is stated as unknown rather than guessed. */
+export function checkChipLabel(check: LiveCheck): string | null {
+  const outcome = check.outcome;
+  const status = outcome ? checkStatus(outcome) : null;
+  if (!outcome || !status || outcome.exitCode === null) return null;
+  const where =
+    outcome.side === "base"
+      ? "before the change"
+      : outcome.side === "submitted"
+        ? "this change"
+        : "side not recorded";
+  return `#${check.index} · ${where} · ${status} (exit ${outcome.exitCode})`;
+}
+
+/** Model-written test titles are rendered as plain text and clipped to 120 characters. */
+export const checkTitle = (title: string): string =>
+  title.length > 120 ? `${title.slice(0, 119)}…` : title;
+
+/**
+ * True when one recorded title fails on the submitted snapshot and passes on the base one. This is
+ * an observation only; it never claims the failure proves the finding.
+ */
+export function observedReproduction(outcomes: Iterable<CheckOutcome>): boolean {
+  const passingBase = new Set<string>();
+  const failingSubmitted = new Set<string>();
+  for (const outcome of outcomes) {
+    if (outcome.firstTitle === null || outcome.exitCode === null) continue;
+    if (outcome.side === "base" && outcome.exitCode === 0) passingBase.add(outcome.firstTitle);
+    if (outcome.side === "submitted" && outcome.exitCode !== 0)
+      failingSubmitted.add(outcome.firstTitle);
+  }
+  for (const title of failingSubmitted) if (passingBase.has(title)) return true;
+  return false;
+}
 
 const reviewRoles: ReadonlyArray<C.ReviewRole> = [
   "discovery",
@@ -68,6 +209,8 @@ export type LiveSnapshot = {
   readonly suspectedProblems: number;
   readonly testsRequested: number;
   readonly testsRan: number;
+  /** Requested checks in request order, with outcomes that have been read so far. */
+  readonly checks: ReadonlyArray<LiveCheck>;
   /** Newest first. */
   readonly feed: ReadonlyArray<LiveFeedEntry>;
 };
@@ -79,7 +222,10 @@ const sharedLabel = (count: number) =>
  * Reduces the recorded review events to the live panel's counts, feed and current stage. Every
  * number is a count of recorded events; nothing is extrapolated from the review state.
  */
-export function liveSnapshot(events: ReadonlyArray<C.ReviewEvent>): LiveSnapshot {
+export function liveSnapshot(
+  events: ReadonlyArray<C.ReviewEvent>,
+  outcomes: ReadonlyMap<string, CheckOutcome> = new Map(),
+): LiveSnapshot {
   let firstAt: number | null = null;
   let lastAt: number | null = null;
   let currentRole: C.ReviewRole | null = null;
@@ -158,7 +304,7 @@ export function liveSnapshot(events: ReadonlyArray<C.ReviewEvent>): LiveSnapshot
       if (checkId) {
         if (!requestedChecks.has(checkId)) requestedChecks.set(checkId, requestedChecks.size + 1);
         ranChecks.add(checkId);
-        push(`Container test #${requestedChecks.get(checkId)} ran`);
+        push(checkRanLabel(requestedChecks.get(checkId)!, outcomes.get(checkId) ?? null));
       }
     } else if (event.type === "secret-preparation.observed") {
       secretScans++;
@@ -180,6 +326,11 @@ export function liveSnapshot(events: ReadonlyArray<C.ReviewEvent>): LiveSnapshot
     suspectedProblems: problems.size,
     testsRequested: requestedChecks.size,
     testsRan: ranChecks.size,
+    checks: [...requestedChecks].map(([checkId, index]) => ({
+      key: checkId,
+      index,
+      outcome: outcomes.get(checkId) ?? null,
+    })),
     feed: feed.toReversed(),
   };
 }
@@ -191,6 +342,63 @@ export function formatClock(durationMs: number): string {
 }
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
+
+/** One info line per requested test, with the pair's first test title shown once in muted text. */
+export function CheckOutcomeChips({ checks }: { checks: ReadonlyArray<LiveCheck> }) {
+  const seenTitles = new Set<string>();
+  const rows = checks.flatMap((check) => {
+    const label = checkChipLabel(check);
+    if (label === null) return [];
+    const title = check.outcome?.firstTitle ?? null;
+    const showTitle = title !== null && !seenTitles.has(title);
+    if (showTitle) seenTitles.add(title);
+    return [{ check, label, title: showTitle ? title : null }];
+  });
+  if (rows.length === 0) return null;
+  return (
+    <ul
+      aria-label="Container test outcomes"
+      className="flex flex-wrap gap-1.5 text-xs text-muted-foreground"
+    >
+      {rows.map(({ check, label, title }) => (
+        <li key={check.key} className="flex min-w-0 flex-col gap-0.5">
+          <span className="w-fit rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 tabular-nums">
+            {label}
+          </span>
+          {title !== null && (
+            <span className="max-w-[22rem] text-2xs leading-snug break-words">
+              {checkTitle(title)}
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * Shown beside a running review when its own tests already show the failure/pass shape, without
+ * calling it proven. The ProofCallout replaces it once a reproduced finding exists.
+ */
+export function ObservedReproductionNote() {
+  return (
+    <div
+      aria-label="Observed test failure on this change"
+      className="flex items-start gap-2.5 rounded-lg border border-info/45 bg-info/8 p-3"
+    >
+      <InfoIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-info-foreground" />
+      <div className="flex min-w-0 flex-col gap-1">
+        <p className="text-sm font-semibold text-foreground">
+          Observed: the reviewer's test fails on this change and passes before it
+        </p>
+        <p className="text-xs leading-relaxed text-foreground/90">
+          The review is still checking whether this proves the bug. The verdict appears when
+          reporting finishes.
+        </p>
+      </div>
+    </div>
+  );
+}
 
 /** The highlighted callout shown as soon as a finding has recorded reproducing evidence. */
 export function ProofCallout({ finding }: { finding: C.ReviewFinding }) {
@@ -234,11 +442,15 @@ export function ProofCallout({ finding }: { finding: C.ReviewFinding }) {
 export function LiveActivity({
   events,
   done,
+  outcomes,
+  showOutcomeChips = true,
 }: {
   events: ReadonlyArray<C.ReviewEvent>;
   done: boolean;
+  outcomes?: ReadonlyMap<string, CheckOutcome> | undefined;
+  showOutcomeChips?: boolean | undefined;
 }) {
-  const snapshot = useMemo(() => liveSnapshot(events), [events]);
+  const snapshot = useMemo(() => liveSnapshot(events, outcomes), [events, outcomes]);
   const firstAt = snapshot.firstAt;
   const [now, setNow] = useState(() => Date.now());
 
@@ -356,6 +568,7 @@ export function LiveActivity({
           <p className="text-xs text-muted-foreground">No recorded activity yet.</p>
         )}
       </div>
+      {showOutcomeChips && <CheckOutcomeChips checks={snapshot.checks} />}
     </div>
   );
 }

@@ -1,7 +1,16 @@
 import { expect, it } from "vite-plus/test";
 import * as C from "@t3tools/contracts";
 import { Schema } from "effect";
-import { formatClock, liveSnapshot } from "./LiveActivity";
+import {
+  checkChipLabel,
+  checkOutcome,
+  checkRanLabel,
+  checkTitle,
+  formatClock,
+  liveSnapshot,
+  observedReproduction,
+  requirementSides,
+} from "./LiveActivity";
 
 const reviewId = C.ReviewId.make("review-live");
 const decodeEvent = Schema.decodeUnknownSync(C.ReviewEvent);
@@ -111,4 +120,187 @@ it("keeps one shared-files line when hidden secret scans arrive between file sha
     "Discovery started",
   ]);
   expect(snapshot.secretScans).toBe(2);
+});
+
+const vitestReport = (tests: ReadonlyArray<{ title: string; status: string }>) =>
+  JSON.stringify({
+    testResults: [{ assertionResults: tests }],
+  });
+
+const resultContent = (
+  snapshotId: string,
+  exitCode: number,
+  tests: ReadonlyArray<{ title: string; status: string }>,
+) => ({
+  version: 2,
+  snapshotId,
+  check: { exitCode, result: { text: vitestReport(tests) } },
+});
+
+const sides = { base: "snapshot-base", submitted: "snapshot-change" };
+
+it("reads a check result's side, exit code, counts and first title", () => {
+  const base = checkOutcome(
+    resultContent("snapshot-base", 0, [{ title: "rejects a string false flag", status: "passed" }]),
+    sides,
+  );
+  expect(base).toEqual({
+    side: "base",
+    exitCode: 0,
+    passed: 1,
+    failed: 0,
+    firstTitle: "rejects a string false flag",
+  });
+
+  const submitted = checkOutcome(
+    resultContent("snapshot-change", 1, [
+      { title: "rejects a string false flag", status: "failed" },
+    ]),
+    sides,
+  );
+  expect(submitted).toEqual({
+    side: "submitted",
+    exitCode: 1,
+    passed: 0,
+    failed: 1,
+    firstTitle: "rejects a string false flag",
+  });
+});
+
+it("reports an unknown side when the result snapshot matches neither compared snapshot", () => {
+  const outcome = checkOutcome(
+    resultContent("snapshot-other", 0, [{ title: "unrelated", status: "passed" }]),
+    sides,
+  );
+  expect(outcome.side).toBeNull();
+});
+
+it("counts passed and failed assertions in one result", () => {
+  const outcome = checkOutcome(
+    resultContent("snapshot-change", 1, [
+      { title: "first", status: "passed" },
+      { title: "second", status: "failed" },
+      { title: "third", status: "passed" },
+      { title: "fourth", status: "skipped" },
+    ]),
+    sides,
+  );
+  expect(outcome.passed).toBe(2);
+  expect(outcome.failed).toBe(1);
+  expect(outcome.firstTitle).toBe("first");
+});
+
+it("never throws on malformed result text or odd content shapes", () => {
+  const malformed = checkOutcome(
+    { snapshotId: "snapshot-change", check: { exitCode: 1, result: { text: "not json" } } },
+    sides,
+  );
+  expect(malformed).toEqual({
+    side: "submitted",
+    exitCode: 1,
+    passed: 0,
+    failed: 0,
+    firstTitle: null,
+  });
+  for (const odd of [null, [], "text", { check: 4 }, { result: { text: 7 } }]) {
+    expect(() => checkOutcome(odd, sides)).not.toThrow();
+  }
+});
+
+it("labels a completed check with its side and status, keeping the old line when unknown", () => {
+  const passed = checkOutcome(
+    resultContent("snapshot-base", 0, [{ title: "rejects a string false flag", status: "passed" }]),
+    sides,
+  );
+  const failed = checkOutcome(
+    resultContent("snapshot-change", 1, [
+      { title: "rejects a string false flag", status: "failed" },
+    ]),
+    sides,
+  );
+  expect(checkRanLabel(1, passed)).toBe("Container test #1 ran before the change: passed (exit 0)");
+  expect(checkRanLabel(2, failed)).toBe("Container test #2 ran on this change: failed (exit 1)");
+  expect(checkRanLabel(3, null)).toBe("Container test #3 ran");
+  const unknownSide = checkOutcome(
+    resultContent("snapshot-other", 1, [{ title: "unrelated", status: "failed" }]),
+    sides,
+  );
+  expect(checkRanLabel(4, unknownSide)).toBe("Container test #4 ran: failed (exit 1)");
+  expect(checkChipLabel({ key: "check-4", index: 4, outcome: unknownSide })).toBe(
+    "#4 · side not recorded · failed (exit 1)",
+  );
+});
+
+it("observes the reproduction only when one title fails on the change and passes before it", () => {
+  const pass = resultContent("snapshot-base", 0, [{ title: "same case", status: "passed" }]);
+  const fail = resultContent("snapshot-change", 1, [{ title: "same case", status: "failed" }]);
+  expect(observedReproduction([checkOutcome(pass, sides), checkOutcome(fail, sides)])).toBe(true);
+  expect(observedReproduction([checkOutcome(pass, sides)])).toBe(false);
+  const otherTitle = resultContent("snapshot-change", 1, [
+    { title: "another case", status: "failed" },
+  ]);
+  expect(observedReproduction([checkOutcome(pass, sides), checkOutcome(otherTitle, sides)])).toBe(
+    false,
+  );
+});
+
+it("numbers completed checks in request order with their loaded outcomes", () => {
+  const outcomes = new Map([
+    [
+      "check-1",
+      checkOutcome(
+        resultContent("snapshot-base", 0, [{ title: "same case", status: "passed" }]),
+        sides,
+      ),
+    ],
+    [
+      "check-2",
+      checkOutcome(
+        resultContent("snapshot-change", 1, [{ title: "same case", status: "failed" }]),
+        sides,
+      ),
+    ],
+  ]);
+  const snapshot = liveSnapshot(
+    [
+      event(1, "check.requested", { checkId: "check-1" }),
+      event(2, "check.requested", { checkId: "check-2" }),
+      event(3, "check.completed", { checkId: "check-1", resultArtifactId: "result-1" }),
+      event(4, "check.completed", { checkId: "check-2", resultArtifactId: "result-2" }),
+    ],
+    outcomes,
+  );
+  expect(snapshot.checks.map((check) => [check.index, check.outcome?.side])).toEqual([
+    [1, "base"],
+    [2, "submitted"],
+  ]);
+  expect(snapshot.feed.map((entry) => entry.label)).toEqual([
+    "Container test #2 ran on this change: failed (exit 1)",
+    "Container test #1 ran before the change: passed (exit 0)",
+    "Container test #2 requested",
+    "Container test #1 requested",
+  ]);
+});
+
+it("reads the base and submitted snapshots from the requirement binding", () => {
+  expect(
+    requirementSides([
+      event(1, "requirement.bound", {
+        applicability: {
+          state: "continuing",
+          base: { snapshotId: "snapshot-base" },
+          submitted: { snapshotId: "snapshot-change" },
+        },
+      }),
+    ]),
+  ).toEqual({ base: "snapshot-base", submitted: "snapshot-change" });
+  expect(requirementSides([])).toEqual({ base: null, submitted: null });
+});
+
+it("clips a model-written test title to 120 characters", () => {
+  const short = "rejects a string false flag";
+  expect(checkTitle(short)).toBe(short);
+  const long = "a".repeat(130);
+  expect(checkTitle(long)).toHaveLength(120);
+  expect(checkTitle(long).endsWith("…")).toBe(true);
 });
