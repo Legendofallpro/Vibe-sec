@@ -4,7 +4,7 @@ import { Schema } from "effect";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
-import { randomUUID } from "../lib/utils";
+import { cn, randomUUID } from "../lib/utils";
 import { useEnvironments } from "../state/environments";
 import { ComparisonView } from "./ComparisonView";
 import { ReviewClient, readProviderReviewAttempts } from "./ReviewClient";
@@ -495,6 +495,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     }
   };
   const setupHref = `/settings/providers?environmentId=${encodeURIComponent(client.environmentId)}`;
+  const comparisonVisible = comparisonOpen && job !== null && job.input.input.kind === "committed";
   const fieldSelectClass =
     "h-9 w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring";
   const fieldTextareaClass =
@@ -1110,7 +1111,12 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   );
 
   return (
-    <main className="mx-auto flex w-full min-w-0 max-w-6xl flex-col gap-5 p-6 [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto">
+    <main
+      className={cn(
+        "mx-auto flex w-full min-w-0 flex-col gap-5 p-6 [overflow-wrap:anywhere] [&_pre]:max-w-full [&_pre]:overflow-x-auto",
+        comparisonVisible ? "max-w-7xl" : "max-w-6xl",
+      )}
+    >
       <div className="flex flex-col gap-1">
         <h1 className="text-xl font-semibold tracking-tight text-foreground">Reviews</h1>
         <p className="text-sm text-foreground/90">

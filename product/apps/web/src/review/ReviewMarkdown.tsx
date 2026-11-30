@@ -33,12 +33,12 @@ const markdownComponents: Components = {
   ),
   thead: ({ children }) => <thead className="bg-muted/40">{children}</thead>,
   th: ({ children }) => (
-    <th className="border-b border-border px-2.5 py-1.5 font-semibold text-foreground">
+    <th className="min-w-20 whitespace-nowrap border-b border-border px-2.5 py-1.5 font-semibold text-foreground">
       {children}
     </th>
   ),
   td: ({ children }) => (
-    <td className="border-b border-border/50 px-2.5 py-1.5 align-top text-foreground/90">
+    <td className="break-words border-b border-border/50 px-2.5 py-1.5 align-top text-foreground/90">
       {children}
     </td>
   ),
