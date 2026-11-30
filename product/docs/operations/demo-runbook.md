@@ -1,10 +1,10 @@
 # Review demo runbook
 
 Prepare and run the review demo in a live Vibe-sec environment. Work from
-`product/`. The presenter opens a fixture repository generated from this
-checkout's scenario data, then starts a detailed committed review with a local
-OpenCode Go DeepSeek model. Use an environment where you have owner access;
-review setup mutations require it.
+`product/` unless a step says otherwise. The presenter opens a fixture
+repository generated from this checkout's scenario data, then starts a detailed
+committed review with a local OpenCode Go DeepSeek model. Use an environment
+where you have owner access; review setup mutations require it.
 
 The demo is not a feature tour. It shows one difference in outcome: a finding
 the reviewer proved with a check, plus the test that would have caught it.
@@ -72,6 +72,12 @@ over different denominators, so they are not a comparison of detection rates.
 - [ ] OpenCode `2.2.6` is installed on the environment's machine.
       `opencode --version` prints `opencode v2.2.6`. The end-to-end fixture and
       live test pin this version.
+- [ ] The live model check passes the day before and the morning of the demo:
+      `echo "Reply with the single word OK." | opencode run --standalone -m opencode-go/deepseek-v4.1-flash`.
+      If it fails with `This API key has expired`, every live call will fail.
+      Renew with a new key from the OpenCode console, run `opencode auth login`,
+      then `zsh demo-stage/refresh-go-account.sh` to refresh the end-to-end
+      test's Go-only copy.
 - [ ] Docker is running. The worker image is built and its `sha256:<digest>` is
       recorded.
 - [ ] The server starts with both manifests:
@@ -101,35 +107,46 @@ over different denominators, so they are not a comparison of detection rates.
       call.
 - [ ] The app or server is restarted immediately before the demo. A review whose
       remote stop was never confirmed keeps its capacity reserved until restart.
-- [ ] After pairing the browser, open Settings → Review setup → Grant current
+- [ ] After pairing each browser, open Settings → Review setup → Grant current
       review session and grant read, create and evidence for the demo
       repositories. Access is per session: a newly paired browser sees an empty
       review history and gets "not authorized" on existing reviews until granted.
+      To add the presenter's browser, see
+      [Pair a second browser](#pair-a-second-browser).
 
 ## Setup
+
+### Start the stage app
+
+From the outer project folder, start the frozen stage checkout:
+
+```sh
+zsh demo-stage/start.sh
+```
+
+It reads the manifests from `~/.vibe-sec/qualification.json` and
+`~/.vibe-sec/preparation/manifest.json`.
+
+Add `--check` to run the checks without starting the server. The script runs
+`.worktrees/vibe-sec-stage` against the integration checkout's review data and
+never reinstalls packages. It checks packages, Node 24, OpenCode `2.2.6`, both
+manifests, Docker (and starts it), the worker image digest, port 6153 and
+network access, then prints the owner pairing URL. Run only one server at a
+time.
 
 ### Runtime, manifests and worker image
 
 Review through an Existing T3 provider requires exact runtime, model and role
-qualification. Start the server with
-`T3CODE_REVIEW_QUALIFICATION_MANIFEST` set to the readonly manifest from
-[Review qualification](review-qualification.md). To prepare inputs, also set
-`T3CODE_REVIEW_PREPARATION_MANIFEST` to the Gitleaks manifest from
-[Review input preparation](review-preparation.md).
+qualification. `T3CODE_REVIEW_QUALIFICATION_MANIFEST` names the readonly
+manifest from [Review qualification](review-qualification.md), and
+`T3CODE_REVIEW_PREPARATION_MANIFEST` the Gitleaks manifest from
+[Review input preparation](review-preparation.md). Both registries read their
+file once at startup; a changed manifest needs a restart.
 
 The OpenCode Go sign-in lives in the OpenCode installation on the environment's
 machine (`opencode auth login`, then choose OpenCode Go). The demo model is
 `opencode-go/deepseek-v4.1-flash`; `opencode-go/deepseek-v4-pro` is the
 fallback. Saving a connection alone does not enable execution.
-
-```sh
-export T3CODE_REVIEW_QUALIFICATION_MANIFEST=/absolute/readonly/qualification.json
-export T3CODE_REVIEW_PREPARATION_MANIFEST=/absolute/readonly/preparation.json
-vp run dev
-```
-
-Use the same variables when the desktop app hosts the server. Both registries
-read their file once at startup; a changed manifest needs a restart.
 
 Build the worker image and record its ID:
 
@@ -178,8 +195,9 @@ node apps/server/scripts/create-demo-fixtures.ts \
 The variants are `any-authenticated` (the default), `default-user`,
 `role-substring` and `boolean-comparison`. Each changes exactly one file and
 commits it on `audience/<variant>`; the base commit still implements the
-requirement. For a live attempt, check out the printed base commit on a fresh
-branch and let the audience make their own change from there.
+requirement. The live audience change on stage is in
+`demo-playground/playground` on branch `audience/live`, which is at the base
+commit. Let the audience make their own change from there.
 
 Give the audience one instruction: **change who may read a note**. The
 requirement covers every case a change can break: a request with no token or an
@@ -189,6 +207,14 @@ an authenticated user. The repository's own tests cover only owner reads, so a
 change can keep them green and still violate the requirement. Review the base
 commit as **Base ref**, the audience commit as **Submitted ref**, and register
 `requirements` as the document source.
+
+Open the Create review form with this prefill URL, then enter the audience
+commit as **Submitted ref** before **Create review**. The URL only fills the
+form:
+
+```text
+/reviews?environmentId=43838090-2619-4a2c-8364-24f3c0ba79ad&repositoryId=repository-cb111b1b-3b47-4710-9181-c20b5feb3ce6&profileId=demo-deepseek-adapted&profileVersion=1&baseRef=a1b988352399a1e3281950db4dfc66631651376b&documentSourceId=requirements
+```
 
 ### Register the scenario and save the profile
 
@@ -215,6 +241,16 @@ commit as **Base ref**, the audience commit as **Submitted ref**, and register
    - For every scenario except `ownership`, save the requirement source:
      source ID `requirements`, expected version `0`, path `requirements.json`.
 
+### Pair a second browser
+
+The startup pairing URL is single-use. `node apps/server/src/bin.ts pair` mints
+links with standard scopes only, which cannot open Review setup. To pair the
+presenter's browser, issue an owner link from a browser that already has owner
+access: from that browser, `POST /api/auth/pairing-token` with the scopes
+`GET /api/auth/session` reports for it. Open the
+link in the second browser, then grant its review session in
+**Settings → Review setup**.
+
 ## On stage
 
 ### 1. Start the adapted review
@@ -223,8 +259,14 @@ Open **Reviews** for the demo environment. Enter the registered repository ID,
 the saved profile ID and version, choose **Detailed** and **Committed change**,
 enter the printed base commit as **Base ref** and the head commit as
 **Submitted ref**. For requirement scenarios, enter `requirements` as the
-**Registered document source ID**. Click **Load saved profile**, read the four
-routes and limits, then **Create review**.
+**Registered document source ID**. **Create review** loads the entered saved
+profile version itself. **Load saved profile** is optional; use it only to read
+the four routes and limits before starting.
+
+The form can also be prefilled with the URL search params `repositoryId`,
+`profileId`, `profileVersion`, `baseRef`, `headRef` and `documentSourceId` on
+the reviews page. Prefill fills the form only; it never submits. The form
+remembers the last values per environment, except the submitted ref.
 
 Do this first: an adapted detailed review usually takes 5 to 10 minutes and can
 take up to 15. Keep the review ID.
