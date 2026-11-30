@@ -217,6 +217,16 @@ export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
       <SidebarThreadUndoNotice />
       <SidebarProviderUpdatePill />
       <SidebarUpdateArchitectureWarning />
+      <p className="px-1 text-4xs text-muted-foreground/70">
+        <a
+          className="underline-offset-2 hover:text-foreground hover:underline"
+          href="https://github.com/pingdotgg/t3code"
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          Built on T3 Code (MIT)
+        </a>
+      </p>
       <SidebarUtilityMenu />
     </SidebarFooter>
   );
