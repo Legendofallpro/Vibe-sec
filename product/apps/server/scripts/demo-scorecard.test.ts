@@ -202,6 +202,68 @@ describe("demo scorecard", () => {
     });
   });
 
+  it("scores a playground audience variant from the fixture definition", () => {
+    withRoot((root) => {
+      writeJson(
+        root,
+        "playground-role-substring/plain-1.json",
+        plain(
+          "1. access.mjs:3, critical: the admin role check uses includes(), so an admin-applicant role can read any note.",
+        ),
+      );
+      writeJson(root, "playground-role-substring/vibesec-1/run-summary.json", {
+        ...adapted({
+          state: "completed",
+          durationMs: 12_000,
+          modelRequests: 3,
+          findings: [
+            finding({
+              findingId: "finding-1",
+              claim:
+                "access.mjs:3: the admin role check uses a substring includes(), so an admin-applicant can read another user's note.",
+              evidenceState: "Reproduced requirement violation",
+            }),
+          ],
+          protection: [],
+          limitations: [],
+        }),
+        repository: { scenario: "playground-role-substring" },
+      });
+      NodeFS.mkdirSync(NodePath.join(root, "playground-role-substring", "vibesec-2"), {
+        recursive: true,
+      });
+
+      const scorecard = buildScorecard(root);
+      const scenario = scorecard.scenarios.find(
+        (entry) => entry.scenario === "playground-role-substring",
+      );
+      if (scenario === undefined) throw new Error("playground variant not discovered");
+      expect(scenario.defect.file).toBe("access.mjs");
+      expect(scenario.defect.locations).toEqual([{ path: "access.mjs", line: 3 }]);
+      expect(scenario.defect.requirement).toEqual({ id: "R1", path: "requirements.json" });
+      expect(scenario.plain).toMatchObject({ attempted: 1, finished: 1, identified: 1 });
+      expect(scenario.plainRuns[0]!.matchedLabels).toEqual(["claim 1"]);
+      expect(scenario.vibesec).toMatchObject({
+        attempted: 2,
+        finished: 1,
+        failed: 1,
+        identified: 1,
+        proven: 1,
+      });
+      expect(scenario.vibesecRuns[0]!.executedEvidence).toBe("proven");
+      expect(scenario.vibesecRuns[1]!.state).toBe("failed");
+      expect(scenario.vibesecRuns[1]!.notes).toContain("run-summary.json missing");
+      expect(scorecard.scenarios.map((entry) => entry.scenario)).not.toContain(
+        "playground-boolean-comparison",
+      );
+      expect(
+        buildScorecard(root, ["playground-role-substring"]).scenarios.map(
+          (entry) => entry.scenario,
+        ),
+      ).toEqual(["playground-role-substring"]);
+    });
+  });
+
   it("keeps a timed-out plain run in the denominator as failed", () => {
     withRoot((root) => {
       writeJson(

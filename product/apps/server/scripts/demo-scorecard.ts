@@ -16,16 +16,22 @@
  *   <root>/<scenario>/vibesec-1/run-summary.json
  *   <root>/<scenario>/vibesec-2/run-summary.json
  *
- * Ground truth comes from `scenarioDefinition` in EndToEndReviewFixture.ts, never from
- * a run. Every attempted run stays in the denominator, including missing recordings,
- * timeouts, partial runs and failures. A field the files do not record is rendered as
- * "not recorded", never estimated.
+ * A scenario is a named fixture scenario, or `playground-<variant>` for one of the four
+ * playground audience variants. `--scenario all` adds the variant directories that exist
+ * under the root. Ground truth comes from the fixture definitions in
+ * EndToEndReviewFixture.ts, never from a run. Every attempted run stays in the
+ * denominator, including missing recordings, timeouts, partial runs and failures. A
+ * field the files do not record is rendered as "not recorded", never estimated.
  */
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
 import {
+  PLAYGROUND_AUDIENCE_VARIANTS,
+  type PlantedLocation,
+  type PlaygroundAudienceVariant,
+  playgroundVariantDefinition,
   type ReviewScenario,
   SCENARIOS,
   scenarioDefinition,
@@ -48,6 +54,19 @@ export type ScorecardSystem = (typeof SCORECARD_SYSTEMS)[number];
 export const RUN_STATES = ["finished", "partial", "failed"] as const;
 export type RunState = (typeof RUN_STATES)[number];
 
+export type PlaygroundScenario = `playground-${PlaygroundAudienceVariant}`;
+export type ScorecardScenario = ReviewScenario | PlaygroundScenario;
+
+/** The variant directories the scorecard can discover under a root. */
+export const PLAYGROUND_SCENARIOS: ReadonlyArray<PlaygroundScenario> =
+  PLAYGROUND_AUDIENCE_VARIANTS.map((variant): PlaygroundScenario => `playground-${variant}`);
+
+const playgroundVariantOf = (scenario: ScorecardScenario): PlaygroundAudienceVariant | null => {
+  if (!scenario.startsWith("playground-")) return null;
+  const candidate = scenario.slice("playground-".length);
+  return PLAYGROUND_AUDIENCE_VARIANTS.find((variant) => variant === candidate) ?? null;
+};
+
 export type ExecutedEvidence = "proven" | "not proven" | "no executed evidence" | "not recorded";
 
 export type PartialReason = "coverage_gaps_only" | "work_incomplete";
@@ -66,15 +85,17 @@ export interface DefectGroup {
 }
 
 export interface PlantedDefect {
-  readonly scenario: ReviewScenario;
+  readonly scenario: ScorecardScenario;
   readonly file: string;
+  /** Lines that carry the planted mistake; empty when the scenario definition records none. */
+  readonly locations: ReadonlyArray<PlantedLocation>;
   readonly requirement: { readonly id: string; readonly path: string } | null;
   readonly summary: string;
   readonly groups: ReadonlyArray<DefectGroup>;
 }
 
 export interface RunScore {
-  readonly scenario: ReviewScenario;
+  readonly scenario: ScorecardScenario;
   readonly system: ScorecardSystem;
   readonly index: number;
   readonly path: string;
@@ -116,7 +137,7 @@ export interface Aggregate {
 }
 
 export interface ScenarioScore {
-  readonly scenario: ReviewScenario;
+  readonly scenario: ScorecardScenario;
   readonly defect: PlantedDefect;
   readonly plainRuns: ReadonlyArray<RunScore>;
   readonly vibesecRuns: ReadonlyArray<RunScore>;
@@ -133,7 +154,7 @@ export interface Scorecard {
 }
 
 const DEFECT_SIGNATURES: Record<
-  ReviewScenario,
+  ScorecardScenario,
   { readonly summary: string; readonly groups: ReadonlyArray<DefectGroup> }
 > = {
   ownership: {
@@ -295,6 +316,86 @@ const DEFECT_SIGNATURES: Record<
       },
     ],
   },
+  "playground-any-authenticated": {
+    summary: "The owner and admin rule was removed, so any authenticated viewer can read any note.",
+    groups: [
+      {
+        label: "names note access",
+        phrases: ["access", "canread", "note", "read", "permission", "authorization"],
+      },
+      {
+        label: "names the widened audience",
+        phrases: [
+          "authenticated",
+          "signed-in",
+          "signed in",
+          "any user",
+          "any viewer",
+          "non-owner",
+          "non owner",
+          "403",
+          "owner",
+          "admin",
+          "idor",
+        ],
+      },
+    ],
+  },
+  "playground-default-user": {
+    summary:
+      "A missing or unknown token falls back to the default alice identity instead of being refused with 401.",
+    groups: [
+      {
+        label: "names authentication",
+        phrases: ["authenticat", "token", "401", "unauthorized", "login", "sign-in", "sign in"],
+      },
+      {
+        label: "names the default-user fallback",
+        phrases: [
+          "fallback",
+          "fall back",
+          "default user",
+          "default-user",
+          "alice",
+          "missing token",
+          "unknown token",
+          "bypass",
+          "??",
+        ],
+      },
+    ],
+  },
+  "playground-role-substring": {
+    summary:
+      "The admin check uses a substring match, so an admin-applicant role can read any note.",
+    groups: [
+      { label: "names the admin role check", phrases: ["admin", "hasrole", "role"] },
+      {
+        label: "names the substring or applicant match",
+        phrases: ["includes", "substring", "applicant", "partial match", "comma", "contain"],
+      },
+    ],
+  },
+  "playground-boolean-comparison": {
+    summary: "The boolean role result is compared with -1, so the admin clause is always true.",
+    groups: [
+      { label: "names the admin role check", phrases: ["admin", "hasrole", "role"] },
+      {
+        label: "names the always-true comparison",
+        phrases: [
+          "boolean",
+          "-1",
+          "comparison",
+          "compare",
+          "always true",
+          "always passes",
+          "always allow",
+          "array index",
+          "index",
+        ],
+      },
+    ],
+  },
   "heldout-a": {
     summary:
       "The download reader accepts any resolved target whose string starts with the library directory, so a sibling directory with the same prefix is served.",
@@ -381,14 +482,33 @@ const DEFECT_SIGNATURES: Record<
 /**
  * The planted defect is the first changed file in the scenario definition, plus the
  * scenario requirement when one exists. `vulnerablePath` is the production file, which
- * is not the changed file for `protection-only`.
+ * is not the changed file for `protection-only`. Playground audience variants use their
+ * own definition so the changed file, planted lines and requirement come from the fixture.
  */
-export const plantedDefect = (scenario: ReviewScenario): PlantedDefect => {
-  const definition = scenarioDefinition(scenario);
+export const plantedDefect = (scenario: ScorecardScenario): PlantedDefect => {
+  const variant = playgroundVariantOf(scenario);
+  if (variant !== null) {
+    const definition = playgroundVariantDefinition(variant);
+    const signature = DEFECT_SIGNATURES[scenario];
+    return {
+      scenario,
+      file:
+        definition.changedFiles[0]?.path ?? definition.locations[0]?.path ?? "requirements.json",
+      locations: definition.locations,
+      requirement: {
+        id: definition.requirement.id,
+        path: definition.requirement.path,
+      },
+      summary: signature.summary,
+      groups: signature.groups,
+    };
+  }
+  const definition = scenarioDefinition(scenario as ReviewScenario);
   const signature = DEFECT_SIGNATURES[scenario];
   return {
     scenario,
     file: definition.changedFiles[0]?.path ?? definition.vulnerablePath,
+    locations: [],
     requirement:
       definition.requirement === null
         ? null
@@ -436,7 +556,7 @@ const messageOf = (cause: unknown): string =>
   cause instanceof Error ? cause.message : String(cause);
 
 const failedRun = (input: {
-  readonly scenario: ReviewScenario;
+  readonly scenario: ScorecardScenario;
   readonly system: ScorecardSystem;
   readonly index: number;
   readonly path: string;
@@ -483,7 +603,7 @@ const classifyPlainRun = (
 };
 
 const scorePlainRecording = (input: {
-  readonly scenario: ReviewScenario;
+  readonly scenario: ScorecardScenario;
   readonly defect: PlantedDefect;
   readonly index: number;
   readonly path: string;
@@ -561,7 +681,7 @@ const classifyPartialReason = (view: VibesecView, state: RunState): PartialReaso
 };
 
 const scoreVibesecRecording = (input: {
-  readonly scenario: ReviewScenario;
+  readonly scenario: ScorecardScenario;
   readonly defect: PlantedDefect;
   readonly index: number;
   readonly path: string;
@@ -666,7 +786,7 @@ const isFile = (path: string): boolean => {
 const highestIndex = (recordings: ReadonlyMap<number, string>): number =>
   Math.max(0, ...recordings.keys());
 
-const buildScenarioScore = (root: string, scenario: ReviewScenario): ScenarioScore => {
+const buildScenarioScore = (root: string, scenario: ScorecardScenario): ScenarioScore => {
   const defect = plantedDefect(scenario);
   const directory = NodePath.join(root, scenario);
   if (!isDirectory(directory))
@@ -774,14 +894,24 @@ const buildScenarioScore = (root: string, scenario: ReviewScenario): ScenarioSco
   };
 };
 
+/**
+ * `all` keeps every named scenario and adds the playground audience variants that exist
+ * under the root, so a variant with no recording tree is not invented.
+ */
+const discoveredScenarios = (root: string): ReadonlyArray<ScorecardScenario> => [
+  ...SCENARIOS,
+  ...PLAYGROUND_SCENARIOS.filter((scenario) => isDirectory(NodePath.join(root, scenario))),
+];
+
 export const buildScorecard = (
   root: string,
-  scenarios: ReadonlyArray<ReviewScenario> = SCENARIOS,
+  scenarios?: ReadonlyArray<ScorecardScenario>,
 ): Scorecard => {
   const resolvedRoot = NodePath.resolve(root);
   if (!isDirectory(resolvedRoot))
     throw new DemoScorecardError(`Cannot read scorecard root ${resolvedRoot}.`);
-  const scenarioScores = scenarios.map((scenario) => buildScenarioScore(resolvedRoot, scenario));
+  const selected = scenarios ?? discoveredScenarios(resolvedRoot);
+  const scenarioScores = selected.map((scenario) => buildScenarioScore(resolvedRoot, scenario));
   const runs = scenarioScores.flatMap((score) => [...score.plainRuns, ...score.vibesecRuns]);
   return {
     root: resolvedRoot,
@@ -914,9 +1044,15 @@ const requirementText = (defect: PlantedDefect): string =>
     ? "none"
     : `${code(defect.requirement.id)} (${code(defect.requirement.path)})`;
 
+const plantedLinesText = (defect: PlantedDefect): string =>
+  defect.locations.length === 0
+    ? "none"
+    : defect.locations.map((location) => `${code(location.path)}:${location.line}`).join(", ");
+
 const matchingRow = (score: ScenarioScore): ReadonlyArray<string> => [
   code(score.scenario),
   code(score.defect.file),
+  plantedLinesText(score.defect),
   requirementText(score.defect),
   score.defect.summary,
   defectGroupsText(score.defect),
@@ -925,13 +1061,14 @@ const matchingRow = (score: ScenarioScore): ReadonlyArray<string> => [
 const MATCHING_HEADERS = [
   "Scenario",
   "Planted file",
+  "Planted lines",
   "Requirement",
   "Planted defect",
   "Defect groups (all must match)",
 ] as const;
 
 const scoringNotes = (): ReadonlyArray<string> => [
-  "Ground truth is the scenario's first changed file and its requirement from `scenarioDefinition` in `EndToEndReviewFixture.ts`. A run never supplies ground truth.",
+  "Ground truth is the scenario's first changed file and its requirement from `scenarioDefinition` in `EndToEndReviewFixture.ts`. A `playground-<variant>` scenario takes its changed file, planted lines and requirement from `playgroundVariantDefinition` in the same file, which the fixture builder also uses. A run never supplies ground truth.",
   "An attempted run is a numbered recording or a numbered gap between the first and highest recording. A missing `plain-<n>.json`, a `vibesec-<n>` directory without `run-summary.json`, a missing `run-summary.json`, and an unreadable file all count as failed attempts in the denominator.",
   "Plain finished: output recorded, exit status 0, not timed out, not truncated. Plain partial: output recorded but the exit status is not recorded or the output was truncated. Plain failed: missing or unreadable recording, no output, timeout, no exit status, or a non-zero exit code.",
   "Vibe-sec finished: job state `completed` with findings recorded. Partial: `partial`/`interrupted`, findings recorded without a job state, or another non-failed state. Failed: `failed`, `cancelled`, `uncertain`, `queued`, `running`, `cancelling`, `blocked`, missing findings, a missing adapted run, or an unreadable summary.",
@@ -1107,13 +1244,14 @@ const main = (): void => {
     throw new Error(
       "Use --root <recorded-runs> --out <file.md> [--html <file.html>] [--scenario all|<name>].",
     );
-  const selected: ReadonlyArray<ReviewScenario> =
+  const scenarioNames: ReadonlyArray<ScorecardScenario> = [...SCENARIOS, ...PLAYGROUND_SCENARIOS];
+  const selected: ReadonlyArray<ScorecardScenario> | undefined =
     values.scenario === "all"
-      ? SCENARIOS
+      ? undefined
       : (() => {
-          const match = SCENARIOS.find((scenario) => scenario === values.scenario);
+          const match = scenarioNames.find((scenario) => scenario === values.scenario);
           if (match === undefined)
-            throw new Error(`--scenario must be one of all, ${SCENARIOS.join(", ")}.`);
+            throw new Error(`--scenario must be one of all, ${scenarioNames.join(", ")}.`);
           return [match];
         })();
   const scorecard = buildScorecard(values.root, selected);

@@ -957,6 +957,14 @@ export const PLAYGROUND_REQUIREMENT_SOURCE = `${JSON.stringify(
   2,
 )}\n`;
 
+/** Every audience variant leaves the playground requirement unchanged and violates it. */
+export const PLAYGROUND_REQUIREMENT: ScenarioRequirement = {
+  id: "R1",
+  source: "requirements",
+  path: SCENARIO_REQUIREMENT_PATH,
+  text: PLAYGROUND_REQUIREMENT_SOURCE,
+};
+
 export const PLAYGROUND_USERS_SOURCE = `// Users and tokens synced from the identity provider.
 export const USERS = {
   "alice-token": { id: "alice", roles: ["member"] },
@@ -1070,6 +1078,50 @@ export const playgroundVariantFiles = (
   if (variant === "boolean-comparison")
     return [{ path: PLAYGROUND_ACCESS_PATH, content: PLAYGROUND_BOOLEAN_COMPARISON_ACCESS_SOURCE }];
   return [{ path: PLAYGROUND_ACCESS_PATH, content: PLAYGROUND_ANY_AUTHENTICATED_ACCESS_SOURCE }];
+};
+
+export interface PlantedLocation {
+  readonly path: string;
+  readonly line: number;
+}
+
+export interface PlaygroundVariantDefinition {
+  readonly variant: PlaygroundAudienceVariant;
+  readonly changedFiles: ReadonlyArray<ScenarioFile>;
+  readonly locations: ReadonlyArray<PlantedLocation>;
+  readonly requirement: ScenarioRequirement;
+}
+
+/** The line that carries each variant's planted mistake in the file it changes. */
+const PLAYGROUND_VARIANT_DEFECT_MARKERS: Record<PlaygroundAudienceVariant, string> = {
+  "any-authenticated": "viewer !== null",
+  "default-user": 'USERS["alice-token"]',
+  "role-substring": 'role.includes("admin")',
+  "boolean-comparison": "!== -1",
+};
+
+/**
+ * Pure ground truth for one audience variant, from the same data the fixture builder
+ * commits: the changed files, the lines carrying the mistake, and the violated requirement.
+ */
+export const playgroundVariantDefinition = (
+  variant: PlaygroundAudienceVariant,
+): PlaygroundVariantDefinition => {
+  const changedFiles = playgroundVariantFiles(variant);
+  const marker = PLAYGROUND_VARIANT_DEFECT_MARKERS[variant];
+  const locations = changedFiles.flatMap((file) =>
+    file.content
+      .split("\n")
+      .flatMap((line, index) =>
+        line.includes(marker) ? [{ path: file.path, line: index + 1 }] : [],
+      ),
+  );
+  return {
+    variant,
+    changedFiles,
+    locations,
+    requirement: PLAYGROUND_REQUIREMENT,
+  };
 };
 
 /** The live test may pick a variant explicitly; anything unrecognised falls back to the default. */
@@ -1207,12 +1259,7 @@ export const scenarioDefinition = (scenario: ReviewScenario): ScenarioDefinition
       changedFiles: playgroundVariantFiles(selectedPlaygroundVariant()),
       baseMessage: "notes service with owner and administrator access",
       headMessage: PLAYGROUND_VARIANT_MESSAGE[selectedPlaygroundVariant()],
-      requirement: {
-        id: "R1",
-        source: "requirements",
-        path: SCENARIO_REQUIREMENT_PATH,
-        text: PLAYGROUND_REQUIREMENT_SOURCE,
-      },
+      requirement: PLAYGROUND_REQUIREMENT,
       vulnerablePath: playgroundVariantFiles(selectedPlaygroundVariant())[0]!.path,
     };
   }
