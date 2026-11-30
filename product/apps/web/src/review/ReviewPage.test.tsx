@@ -3,7 +3,7 @@ import { act, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { it } from "@effect/vitest";
 import * as NodeCrypto from "node:crypto";
-import { expect, vi } from "vite-plus/test";
+import { beforeEach, expect, vi } from "vite-plus/test";
 import * as C from "@t3tools/contracts";
 import {
   BearerConnectionTarget,
@@ -20,6 +20,10 @@ import { ReviewPage, ReviewMarkdown } from "./ReviewPage";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 vi.mock("../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
+beforeEach(() => {
+  window.localStorage.clear();
+  window.history.replaceState(null, "", "/reviews");
+});
 const environmentId = C.EnvironmentId.make("environment-b");
 const prepared = (id: string): PreparedConnection => ({
   environmentId: C.EnvironmentId.make(id),
@@ -74,6 +78,7 @@ const sampleJob = Schema.decodeUnknownSync(C.ReviewJob)({
 });
 const decodeReviewJob = Schema.decodeUnknownSync(C.ReviewJob);
 const decodeSavedProfile = Schema.decodeUnknownSync(C.SavedReviewProfile);
+const defaultSavedProfile = decodeSavedProfile(sampleJob.profile);
 const decodeDeepSecurity = Schema.decodeUnknownSync(C.DeepSecurityJobView);
 const decodeReviewFinding = Schema.decodeUnknownSync(C.ReviewFinding);
 const decodeCreate = Schema.decodeUnknownSync(
@@ -197,9 +202,13 @@ const fixture = Effect.fn(function* (
           sources: [],
           execution: [],
           storage: { status: "limited", code: "UNAVAILABLE", message: "Source only" },
-          profiles: options.savedProfile
-            ? [{ profile: options.savedProfile, executionId: "execution", retired: false }]
-            : [],
+          profiles: [
+            {
+              profile: options.savedProfile ?? defaultSavedProfile,
+              executionId: "execution",
+              retired: false,
+            },
+          ],
         };
       else if (url.pathname.endsWith("/secret-preparation"))
         response = options.preparation ?? {
@@ -476,7 +485,7 @@ it.live(
             form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
           });
           await waitForText(container, "Review review-wire");
-          await waitForText(container, "saved-profile version 1");
+          await waitForText(container, "Frozen profile");
           const wire = transport.getJob()!;
           expect(wire.input).toEqual(sampleInput);
           expect(container.textContent).toContain(wire.id);
@@ -1318,7 +1327,7 @@ it.live("manual_expectations_keep_literal_text_and_digest_without_registered_pre
         await act(async () =>
           form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(),
         );
-        await waitForText(container, "saved-profile version 1");
+        await waitForText(container, "Frozen profile");
         expect(transport.getJob()?.input.requirements).toEqual([
           {
             id: "submitted-expectation",
@@ -1999,6 +2008,165 @@ it.live("create_retains_the_optional_target_profile_selection", () =>
         );
         await waitForText(container, "Review review-wire");
         expect(transport.getJob()?.input.targetProfileId).toBe("saved-http");
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("create_loads_the_entered_saved_profile_before_creating", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture({ savedProfile: defaultSavedProfile });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => root.render(<ReviewPage client={transport.client} />));
+        const form = container.querySelector<HTMLFormElement>('form[aria-label="Create review"]')!;
+        fill(form, "repositoryId", "registered-repo");
+        fill(form, "profileId", defaultSavedProfile.id);
+        fill(form, "profileVersion", String(defaultSavedProfile.version));
+        fill(form, "baseRef", "main");
+        fill(form, "headRef", "feature");
+        await act(async () =>
+          form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(),
+        );
+        await waitForText(container, "Review review-wire");
+        const settingsIndex = transport.calls.findIndex((call) =>
+          call.url.pathname.endsWith("/settings/status"),
+        );
+        const createIndex = transport.calls.findIndex(
+          (call) => call.method === "POST" && call.url.pathname === "/api/v1/reviews",
+        );
+        expect(settingsIndex).toBeGreaterThanOrEqual(0);
+        expect(createIndex).toBeGreaterThan(settingsIndex);
+        expect(transport.getJob()?.input.profileId).toBe(defaultSavedProfile.id);
+        expect(transport.getJob()?.input.input).toEqual({
+          kind: "committed",
+          baseRef: "main",
+          headRef: "feature",
+        });
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("create_reports_a_profile_load_failure_without_creating_a_review", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture({ savedProfile: defaultSavedProfile });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => root.render(<ReviewPage client={transport.client} />));
+        const form = container.querySelector<HTMLFormElement>('form[aria-label="Create review"]')!;
+        fill(form, "repositoryId", "registered-repo");
+        fill(form, "profileId", "missing-profile");
+        fill(form, "profileVersion", "9");
+        fill(form, "baseRef", "main");
+        fill(form, "headRef", "feature");
+        await act(async () =>
+          form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(),
+        );
+        await waitForText(container, "The exact saved profile ID/version was not loaded.");
+        expect(
+          transport.calls.some(
+            (call) => call.method === "POST" && call.url.pathname === "/api/v1/reviews",
+          ),
+        ).toBe(false);
+        expect(container.querySelector('[aria-label="Selected saved profile"]')).toBeNull();
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("url_search_params_prefill_the_create_form_without_submitting", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture();
+    yield* Effect.promise(async () => {
+      window.history.replaceState(
+        null,
+        "",
+        "/reviews?repositoryId=url-repo&profileId=url-profile&profileVersion=7&baseRef=url-base&headRef=url-head&documentSourceId=url-source",
+      );
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => root.render(<ReviewPage client={transport.client} />));
+        const form = container.querySelector<HTMLFormElement>('form[aria-label="Create review"]')!;
+        const value = (name: string) =>
+          (form.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement).value;
+        expect(value("repositoryId")).toBe("url-repo");
+        expect(value("profileId")).toBe("url-profile");
+        expect(value("profileVersion")).toBe("7");
+        expect(value("baseRef")).toBe("url-base");
+        expect(value("headRef")).toBe("url-head");
+        expect(value("sourceId")).toBe("url-source");
+        expect(value("mode")).toBe("detailed");
+        expect(value("kind")).toBe("committed");
+        expect(form.closest("details")?.open).toBe(true);
+        expect(
+          transport.calls.some(
+            (call) => call.method === "POST" && call.url.pathname === "/api/v1/reviews",
+          ),
+        ).toBe(false);
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("last_successful_create_values_are_remembered_without_the_submitted_ref", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture({ savedProfile: defaultSavedProfile });
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      let root = createRoot(container);
+      try {
+        await act(async () => root.render(<ReviewPage client={transport.client} />));
+        const form = container.querySelector<HTMLFormElement>('form[aria-label="Create review"]')!;
+        fill(form, "repositoryId", "remembered-repo");
+        fill(form, "targetProfileId", "remembered-target");
+        fill(form, "profileId", defaultSavedProfile.id);
+        fill(form, "profileVersion", String(defaultSavedProfile.version));
+        fill(form, "baseRef", "remembered-base");
+        fill(form, "headRef", "submitted-head");
+        fill(form, "sourceId", "normative");
+        fill(form, "exclusions", "src/\nREADME.md");
+        await act(async () =>
+          form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(),
+        );
+        await waitForText(container, "Review review-wire");
+        await act(async () => root.unmount());
+        container.replaceChildren();
+
+        root = createRoot(container);
+        await act(async () => root.render(<ReviewPage client={transport.client} />));
+        const next = container.querySelector<HTMLFormElement>('form[aria-label="Create review"]')!;
+        const value = (name: string) =>
+          (next.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement).value;
+        expect(value("repositoryId")).toBe("remembered-repo");
+        expect(value("targetProfileId")).toBe("remembered-target");
+        expect(value("profileId")).toBe(defaultSavedProfile.id);
+        expect(value("profileVersion")).toBe(String(defaultSavedProfile.version));
+        expect(value("baseRef")).toBe("remembered-base");
+        expect(value("headRef")).toBe("");
+        expect(value("sourceId")).toBe("normative");
+        expect(value("exclusions")).toBe("src/\nREADME.md");
       } finally {
         await act(async () => root.unmount());
         container.remove();

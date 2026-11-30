@@ -26,6 +26,120 @@ const hashText = async (value: string) =>
     (byte) => byte.toString(16).padStart(2, "0"),
   ).join("");
 
+type CreateReviewDraft = {
+  repositoryId: string;
+  targetProfileId: string;
+  profileId: string;
+  profileVersion: string;
+  mode: "detailed" | "automatic";
+  kind: "committed" | "saved";
+  baseRef: string;
+  headRef: string;
+  sourceId: string;
+  manual: string;
+  exclusions: string;
+};
+
+const emptyCreateReviewDraft = (): CreateReviewDraft => ({
+  repositoryId: "",
+  targetProfileId: "",
+  profileId: "",
+  profileVersion: "1",
+  mode: "detailed",
+  kind: "committed",
+  baseRef: "",
+  headRef: "",
+  sourceId: "",
+  manual: "",
+  exclusions: "",
+});
+
+const createReviewStorageKey = (environmentId: string) =>
+  `vibe-sec.review.create-review.v1.${environmentId}`;
+
+/** URL prefill is untrusted text; only fill fields, never submit. */
+function urlCreateReviewDraft(): CreateReviewDraft | null {
+  if (typeof window === "undefined") return null;
+  const params = new URLSearchParams(window.location.search);
+  const names = [
+    "repositoryId",
+    "profileId",
+    "profileVersion",
+    "baseRef",
+    "headRef",
+    "documentSourceId",
+  ];
+  if (!names.some((name) => params.has(name))) return null;
+  const value = (name: string) => params.get(name) ?? "";
+  return {
+    ...emptyCreateReviewDraft(),
+    repositoryId: value("repositoryId"),
+    profileId: value("profileId"),
+    profileVersion: value("profileVersion") || "1",
+    baseRef: value("baseRef"),
+    headRef: value("headRef"),
+    sourceId: value("documentSourceId"),
+  };
+}
+
+function rememberedCreateReviewDraft(environmentId: string): CreateReviewDraft | null {
+  try {
+    const raw = window.localStorage.getItem(createReviewStorageKey(environmentId));
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    const draft = emptyCreateReviewDraft();
+    for (const key of [
+      "repositoryId",
+      "targetProfileId",
+      "profileId",
+      "baseRef",
+      "sourceId",
+      "manual",
+      "exclusions",
+    ] as const) {
+      const value = record[key];
+      if (typeof value === "string") draft[key] = value;
+    }
+    if (typeof record.profileVersion === "string" && record.profileVersion.trim())
+      draft.profileVersion = record.profileVersion;
+    if (record.mode === "automatic" || record.mode === "detailed") draft.mode = record.mode;
+    if (record.kind === "saved" || record.kind === "committed") draft.kind = record.kind;
+    return draft;
+  } catch {
+    return null;
+  }
+}
+
+/** Remembering a form is best effort; storage may be unavailable or full. */
+function rememberCreateReviewDraft(environmentId: string, draft: CreateReviewDraft) {
+  try {
+    window.localStorage.setItem(
+      createReviewStorageKey(environmentId),
+      JSON.stringify({
+        repositoryId: draft.repositoryId,
+        targetProfileId: draft.targetProfileId,
+        profileId: draft.profileId,
+        profileVersion: draft.profileVersion,
+        mode: draft.mode,
+        kind: draft.kind,
+        baseRef: draft.baseRef,
+        sourceId: draft.sourceId,
+        manual: draft.manual,
+        exclusions: draft.exclusions,
+      }),
+    );
+  } catch {
+    // The next visit simply starts from the default form.
+  }
+}
+
+type LoadedStartProfile = {
+  profile: C.SavedReviewProfile;
+  connections: ReadonlyArray<C.PublicReviewConnection>;
+};
+
 /** Candidate descriptions supplement, but never override, the recorded finding decisions. */
 function readReportFacts(report: C.ReviewExport | null) {
   const facts = {
@@ -165,6 +279,15 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
   const [retained, setRetained] = useState(false);
   const [reconnect, setReconnect] = useState(0);
   const [comparisonOpen, setComparisonOpen] = useState(false);
+  const createReviewDefaults = useMemo(() => {
+    const fromUrl = urlCreateReviewDraft();
+    return {
+      draft:
+        fromUrl ?? rememberedCreateReviewDraft(client.environmentId) ?? emptyCreateReviewDraft(),
+      fromUrl: fromUrl !== null,
+    };
+  }, [client.environmentId]);
+  const createDraft = createReviewDefaults.draft;
   const pending = useRef<{ client: ReviewClient; input: C.CreateReviewInput; key: string } | null>(
     null,
   );
@@ -320,21 +443,38 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     window.addEventListener("online", resume);
     return () => window.removeEventListener("online", resume);
   }, []);
-  const loadProfile = async (form: HTMLFormElement) => {
+  const loadProfile = async (
+    form: HTMLFormElement,
+    expected?: { id: string; version: number },
+  ): Promise<LoadedStartProfile | null> => {
     const connection = connectionGeneration.current;
     const view = viewGeneration.current;
     const request = ++profileRequest.current;
-    const data = new FormData(form);
-    const id = text(data, "profileId");
-    const version = Number(text(data, "profileVersion"));
+    let id: string;
+    let version: number;
+    if (expected) {
+      id = expected.id;
+      version = expected.version;
+    } else {
+      const data = new FormData(form);
+      id = text(data, "profileId");
+      version = Number(text(data, "profileVersion"));
+    }
     setStartProfile(null);
     setError("");
     try {
       const settings = await client.settings();
-      if (connection !== connectionGeneration.current || request !== profileRequest.current) return;
-      const current = new FormData(form);
-      if (id !== text(current, "profileId") || version !== Number(text(current, "profileVersion")))
-        return;
+      if (connection !== connectionGeneration.current || request !== profileRequest.current)
+        return null;
+      // The submit path disables the form, so its captured profile is the expected one.
+      if (!expected) {
+        const current = new FormData(form);
+        if (
+          id !== text(current, "profileId") ||
+          version !== Number(text(current, "profileVersion"))
+        )
+          return null;
+      }
       const saved = settings.profiles.find(
         (item) => item.profile.id === id && item.profile.version === version && !item.retired,
       );
@@ -342,9 +482,12 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
         throw new Error(
           "The exact saved profile ID/version was not loaded. It is unavailable in the current setup list; select a listed version explicitly.",
         );
-      setStartProfile({ profile: saved.profile, connections: settings.connections });
+      const loaded = { profile: saved.profile, connections: settings.connections };
+      setStartProfile(loaded);
+      return loaded;
     } catch (cause) {
       if (request === profileRequest.current) reportError(cause, view, connection);
+      return null;
     }
   };
   const submit = async (form: HTMLFormElement) => {
@@ -352,13 +495,44 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
     const connection = connectionGeneration.current;
     setBusy(true);
     setError("");
+    let submittedDraft: CreateReviewDraft | null = null;
     try {
       if (!pending.current) {
         const data = new FormData(form);
         const repositoryId = text(data, "repositoryId");
+        const profileId = text(data, "profileId");
+        const profileVersion = Number(text(data, "profileVersion"));
         const sourceId = text(data, "sourceId").trim();
         const manual = text(data, "manual");
         const kind = text(data, "kind");
+        submittedDraft = {
+          repositoryId,
+          targetProfileId: text(data, "targetProfileId"),
+          profileId,
+          profileVersion: text(data, "profileVersion"),
+          mode: text(data, "mode") === "automatic" ? "automatic" : "detailed",
+          kind: kind === "saved" ? "saved" : "committed",
+          baseRef: text(data, "baseRef"),
+          headRef: text(data, "headRef"),
+          sourceId: text(data, "sourceId"),
+          manual,
+          exclusions: text(data, "exclusions"),
+        };
+        let loadedProfile = startProfile;
+        const profileDiffers =
+          !loadedProfile ||
+          loadedProfile.profile.id !== profileId ||
+          loadedProfile.profile.version !== profileVersion;
+        if (
+          profileId &&
+          Number.isInteger(profileVersion) &&
+          profileVersion >= 1 &&
+          profileDiffers
+        ) {
+          loadedProfile = await loadProfile(form, { id: profileId, version: profileVersion });
+          if (!loadedProfile) return;
+          if (connection !== connectionGeneration.current) return;
+        }
         let submitted: C.ReviewInput =
           kind === "saved"
             ? { kind: "saved", baseRef: text(data, "baseRef") }
@@ -387,16 +561,17 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
             },
           ];
         const trusted =
-          startProfile &&
-          Object.values(startProfile.profile.routes).some(
+          loadedProfile !== null &&
+          Object.values(loadedProfile.profile.routes).some(
             (route) =>
               route.nativeContract === "native-trusted-host-v1" ||
               route.fallback?.nativeContract === "native-trusted-host-v1",
           );
         if (
+          loadedProfile &&
           trusted &&
-          (startProfile.profile.id !== text(data, "profileId") ||
-            startProfile.profile.version !== Number(text(data, "profileVersion")))
+          (loadedProfile.profile.id !== profileId ||
+            loadedProfile.profile.version !== profileVersion)
         )
           throw new Error(
             "Load the exact saved profile version before starting a trusted native review.",
@@ -406,8 +581,8 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           repositoryId,
           mode: text(data, "mode"),
           input: submitted,
-          profileId: text(data, "profileId"),
-          profileVersion: Number(text(data, "profileVersion")),
+          profileId,
+          profileVersion,
           requirements,
           exclusions: text(data, "exclusions")
             .split("\n")
@@ -422,6 +597,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
       }
       const request = pending.current;
       const accepted = await client.create(request.input, request.key);
+      if (submittedDraft) rememberCreateReviewDraft(client.environmentId, submittedDraft);
       // A matching receipt settles the page-wide Create form, even if the selected view moved.
       if (pending.current === request && request.client === client) {
         pending.current = null;
@@ -890,7 +1066,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
 
   const createReviewSection = (
     <details
-      open={!selected}
+      open={!selected || createReviewDefaults.fromUrl}
       className="rounded-xl border border-border bg-card/40 px-4 py-3 sm:px-5 sm:py-4"
     >
       <summary className="cursor-pointer text-sm font-semibold text-foreground">
@@ -907,11 +1083,11 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
         <fieldset disabled={busy || retained} className="grid gap-3 sm:grid-cols-2">
           <label className={labelClass}>
             Registered repository ID
-            <Input name="repositoryId" required />
+            <Input name="repositoryId" defaultValue={createDraft.repositoryId} required />
           </label>
           <label className={labelClass}>
             Target profile ID (optional)
-            <Input name="targetProfileId" />
+            <Input name="targetProfileId" defaultValue={createDraft.targetProfileId} />
             <span className="font-normal text-muted-foreground">
               Use a saved target profile for this repository. Targets are not started by creating a
               review.
@@ -921,6 +1097,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
             Saved profile ID
             <Input
               name="profileId"
+              defaultValue={createDraft.profileId}
               required
               onChange={() => {
                 profileRequest.current++;
@@ -934,7 +1111,7 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
               name="profileVersion"
               type="number"
               min="1"
-              defaultValue="1"
+              defaultValue={createDraft.profileVersion}
               required
               onChange={() => {
                 profileRequest.current++;
@@ -944,38 +1121,48 @@ export function ReviewPage({ client, reviewId }: { client: ReviewClient; reviewI
           </label>
           <label className={labelClass}>
             Mode
-            <select name="mode" defaultValue="detailed" className={fieldSelectClass}>
+            <select name="mode" defaultValue={createDraft.mode} className={fieldSelectClass}>
               <option value="detailed">Detailed · up to 15 minutes / 24 model requests</option>
               <option value="automatic">Automatic · up to 90 seconds / 6 model requests</option>
             </select>
           </label>
           <label className={labelClass}>
             Input
-            <select name="kind" defaultValue="committed" className={fieldSelectClass}>
+            <select name="kind" defaultValue={createDraft.kind} className={fieldSelectClass}>
               <option value="committed">Committed change</option>
               <option value="saved">Saved files · historical continuity unavailable</option>
             </select>
           </label>
           <label className={labelClass}>
             Base ref
-            <Input name="baseRef" required />
+            <Input name="baseRef" defaultValue={createDraft.baseRef} required />
           </label>
           <label className={labelClass}>
             Submitted ref
-            <Input name="headRef" />
+            <Input name="headRef" defaultValue={createDraft.headRef} />
           </label>
           <label className={labelClass}>
             Registered document source ID (optional)
-            <Input name="sourceId" />
+            <Input name="sourceId" defaultValue={createDraft.sourceId} />
           </label>
           <div className="hidden sm:block" />
           <label className={labelClass}>
             Literal manual expectation (optional)
-            <textarea name="manual" rows={3} className={fieldTextareaClass} />
+            <textarea
+              name="manual"
+              rows={3}
+              defaultValue={createDraft.manual}
+              className={fieldTextareaClass}
+            />
           </label>
           <label className={labelClass}>
             Excluded relative paths, one per line
-            <textarea name="exclusions" rows={3} className={fieldTextareaClass} />
+            <textarea
+              name="exclusions"
+              rows={3}
+              defaultValue={createDraft.exclusions}
+              className={fieldTextareaClass}
+            />
           </label>
         </fieldset>
         {startProfile && (
