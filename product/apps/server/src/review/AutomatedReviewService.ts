@@ -1753,6 +1753,20 @@ const make = Effect.gen(function* () {
       ),
     );
   }, Effect.scoped);
+  // A provider only reports output when a call ends, so a timed-out call looks the same whether it
+  // stalled or was slow. Retry only when the fresh attempt would get a window a normal call fits in.
+  const minimumRetryWindowMs = 120_000;
+  const retryWindowMs = Effect.fnUntraced(function* (
+    job: C.ReviewJob,
+    role: C.ReviewRole,
+    security: SecurityPlanState | null,
+  ) {
+    const available = yield* remaining(job).pipe(Effect.result);
+    if (available._tag === "Failure") return 0;
+    const now = Date.now();
+    const cutoff = role === "reporting" ? Infinity : (security?.reporting.cutoff ?? Infinity);
+    return Math.min(available.success.taskMs, available.success.jobMs, cutoff - now);
+  });
   const runRole = Effect.fnUntraced(function* (
     job: C.ReviewJob,
     frozen: FrozenExecution,
@@ -1806,6 +1820,7 @@ const make = Effect.gen(function* () {
     else if (
       "stalled" in outcome &&
       outcome.stalled &&
+      (yield* retryWindowMs(job, role, security)) >= minimumRetryWindowMs &&
       !(yield* store.events(job.id)).some(
         (event) =>
           event.type === "task.dispatch" &&
