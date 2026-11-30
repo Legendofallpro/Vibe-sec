@@ -11,6 +11,7 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 const reviewId = C.ReviewId.make("review-compare");
 const decodeBaseline = Schema.decodeUnknownSync(C.PlainBaseline);
+const decodeArtifact = Schema.decodeSync(C.PublicReviewArtifact);
 const decodeEvent = Schema.decodeUnknownSync(C.ReviewEvent);
 const decodeFinding = Schema.decodeUnknownSync(C.ReviewFinding);
 
@@ -113,6 +114,11 @@ const descriptions = new Map([
   ["inconclusive-finding", { claim: "The handler may leak a secret.", location: "server.ts:9" }],
 ]);
 
+/** The default fake: evidence reads are refused, so the live panel keeps its plain wording. */
+const refusedEvidence = vi.fn(async (): Promise<C.PublicReviewArtifact> => {
+  throw new Error("Evidence is not available.");
+});
+
 const waitForText = (container: HTMLElement, expected: string) =>
   new Promise<void>((resolve) => {
     if (container.textContent?.includes(expected)) {
@@ -143,7 +149,7 @@ it("starts a plain review when none has been recorded", async () => {
     await act(async () =>
       root.render(
         <ComparisonView
-          client={{ plainBaseline, startPlainBaseline }}
+          client={{ plainBaseline, startPlainBaseline, evidence: refusedEvidence }}
           reviewId={reviewId}
           events={[]}
           findings={[]}
@@ -174,7 +180,11 @@ it("polls a running plain review, then shows the finished output and its numbere
     await act(async () =>
       root.render(
         <ComparisonView
-          client={{ plainBaseline, startPlainBaseline: vi.fn(async () => running) }}
+          client={{
+            plainBaseline,
+            startPlainBaseline: vi.fn(async () => running),
+            evidence: refusedEvidence,
+          }}
           reviewId={reviewId}
           events={[]}
           findings={[]}
@@ -212,7 +222,11 @@ it("shows the recorded failure reason when the plain review fails", async () => 
     await act(async () =>
       root.render(
         <ComparisonView
-          client={{ plainBaseline, startPlainBaseline: vi.fn(async () => failed) }}
+          client={{
+            plainBaseline,
+            startPlainBaseline: vi.fn(async () => failed),
+            evidence: refusedEvidence,
+          }}
           reviewId={reviewId}
           events={[]}
           findings={[]}
@@ -268,7 +282,11 @@ it("summarizes the stages, plain output and reproduced findings from recorded ev
     await act(async () =>
       root.render(
         <ComparisonView
-          client={{ plainBaseline, startPlainBaseline: vi.fn(async () => finished) }}
+          client={{
+            plainBaseline,
+            startPlainBaseline: vi.fn(async () => finished),
+            evidence: refusedEvidence,
+          }}
           reviewId={reviewId}
           events={events}
           findings={[reproduced, inconclusive]}
@@ -351,6 +369,7 @@ it("states the recorded missing reasons instead of inventing reproducing test ou
           client={{
             plainBaseline: vi.fn(async () => finished),
             startPlainBaseline: vi.fn(async () => finished),
+            evidence: refusedEvidence,
           }}
           reviewId={reviewId}
           events={[]}
@@ -394,7 +413,11 @@ it("shows a limited task with its recorded code and waiting values before both r
     await act(async () =>
       root.render(
         <ComparisonView
-          client={{ plainBaseline: vi.fn(async () => running), startPlainBaseline: vi.fn() }}
+          client={{
+            plainBaseline: vi.fn(async () => running),
+            startPlainBaseline: vi.fn(),
+            evidence: refusedEvidence,
+          }}
           reviewId={reviewId}
           events={events}
           findings={[]}
@@ -437,6 +460,7 @@ it("shows recorded flows and the before and after proof only when diagrams are r
           client={{
             plainBaseline: vi.fn(async () => finished),
             startPlainBaseline: vi.fn(async () => finished),
+            evidence: refusedEvidence,
           }}
           reviewId={reviewId}
           events={events}
@@ -491,6 +515,7 @@ it("explains partial state honestly in the Vibe-sec comparison column", async ()
           client={{
             plainBaseline: vi.fn(async () => finished),
             startPlainBaseline: vi.fn(async () => finished),
+            evidence: refusedEvidence,
           }}
           reviewId={reviewId}
           events={[]}
@@ -522,6 +547,7 @@ it("explains partial state honestly in the Vibe-sec comparison column", async ()
           client={{
             plainBaseline: vi.fn(async () => finished),
             startPlainBaseline: vi.fn(async () => finished),
+            evidence: refusedEvidence,
           }}
           reviewId={reviewId}
           events={[]}
@@ -596,6 +622,7 @@ it("ticks the live clock once per second and freezes it at the recorded duration
         client={{
           plainBaseline: vi.fn(async () => finished),
           startPlainBaseline: vi.fn(async () => finished),
+          evidence: refusedEvidence,
         }}
         reviewId={reviewId}
         events={reviewEvents}
@@ -639,7 +666,11 @@ it("counts the recorded live activity and collapses source grants into one feed 
     await act(async () =>
       root.render(
         <ComparisonView
-          client={{ plainBaseline: vi.fn(async () => running), startPlainBaseline: vi.fn() }}
+          client={{
+            plainBaseline: vi.fn(async () => running),
+            startPlainBaseline: vi.fn(),
+            evidence: refusedEvidence,
+          }}
           reviewId={reviewId}
           events={liveEvents}
           findings={[]}
@@ -687,7 +718,11 @@ it("collapses a run of source grants into a single live feed line", async () => 
     await act(async () =>
       root.render(
         <ComparisonView
-          client={{ plainBaseline: vi.fn(async () => running), startPlainBaseline: vi.fn() }}
+          client={{
+            plainBaseline: vi.fn(async () => running),
+            startPlainBaseline: vi.fn(),
+            evidence: refusedEvidence,
+          }}
           reviewId={reviewId}
           events={events}
           findings={[]}
@@ -715,7 +750,11 @@ it("shows the proof callout at the top of the Vibe-sec column while the review i
     await act(async () =>
       root.render(
         <ComparisonView
-          client={{ plainBaseline: vi.fn(async () => running), startPlainBaseline: vi.fn() }}
+          client={{
+            plainBaseline: vi.fn(async () => running),
+            startPlainBaseline: vi.fn(),
+            evidence: refusedEvidence,
+          }}
           reviewId={reviewId}
           events={liveEvents}
           findings={[reproduced, inconclusive]}
@@ -737,6 +776,162 @@ it("shows the proof callout at the top of the Vibe-sec column while the review i
     expect(column.firstElementChild).toBe(callout);
     expect(container.querySelector('[aria-label="Vibe-sec live activity"]')).not.toBeNull();
     expect(container.textContent).toContain("State: running");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+const title = "rejects a string false flag";
+
+const resultArtifact = (
+  artifactId: string,
+  snapshotId: string,
+  exitCode: number,
+): C.PublicReviewArtifact =>
+  decodeArtifact({
+    id: artifactId,
+    reviewId,
+    snapshotId,
+    kind: "check-result",
+    content: {
+      version: 2,
+      snapshotId,
+      check: {
+        exitCode,
+        result: {
+          text: JSON.stringify({
+            testResults: [
+              {
+                assertionResults: [{ title, status: exitCode === 0 ? "passed" : "failed" }],
+              },
+            ],
+          }),
+        },
+      },
+    },
+    digest: "a".repeat(64),
+  });
+
+const outcomeEvents = [
+  event(1, "requirement.bound", {
+    applicability: {
+      state: "continuing",
+      base: { snapshotId: "snapshot-base" },
+      submitted: { snapshotId: "snapshot-change" },
+    },
+  }),
+  event(2, "check.requested", { checkId: "check-1" }),
+  event(3, "check.requested", { checkId: "check-2" }),
+  event(4, "check.completed", { checkId: "check-1", resultArtifactId: "result-1" }),
+  event(5, "check.completed", { checkId: "check-2", resultArtifactId: "result-2" }),
+];
+
+it("shows each container test's outcome and the observed note until a finding is reproduced", async () => {
+  const running = baseline({ state: "running", output: null, durationMs: null, finishedAt: null });
+  const artifacts = new Map([
+    ["result-1", resultArtifact("result-1", "snapshot-base", 0)],
+    ["result-2", resultArtifact("result-2", "snapshot-change", 1)],
+  ]);
+  const evidence = vi.fn(async (_id: C.ReviewId, artifactId: C.ArtifactId) => {
+    const artifact = artifacts.get(String(artifactId));
+    if (!artifact) throw new Error("No evidence was recorded for this test.");
+    return artifact;
+  });
+  const plainBaseline = vi.fn(async () => running);
+  const startPlainBaseline = vi.fn(async () => running);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const render = (findings: ReadonlyArray<C.ReviewFinding>) =>
+    root.render(
+      <ComparisonView
+        client={{ plainBaseline, startPlainBaseline, evidence }}
+        reviewId={reviewId}
+        events={outcomeEvents}
+        findings={findings}
+        findingDescriptions={descriptions}
+        vibeSecState="running"
+      />,
+    );
+  try {
+    await act(async () => render([]));
+    await waitForText(container, "Container test #2 ran on this change: failed (exit 1)");
+
+    const feed = container.querySelector('[aria-label="Latest activity"]')!;
+    expect(feed.textContent).toContain("Container test #1 ran before the change: passed (exit 0)");
+    expect(feed.textContent).toContain("Container test #2 ran on this change: failed (exit 1)");
+    expect(evidence).toHaveBeenCalledTimes(2);
+
+    const chips = container.querySelector('[aria-label="Container test outcomes"]')!;
+    expect(chips.textContent).toContain("#1 · before the change · passed (exit 0)");
+    expect(chips.textContent).toContain("#2 · this change · failed (exit 1)");
+    expect(chips.textContent!.match(new RegExp(title, "g"))).toHaveLength(1);
+
+    const note = container.querySelector('[aria-label="Observed test failure on this change"]')!;
+    expect(note.textContent).toContain(
+      "Observed: the reviewer's test fails on this change and passes before it",
+    );
+    expect(note.textContent).toContain(
+      "The review is still checking whether this proves the bug. The verdict appears when reporting finishes.",
+    );
+    expect(container.querySelector('[aria-label="Bug proven by an executed test"]')).toBeNull();
+
+    await act(async () => button(container, "Show diagrams").click());
+    const flow = container.querySelector('[aria-label="Vibe-sec review flow"]')!;
+    expect(flow.querySelector('[aria-label="Container test outcomes"]')).not.toBeNull();
+    expect(
+      container.querySelector(
+        '[aria-label="Vibe-sec live activity"] [aria-label="Container test outcomes"]',
+      ),
+    ).toBeNull();
+
+    await act(async () => render([reproduced, inconclusive]));
+    await waitForText(container, "Bug proven by an executed test");
+    expect(
+      container.querySelector('[aria-label="Observed test failure on this change"]'),
+    ).toBeNull();
+    expect(evidence).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("keeps the plain ran wording and shows no note when evidence is refused", async () => {
+  const running = baseline({ state: "running", output: null, durationMs: null, finishedAt: null });
+  const evidence = vi.fn(async () => {
+    throw new Error("Evidence access was refused.");
+  });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <ComparisonView
+          client={{
+            plainBaseline: vi.fn(async () => running),
+            startPlainBaseline: vi.fn(),
+            evidence,
+          }}
+          reviewId={reviewId}
+          events={outcomeEvents}
+          findings={[]}
+          findingDescriptions={descriptions}
+          vibeSecState="running"
+        />,
+      ),
+    );
+    await waitForText(container, "Container test #2 ran");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const feed = container.querySelector('[aria-label="Latest activity"]')!;
+    expect(feed.textContent).toContain("Container test #1 ran");
+    expect(feed.textContent).toContain("Container test #2 ran");
+    expect(feed.textContent).not.toContain("before the change");
+    expect(container.querySelector('[aria-label="Container test outcomes"]')).toBeNull();
+    expect(
+      container.querySelector('[aria-label="Observed test failure on this change"]'),
+    ).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
   } finally {
     await act(async () => root.unmount());
   }

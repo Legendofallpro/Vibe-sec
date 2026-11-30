@@ -13,6 +13,7 @@ import {
 import type { ComponentType, ReactNode } from "react";
 import { cn } from "../lib/utils";
 import type { ComparisonStage } from "./ComparisonView";
+import { CheckOutcomeChips, type LiveCheck } from "./LiveActivity";
 import { firstFailureLine } from "./ReproducingTestEvidence";
 
 /** One managed check, in the order it was requested, with only its recorded status. */
@@ -49,6 +50,7 @@ export function pipelineChecks(events: ReadonlyArray<C.ReviewEvent>): ReadonlyAr
 
 type NodeTone = "waiting" | "running" | "done" | "limited" | "failed" | "plain";
 type IconComponent = ComponentType<{ className?: string }>;
+const noOutcomeChecks: ReadonlyArray<LiveCheck> = [];
 
 const toneClasses: Record<NodeTone, string> = {
   waiting: "border-dashed border-border bg-muted/20 text-muted-foreground",
@@ -219,11 +221,13 @@ const stageTone = (stage: ComparisonStage): NodeTone =>
 export function VibeSecPipelineDiagram({
   stages,
   checks,
+  outcomeChecks = noOutcomeChecks,
   findings,
   reviewDone,
 }: {
   stages: ReadonlyArray<ComparisonStage>;
   checks: ReadonlyArray<PipelineCheck>;
+  outcomeChecks?: ReadonlyArray<LiveCheck> | undefined;
   findings: ReadonlyArray<C.ReviewFinding>;
   reviewDone: boolean;
 }) {
@@ -284,6 +288,9 @@ export function VibeSecPipelineDiagram({
                       </li>
                     ))}
                   </ul>
+                )}
+                {stage.key === "investigation" && outcomeChecks.length > 0 && (
+                  <CheckOutcomeChips checks={outcomeChecks} />
                 )}
               </DiagramNode>
             </div>

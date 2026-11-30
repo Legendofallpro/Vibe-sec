@@ -6,7 +6,7 @@ import {
   TriangleAlertIcon,
   WorkflowIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { ScrollArea } from "../components/ui/scroll-area";
@@ -25,14 +25,23 @@ import {
   VibeSecPipelineDiagram,
   pipelineChecks,
 } from "./ComparisonDiagrams";
-import { LiveActivity, ProofCallout } from "./LiveActivity";
+import {
+  checkOutcome,
+  LiveActivity,
+  liveSnapshot,
+  observedReproduction,
+  ObservedReproductionNote,
+  ProofCallout,
+  requirementSides,
+  type CheckOutcome,
+} from "./LiveActivity";
 import { firstFailureLine } from "./ReproducingTestEvidence";
 import type { ReviewClient } from "./ReviewClient";
 import { ReviewMarkdown } from "./ReviewMarkdown";
 
 type FindingDescription = { readonly claim: string; readonly location: string };
 
-type PlainBaselineClient = Pick<ReviewClient, "plainBaseline" | "startPlainBaseline">;
+type ComparisonClient = Pick<ReviewClient, "plainBaseline" | "startPlainBaseline" | "evidence">;
 
 const terminalStates = new Set<C.ReviewState>([
   "completed",
@@ -347,7 +356,7 @@ export function ComparisonView({
   vibeSecState,
   partialReason,
 }: {
-  client: PlainBaselineClient;
+  client: ComparisonClient;
   reviewId: C.ReviewId;
   events: ReadonlyArray<C.ReviewEvent>;
   findings: ReadonlyArray<C.ReviewFinding>;
@@ -410,6 +419,75 @@ export function ComparisonView({
     };
   }, [running, client, reviewId]);
 
+  const [checkOutcomes, setCheckOutcomes] = useState<ReadonlyMap<string, CheckOutcome>>(
+    () => new Map(),
+  );
+  const outcomeCache = useRef(new Map<string, CheckOutcome | null>());
+  const cachedReview = useRef(reviewId);
+  const mounted = useRef(true);
+  const sides = useMemo(() => requirementSides(events), [events]);
+  const completedArtifacts = useMemo(() => {
+    const seen = new Set<string>();
+    const artifacts: Array<{ readonly checkId: string; readonly artifactId: string }> = [];
+    for (const event of events) {
+      if (event.type !== "check.completed") continue;
+      const checkId = textValue(event.payload, "checkId");
+      const artifactId = textValue(event.payload, "resultArtifactId");
+      if (!checkId || !artifactId || seen.has(checkId)) continue;
+      seen.add(checkId);
+      artifacts.push({ checkId, artifactId });
+    }
+    return artifacts;
+  }, [events]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (cachedReview.current === reviewId) return;
+    cachedReview.current = reviewId;
+    outcomeCache.current = new Map();
+    setCheckOutcomes(new Map());
+  }, [reviewId]);
+
+  useEffect(() => {
+    const pending = completedArtifacts.filter((item) => !outcomeCache.current.has(item.artifactId));
+    if (pending.length === 0) return;
+    const review = reviewId;
+    // Mark every artifact attempted before reading so a poll cannot start a second read.
+    for (const item of pending) outcomeCache.current.set(item.artifactId, null);
+    void Promise.all(
+      pending.map(async (item) => {
+        try {
+          const artifact = await client.evidence(reviewId, C.ArtifactId.make(item.artifactId));
+          return {
+            item,
+            outcome: checkOutcome({ ...artifact.content, snapshotId: artifact.snapshotId }, sides),
+          };
+        } catch {
+          return { item, outcome: null };
+        }
+      }),
+    ).then((results) => {
+      if (!mounted.current || cachedReview.current !== review) return;
+      const loaded: Array<{ readonly checkId: string; readonly outcome: CheckOutcome }> = [];
+      for (const { item, outcome } of results) {
+        outcomeCache.current.set(item.artifactId, outcome);
+        if (outcome !== null) loaded.push({ checkId: item.checkId, outcome });
+      }
+      if (loaded.length === 0) return;
+      setCheckOutcomes((current) => {
+        const next = new Map(current);
+        for (const { checkId, outcome } of loaded) next.set(checkId, outcome);
+        return next;
+      });
+    });
+  }, [completedArtifacts, client, reviewId, sides]);
+
   const start = async () => {
     const current = generation.current;
     setStarting(true);
@@ -432,6 +510,8 @@ export function ComparisonView({
   const reproducedFindings = findings.filter(isReproduced);
   const reproducedFinding = reproducedFindings[0] ?? null;
   const vibeSecDone = terminalStates.has(vibeSecState);
+  const checks = useMemo(() => liveSnapshot(events, checkOutcomes).checks, [events, checkOutcomes]);
+  const observed = useMemo(() => observedReproduction(checkOutcomes.values()), [checkOutcomes]);
   const plainDone = baseline?.state === "finished";
   const numberedIssues =
     plainDone && baseline.output !== null ? countNumberedIssues(baseline.output) : 0;
@@ -666,8 +746,10 @@ export function ComparisonView({
             reproducedFindings.length > 0 ? "border-success/40" : "border-border",
           )}
         >
-          {reproducedFinding && (
+          {reproducedFinding ? (
             <ProofCallout key={reproducedFinding.findingId} finding={reproducedFinding} />
+          ) : (
+            !vibeSecDone && observed && <ObservedReproductionNote />
           )}
           <div className="flex flex-col gap-2 border-b border-border/70 pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -751,7 +833,12 @@ export function ComparisonView({
               </div>
             )}
           </div>
-          <LiveActivity events={events} done={vibeSecDone} />
+          <LiveActivity
+            events={events}
+            done={vibeSecDone}
+            outcomes={checkOutcomes}
+            showOutcomeChips={!showDiagrams}
+          />
           <div className="flex flex-col gap-2">
             <h5 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
               Findings
@@ -873,6 +960,7 @@ export function ComparisonView({
             <VibeSecPipelineDiagram
               stages={stages}
               checks={pipelineChecks(events)}
+              outcomeChecks={checks}
               findings={findings}
               reviewDone={vibeSecDone}
             />
