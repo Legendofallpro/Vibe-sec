@@ -382,8 +382,14 @@ const make = Effect.gen(function* () {
       modelRequests: Math.max(1, limits.modelRequests - requests),
     };
   });
-  /** A shorter round is not worth starting: it cannot finish a check and its interpretation. */
+  /**
+   * A shorter round is not worth starting: it cannot finish a check and its interpretation.
+   * Short budgets (automatic feedback, 90 s in all) scale the minimum to a quarter of the job,
+   * or no optional round could ever start before the reporting reserve.
+   */
   const MINIMUM_ROUND_MS = 90_000;
+  const minimumRoundMs = (job: C.ReviewJob) =>
+    Math.min(MINIMUM_ROUND_MS, Math.floor(Store.effectiveLimits(job).jobMs / 4));
   /** The preparation allowance granted before a review's first scan, independent of the ceiling. */
   const initialPreparationMs = (job: C.ReviewJob) =>
     job.input.mode === "automatic" ? 10_000 : 30_000;
@@ -409,7 +415,7 @@ const make = Effect.gen(function* () {
     if (reserveMs <= 0) return false;
     const available = yield* remaining(job, undefined, false).pipe(Effect.result);
     if (available._tag === "Failure") return false;
-    return available.success.jobMs - reserveMs < MINIMUM_ROUND_MS;
+    return available.success.jobMs - reserveMs < minimumRoundMs(job);
   });
   /** An optional round's own deadline ends where the reporting reserve begins. */
   const fencedRoundMs = (job: C.ReviewJob, jobMs: number, taskMs: number) => {
