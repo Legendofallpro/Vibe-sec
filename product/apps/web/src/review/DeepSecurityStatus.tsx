@@ -1,5 +1,8 @@
 import * as C from "@t3tools/contracts";
+import { useRef, useState } from "react";
 import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 
 /** Renders the server-derived reasons. A client never adds, removes or invents one. */
@@ -23,6 +26,132 @@ function DeepSecurityRequirements({
   );
 }
 
+const deepSecurityPurpose =
+  "An optional security tester attacks a throwaway copy of your app and its findings are replayed before anything is called proven.";
+
+function credentialLabel(status: C.DeepSecuritySettingsStatus) {
+  if (status.credential === "stored") return "Token stored";
+  if (status.credential === "none") return "No token";
+  return "Token status unavailable";
+}
+
+/**
+ * The owner form. The switch stays non-selectable while the server reports any unmet requirement
+ * and the setting is off; an owner can always save it off or remove the stored token.
+ */
+function DeepSecuritySettingsForm({
+  initial,
+  unavailable,
+  save,
+}: {
+  initial: C.DeepSecuritySettingsStatus;
+  unavailable: boolean;
+  save: (edit: C.DeepSecuritySettingsEdit) => Promise<C.DeepSecuritySettingsStatus>;
+}) {
+  const form = useRef<HTMLFormElement>(null);
+  const [status, setStatus] = useState(initial);
+  const [enabled, setEnabled] = useState(initial.enabled);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const requirements = status.unmetRequirements ?? [];
+  const blockedFromEnabling = requirements.length > 0 && !enabled;
+
+  const persist = async (removeToken = false) => {
+    const element = form.current;
+    if (!element) return;
+    const data = new FormData(element);
+    const address = String(data.get("baseUrl") ?? "").trim();
+    const typedToken = String(data.get("token") ?? "");
+    const edit: C.DeepSecuritySettingsEdit = {
+      enabled,
+      baseUrl: address === "" ? null : address,
+      ...(removeToken ? { token: null } : typedToken === "" ? {} : { token: typedToken }),
+    };
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const saved = await save(edit);
+      setStatus(saved);
+      setEnabled(saved.enabled);
+      (element.elements.namedItem("baseUrl") as HTMLInputElement).value = saved.baseUrl ?? "";
+      (element.elements.namedItem("token") as HTMLInputElement).value = "";
+      setNotice("Saved deep security settings.");
+    } catch {
+      // Keep the owner's unsaved values so they can correct the address or token and retry.
+      setError(
+        "Deep security settings could not be saved. Check owner access and the service address.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section aria-label="Deep security settings">
+      <h3>Deep security</h3>
+      <p>{deepSecurityPurpose}</p>
+      {unavailable && (
+        <p role="status">Deep security availability could not be read from this server.</p>
+      )}
+      <form
+        ref={form}
+        aria-label="Save deep security settings"
+        className="flex flex-col gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void persist();
+        }}
+      >
+        <fieldset disabled={busy} className="flex flex-col gap-2">
+          <div className="flex items-center gap-2">
+            <Switch
+              aria-label="PentAGI deep security worker"
+              checked={enabled}
+              disabled={busy || blockedFromEnabling}
+              onCheckedChange={(next) => setEnabled(Boolean(next))}
+            />
+            <span>PentAGI deep security worker</span>
+            <Badge variant={status.ready ? "success" : "warning"}>
+              {status.ready ? "Available" : "Unavailable"}
+            </Badge>
+          </div>
+          <label>
+            Service address
+            <Input
+              name="baseUrl"
+              type="url"
+              defaultValue={status.baseUrl ?? ""}
+              placeholder="http://pentagi.internal:8080"
+            />
+          </label>
+          <label>
+            Token
+            <Input nativeInput name="token" type="password" autoComplete="off" />
+          </label>
+          <p>{credentialLabel(status)}</p>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy || status.credential !== "stored"}
+            onClick={() => void persist(true)}
+          >
+            Remove stored token
+          </Button>
+        </fieldset>
+        <Button type="submit" disabled={busy}>
+          Save deep security settings
+        </Button>
+      </form>
+      {status.appliesOn === "restart" && <p>Applies after the next restart.</p>}
+      {error && <p role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
+      <DeepSecurityRequirements requirements={requirements} />
+    </section>
+  );
+}
+
 /**
  * The owner settings view. The option stays non-selectable while the server reports any unmet
  * requirement; ordinary source review is unaffected.
@@ -30,32 +159,23 @@ function DeepSecurityRequirements({
 export function DeepSecuritySettingsOption({
   status,
   unavailable = false,
+  save,
 }: {
   status: C.DeepSecuritySettingsStatus | null;
   unavailable?: boolean;
+  save: (edit: C.DeepSecuritySettingsEdit) => Promise<C.DeepSecuritySettingsStatus>;
 }) {
-  const requirements = status?.unmetRequirements ?? [];
-  const selectable = status !== null && status.ready && requirements.length === 0;
-  return (
-    <section aria-label="Deep security settings">
-      <h3>Deep security</h3>
-      <div className="flex items-center gap-2">
-        <Switch aria-label="PentAGI deep security worker" checked={false} disabled={!selectable} />
-        <span>PentAGI deep security worker</span>
-        <Badge variant={selectable ? "success" : "warning"}>
-          {selectable ? "Available" : "Unavailable"}
-        </Badge>
-      </div>
-      <p>
-        This option cannot be selected in this preview. Ordinary source review, findings and
-        automatic feedback remain available.
-      </p>
-      {unavailable && (
-        <p role="status">Deep security availability could not be read from this server.</p>
-      )}
-      {status && <DeepSecurityRequirements requirements={requirements} />}
-    </section>
-  );
+  if (!status)
+    return (
+      <section aria-label="Deep security settings">
+        <h3>Deep security</h3>
+        <p>{deepSecurityPurpose}</p>
+        {unavailable && (
+          <p role="status">Deep security availability could not be read from this server.</p>
+        )}
+      </section>
+    );
+  return <DeepSecuritySettingsForm initial={status} unavailable={unavailable} save={save} />;
 }
 
 /**

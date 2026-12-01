@@ -278,6 +278,13 @@ export class ReviewClient {
       (client, headers) => client.deepSecurityStatus({ headers }),
     );
   }
+  deepSecuritySave(edit: C.DeepSecuritySettingsEdit) {
+    return this.deepSecurityRequest(
+      "POST",
+      "/api/reviews/settings/deep-security",
+      (client, headers) => client.deepSecuritySave({ headers, payload: edit }),
+    );
+  }
   replay(reviewId: C.ReviewId, afterSequence: number) {
     return this.request(
       "GET",

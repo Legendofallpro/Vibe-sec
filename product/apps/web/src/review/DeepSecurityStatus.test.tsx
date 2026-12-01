@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 import * as C from "@t3tools/contracts";
 import { Schema } from "effect";
 import { DeepSecuritySettingsOption, DeepSecurityStatus } from "./DeepSecurityStatus";
@@ -40,6 +40,60 @@ const render = async (value: C.DeepSecurityJobView) => {
     dispose: () => act(async () => root.unmount()),
   };
 };
+
+const settingsStatus = (
+  overrides: Partial<C.DeepSecuritySettingsStatus> = {},
+): C.DeepSecuritySettingsStatus =>
+  decodeSettingsStatus({
+    enabled: false,
+    baseUrl: null,
+    credential: "none",
+    ready: false,
+    qualificationReason: "protocol-unqualified",
+    appliesOn: "restart",
+    unmetRequirements: [],
+    ...overrides,
+  });
+
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+};
+
+const renderOption = async (
+  status: C.DeepSecuritySettingsStatus,
+  save: (edit: C.DeepSecuritySettingsEdit) => Promise<C.DeepSecuritySettingsStatus>,
+) => {
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () => root.render(<DeepSecuritySettingsOption status={status} save={save} />));
+  return {
+    container,
+    dispose: async () => {
+      await act(async () => root.unmount());
+      container.remove();
+    },
+  };
+};
+
+const switchControl = (container: HTMLElement) =>
+  container.querySelector<HTMLElement>('[role="switch"]')!;
+const checkbox = (container: HTMLElement) =>
+  container.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+const optionInput = (container: HTMLElement, name: string) =>
+  container.querySelector<HTMLInputElement>(
+    `form[aria-label="Save deep security settings"] [name="${name}"]`,
+  )!;
+const action = (container: HTMLElement, label: string) =>
+  Array.from(container.querySelectorAll("button")).find(
+    (element) => element.textContent === label,
+  )!;
 
 it("shows every attempt state separately from the source review", async () => {
   const states: ReadonlyArray<C.DeepSecurityAttemptState> = [
@@ -116,14 +170,12 @@ it("lists the server-derived reasons and keeps ordinary review available", async
   }
 });
 
-it("keeps the settings option non-selectable while a requirement is unmet", async () => {
-  const status = decodeSettingsStatus({
-    enabled: true,
+it("keeps the settings option non-selectable and lists every server reason while it is off", async () => {
+  const status = settingsStatus({
+    enabled: false,
     baseUrl: "http://deep.test:8080",
     credential: "stored",
     ready: false,
-    qualificationReason: "protocol-unqualified",
-    appliesOn: "restart",
     unmetRequirements: [
       {
         code: "model-route-missing",
@@ -135,19 +187,220 @@ it("keeps the settings option non-selectable while a requirement is unmet", asyn
       },
     ],
   });
-  const container = document.createElement("div");
-  const root = createRoot(container);
-  await act(async () => root.render(<DeepSecuritySettingsOption status={status} />));
+  const save = vi.fn((_edit: C.DeepSecuritySettingsEdit) => Promise.resolve(status));
+  const rendered = await renderOption(status, save);
   try {
-    expect(container.textContent).toContain(
+    expect(rendered.container.textContent).toContain(
+      "An optional security tester attacks a throwaway copy of your app and its findings are replayed before anything is called proven.",
+    );
+    expect(rendered.container.textContent).toContain(
       "No model route is configured for the deep security worker.",
     );
-    expect(container.textContent).toContain("The PentAGI runtime is not installed and qualified.");
-    expect(container.textContent).toContain("Ordinary source review, findings");
-    const control = container.querySelector<HTMLInputElement>('input[type="checkbox"]');
-    expect(control?.disabled).toBe(true);
+    expect(rendered.container.textContent).toContain(
+      "The PentAGI runtime is not installed and qualified.",
+    );
+    expect(rendered.container.textContent).toContain("model-route-missing");
+    expect(rendered.container.textContent).toContain("Token stored");
+    expect(rendered.container.textContent).toContain("Applies after the next restart.");
+    expect(checkbox(rendered.container).disabled).toBe(true);
+    expect(action(rendered.container, "Remove stored token").disabled).toBe(false);
   } finally {
-    await act(async () => root.unmount());
+    await rendered.dispose();
+  }
+});
+
+it("becomes selectable when the server reports ready and saves the exact edit without a token", async () => {
+  const status = settingsStatus({
+    enabled: false,
+    baseUrl: "http://deep.test:8080",
+    credential: "none",
+    ready: true,
+  });
+  const pending = deferred<C.DeepSecuritySettingsStatus>();
+  const save = vi.fn((_edit: C.DeepSecuritySettingsEdit) => pending.promise);
+  const rendered = await renderOption(status, save);
+  try {
+    expect(checkbox(rendered.container).disabled).toBe(false);
+    optionInput(rendered.container, "baseUrl").value = "http://deep.test:9090";
+    await act(async () => switchControl(rendered.container).click());
+    expect(checkbox(rendered.container).checked).toBe(true);
+    const saved = settingsStatus({
+      enabled: true,
+      baseUrl: "http://deep.test:9090",
+      credential: "none",
+      ready: true,
+    });
+    await act(async () => {
+      action(rendered.container, "Save deep security settings").click();
+      pending.resolve(saved);
+      await pending.promise;
+    });
+    expect(save).toHaveBeenCalledTimes(1);
+    const edit = save.mock.calls[0]![0];
+    expect(edit).toEqual({ enabled: true, baseUrl: "http://deep.test:9090" });
+    expect("token" in edit).toBe(false);
+    expect(rendered.container.textContent).toContain("Saved deep security settings.");
+  } finally {
+    await rendered.dispose();
+  }
+});
+
+it("sends a typed token once and never renders it after the save", async () => {
+  const status = settingsStatus({
+    enabled: true,
+    baseUrl: "http://deep.test:8080",
+    credential: "none",
+    ready: true,
+  });
+  const pending = deferred<C.DeepSecuritySettingsStatus>();
+  const save = vi.fn((_edit: C.DeepSecuritySettingsEdit) => pending.promise);
+  const rendered = await renderOption(status, save);
+  try {
+    const token = "deep-security-dom-canary";
+    optionInput(rendered.container, "token").value = token;
+    await act(async () => {
+      action(rendered.container, "Save deep security settings").click();
+      pending.resolve(
+        settingsStatus({
+          enabled: true,
+          baseUrl: "http://deep.test:8080",
+          credential: "stored",
+          ready: true,
+        }),
+      );
+      await pending.promise;
+    });
+    expect(save.mock.calls[0]![0]).toEqual({
+      enabled: true,
+      baseUrl: "http://deep.test:8080",
+      token,
+    });
+    expect(optionInput(rendered.container, "token").value).toBe("");
+    expect(rendered.container.textContent).not.toContain(token);
+    expect(rendered.container.innerHTML).not.toContain(token);
+    expect(rendered.container.textContent).toContain("Token stored");
+  } finally {
+    await rendered.dispose();
+  }
+});
+
+it("removes a stored token with null while requirements stay unmet", async () => {
+  const status = settingsStatus({
+    enabled: false,
+    baseUrl: null,
+    credential: "stored",
+    ready: false,
+    unmetRequirements: [
+      {
+        code: "cleanup-unproven",
+        message: "Owned sandbox cleanup has not been proven.",
+      },
+    ],
+  });
+  const pending = deferred<C.DeepSecuritySettingsStatus>();
+  const save = vi.fn((_edit: C.DeepSecuritySettingsEdit) => pending.promise);
+  const rendered = await renderOption(status, save);
+  try {
+    await act(async () => {
+      action(rendered.container, "Remove stored token").click();
+      pending.resolve(
+        settingsStatus({
+          enabled: false,
+          baseUrl: null,
+          credential: "none",
+          ready: false,
+          unmetRequirements: status.unmetRequirements ?? [],
+        }),
+      );
+      await pending.promise;
+    });
+    expect(save.mock.calls[0]![0]).toEqual({
+      enabled: false,
+      baseUrl: null,
+      token: null,
+    });
+    expect(rendered.container.textContent).toContain("No token");
+    expect(rendered.container.textContent).not.toContain("Token stored");
+  } finally {
+    await rendered.dispose();
+  }
+});
+
+it("shows a status message and keeps the form values when the save fails", async () => {
+  const status = settingsStatus({
+    enabled: true,
+    baseUrl: "http://deep.test:8080",
+    credential: "stored",
+    ready: true,
+  });
+  const pending = deferred<C.DeepSecuritySettingsStatus>();
+  const save = vi.fn((_edit: C.DeepSecuritySettingsEdit) => pending.promise);
+  const rendered = await renderOption(status, save);
+  try {
+    const token = "unsaved-deep-security-token";
+    optionInput(rendered.container, "baseUrl").value = "http://changed.test:9090";
+    optionInput(rendered.container, "token").value = token;
+    await act(async () => {
+      action(rendered.container, "Save deep security settings").click();
+      pending.reject(new Error("offline"));
+      await pending.promise.catch(() => {});
+    });
+    expect(save.mock.calls[0]![0]).toEqual({
+      enabled: true,
+      baseUrl: "http://changed.test:9090",
+      token,
+    });
+    expect(rendered.container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Deep security settings could not be saved.",
+    );
+    expect(optionInput(rendered.container, "baseUrl").value).toBe("http://changed.test:9090");
+    expect(optionInput(rendered.container, "token").value).toBe(token);
+    expect(checkbox(rendered.container).checked).toBe(true);
+  } finally {
+    await rendered.dispose();
+  }
+});
+
+it("lets an owner switch off while requirements are unmet", async () => {
+  const status = settingsStatus({
+    enabled: true,
+    baseUrl: "http://deep.test:8080",
+    credential: "stored",
+    ready: false,
+    unmetRequirements: [
+      {
+        code: "network-confinement-unproven",
+        message: "Network confinement has not been proven.",
+      },
+    ],
+  });
+  const pending = deferred<C.DeepSecuritySettingsStatus>();
+  const save = vi.fn((_edit: C.DeepSecuritySettingsEdit) => pending.promise);
+  const rendered = await renderOption(status, save);
+  try {
+    expect(checkbox(rendered.container).disabled).toBe(false);
+    await act(async () => switchControl(rendered.container).click());
+    expect(checkbox(rendered.container).checked).toBe(false);
+    await act(async () => {
+      action(rendered.container, "Save deep security settings").click();
+      pending.resolve(
+        settingsStatus({
+          enabled: false,
+          baseUrl: "http://deep.test:8080",
+          credential: "stored",
+          ready: false,
+          unmetRequirements: status.unmetRequirements ?? [],
+        }),
+      );
+      await pending.promise;
+    });
+    expect(save.mock.calls[0]![0]).toEqual({
+      enabled: false,
+      baseUrl: "http://deep.test:8080",
+    });
+    expect(rendered.container.textContent).toContain("Network confinement has not been proven.");
+  } finally {
+    await rendered.dispose();
   }
 });
 

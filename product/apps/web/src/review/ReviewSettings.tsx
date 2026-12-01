@@ -581,8 +581,15 @@ export function ReviewSettings({
             }
           />
           <DeepSecuritySettingsOption
+            key={client.environmentId}
             status={deepSecuritySettings}
             unavailable={deepSecuritySettingsError}
+            save={async (edit) => {
+              const saved = await client.deepSecuritySave(edit);
+              setDeepSecuritySettings(saved);
+              setDeepSecuritySettingsError(false);
+              return saved;
+            }}
           />
           <section>
             <h3>Availability</h3>

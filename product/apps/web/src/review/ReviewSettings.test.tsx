@@ -64,6 +64,8 @@ const decodeRepository = Schema.decodeUnknownSync(C.ReviewRepositoryRegistration
 const decodeSource = Schema.decodeUnknownSync(C.ReviewSourceEdit);
 const decodeConnection = Schema.decodeUnknownSync(C.ReviewConnectionCommand);
 const decodeTarget = Schema.decodeUnknownSync(C.TargetProfileRegistration);
+const decodeDeepSecurityEdit = Schema.decodeUnknownSync(C.DeepSecuritySettingsEdit);
+const decodeDeepSecurityStatus = Schema.decodeUnknownSync(C.DeepSecuritySettingsStatus);
 const availability = {
   status: "limited" as const,
   code: "EXECUTION_UNAVAILABLE",
@@ -115,6 +117,24 @@ const fixture = Effect.fn(function* (
       code: "SOURCE_NOT_ACTIVATED",
       message: "Activate retained storage.",
     },
+  });
+  let deepSecurity = decodeDeepSecurityStatus({
+    enabled: false,
+    baseUrl: null,
+    credential: "stored",
+    ready: false,
+    qualificationReason: "protocol-unqualified",
+    appliesOn: "restart",
+    unmetRequirements: [
+      {
+        code: "model-route-missing",
+        message: "No model route is configured for the deep security worker.",
+      },
+      {
+        code: "runtime-unqualified",
+        message: "The PentAGI runtime is not installed and qualified.",
+      },
+    ],
   });
   const calls: { url: URL; authorization: string | null; body: unknown }[] = [];
   const profiles: C.SavedReviewProfile[] = [];
@@ -194,24 +214,21 @@ const fixture = Effect.fn(function* (
                 })),
             };
       } else if (url.pathname.endsWith("/settings/deep-security")) {
-        response = {
-          enabled: false,
-          baseUrl: null,
-          credential: "none",
-          ready: false,
-          qualificationReason: "protocol-unqualified",
-          appliesOn: "restart",
-          unmetRequirements: [
-            {
-              code: "model-route-missing",
-              message: "No model route is configured for the deep security worker.",
-            },
-            {
-              code: "runtime-unqualified",
-              message: "The PentAGI runtime is not installed and qualified.",
-            },
-          ],
-        };
+        if (request.method === "POST") {
+          const edit = decodeDeepSecurityEdit(body);
+          deepSecurity = decodeDeepSecurityStatus({
+            ...deepSecurity,
+            enabled: edit.enabled,
+            baseUrl: edit.baseUrl,
+            credential:
+              edit.token === null
+                ? "none"
+                : edit.token === undefined
+                  ? deepSecurity.credential
+                  : "stored",
+          });
+        }
+        response = deepSecurity;
       } else if (
         url.pathname.includes("/settings/connections/") &&
         url.pathname.endsWith("/retire")
@@ -385,6 +402,24 @@ const fixture = Effect.fn(function* (
     new Promise<C.PublicReviewSettings>((resolve) => {
       observeReload = resolve;
     });
+  let observeDeepSecuritySave:
+    | ((response: Promise<C.DeepSecuritySettingsStatus>) => void)
+    | undefined;
+  const deepSecuritySaveRequest = client.deepSecuritySave.bind(client);
+  const deepSecuritySaveSpy = vi.spyOn(client, "deepSecuritySave").mockImplementation((edit) => {
+    const response = deepSecuritySaveRequest(edit);
+    const notify = observeDeepSecuritySave;
+    observeDeepSecuritySave = undefined;
+    notify?.(response);
+    return response;
+  });
+  yield* Effect.addFinalizer(() => Effect.sync(() => deepSecuritySaveSpy.mockRestore()));
+  const nextDeepSecuritySave = () =>
+    new Promise<C.DeepSecuritySettingsStatus>((resolve, reject) => {
+      observeDeepSecuritySave = (response) => {
+        void response.then(resolve, reject);
+      };
+    });
   return {
     nextTargetsReload,
     client,
@@ -392,6 +427,7 @@ const fixture = Effect.fn(function* (
     profiles,
     nextReload,
     nextCapability,
+    nextDeepSecuritySave,
     synchronize: () => run.settle(),
     seed: (value: unknown) => {
       settings = decodeSettings(value);
@@ -510,7 +546,11 @@ it.live("shows the deep security option with every server-derived reason unmet",
         expect(container.textContent).toContain(
           "The PentAGI runtime is not installed and qualified.",
         );
-        expect(container.textContent).toContain("Ordinary source review, findings");
+        expect(container.textContent).toContain(
+          "An optional security tester attacks a throwaway copy of your app and its findings are replayed before anything is called proven.",
+        );
+        expect(container.textContent).toContain("Token stored");
+        expect(container.textContent).toContain("Applies after the next restart.");
         const control = container.querySelector<HTMLInputElement>(
           '[aria-label="Deep security settings"] input[type="checkbox"]',
         );
@@ -520,6 +560,39 @@ it.live("shows the deep security option with every server-derived reason unmet",
             call.url.pathname.endsWith("/api/reviews/settings/deep-security"),
           ),
         ).toBe(true);
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("removes the stored deep security token through the owner endpoint while unmet", () =>
+  Effect.gen(function* () {
+    const transport = yield* fixture();
+    yield* Effect.promise(async () => {
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(<ReviewSettings environmentId={environmentId} client={transport.client} />),
+        );
+        await waitForText(container, "No model route is configured for the deep security worker.");
+        const saved = transport.nextDeepSecuritySave();
+        await act(async () => {
+          button(container, "Remove stored token").click();
+          await saved;
+        });
+        const call = transport.calls.find(
+          (candidate) =>
+            candidate.url.pathname.endsWith("/api/reviews/settings/deep-security") &&
+            candidate.body !== null,
+        );
+        expect(call?.body).toEqual({ enabled: false, baseUrl: null, token: null });
+        expect(container.textContent).toContain("No token");
+        expect(container.textContent).not.toContain("Token stored");
       } finally {
         await act(async () => root.unmount());
         container.remove();
