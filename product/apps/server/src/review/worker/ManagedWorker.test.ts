@@ -1295,7 +1295,7 @@ const liveController = (onCheckStart?: () => void) => {
       Layer.succeed(Containers.ContainerRuntime, {
         imageId: liveImage!,
         dockerPath: "/usr/local/bin/docker",
-        dockerHost: "unix:///Users/shripadhharish/.docker/run/docker.sock",
+        dockerHost: "unix:///var/run/docker.sock",
       }),
     ),
   );

@@ -29,6 +29,12 @@ const TaskStatus = Schema.Literals(["created", "running", "waiting", "finished",
 /** A page larger than this is treated as a malformed read, not parsed into memory. */
 const MAX_CONTROL_PAGE_ITEMS = 1_000;
 const MAX_ARTIFACT_PAGE_ITEMS = 10_000;
+/**
+ * The listings refuse a request without paging and cap `pageSize` at 1,000 (live v2.2.0), so
+ * the first page of 1,000 rows is read. A longer flow is not read past that page yet.
+ */
+export const ARTIFACT_PAGE_SIZE = 1_000;
+export const ARTIFACT_PAGE_QUERY = `?page=1&pageSize=${ARTIFACT_PAGE_SIZE}&type=page`;
 /** One response can never carry more than the request's 4 MiB output budget. */
 const MAX_ITEM_TEXT = 4 * 1024 * 1024;
 

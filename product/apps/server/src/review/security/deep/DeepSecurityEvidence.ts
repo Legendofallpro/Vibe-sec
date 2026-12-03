@@ -84,6 +84,8 @@ export interface MappedOutput {
 }
 
 const MAX_LEADS = 16;
+/** A handoff carries at most 64 observation ids, so sealing never retains more than that. */
+const MAX_OBSERVATIONS = 64;
 const CLAIM_LIMIT = 1024;
 const request = /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)/;
 const claimWords = /\b(confirmed|verified|reproduced|vulnerab|exploit|idor|bypass|leak)/i;
@@ -243,7 +245,7 @@ export const sealCollectedRows = (input: DeepSecuritySealInput): DeepSecuritySea
       continue;
     }
     const available = remaining.get(row.rowKind) ?? 0;
-    if (available <= 0) {
+    if (available <= 0 || observations.length >= MAX_OBSERVATIONS) {
       omit(row, "stream-limit");
       continue;
     }

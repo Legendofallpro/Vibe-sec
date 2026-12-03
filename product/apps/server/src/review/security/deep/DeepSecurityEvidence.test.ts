@@ -238,6 +238,20 @@ describe("sealCollectedRows", () => {
     ]);
   });
 
+  it("keeps at most the handoff's 64 observations and records the rest as omitted", () => {
+    // A live 15-minute run produced 66 terminal rows plus its task row.
+    const rows = Array.from({ length: 67 }, (_, index) =>
+      row({ rowId: index + 1, text: `GET /notes/${index + 1}` }),
+    );
+    const sealed = seal({ rows });
+    expect(sealed.observations).toHaveLength(64);
+    expect(sealed.items).toHaveLength(64);
+    expect(sealed.observations.at(-1)?.rowId).toBe(64);
+    expect(sealed.omissions).toEqual(
+      [65, 66, 67].map((rowId) => expect.objectContaining({ rowId, reason: "stream-limit" })),
+    );
+  });
+
   it("records malformed and oversized rows with a reason", () => {
     const sealed = seal({
       rows: [row({ rowId: null, invalid: "malformed" }), row({ rowId: 2, invalid: "oversized" })],

@@ -83,6 +83,7 @@ interface FakeOptions {
 interface Call {
   readonly method: string;
   readonly path: string;
+  readonly query: string;
   readonly body: unknown;
   readonly authorization: string | undefined;
 }
@@ -120,6 +121,7 @@ const makeFake = (options: FakeOptions = {}) => {
     calls.push({
       method: request.method,
       path: url.pathname,
+      query: url.search,
       body,
       authorization: request.headers["authorization"],
     });
@@ -192,6 +194,16 @@ const makeFake = (options: FakeOptions = {}) => {
         }
       }
       return Effect.succeed(success(request, flowBody(flow)));
+    }
+    // Like the live service, the listings refuse a request that does not page.
+    if (
+      request.method === "GET" &&
+      (segments[4] === "tasks" || segments[4] === "termlogs") &&
+      (url.searchParams.get("type") !== "page" ||
+        Number(url.searchParams.get("page")) < 1 ||
+        Number(url.searchParams.get("pageSize")) > 1_000)
+    ) {
+      return Effect.succeed(json(request, { status: "error", code: "InvalidRequest" }, 400));
     }
     if (request.method === "GET" && segments[4] === "tasks") {
       const tasks = (options.tasks ?? []).map((task) => ({
@@ -407,6 +419,12 @@ describe("DeepSecurityWorker", () => {
           "tasks path",
         );
         assert.deepStrictEqual(artifactPaths(fake.calls), ["/api/v1/flows/1/termlogs/"]);
+        assert.isTrue(
+          fake.calls
+            .filter((call) => /\/(tasks|termlogs)\/$/.test(call.path))
+            .every((call) => call.query === "?page=1&pageSize=1000&type=page"),
+          "listings are paged",
+        );
       }).pipe(Effect.provide(fake.layer));
     },
   );

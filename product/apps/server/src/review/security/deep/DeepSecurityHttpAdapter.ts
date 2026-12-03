@@ -19,6 +19,11 @@
  * - Task results are prose, not structured findings. Terminal logs carry a stream type and
  *   text. Event subscriptions are lossy, so this adapter only polls.
  *
+ * Confirmed against a live v2.2.0 service on 2 December 2026
+ * - Create answers 201 and the flow runs. The task and termlog listings reject a request
+ *   without `page` (at least 1) and a `type` of filter, sort, init, page, size or count with
+ *   HTTP 400, and refuse a `pageSize` above 1,000, so they are read as one `type=page` page.
+ *
  * Used fail-closed because the sources do not establish it
  * - The token header: a standard bearer header is assumed.
  * - Closure: an attempt stays `quarantined` and keeps its capacity after a terminal read-back.
@@ -651,7 +656,7 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const outcome = yield* send(
               "GET",
-              `/api/v1/flows/${flowRef}/${path}`,
+              `/api/v1/flows/${flowRef}/${path}${Protocol.ARTIFACT_PAGE_QUERY}`,
               undefined,
               limit,
             );
