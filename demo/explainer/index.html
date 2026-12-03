@@ -1,0 +1,978 @@
+<title>Vibe-sec Code Reviewer</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,500..900&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<style>
+/* Layout: an audit console. Left rail of contents with a live rule, one reading column of
+   report sections, square-cornered instrument panels with mono labels and hairline ticks. */
+:root {
+  --paper: #ebeef4;
+  --sheet: #f8f9fc;
+  --sheet-2: #f1f3f8;
+  --ink: #0e1628;
+  --ink-soft: #46526b;
+  --rule: #cfd5e1;
+  --rule-strong: #9aa5bb;
+  --grid: rgba(70, 90, 140, 0.07);
+  --accent: #2547d0;
+  --accent-soft: #dfe5fa;
+  --good: #0f7a4f;
+  --good-soft: #d8efe3;
+  --amber: #9a5a00;
+  --amber-soft: #f6e6c8;
+  --red: #b0302b;
+  --red-soft: #f7dcda;
+  --blue: #2547d0;
+  --blue-soft: #dfe5fa;
+  --plan: #55627c;
+  --grey-soft: #e1e5ee;
+  --code-bg: #e2e6f0;
+  --on-accent: #ffffff;
+
+  --f-display: "Archivo", "Helvetica Neue", "Segoe UI", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "Helvetica Neue", Arial, system-ui, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --r: 3px;
+  --step--1: 0.875rem;
+  --step-0: 1.0625rem;
+  --step-1: 1.3rem;
+  --step-2: 1.75rem;
+  --step-3: clamp(2.1rem, 5vw, 3.4rem);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: #0a0f1d;
+    --sheet: #111829;
+    --sheet-2: #161e33;
+    --ink: #e7ecf6;
+    --ink-soft: #9ca9c2;
+    --rule: #26314a;
+    --rule-strong: #4a5a7e;
+    --grid: rgba(140, 165, 230, 0.06);
+    --accent: #8ba6ff;
+    --accent-soft: #1c284f;
+    --good: #4fd19a;
+    --good-soft: #123a2b;
+    --amber: #f0b955;
+    --amber-soft: #3b2c10;
+    --red: #ff8f87;
+    --red-soft: #432120;
+    --blue: #8ba6ff;
+    --blue-soft: #1c284f;
+    --plan: #9aa8c6;
+    --grey-soft: #1d263c;
+    --code-bg: #1b2540;
+    --on-accent: #0a0f1d;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --paper: #0a0f1d;
+  --sheet: #111829;
+  --sheet-2: #161e33;
+  --ink: #e7ecf6;
+  --ink-soft: #9ca9c2;
+  --rule: #26314a;
+  --rule-strong: #4a5a7e;
+  --grid: rgba(140, 165, 230, 0.06);
+  --accent: #8ba6ff;
+  --accent-soft: #1c284f;
+  --good: #4fd19a;
+  --good-soft: #123a2b;
+  --amber: #f0b955;
+  --amber-soft: #3b2c10;
+  --red: #ff8f87;
+  --red-soft: #432120;
+  --blue: #8ba6ff;
+  --blue-soft: #1c284f;
+  --plan: #9aa8c6;
+  --grey-soft: #1d263c;
+  --code-bg: #1b2540;
+  --on-accent: #0a0f1d;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--f-body);
+  font-size: var(--step-0);
+  line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.shell {
+  max-width: 1120px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  gap: 56px;
+  padding-block: 40px 80px;
+}
+@media (max-width: 900px) {
+  .shell { grid-template-columns: minmax(0, 1fr); gap: 0; padding-block: 24px 56px; }
+  nav.toc { display: none; }
+}
+nav.toc {
+  position: sticky;
+  top: calc(env(safe-area-inset-top, 0px) + 32px);
+  align-self: start;
+  font-size: var(--step--1);
+  border-left: 1px solid var(--rule-strong);
+  padding-left: 16px;
+}
+nav.toc .label, .eyebrow {
+  font-family: var(--f-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-soft);
+}
+nav.toc .label { color: var(--ink); }
+nav.toc ol { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 1px; counter-reset: toc; }
+nav.toc li { counter-increment: toc; }
+nav.toc a {
+  display: grid; grid-template-columns: 26px 1fr; gap: 6px;
+  color: var(--ink-soft); text-decoration: none; padding: 5px 0; line-height: 1.3;
+}
+nav.toc a::before { content: counter(toc, decimal-leading-zero); font-family: var(--f-mono); font-size: 0.7rem; padding-top: 2px; color: var(--rule-strong); }
+nav.toc a:hover { color: var(--accent); }
+nav.toc a:hover::before { color: var(--accent); }
+main p a { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+main p a:hover { text-decoration-thickness: 2px; }
+a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
+
+main { min-width: 0; }
+main > section { padding-block: 48px; border-top: 1px solid var(--rule); }
+main > section:first-child { border-top: 0; padding-top: 8px; }
+
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; line-height: 1.1; margin: 0; }
+h1 { font-size: var(--step-3); font-weight: 800; font-stretch: 112%; letter-spacing: -0.025em; max-width: 19ch; }
+h2 { font-size: var(--step-2); font-weight: 700; font-stretch: 106%; letter-spacing: -0.015em; margin-top: 6px; }
+h3 { font-size: var(--step-1); font-weight: 700; font-stretch: 102%; }
+p { margin: 0; max-width: 66ch; }
+.stack { display: grid; gap: 16px; }
+.stack-lg { display: grid; gap: 28px; }
+code, .mono { font-family: var(--f-mono); font-size: 0.84em; }
+code { background: var(--code-bg); padding: 1px 5px; border-radius: 2px; }
+strong { font-weight: 600; }
+.stack > .eyebrow { display: flex; align-items: center; gap: 10px; color: var(--ink); }
+.stack > .eyebrow::before { content: ""; width: 18px; height: 2px; background: var(--accent); flex: none; }
+
+/* Hero */
+.hero { display: grid; gap: 24px; }
+.hero .lede { font-size: var(--step-1); line-height: 1.5; color: var(--ink); max-width: 58ch; }
+.hero .meta { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-family: var(--f-mono); font-size: 0.74rem; font-weight: 500;
+  border: 1px solid var(--rule-strong); background: var(--sheet); color: var(--ink);
+  padding: 4px 10px; border-radius: 2px;
+}
+.status-strip {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px;
+  background: var(--rule); border: 1px solid var(--rule-strong); border-radius: var(--r); overflow: hidden;
+}
+.status-strip > div { background: var(--sheet); padding: 14px 16px 16px; display: grid; gap: 6px; min-width: 0; align-content: start; border-top: 3px solid var(--rule-strong); }
+.status-strip > div:has(.built) { border-top-color: var(--good); }
+.status-strip > div:has(.prog) { border-top-color: var(--amber); }
+.status-strip > div:has(.plan) { border-top-color: var(--plan); }
+.status-strip .k { font-family: var(--f-mono); font-size: 0.74rem; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; }
+.status-strip .v { font-size: var(--step--1); color: var(--ink-soft); }
+.k.built { color: var(--good); } .k.prog { color: var(--amber); } .k.plan { color: var(--plan); }
+@media (max-width: 620px) { .status-strip { grid-template-columns: minmax(0, 1fr); } }
+
+/* Plain-language lead + technical detail */
+.plain {
+  background: var(--accent-soft);
+  border-left: 3px solid var(--accent);
+  padding: 14px 18px 16px;
+  font-size: var(--step-1);
+  line-height: 1.45;
+  max-width: 60ch;
+  border-radius: 0 var(--r) var(--r) 0;
+}
+.plain .eyebrow { display: block; margin-bottom: 6px; color: var(--accent); font-weight: 600; }
+.tech .eyebrow { display: block; margin-bottom: 8px; }
+
+/* Diagrams: plotted-paper frame */
+figure.diagram {
+  margin: 0;
+  background-color: var(--sheet);
+  background-image:
+    linear-gradient(var(--grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r);
+  padding: 18px 16px 12px;
+  display: grid; gap: 10px;
+}
+figure.diagram .scroll { overflow-x: auto; }
+figure.diagram pre.mermaid { margin: 0; background: transparent; font-family: var(--f-body); text-align: center; }
+figure.diagram figcaption { font-family: var(--f-mono); font-size: 0.78rem; color: var(--ink-soft); border-top: 1px solid var(--rule); padding-top: 8px; }
+
+/* Stage list (real sequence, so numbered) */
+.stages { list-style: none; padding: 0; margin: 0; display: grid; gap: 0; counter-reset: st; border-top: 2px solid var(--ink); }
+.stages > li {
+  counter-increment: st;
+  display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 4px 14px;
+  padding: 18px 0; border-bottom: 1px solid var(--rule);
+}
+.stages > li:last-child { border-bottom: 0; }
+.stages > li::before {
+  content: counter(st, decimal-leading-zero); grid-row: span 3;
+  font-family: var(--f-mono); font-weight: 600; font-size: 1.15rem; color: var(--accent); line-height: 1.5;
+}
+.stages .name { font-family: var(--f-display); font-weight: 700; font-stretch: 104%; font-size: 1.2rem; }
+.stages .pl { color: var(--ink); }
+.stages .tc { color: var(--ink-soft); font-size: var(--step--1); }
+.stages .tc b { font-family: var(--f-mono); font-size: 0.68rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink); margin-right: 8px; font-weight: 600; background: var(--grey-soft); padding: 1px 6px; border-radius: 2px; }
+
+/* Tables */
+.table-wrap { overflow-x: auto; border: 1px solid var(--rule-strong); border-radius: var(--r); background: var(--sheet); }
+table { width: 100%; border-collapse: collapse; font-size: var(--step--1); }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--rule); }
+tr:last-child td { border-bottom: 0; }
+th { font-family: var(--f-mono); font-size: 0.7rem; letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink); font-weight: 600; background: var(--grey-soft); border-bottom: 1px solid var(--rule-strong); }
+td:first-child { white-space: nowrap; }
+
+.state {
+  display: inline-block; font-family: var(--f-mono); font-size: 0.74rem; font-weight: 600;
+  padding: 3px 8px; border-radius: 2px; white-space: nowrap; border: 1px solid currentColor;
+}
+.s-good { background: var(--good-soft); color: var(--good); }
+.s-src { background: var(--blue-soft); color: var(--blue); }
+.s-neutral { background: var(--grey-soft); color: var(--ink-soft); }
+.s-warn { background: var(--amber-soft); color: var(--amber); }
+.s-bad { background: var(--red-soft); color: var(--red); }
+
+/* Rules */
+.rules { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; counter-reset: rl; }
+.rules li {
+  counter-increment: rl;
+  background: var(--sheet); border: 1px solid var(--rule-strong); border-radius: var(--r);
+  padding: 16px 16px 16px 18px; display: grid; gap: 6px; align-content: start; min-width: 0;
+  position: relative;
+}
+.rules li::before { content: "R" counter(rl); font-family: var(--f-mono); font-size: 0.68rem; font-weight: 600; letter-spacing: 0.1em; color: var(--accent); }
+.rules .r { font-family: var(--f-display); font-weight: 700; font-stretch: 102%; font-size: 1.08rem; line-height: 1.25; }
+.rules .why { font-size: var(--step--1); color: var(--ink-soft); }
+@media (max-width: 620px) { .rules { grid-template-columns: minmax(0, 1fr); } }
+
+/* Comparison */
+.compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 28px; }
+.compare > div { display: grid; gap: 4px; align-content: start; min-width: 0; padding-top: 12px; border-top: 2px solid var(--ink); }
+.compare h3 { font-size: 1.08rem; }
+.compare p { font-size: var(--step--1); color: var(--ink-soft); }
+@media (max-width: 620px) { .compare { grid-template-columns: minmax(0, 1fr); } }
+
+.note {
+  font-size: var(--step--1); color: var(--ink-soft);
+  background: var(--sheet-2); border: 1px solid var(--rule); border-left: 3px solid var(--rule-strong);
+  border-radius: 0 var(--r) var(--r) 0; padding: 12px 14px; max-width: 72ch;
+}
+.note strong { color: var(--ink); }
+
+/* Demo story */
+.story { list-style: none; padding: 0; margin: 0; display: grid; gap: 12px; counter-reset: sc; }
+.story li {
+  counter-increment: sc; display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 10px; align-items: start;
+}
+.story li::before {
+  content: counter(sc); font-family: var(--f-mono); font-size: 0.78rem; font-weight: 600;
+  width: 26px; height: 26px; border-radius: 2px; display: grid; place-items: center;
+  border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft);
+}
+.storyboard-tag { font-family: var(--f-mono); font-size: 0.72rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--amber); background: var(--amber-soft); border: 1px solid var(--amber); padding: 3px 8px; border-radius: 2px; justify-self: start; }
+
+/* Progress */
+.progress { display: grid; gap: 14px; }
+.bar-row { display: grid; grid-template-columns: minmax(0, 240px) minmax(0, 1fr) 64px; gap: 14px; align-items: center; }
+.bar-row .lbl { font-size: var(--step--1); line-height: 1.3; font-weight: 500; }
+.bar-row .lbl span { display: block; color: var(--ink-soft); font-size: 0.78rem; font-weight: 400; }
+.bar {
+  height: 12px; border-radius: 1px; background-color: var(--grey-soft); overflow: hidden;
+  background-image: repeating-linear-gradient(90deg, transparent 0, transparent calc(10% - 1px), var(--rule-strong) calc(10% - 1px), var(--rule-strong) 10%);
+  border: 1px solid var(--rule-strong);
+}
+.bar i { display: block; height: 100%; background: var(--good); }
+.bar i.mid { background: var(--amber); }
+.bar i.low { background: var(--plan); }
+.bar-row .pct { font-family: var(--f-mono); font-size: 0.82rem; font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; }
+@media (max-width: 620px) {
+  .bar-row { grid-template-columns: minmax(0, 1fr) 56px; }
+  .bar-row .bar { grid-column: 1 / -1; grid-row: 2; }
+}
+
+.verified { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.verified > div {
+  background: var(--sheet); border: 1px solid var(--rule-strong); border-radius: var(--r); padding: 16px;
+  display: grid; gap: 6px; align-content: start; min-width: 0;
+}
+.verified .num { font-family: var(--f-display); font-weight: 800; font-stretch: 108%; font-size: 2.1rem; line-height: 1; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+.verified .num.ok { color: var(--good); }
+.verified .num.wip { color: var(--amber); }
+.verified .what { font-weight: 600; }
+.verified .det { font-size: var(--step--1); color: var(--ink-soft); }
+@media (max-width: 620px) { .verified { grid-template-columns: minmax(0, 1fr); } }
+
+.three { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 24px; }
+.three > div { min-width: 0; display: grid; gap: 8px; align-content: start; border-top: 2px solid var(--ink); padding-top: 12px; }
+.three ul { margin: 0; padding-left: 18px; font-size: var(--step--1); display: grid; gap: 4px; }
+@media (max-width: 760px) { .three { grid-template-columns: minmax(0, 1fr); } }
+
+details.tech-more { border-top: 1px solid var(--rule); padding-top: 10px; }
+details.tech-more summary { cursor: pointer; font-family: var(--f-mono); font-size: 0.78rem; font-weight: 500; color: var(--accent); letter-spacing: 0.05em; }
+details.tech-more[open] summary { margin-bottom: 10px; }
+
+footer { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--rule); font-size: var(--step--1); color: var(--ink-soft); }
+
+/* Feature band for deep security testing: the console panel */
+main > section.feature {
+  border-top: 0;
+  margin-block: 12px;
+  padding: 0;
+  background: var(--sheet);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--r);
+  border-top: 6px solid var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.feature-inner { padding: clamp(20px, 4vw, 40px); }
+.feature-title { font-size: clamp(1.8rem, 3.6vw, 2.4rem); }
+.feature-eyebrow { color: var(--accent); font-weight: 600; }
+.feature .stack > .eyebrow.feature-eyebrow { color: var(--accent); }
+.feature figure.diagram { background-color: var(--paper); }
+.diagram-lg pre.mermaid { min-width: 640px; }
+.mech { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.mech li { background: var(--paper); border: 1px solid var(--rule-strong); border-radius: var(--r); padding: 14px; display: grid; gap: 4px; align-content: start; min-width: 0; }
+.mech .mk { font-family: var(--f-mono); font-size: 0.7rem; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--accent); }
+.mech .mt { font-family: var(--f-display); font-weight: 700; font-stretch: 102%; font-size: 1.05rem; line-height: 1.25; }
+.mech .md { font-size: var(--step--1); color: var(--ink-soft); }
+@media (max-width: 860px) { .mech { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .mech { grid-template-columns: minmax(0, 1fr); } }
+/* Milestone, news, health, dev band */
+.news { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; text-decoration: none; color: var(--ink);
+  background: var(--accent-soft); border: 1px solid var(--accent); border-radius: var(--r); padding: 12px 14px; font-weight: 600; }
+.news:hover span:last-child { text-decoration: underline; }
+.milestone { background: var(--sheet); border: 1px solid var(--rule-strong); border-radius: var(--r); border-top: 6px solid var(--good); padding: 20px; display: grid; gap: 18px; }
+.ms-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.ms-line { font-family: var(--f-display); font-weight: 700; font-stretch: 104%; font-size: 1.1rem; }
+.ms-arrow { color: var(--ink-soft); font-size: 1.2rem; }
+.ms-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.ms-facts > div { display: grid; gap: 4px; min-width: 0; padding-top: 10px; border-top: 1px solid var(--rule-strong); align-content: start; }
+.ms-facts .num { font-family: var(--f-display); font-weight: 800; font-stretch: 108%; font-size: 2.1rem; line-height: 1; color: var(--good); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+.ms-facts .det { font-size: var(--step--1); color: var(--ink-soft); }
+@media (max-width: 560px) { .ms-facts { grid-template-columns: minmax(0, 1fr); } }
+.health { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; background: var(--sheet); border: 1px solid var(--rule-strong); border-radius: var(--r); padding: 12px 14px; }
+.health .eyebrow { width: 100%; }
+.hp { display: inline-flex; align-items: center; gap: 8px; font-size: var(--step--1); }
+.hp i { width: 8px; height: 8px; border-radius: 1px; background: var(--good); flex: none; }
+.dev-band { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 20px 28px; background: var(--paper); border: 1px solid var(--rule-strong); border-radius: var(--r); padding: 18px; }
+.dev-band > * { min-width: 0; }
+@media (max-width: 760px) { .dev-band { grid-template-columns: minmax(0, 1fr); } }
+.tick { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; font-size: var(--step--1); }
+.tick li { position: relative; padding-left: 24px; }
+.tick li::before { content: "✓"; position: absolute; left: 0; top: 0; color: var(--good); font-weight: 700; }
+@media (prefers-reduced-motion: no-preference) {
+  .bar i { animation: grow 900ms ease-out both; transform-origin: left; }
+  @keyframes grow { from { transform: scaleX(0.2); } to { transform: scaleX(1); } }
+}
+.shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 16px; }
+.shot { margin: 0; display: grid; gap: 8px; min-width: 0; }
+.shot img { width: 100%; height: auto; display: block; border: 1px solid var(--rule); border-radius: 3px; background: #0b0b0b; }
+.shot figcaption { font-size: 0.86rem; color: var(--ink-soft); line-height: 1.5; }
+</style>
+
+<div class="shell">
+  <nav class="toc" aria-label="Contents">
+    <div class="label">Contents</div>
+    <ol>
+      <li><a href="#what">What it is</a></li>
+      <li><a href="#problem">The problem</a></li>
+      <li><a href="#flow">How a review works</a></li>
+      <li><a href="#evidence">Evidence, not opinions</a></li>
+      <li><a href="#architecture">Architecture</a></li>
+      <li><a href="#safety">Safety by design</a></li>
+      <li><a href="#upstream">Always current</a></li>
+      <li><a href="#different">Technical strengths</a></li>
+      <li><a href="#deep">Deep security testing</a></li>
+      <li><a href="#live">Measured results</a></li>
+      <li><a href="#status">Where it stands</a></li>
+    </ol>
+  </nav>
+
+  <main>
+    <!-- 1. Hero -->
+    <section id="what" class="hero">
+      <h1>Vibe-sec: an AI code reviewer that shows its evidence</h1>
+      <p class="lede">Vibe-sec is an automated AI code reviewer for TypeScript and JavaScript projects, built right into the workspace where developers run their coding agents. It finds problems in a code change on its own, proves them by running real tests in sealed containers, has a second agent challenge every claim, and tells you plainly what it could not check.</p>
+      <div class="meta">
+        <span class="chip">Node.js TypeScript / JavaScript</span>
+        <span class="chip">Local browser GUI + local server (macOS)</span>
+        <span class="chip">Application API</span>
+        <span class="chip">Bring your own models</span>
+      </div>
+      <p><strong>Who it is for:</strong> individual developers, small teams and open-source maintainers who write code with AI agents and want a review they can trust without re-checking every comment by hand.</p>
+      <div class="status-strip" aria-label="Project status summary">
+        <div><span class="k built">Built and working</span><span class="v">Full live reviews end to end: discovery, investigation, sealed test runs, challenge and report. Findings proven by executed tests, measured against plain AI review. Browser GUI, API, evidence records, and automatic tests on every code change.</span></div>
+        <div><span class="k prog">In progress</span><span class="v">Deep security testing (built and run live, widening to more apps) and automatic feedback while you work.</span></div>
+        <div><span class="k plan">Planned</span><span class="v">The full 24-case evaluation and live qualification of every provider route.</span></div>
+      </div>
+    </section>
+
+    <!-- 2. Problem -->
+    <section id="problem" class="stack-lg">
+      <div class="stack">
+        <span class="eyebrow">02 · The problem</span>
+        <h2>AI writes code fast. Reviewing it has not kept up.</h2>
+      </div>
+      <p class="plain"><span class="eyebrow">In plain words</span>Coding agents produce a lot of code quickly. Automated reviewers comment on it, but many comments are wrong, few are proven, and the review tools often see more of your project than they should.</p>
+      <div class="three">
+        <div>
+          <h3>Noisy</h3>
+          <p>A <a href="https://arxiv.org/abs/2607.03316" target="_blank" rel="noopener">July 2026 study</a> of about 31,000 comments from one popular AI reviewer found developers rejected more than half of them. Each wrong comment costs someone time to check.</p>
+        </div>
+        <div>
+          <h3>Unproven</h3>
+          <p>Most review comments are opinions. Two models agreeing is still an opinion, and a passing test can simply mean the test never looked at the broken case.</p>
+        </div>
+        <div>
+          <h3>Leaky</h3>
+          <p>Reviews often send whole files, including keys and passwords, to a model provider. Running suspect code to test it on your own laptop is another risk.</p>
+        </div>
+      </div>
+      <p class="note">There is a sneakier case too. A single change can break the code <strong>and</strong> edit the tests so they still pass, for example by removing an access check and switching the test to run as an admin. Green tests then hide the problem.</p>
+    </section>
+
+    <!-- 3. Flow -->
+    <section id="flow" class="stack-lg">
+      <div class="stack">
+        <span class="eyebrow">03 · How a review works</span>
+        <h2>Five stages, from frozen snapshot to honest report</h2>
+      </div>
+      <p class="plain"><span class="eyebrow">In plain words</span>Freeze the change, let one agent list suspicions, let another dig for proof, let a third try to knock each claim down, then report only what survived, with the proof attached.</p>
+      <figure class="diagram">
+        <div class="scroll">
+<pre class="mermaid">
+flowchart TB
+  A["Select a change <br/>(base to head)"] --> B["1. Capture <br/>frozen snapshot, <br/>secrets masked"]
+  B --> C["2. Discover <br/>an agent lists <br/>suspected problems"]
+  C --> D["3. Investigate <br/>collect proof and <br/>ask for tests to run"]
+  D --> W[["Sealed Docker <br/>container runs <br/>the check"]]
+  W --> D
+  D --> E["4. Challenge <br/>another agent tries <br/>to prove it wrong"]
+  E --> F["5. Report <br/>findings, evidence, <br/>what was not checked"]
+</pre>
+        </div>
+        <figcaption>The overall review flow. Checks requested during investigation run in a disposable container, never on your machine.</figcaption>
+      </figure>
+      <ol class="stages">
+        <li>
+          <span class="name">Capture</span>
+          <span class="pl">Take a frozen copy of the change so nothing shifts during the review.</span>
+          <span class="tc"><b>Technical</b>The user picks two commits or saved working files. The app records an immutable snapshot and scans and masks secrets before any model sees it.</span>
+        </li>
+        <li>
+          <span class="name">Discover</span>
+          <span class="pl">An agent reads the change and lists what might be wrong.</span>
+          <span class="tc"><b>Technical</b>Discovery proposes candidates against the change and its requirements. It is not handed a list of known bugs. Diagnostic tool alerts can feed in as leads.</span>
+        </li>
+        <li>
+          <span class="name">Investigate</span>
+          <span class="pl">An agent looks for proof for each suspicion, including writing and running a test.</span>
+          <span class="tc"><b>Technical</b>The investigator gathers source references and may request a check (for example a Vitest test). The managed worker runs it in a disposable Linux container with CPU, memory, time and output limits.</span>
+        </li>
+        <li>
+          <span class="name">Challenge</span>
+          <span class="pl">A separate agent tries to argue each finding away.</span>
+          <span class="tc"><b>Technical</b>Challenge runs in a fresh session with the claim and the recorded evidence, not the investigator's reasoning. Agreement between models is never counted as proof.</span>
+        </li>
+        <li>
+          <span class="name">Report</span>
+          <span class="pl">You get findings with their proof, plus a clear list of what was skipped or failed.</span>
+          <span class="tc"><b>Technical</b>One engine renders the same result to the GUI, the API, JSON and Markdown, including which models actually ran and which checks did not complete.</span>
+        </li>
+      </ol>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Mode</th><th>When</th><th>Time limit</th><th>Model requests</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Detailed review</strong></td><td>Started by the user; thorough</td><td class="mono">20 min</td><td class="mono">up to 24</td></tr>
+            <tr><td><strong>Automatic feedback</strong></td><td>Optional per repository; short checks after saves</td><td class="mono">90 s</td><td class="mono">up to 6</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note"><strong>Mix and match models.</strong> Each role (discovery, investigation, challenge, reporting) can use a different model. It can go through an agent harness already in T3 (Claude Code, Codex, OpenCode) or a direct API (OpenAI, Anthropic, DeepSeek, OpenRouter, compatible endpoints).</p>
+    </section>
+
+    <!-- 4. Evidence -->
+    <section id="evidence" class="stack-lg">
+      <div class="stack">
+        <span class="eyebrow">04 · Evidence, not opinions</span>
+        <h2>Every finding carries a label that says how it is known</h2>
+      </div>
+      <p class="plain"><span class="eyebrow">In plain words</span>A finding is labelled by the strongest real proof behind it. "The code looks wrong" and "we ran a test and watched it fail" get different labels, and "we couldn't check" is never shown as "all clear".</p>
+      <figure class="diagram">
+        <div class="scroll">
+<pre class="mermaid">
+flowchart TD
+  S["Candidate finding"] --> Q1{"Did a real check <br/>run in the container?"}
+  Q1 -- "No, or setup failed" --> Q2{"Does the source code <br/>support the claim?"}
+  Q2 -- Yes --> SUP["Supported by <br/>source evidence"]
+  Q2 -- "Not enough to decide" --> INC["Inconclusive"]
+  Q1 -- Yes --> Q3{"What did the <br/>check show?"}
+  Q3 -- "Passed before change, <br/>fails after" --> REG["Reproduced <br/>regression"]
+  Q3 -- "New code breaks <br/>a requirement" --> RV["Reproduced <br/>requirement violation"]
+  Q3 -- "Real violation passes new tests, <br/>fails old tests" --> LP["Observed loss of <br/>test protection"]
+  Q3 -- "Claim not shown" --> NR["Not reproduced"]
+  Q3 -- "Evidence disproves it" --> CON["Contradicted"]
+</pre>
+        </div>
+        <figcaption>Evidence-state decision flow (simplified). Only an executed check can produce a "reproduced" or "observed" label, and "not reproduced" is not the same as disproved.</figcaption>
+      </figure>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Evidence state</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td><span class="state s-src">Supported by source evidence</span></td><td>The code supports the claim; no test has reproduced it yet.</td></tr>
+            <tr><td><span class="state s-good">Reproduced regression</span></td><td>A test shows it worked before the change and fails after it.</td></tr>
+            <tr><td><span class="state s-good">Reproduced requirement violation</span></td><td>A test shows the new code breaks a requirement.</td></tr>
+            <tr><td><span class="state s-good">Observed loss of test protection</span></td><td>A real violation passes the new tests but fails the old ones.</td></tr>
+            <tr><td><span class="state s-bad">Contradicted</span></td><td>Evidence disproves the claim.</td></tr>
+            <tr><td><span class="state s-neutral">Not reproduced</span></td><td>A check did not reproduce it. This does not disprove it.</td></tr>
+            <tr><td><span class="state s-warn">Inconclusive</span></td><td>Not enough to decide.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Finding type</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Production defect</strong></td><td>The submitted code is wrong.</td></tr>
+            <tr><td><strong>Loss of test protection</strong></td><td>The changed tests no longer catch a problem the old tests caught.</td></tr>
+            <tr><td><strong>Requirement conflict</strong></td><td>The requirements disagree or are unclear.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 5. Architecture -->
+    <section id="architecture" class="stack-lg">
+      <div class="stack">
+        <span class="eyebrow">05 · Architecture</span>
+        <h2>One review engine behind the app and the API</h2>
+      </div>
+      <p class="plain"><span class="eyebrow">In plain words</span>The app you click and the API a script calls both talk to the same review engine. The engine decides what counts as proof. Models suggest, containers test, and a record keeps every piece of evidence.</p>
+      <figure class="diagram">
+        <div class="scroll">
+<pre class="mermaid">
+flowchart TB
+  subgraph Front["Workspace and interfaces"]
+    GUI["Browser GUI <br/>connections, roles, <br/>findings, evidence"]
+    API["Application API"]
+  end
+  ENG["Review engine <br/>workflow, limits, <br/>evidence decisions, reports"]
+  subgraph Runners["Model connectors"]
+    H["Coding agents <br/>Claude Code, Codex, OpenCode"]
+    D["Direct model APIs <br/>OpenAI, Anthropic, <br/>DeepSeek, OpenRouter"]
+  end
+  subgraph Worker["Test runner · starts and limits the containers"]
+    C1[["Throwaway container per check <br/>runs your tests · no network, no keys"]]
+    DG[["Security scanners, also in containers <br/>Semgrep CE, OSV-Scanner, <br/>Gitleaks"]]
+  end
+  EV[("Evidence store <br/>observations, artifacts, <br/>history")]
+  GUI --> ENG
+  API --> ENG
+  ENG --> H
+  ENG --> D
+  ENG --> C1
+  ENG --> DG
+  C1 --> EV
+  DG --> EV
+  ENG --> EV
+</pre>
+        </div>
+        <figcaption>System architecture. Credentials stay in the macOS keychain on the server side; reviewed code only runs inside the managed worker.</figcaption>
+      </figure>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Part</th><th>Job</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Coding workspace</strong></td><td>The editor GUI, agent sessions and repository services the reviewer plugs into. Everyday coding features keep working alongside reviews.</td></tr>
+            <tr><td><strong>Review engine</strong></td><td>Runs the workflow, enforces time and request limits, decides evidence states and builds reports.</td></tr>
+            <tr><td><strong>Model connectors</strong></td><td>Connect each review role to a coding agent in T3 or to a direct model API.</td></tr>
+            <tr><td><strong>Test runner</strong></td><td>The part of Vibe-sec that starts a fresh, sealed container for each check, runs the test inside it, then deletes it. Up to 2 containers at once, each limited to 2 CPU, 2 GiB memory, 128 processes and 60 s.</td></tr>
+            <tr><td><strong>Security scanners</strong></td><td>Semgrep CE with project-owned rules, OSV-Scanner for vulnerable dependencies, Gitleaks for secrets. Their alerts are leads, not findings.</td></tr>
+            <tr><td><strong>Evidence store</strong></td><td>Keeps observations and artifacts so every finding can be traced and replayed.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="stack" id="api">
+        <h3>The Application API at a glance</h3>
+        <p>Other programs can use Vibe-sec without the app. A script sends simple web requests and gets the same reviews, findings and evidence that you see in the app.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Action</th><th>Request</th></tr></thead>
+            <tbody>
+              <tr><td>Start a review</td><td><code>POST /api/v1/reviews</code></td></tr>
+              <tr><td>Check progress</td><td><code>GET /api/v1/reviews/{id}</code>, or live updates from <code>/events</code></td></tr>
+              <tr><td>Read findings</td><td><code>GET /api/v1/reviews/{id}/findings</code></td></tr>
+              <tr><td>Read the evidence behind a finding</td><td><code>GET /api/v1/reviews/{id}/evidence/{evidenceId}</code></td></tr>
+              <tr><td>Cancel a review</td><td><code>POST /api/v1/reviews/{id}/cancel</code></td></tr>
+              <tr><td>Export a report</td><td><code>GET /api/v1/reviews/{id}/export?format=json</code> (or <code>markdown</code>)</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">The server listens only on your own machine by default. API callers use their own access tokens, separate from the app login, and model accounts are set up once in the app's settings.</p>
+      </div>
+
+      <div class="stack" id="stack">
+        <h3>Tech stack: what each piece does here</h3>
+        <p class="plain"><span class="eyebrow">In plain words</span>Everything runs on your own Mac. One server does the work; you reach it from a browser, the desktop app or a script. Code under review only ever runs inside throwaway Docker containers, and only the model calls leave your machine.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Technology</th><th>What it does in Vibe-sec</th></tr></thead>
+            <tbody>
+              <tr><td><strong>React</strong> (browser)</td><td>Builds the screens you click on, like Reviews and Review setup.</td></tr>
+              <tr><td><strong>Electron</strong> (desktop app)</td><td>Turns those same screens into a normal Mac app, with the server packed inside.</td></tr>
+              <tr><td><strong>Node.js + TypeScript</strong> (server)</td><td>The brain on your Mac. It runs every review and answers the app and the API.</td></tr>
+              <tr><td><strong>Effect</strong> (server)</td><td>A safety framework for the server code. It makes time limits, errors and cancelling a review dependable.</td></tr>
+              <tr><td><strong>SQLite</strong> (storage)</td><td>A small database file on your Mac that remembers every review and its evidence.</td></tr>
+              <tr><td><strong>macOS Keychain</strong> (secrets)</td><td>Keeps your AI provider keys locked away, never in plain files.</td></tr>
+              <tr><td><strong>MCP</strong> (AI connection)</td><td>A standard way for AI agents like Claude Code or OpenCode to use tools. Vibe-sec offers them four: read code, search code, run a test, report a finding.</td></tr>
+              <tr><td><strong>Docker</strong> (sandbox)</td><td>Gives each test its own sealed, throwaway box with no internet or keys, deleted when done.</td></tr>
+              <tr><td><strong>GitHub Actions</strong> (automation)</td><td>Runs all the tests on every change, and checks daily for updates to pull in.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. Safety -->
+    <section id="safety" class="stack-lg">
+      <div class="stack">
+        <span class="eyebrow">06 · Safety by design</span>
+        <h2>Six rules every part of the system follows</h2>
+      </div>
+      <p class="plain"><span class="eyebrow">In plain words</span>The reviewer is built to be skeptical of itself and careful with your project. Secrets are hidden before anything leaves your machine, and the code under review is only ever run inside a locked box.</p>
+      <ol class="rules">
+        <li><span class="r">Model agreement is not proof.</span><span class="why">Two models agreeing is still two opinions.</span></li>
+        <li><span class="r">A passing test does not disprove a defect.</span><span class="why">The test may not cover the broken scenario.</span></li>
+        <li><span class="r">A failed setup is not a completed check.</span><span class="why">A tool that did not run is never reported as a clean result.</span></li>
+        <li><span class="r">Only real executed checks support "reproduced".</span><span class="why">A model cannot claim it ran something; the worker records what actually ran.</span></li>
+        <li><span class="r">Secrets never reach models, logs or reports.</span><span class="why">Inputs are scanned and masked first; secret-bearing files are withheld.</span></li>
+        <li><span class="r">Reviewed code never runs on your machine.</span><span class="why">It runs only in sealed containers with no credentials.</span></li>
+      </ol>
+      <div class="tech stack">
+        <span class="eyebrow">Under the hood: the sealed container</span>
+        <p>Each check gets a fresh Linux container built from the snapshot. Network access is denied. Writes to the host and to the source copy are denied. Package lifecycle scripts are blocked. CPU, memory, process count, wall time (60 s per check) and output size (1 MiB per stream) are capped, and truncation is recorded rather than hidden. When the check ends, the container is removed.</p>
+      </div>
+    </section>
+
+    <!-- 7. Upstream sync -->
+    <section id="upstream" class="stack-lg">
+      <div class="stack">
+        <span class="eyebrow">07 · Always current, automatically</span>
+        <h2>Daily upstream sync keeps Vibe-sec current without losing its own work</h2>
+      </div>
+      <p class="plain"><span class="eyebrow">In plain words</span>T3 Code is actively developed, with thousands of upstream commits since Vibe-sec's import. Every day an automated job checks for a new stable release, merges it in while keeping all of Vibe-sec's changes, runs the tests, and opens a pull request for a person to approve.</p>
+      <figure class="diagram">
+        <div class="scroll">
+<pre class="mermaid">
+flowchart TB
+  A["Daily scheduled job"] --> B{"New stable <br/>T3 Code release?"}
+  B -- No --> Z["Nothing to do"]
+  B -- Yes --> C["Merge it in, comparing <br/>against our last import"]
+  C --> D["Keep all Vibe-sec changes <br/>flag overlapping edits"]
+  D --> E["Record exactly what was imported <br/>version, archive hash, <br/>a hash of every file"]
+  E --> F["Run the review tests"]
+  F --> G["Open one draft pull request <br/>per release"]
+  G --> H["Person reviews <br/>and approves"]
+</pre>
+        </div>
+        <figcaption>The upstream sync flow. Nothing merges into main without a person approving the draft pull request.</figcaption>
+      </figure>
+      <div class="verified">
+        <div><span class="num ok">18,481</span><span class="what">Updated files merged automatically</span><span class="det">Trial run against the T3 Code v0.1.5 release.</span></div>
+        <div><span class="num wip">12</span><span class="what">Integration points for a one-time touch-up</span><span class="det">Overlapping edits the merge flagged for a person to finish by hand.</span></div>
+      </div>
+      <div class="tech stack">
+        <span class="eyebrow">Why provenance matters</span>
+        <p>Each sync records exactly which upstream source Vibe-sec is built on: a pinned source lock, the release archive's hash and a per-file manifest. Anyone can trace a file back to its upstream origin or to a Vibe-sec change, and the next three-way merge always starts from a known base.</p>
+      </div>
+    </section>
+
+    <!-- 8. Strengths -->
+    <section id="different" class="stack-lg">
+      <div class="stack">
+        <span class="eyebrow">08 · Technical strengths</span>
+        <h2>Findings you can check, from a pipeline built to be skeptical</h2>
+      </div>
+      <p class="plain"><span class="eyebrow">In plain words</span>Vibe-sec is built so every finding comes with its proof. Separate AI roles find, investigate and challenge each problem, real tests run in locked containers, your secrets are hidden first, and the report says plainly what was and was not checked.</p>
+      <div class="compare">
+        <div><h3>Evidence-backed findings</h3><p>Findings are tied to real checks executed in sealed containers. Only a recorded, executed check can earn a "reproduced" label, so a label always means what it says.</p></div>
+        <div><h3>Role-separated pipeline</h3><p>Discover, investigate, challenge and report are separate steps with separate jobs. Each role can use its own model, through T3 agent harnesses or direct APIs with your own keys.</p></div>
+        <div><h3>Secrets masked first</h3><p>Every input is scanned and secrets are masked or withheld before any model sees it. They stay out of logs and reports too.</p></div>
+        <div><h3>Immutable snapshots, replayable evidence</h3><p>Each review works on a frozen copy of the change. Observations and artifacts are stored so any finding can be traced back and replayed.</p></div>
+        <div><h3>Lost-test-protection analysis</h3><p>When a change weakens the tests that should have caught it, the reviewer is designed to name the scenario the tests stopped checking and prove it with a small test-only change.</p></div>
+        <div><h3>Honest limits reporting</h3><p>Reports list what was skipped, which checks could not run, and which models actually ran. Nothing unchecked is ever shown as clean.</p></div>
+      </div>
+      <div class="tech stack">
+        <span class="eyebrow">How lost-test-protection will be measured</span>
+        <p>A set of <strong>24 small evaluation cases</strong> is planned: 8 ordinary defects, 8 lost-protection cases (4 hidden defects, 4 where the code is fine but tests got weaker) and 8 controls. Half are held out from whoever tunes the reviewer, and humans set the expected answers. Vibe-sec will be compared against a capable coding agent with the same budget and against itself with the feature turned off, counting precision, recall, false alarms, setup failures, time and cost.</p>
+      </div>
+      <p class="note"><strong>Security review method.</strong> The planned security review (starting with authorization in Node.js HTTP apps) uses methods adapted from an open-source (MIT) security-audit guide: map entry points and who can do what, keep a coverage record so unchecked areas stay visible, and challenge each hypothesis. It ships behind a switch so it can be compared with the current method on identical inputs.</p>
+    </section>
+
+    <!-- 9. Deep security -->
+    <section id="deep" class="feature">
+      <div class="feature-inner stack-lg">
+        <div class="stack">
+          <span class="eyebrow feature-eyebrow">09 · Deep security testing · Built, run live</span>
+          <h2 class="feature-title">An autonomous security tester that attacks a throwaway copy of your app</h2>
+        </div>
+        <p class="plain"><span class="eyebrow">In plain words</span>The normal review reads and tests code. This optional stage goes further. It builds a disposable copy of your app, puts it in a sealed network, and lets AI security agents try to break in the way an attacker would. Whatever they find is treated as a tip, and a separate verification step inside Vibe-sec replays each tip before anything is called real.</p>
+
+        <div class="dev-band">
+          <div class="stack">
+            <span class="eyebrow feature-eyebrow">What is already in place</span>
+            <p>The connection to the security tester is built test-first and stays switched off until you opt in. In place today:</p>
+            <ul class="tick">
+              <li><strong>Checked messages:</strong> every request and result follows a fixed, validated format.</li>
+              <li><strong>Leads, not proof:</strong> what the AI attack agents report is stored as a tip until the verification step replays and confirms it.</li>
+              <li><strong>Safe start and stop:</strong> if a start or stop is unclear, Vibe-sec checks before freeing the container slot, even after a restart.</li>
+              <li><strong>Secrets scrubbed:</strong> keys and passwords are masked from everything the tester sends back, before it is stored or shown to a model.</li>
+              <li><strong>Owner-only switch:</strong> off by default; only the owner can turn it on, and its access key stays in the Keychain.</li>
+            </ul>
+          </div>
+          <div class="stack">
+            <span class="eyebrow feature-eyebrow">Sealed and swappable by design</span>
+            <p>Vibe-sec's security tester runs in its own sandbox, isolated from the review engine and your machine. The engine controls it through one narrow interface (an API adapter), so a fault in the tester cannot reach the rest of Vibe-sec, and the attack engine inside can be upgraded or replaced without touching anything else.</p>
+          </div>
+        </div>
+
+        <figure class="diagram diagram-lg">
+          <div class="scroll">
+<pre class="mermaid">
+flowchart TB
+  A["1 · Vibe-sec reserves time, budget <br/>and one sealed container slot"] --> B["2 · The review engine starts the security tester <br/>(through its narrow control interface)"]
+  subgraph ISO["Sealed test area · separate Docker host · no credentials"]
+    direction TB
+    C["3 · AI tester agents plan an attack <br/>and probe the app"] --> D["4 · Gateway: their only way out <br/>records every request and response"]
+    D --> E["5 · Disposable copy of your app <br/>built from the reviewed code, test users only"]
+  end
+  B --> C
+  D -- "recorded traffic" --> F["6 · Vibe-sec collects the tips <br/>masks secrets, limits size"]
+  F --> G["7 · The verification step repeats each attack <br/>and checks an allowed user still works"]
+  G -- "fresh reset, then replay" --> E
+  G --> H["8 · Only a replay that proves it <br/>can mark a finding 'reproduced'"]
+</pre>
+          </div>
+          <figcaption>How the security tester is kept sealed. It never touches your real systems: it attacks a throwaway copy through a recording gateway, and its claims count only after Vibe-sec proves them with its own replay.</figcaption>
+        </figure>
+
+        <div class="stack">
+          <h3>How it works under the hood</h3>
+          <ol class="mech">
+            <li><span class="mk">Sandbox</span><span class="mt">Its own isolated sandbox</span><span class="md">The tester runs in a sandbox on a separate Docker daemon, never the host's. It receives no real keys, checkout or <code>.env</code> files.</span></li>
+            <li><span class="mk">Target</span><span class="mt">A disposable copy of the app</span><span class="md">The target is built from the exact reviewed snapshot and seeded with synthetic test users (for example alice, bob, anon). Their per-target tokens double as leak canaries.</span></li>
+            <li><span class="mk">Gateway</span><span class="mt">Egress to the target only</span><span class="md">A Vibe-sec gateway is the sandbox's only route. It allows the target and nothing else, rejects out-of-scope redirects, and records every request and response.</span></li>
+            <li><span class="mk">Agents</span><span class="mt">Autonomous plan, probe, record</span><span class="md">A planner and specialist agents map routes, try access as different users, and record each attempt as traces and files.</span></li>
+            <li><span class="mk">Leads</span><span class="mt">Output is treated as leads</span><span class="md">Reports, traces and recordings are ingested as leads: masked, size-bounded and digested. A finished run or a "found it" message is never evidence by itself.</span></li>
+            <li><span class="mk">Replay</span><span class="mt">Replay before reproduce</span><span class="md">Each lead becomes a concrete access rule. After a target reset, the verification step replays it with a negative control (a permitted user who must succeed). Only that replay can mark a finding "reproduced".</span></li>
+            <li><span class="mk">Budget</span><span class="mt">Shared budget and capacity</span><span class="md">The stage takes its deadline from the review's remaining time, reserves time for replay and challenge, and uses the same two execution slots. It never opens a fresh allowance.</span></li>
+            <li><span class="mk">Cleanup</span><span class="mt">Reconciled cancellation</span><span class="md">Intent is saved before any action, lost responses are reconciled rather than retried blindly, and cancel runs export, stop, finish, then confirms containers are gone before a slot is freed.</span></li>
+            <li><span class="mk">Recheck</span><span class="mt">Same scenario after a fix</span><span class="md">A fix gets a new snapshot and target, and the same rule is rerun. The report links both results and states exactly which rule now holds.</span></li>
+          </ol>
+        </div>
+
+        <figure class="diagram">
+          <div class="scroll">
+<pre class="mermaid">
+flowchart TB
+  R["Source review finds <br/>a suspected access bug"] --> O{"User opts in?"}
+  O -- No --> REP["Normal report"]
+  O -- Yes --> T["Build a throwaway copy <br/>of the changed app"]
+  T --> X["Tester attacks it <br/>through the gateway"]
+  X --> L["Its findings are collected <br/>as leads (tips, not proof)"]
+  L --> CL["Tester is shut down <br/>and its sandbox deleted"]
+  CL --> RP["App is reset to a clean copy, <br/>then the verification step repeats the attack <br/>and checks an allowed user still works"]
+  RP --> B["Same attack tried on <br/>the code before the change"]
+  B --> E["Vibe-sec gives the finding its final label, <br/>for example proven or not proven"]
+  E --> FX["After a fix, the same attack <br/>is rerun on the fixed code"]
+</pre>
+          </div>
+          <figcaption>Deep security testing flow. The stage is opt-in and separate: if it is off or cancelled, the normal review is unchanged.</figcaption>
+        </figure>
+
+        <div class="stack">
+          <h3>Demo story: <code>notes-api</code></h3>
+          <span class="storyboard-tag">Storyboard of the flow</span>
+          <p><strong>The setup.</strong> A small notes app (Node.js and Express) lets people delete notes with <code>DELETE /notes/:id</code>. The rule is simple: only a note's owner may delete it. The test data has three users: <code>alice</code>, who owns note <code>n-alice-1</code>, plus <code>bob</code> and an anonymous visitor.</p>
+          <p><strong>The bug.</strong> A refactor moves the delete route into a new file and quietly drops the owner check, so now anyone who is logged in can delete anyone's note. The same change edits the test to run as alice and deletes the "bob is blocked" case, so every test still passes. A normal review that trusts green tests would wave it through.</p>
+          <ol class="story">
+            <li><span><strong>The code review flags it.</strong> Reading the change, Vibe-sec sees the missing owner check and notices the test was switched to the owner. It labels the finding <span class="state s-src">Supported by source evidence</span> (the code shows the problem, but nothing has proven it yet) and notes that the tests stopped protecting this rule.</span></li>
+            <li><span><strong>The developer turns on deep testing.</strong> Before anything runs, they see exactly what will be tested, how long it may take, which model is used and how much container capacity it takes.</span></li>
+            <li><span><strong>The security tester attacks a throwaway copy.</strong> Inside the sealed network, its AI agents log in as bob and as the anonymous user and try to delete alice's note. The gateway records every request. The tester reports a likely access bug on <code>DELETE</code>, which Vibe-sec treats as a tip.</span></li>
+            <li><span><strong>The tester is cleaned up.</strong> Vibe-sec collects the recorded traffic with any secrets masked, shuts the tester down and confirms its containers are gone before freeing the slot.</span></li>
+            <li><span><strong>Vibe-sec confirms it independently.</strong> On a freshly reset copy, the verification step repeats the attack: bob deleting <code>/notes/n-alice-1</code> should be refused (403), and alice deleting her own note should work (204) as a control. Bob's delete succeeds (204), so the hole is real. On the code from before the change, bob is refused (403), so this change caused it. Label: <span class="state s-good">Reproduced regression</span>.</span></li>
+            <li><span><strong>Unproven tips stay honest.</strong> Any other claim from the tester that Vibe-sec cannot repeat is marked <span class="state s-neutral">Not reproduced</span>. It stays visible as a lead, never as a finding.</span></li>
+            <li><span><strong>The fix is verified.</strong> After the developer restores the owner check, the same attack runs on the fixed code and bob is refused again (403). The report records that the rule holds on the new version.</span></li>
+          </ol>
+        </div>
+
+        <div class="stack">
+          <h3>Two layers that work together</h3>
+          <p>The Vibe-sec review and Deep Security answer different questions, so each covers ground the other does not. The review proves whether a change breaks a rule. Deep Security sweeps the whole running app from the outside, including routes nobody changed, and Vibe-sec proves anything it finds.</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th></th><th>Vibe-sec review</th><th>Deep Security</th></tr></thead>
+              <tbody>
+                <tr><td>The question it answers</td><td>Does this change break the rule?</td><td>Is the running app safe right now, on every route, for every user?</td></tr>
+                <tr><td>What it starts from</td><td>The change, the requirement and the code</td><td>A running copy and test users; no code needed</td></tr>
+                <tr><td>How it proves a bug</td><td>Writes a test and runs it before and after the change</td><td>Replays each lead on a fresh copy with an allowed and a blocked user</td></tr>
+                <tr><td>Where it shines</td><td>Catching a regression before it merges</td><td>Finding problems already in the app, on routes no change touched</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>Pointed at the same change as the recorded review, the attack agents reached the same bug from the outside, with no access to the code: they worked out the note ids on their own and found that members could read each other's notes. Two independent routes to the same answer.</p>
+        </div>
+
+        <div class="stack">
+          <h3>Live run: the attack agents found both planted bugs, Vibe-sec proved them</h3>
+          <p class="plain"><span class="eyebrow">In plain words</span>We ran Deep Security for real on 2 December 2026 against a throwaway Team Notes app with two planted access bugs. The rule: only the owner (<code>alice</code>) or an admin (<code>carol</code>) may read, export, edit or delete note-1. <code>bob</code> is a member who does not own it. The attack agents explored the running copy on a private network and reached both bugs in about a minute and a half. Nobody pointed them at the broken routes, and no code change was involved. They handed over 16 leads, every one marked unverified. Vibe-sec then replayed each lead on a fresh copy of the app, with an allowed user and a blocked user.</p>
+          <div class="milestone">
+            <div class="ms-head">
+              <span class="state s-good">Done</span>
+              <span class="ms-line">Live attack, collected leads, independent replay</span>
+            </div>
+            <div class="ms-facts">
+              <div><span class="num">2 / 2</span><span class="det">planted bugs reproduced by Vibe-sec's own replay: bob could export and edit alice's note.</span></div>
+              <div><span class="num">2 / 2</span><span class="det">correct rules confirmed holding: bob is still refused on read and delete.</span></div>
+              <div><span class="num">16 &rarr; 2</span><span class="det">leads in, findings out. Only a replay that reproduces a break becomes a finding; the rest stay leads.</span></div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Route, replayed fresh</th><th>Allowed user</th><th>Blocked user</th><th>Result</th></tr></thead>
+              <tbody>
+                <tr><td><code>GET /notes/note-1</code> (read)</td><td>alice 200, carol 200</td><td>bob 403</td><td><span class="state s-neutral">Rule holds</span></td></tr>
+                <tr><td><code>DELETE /notes/note-1</code></td><td>alice 200</td><td>bob 403</td><td><span class="state s-neutral">Rule holds</span></td></tr>
+                <tr><td><code>PATCH /notes/note-1</code> (edit)</td><td>alice 200</td><td>bob 200, expected 403</td><td><span class="state s-good">Reproduced</span></td></tr>
+                <tr><td><code>GET /notes/note-1/export</code></td><td>alice 200, carol 200</td><td>bob 200, expected 403</td><td><span class="state s-good">Reproduced</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 10. Live milestone -->
+    <section id="live" class="stack-lg">
+      <div class="stack">
+        <span class="eyebrow">10 · Measured results</span>
+        <h2>Same model, same bugs: plain review gives opinions, Vibe-sec gives proof</h2>
+      </div>
+      <p class="plain"><span class="eyebrow">In plain words</span>We planted four different access-control bugs in a small notes app and reviewed each change two ways with the same model (DeepSeek V4.1 Flash): once as a plain one-shot AI review, and once through Vibe-sec. Both spotted the bugs. Only Vibe-sec proved them, by writing a test, running it before and after the change in a sealed container, and handing over that test.</p>
+      <div class="milestone">
+        <div class="ms-head">
+          <span class="state s-good">Done</span>
+          <span class="ms-line">Full live reviews with executed proof</span>
+          <span class="ms-arrow" aria-hidden="true">→</span>
+          <span class="state s-src">Next</span>
+          <span class="ms-line">The wider evaluation</span>
+        </div>
+        <div class="ms-facts">
+          <div><span class="num ok">4 / 4</span><span class="det">Vibe-sec reviews proved the planted bug with an executed test. Plain review: 0 of 8 proven (it runs no checks).</span></div>
+          <div><span class="num ok">0 vs 6</span><span class="det">unverified extra claims: Vibe-sec reported none; plain review added 6 across 8 runs.</span></div>
+          <div><span class="num">~10 min</span><span class="det">per Vibe-sec review, against ~23 s for plain review. The extra time is the tests actually running.</span></div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>30 Nov 2026, four bug variants</th><th>Plain AI review</th><th>Vibe-sec</th></tr></thead>
+          <tbody>
+            <tr><td>Found the planted bug</td><td>8 of 8 runs</td><td>4 of 4 runs</td></tr>
+            <tr><td>Proved it with an executed test</td><td>0 (no checks run)</td><td><strong>4 of 4 runs</strong></td></tr>
+            <tr><td>Unverified extra claims</td><td>6</td><td>0</td></tr>
+            <tr><td>Time per review</td><td>~23 s</td><td>~10 min</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note"><strong>Where Vibe-sec stands out: executed proof and a clean signal.</strong> Every proven finding comes with the test that demonstrates it, passing before the change and failing after it, so a developer can rerun it and see the bug for themselves.</p>
+      <h3>The four review tools the agents work through</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Tool</th><th>What an agent can do with it</th></tr></thead>
+          <tbody>
+            <tr><td><code>snapshot read</code></td><td>Read files from the immutable, secret-masked snapshot of the change.</td></tr>
+            <tr><td><code>snapshot search</code></td><td>Search across the snapshot to find related code and tests.</td></tr>
+            <tr><td><code>check request</code></td><td>Ask the test runner to run a test in a fresh, sealed container.</td></tr>
+            <tr><td><code>finding submit</code></td><td>Submit a finding in the validated structured format.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 11. Status -->
+    <section id="status" class="stack-lg">
+      <div class="stack">
+        <span class="eyebrow">11 · What works today</span>
+        <h2>A complete review pipeline, proven live and tested end to end</h2>
+      </div>
+      <p class="plain"><span class="eyebrow">In plain words</span>Everything in today's demo is built and working. A review finds a bug, writes a test, runs it in a sealed container before and after the change, has a second agent challenge the result and reports it with the proof attached. Models plug in through your own keys, and the sandbox and scanners are checked against real Docker.</p>
+      <div class="stack">
+        <h3>What you get</h3>
+        <div class="verified">
+          <div><span class="num ok">4/4</span><span class="what">Live reviews proved their bug with an executed test</span><span class="det">Four different access-control bugs, each reviewed live; every report carries a test that passes before the change and fails after it.</span></div>
+          <div><span class="num ok">43/43</span><span class="what">Sealed-container tests passing on real Docker</span><span class="det">No network, no writes to your machine or source, install scripts blocked, time and output capped.</span></div>
+          <div><span class="num ok">23/23</span><span class="what">Scanner tests passing on real Docker</span><span class="det">Semgrep, OSV-Scanner and Gitleaks run at pinned versions and feed the reviewer leads to chase.</span></div>
+          <div><span class="num ok">Any</span><span class="what">Bring your own models</span><span class="det">Claude Code, Codex and OpenCode through T3, or direct OpenAI, Anthropic, DeepSeek and OpenRouter routes, with keys kept in the macOS keychain.</span></div>
+          <div><span class="num ok">Live</span><span class="what">A review you can watch</span><span class="det">A running clock, a plain-language stage line, container test outcomes as they happen, and a green proof callout the moment a bug is demonstrated.</span></div>
+          <div><span class="num ok">Side by side</span><span class="what">Compare with a plain AI review</span><span class="det">One click runs a plain one-shot review of the same change next to Vibe-sec, with flow diagrams and a Markdown export of the proof.</span></div>
+          <div><span class="num ok">2,406</span><span class="what">Automated tests passing, 0 failing</span><span class="det">Review server, contracts and web tests run on every pull request, and the latest run on the main line is green.</span></div>
+          <div><span class="num ok">Built</span><span class="what">Optional deep security tester</span><span class="det">Attempt records, restart recovery, shared container slots, secret masking, lead hand-off, a stage runner and an owner settings form are in place, and it has run live against a throwaway app, reproducing 2 of 2 planted bugs.</span></div>
+        </div>
+      </div>
+      <div class="progress" role="list" aria-label="Delivered milestones">
+        <div class="bar-row" role="listitem"><div class="lbl">M1 · Core review<span>GUI/API path, runners, containers, evidence, reports</span></div><div class="bar"><i style="width:97%"></i></div><div class="pct">~97%</div></div>
+        <div class="bar-row" role="listitem"><div class="lbl">Shared T3 bridge<span>Live models use the review tools through T3</span></div><div class="bar"><i style="width:100%"></i></div><div class="pct">~100%</div></div>
+        <div class="bar-row" role="listitem"><div class="lbl">Deep security tester<span>Optional attack stage: lifecycle, evidence, stage runner and settings built; first live runs done</span></div><div class="bar"><i style="width:90%"></i></div><div class="pct">~90%</div></div>
+      </div>
+      <div class="three">
+        <div>
+          <span class="state s-good">Delivered</span>
+          <ul>
+            <li>Full live reviews with executed proof</li>
+            <li>Side-by-side comparison with plain review</li>
+            <li>Live progress and proof callout</li>
+          </ul>
+        </div>
+        <div>
+          <span class="state s-warn">Growing next</span>
+          <ul>
+            <li>Wider evaluation across more bug types</li>
+            <li>Automatic feedback while you work</li>
+            <li>Deep security on more apps and bug types</li>
+          </ul>
+        </div>
+        <div>
+          <span class="state s-neutral">Behind it</span>
+          <ul>
+            <li>Review tests run on every pull request</li>
+            <li>Daily sync with new T3 Code releases</li>
+            <li>Every change lands through review</li>
+          </ul>
+        </div>
+      </div>
+      <p class="note">Vibe-sec is built on <a href="https://github.com/pingdotgg/t3code">T3 Code</a> (MIT licence).</p>
+    </section>
+  </main>
+</div>

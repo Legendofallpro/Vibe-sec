@@ -1,0 +1,186 @@
+# Vibe-sec deep security: every PentAGI agent on OpenCode Go DeepSeek V4.1 Flash,
+# the same model Vibe-sec's own review uses. Based on PentAGI v2.2.0 examples/configs/opencode.provider.yml.
+# Prices are the published DeepSeek V4 Flash rates, used only for PentAGI's cost display.
+
+simple:
+  model: deepseek-v4.1-flash
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 8192
+  extra_body:
+    thinking:
+      type: disabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+simple_json:
+  model: deepseek-v4.1-flash
+  temperature: 0.3
+  top_p: 0.9
+  n: 1
+  max_tokens: 4096
+  json: true
+  extra_body:
+    thinking:
+      type: disabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+primary_agent:
+  model: deepseek-v4.1-flash
+  n: 1
+  max_tokens: 16384
+  reasoning:
+    effort: high
+  extra_body:
+    thinking:
+      type: enabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+assistant:
+  model: deepseek-v4.1-flash
+  n: 1
+  max_tokens: 16384
+  reasoning:
+    effort: high
+  extra_body:
+    thinking:
+      type: enabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+generator:
+  model: deepseek-v4.1-flash
+  n: 1
+  max_tokens: 32768
+  reasoning:
+    effort: high
+  extra_body:
+    thinking:
+      type: enabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+refiner:
+  model: deepseek-v4.1-flash
+  n: 1
+  max_tokens: 32768
+  reasoning:
+    effort: high
+  extra_body:
+    thinking:
+      type: enabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+adviser:
+  model: deepseek-v4.1-flash
+  n: 1
+  max_tokens: 16384
+  reasoning:
+    effort: high
+  extra_body:
+    thinking:
+      type: enabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+reflector:
+  model: deepseek-v4.1-flash
+  temperature: 0.5
+  top_p: 0.9
+  n: 1
+  max_tokens: 8192
+  extra_body:
+    thinking:
+      type: disabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+searcher:
+  model: deepseek-v4.1-flash
+  temperature: 0.5
+  top_p: 0.9
+  n: 1
+  max_tokens: 4096
+  extra_body:
+    thinking:
+      type: disabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+enricher:
+  model: deepseek-v4.1-flash
+  temperature: 0.5
+  top_p: 0.9
+  n: 1
+  max_tokens: 4096
+  extra_body:
+    thinking:
+      type: disabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+coder:
+  model: deepseek-v4.1-flash
+  n: 1
+  max_tokens: 20480
+  reasoning:
+    effort: high
+  extra_body:
+    thinking:
+      type: adaptive
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+installer:
+  model: deepseek-v4.1-flash
+  n: 1
+  max_tokens: 12288
+  reasoning:
+    effort: high
+  extra_body:
+    thinking:
+      type: enabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028
+
+pentester:
+  model: deepseek-v4.1-flash
+  n: 1
+  max_tokens: 16384
+  reasoning:
+    effort: high
+  extra_body:
+    thinking:
+      type: enabled
+  price:
+    input: 0.14
+    output: 0.28
+    cache_read: 0.0028

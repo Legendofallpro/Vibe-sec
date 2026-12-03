@@ -1,0 +1,9 @@
+{
+  "name": "team-notes-demo-target",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Throwaway HTTP notes app for the deep security showcase. No dependencies.",
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

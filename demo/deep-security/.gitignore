@@ -1,0 +1,3 @@
+.env
+secrets/
+results/attempts.sqlite

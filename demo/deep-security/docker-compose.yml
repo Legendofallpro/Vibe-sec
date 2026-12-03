@@ -1,0 +1,110 @@
+# Deep security showcase: PentAGI v2.2.0, trimmed and locked down.
+# Only four services: pentagi (UI/API on 127.0.0.1:8443), pgvector (its database),
+# ollama (local embeddings), opencode-relay (adds OpenCode's session header)
+# and notes-target (the throwaway app it attacks).
+# The attack sandbox PentAGI starts joins "vibesec-deep", an internal network
+# with no internet route, so it can reach the notes app and nothing else.
+name: vibesec-deep-security
+
+volumes:
+  pentagi-data:
+  pentagi-ssl:
+  pentagi-postgres-data:
+  ollama-models:
+
+networks:
+  pentagi-network:
+    name: vibesec-pentagi
+    driver: bridge
+  vibesec-deep:
+    name: vibesec-deep
+    driver: bridge
+    internal: true
+
+services:
+  pentagi:
+    image: vxcontrol/pentagi:latest
+    container_name: vibesec-pentagi
+    restart: "no"
+    ports:
+      - 127.0.0.1:8443:8443
+    depends_on:
+      pgvector:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+      opencode-relay:
+        condition: service_started
+    env_file: .env
+    environment:
+      - DATABASE_URL=postgres://postgres:${PENTAGI_POSTGRES_PASSWORD}@pgvector:5432/pentagidb?sslmode=disable
+      - LLM_SERVER_CONFIG_PATH=/opt/pentagi/conf/custom.provider.yml
+      - DOCKER_HOST=unix:///var/run/docker.sock
+    volumes:
+      - pentagi-data:/opt/pentagi/data
+      - pentagi-ssl:/opt/pentagi/ssl
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./opencode-flash.provider.yml:/opt/pentagi/conf/custom.provider.yml:ro
+    user: root:root # PentAGI needs the Docker socket to start its sandbox
+    logging:
+      options: { max-size: 20m, max-file: "3" }
+    networks:
+      - pentagi-network
+
+  pgvector:
+    image: vxcontrol/pgvector:latest
+    container_name: vibesec-pgvector
+    restart: "no"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PENTAGI_POSTGRES_PASSWORD}
+      POSTGRES_DB: pentagidb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    volumes:
+      - pentagi-postgres-data:/var/lib/postgresql/data
+    networks:
+      - pentagi-network
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: vibesec-ollama
+    restart: "no"
+    volumes:
+      - ollama-models:/root/.ollama
+    networks:
+      - pentagi-network
+
+  opencode-relay:
+    build: ./opencode-relay
+    image: vibesec-opencode-relay:local
+    container_name: vibesec-opencode-relay
+    restart: "no"
+    read_only: true
+    environment:
+      - RELAY_SESSION_ID=${RELAY_SESSION_ID:-}
+    networks:
+      - pentagi-network
+
+  notes-target:
+    build: ./target
+    image: vibesec-notes-target:local
+    container_name: notes-target
+    restart: "no"
+    read_only: true
+    networks:
+      - vibesec-deep
+
+  # The notes playground at commit cb4dab8 over HTTP, for the review head-to-head.
+  playground-target:
+    build: ./playground-target
+    image: vibesec-playground-target:local
+    container_name: playground-target
+    restart: "no"
+    read_only: true
+    networks:
+      - vibesec-deep

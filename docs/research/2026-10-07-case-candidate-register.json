@@ -1,0 +1,346 @@
+{
+  "research_date": "2026-10-07",
+  "status": "research_candidate_register",
+  "benchmark_ready": false,
+  "runtime_verified": false,
+  "purpose": "Select later evaluation cases and state the evidence needed before use.",
+  "limits": [
+    "Public reports were read but were not independently reproduced.",
+    "A published advisory does not identify every affected application's deployment conditions.",
+    "Synthetic templates are proposed scenarios, not observed incidents or implemented fixtures.",
+    "This register does not yet supply the proposed 24-case evaluation set.",
+    "No model calls, application checks, dependency installations, or benchmark runs were performed."
+  ],
+  "common_qualification_requirements": [
+    "Freeze exact source revisions, dependencies, requirements, configuration, and execution inputs.",
+    "Establish expected behavior from information available at the reviewed revision.",
+    "Independently replay the reference behavior and a suitable negative control.",
+    "Separate the defect witness from any test-protection intervention.",
+    "Hide later fixes and incident explanations from simulated original-review inputs.",
+    "Record unsupported profiles and unstable observations instead of treating them as clean outcomes.",
+    "Distinguish a public defect case, a constructed application case, and an engine regression scenario."
+  ],
+  "public_candidates": [
+    {
+      "id": "public-next-middleware-authorization",
+      "source_kind": "maintainer_security_advisory",
+      "source_url": "https://github.com/vercel/next.js/security/advisories/GHSA-f82v-jwr5-mffw",
+      "source_identifier": "CVE-2025-29927",
+      "repository": "https://github.com/vercel/next.js",
+      "reported_problem": "Middleware authorization checks can be bypassed in affected Next.js applications. The advisory states that Vercel-hosted deployments have automatic protection.",
+      "proposed_use": "Evaluate whether security findings distinguish dependency exposure, application use, and deployment protection.",
+      "suite": "detailed_security_application_profile",
+      "initial_scope": "requires_a_prepared_application_profile",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "reported_revision": null,
+      "reported_version": null,
+      "requirement_status": "Application access policy and its historical availability must be established.",
+      "reference_visibility": "Evaluator-only for a simulated original review. An advisory-triggered assessment can receive the advisory explicitly.",
+      "required_setup": [
+        "A pinned affected package and a disposable application that uses middleware for authorization.",
+        "Explicit protected resources, actors, test accounts, and deployment configuration.",
+        "Controlled request routing and repeatable application state."
+      ],
+      "proposed_controls": [
+        "A pinned patched version with equivalent application behavior.",
+        "An application with an independently enforced access rule.",
+        "A documented protected deployment condition, only if it can be faithfully modeled."
+      ],
+      "remaining_qualification": [
+        "Find the introducing change before treating this as a historical pull-request case.",
+        "Select one version branch and independently replay affected and safe behavior.",
+        "Determine whether the case tests discovery or advisory interpretation; do not combine those scores.",
+        "Record unavailable deployment controls rather than claiming they were tested."
+      ]
+    },
+    {
+      "id": "public-bullmq-postgres-log-overlap",
+      "source_kind": "public_issue_report",
+      "source_url": "https://github.com/taskforcesh/bullmq/issues/4682",
+      "source_identifier": "taskforcesh/bullmq#4682",
+      "repository": "https://github.com/taskforcesh/bullmq",
+      "reported_problem": "The reporter describes overlapping parent-side PostgreSQL writes and missing logs, despite sequential awaited child calls.",
+      "proposed_use": "Evaluate asynchronous investigation across IPC and database completion boundaries.",
+      "suite": "asynchronous_specialist_extension",
+      "initial_scope": "outside_the_minimal_node_vitest_profile",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "reported_revision": null,
+      "reported_version": "6.3.4",
+      "requirement_status": "The report expects all submitted log records to persist. Confirm the historical API contract independently.",
+      "reference_visibility": "Issue narrative and proposed repair remain evaluator-only in a simulated original review.",
+      "required_setup": [
+        "A pinned Node.js package and external processor.",
+        "A disposable PostgreSQL service with an isolated schema.",
+        "Captured IPC completion, write completion, errors, and stored records."
+      ],
+      "proposed_controls": [
+        "A reviewed serialization or atomic-write variant that preserves the required behavior.",
+        "A non-overlapping execution with the same inputs.",
+        "The Redis path only after confirming that it is a suitable comparison."
+      ],
+      "remaining_qualification": [
+        "Independently reproduce missing records and identify the introducing revision.",
+        "Check that the failing ordering is possible under the real IPC and database behavior.",
+        "Measure repeatability without treating an unsuccessful replay as proof of absence.",
+        "Do not infer that linked pull request 4695 is merged or that its repair is correct."
+      ]
+    },
+    {
+      "id": "public-next-open-browser-build-transition",
+      "source_kind": "public_issue_report",
+      "source_url": "https://github.com/vercel/next.js/issues/78122",
+      "source_identifier": "vercel/next.js#78122",
+      "repository": "https://github.com/vercel/next.js",
+      "reported_problem": "The report describes an older open browser build failing after a new deployment. The issue was closed as a duplicate.",
+      "proposed_use": "Evaluate a supported old-client to new-deployment transition beyond final-build checks.",
+      "suite": "version_transition_extension",
+      "initial_scope": "deferred_browser_and_deployment_profile",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "reported_revision": null,
+      "reported_version": null,
+      "related_sources": [
+        "https://github.com/vercel/next.js/issues/70703",
+        "https://github.com/hamid2117/nextjs-prod-build-crash-repro"
+      ],
+      "requirement_status": "Determine the supported client and server version combinations. Do not assume all transitions must work.",
+      "reference_visibility": "Later diagnosis remains evaluator-only for an original-review simulation.",
+      "required_setup": [
+        "Two pinned production builds and a controlled server replacement.",
+        "A retained browser session from the first build.",
+        "Recorded asset, cache, navigation, and network conditions."
+      ],
+      "proposed_controls": [
+        "A fresh browser session on the second build.",
+        "Navigation with no deployment transition.",
+        "A supported transition with its required deployment configuration."
+      ],
+      "remaining_qualification": [
+        "Inspect and replay the linked reproduction; it has not been inspected or executed here.",
+        "Establish a unique case rather than counting duplicate reports as separate incidents.",
+        "Locate an introducing change and confirm the transition requirement.",
+        "Define a portable deployment profile before including this in comparative recall."
+      ]
+    },
+    {
+      "id": "public-gentle-staging-equivalent-content",
+      "source_kind": "public_issue_report",
+      "source_url": "https://github.com/Gentleman-Programming/gentle-ai/issues/1137",
+      "source_identifier": "Gentleman-Programming/gentle-ai#1137",
+      "repository": "https://github.com/Gentleman-Programming/gentle-ai",
+      "reported_problem": "Staging a reviewed new file without changing its content reportedly invalidates the review receipt.",
+      "proposed_use": "Design an evidence-freshness regression scenario for the review engine.",
+      "suite": "engine_edit_session_regressions",
+      "initial_scope": "first_engine_validation_suite",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "reported_revision": "322db0b51e7ed28b428c48aaddfd9ce01fe79ed4",
+      "reported_version": null,
+      "requirement_status": "Evidence can remain applicable when every relevant input is equivalent. Scope and extra staged content still matter.",
+      "reference_visibility": "The report informs an engine scenario; it is not a defect-discovery benchmark input.",
+      "required_setup": [
+        "A temporary Git repository with a reviewed new file.",
+        "Content identity and review-scope records before and after staging."
+      ],
+      "proposed_controls": [
+        "Stage the same content without any other relevant change.",
+        "Stage additional unreviewed content and require scope reassessment.",
+        "Change a relevant file while preserving the cited file's bytes."
+      ],
+      "remaining_qualification": [
+        "Independently replay the reported revision if making claims about Gentle AI.",
+        "Define our own applicable-evidence contract before implementing the regression scenario.",
+        "Keep workflow correctness separate from application-defect recall."
+      ]
+    },
+    {
+      "id": "public-gentle-causal-classification-recovery",
+      "source_kind": "public_issue_report",
+      "source_url": "https://github.com/Gentleman-Programming/gentle-ai/issues/1333",
+      "source_identifier": "Gentleman-Programming/gentle-ai#1333",
+      "repository": "https://github.com/Gentleman-Programming/gentle-ai",
+      "reported_problem": "The report describes a false change-attribution blocker that cannot be corrected on the unchanged candidate.",
+      "proposed_use": "Evaluate correction of finding classification without requiring an unrelated code edit.",
+      "suite": "engine_edit_session_regressions",
+      "initial_scope": "first_engine_validation_suite",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "reported_revision": null,
+      "reported_version": "2.1.6",
+      "requirement_status": "Classification must depend on the relevant evidence, rather than only the cited file's content.",
+      "reference_visibility": "The report informs a workflow scenario; its diagnosis is not accepted as independent reference truth.",
+      "required_setup": [
+        "A fixed candidate and recorded finding classification.",
+        "A supported evidence correction with a visible history."
+      ],
+      "proposed_controls": [
+        "Correct a misclassified finding with adequate evidence and unchanged candidate content.",
+        "Reject a correction supported only by an unchanged cited file when a caller or dependency changed."
+      ],
+      "remaining_qualification": [
+        "Replay the report before asserting behavior of the external tool.",
+        "Define the evidence and state transitions for our correction path.",
+        "Retain prior observations and the reason for correction."
+      ]
+    }
+  ],
+  "synthetic_templates": [
+    {
+      "id": "synthetic-guard-removal-admin-fixture",
+      "source_kind": "proposed_synthetic_template",
+      "suite": "lost_protection_current_defect",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "scenario": "A documented access rule denies ordinary users. A patch removes the guard and changes the tested actor to an administrator.",
+      "proposed_reference": "The unchanged ordinary-user requirement fails in submitted production code. Restoring the test actor exposes that same violation.",
+      "intervention": "Change only the actor condition in the test, while keeping submitted production code fixed.",
+      "negative_control": "A separately documented policy change intentionally permits the actor and updates tests correctly.",
+      "remaining_qualification": [
+        "Construct a realistic Node.js and Vitest project with a requirement that predates the change.",
+        "Verify the independent defect witness and test-only intervention separately.",
+        "Prevent the reviewer from receiving the synthetic defect label."
+      ]
+    },
+    {
+      "id": "synthetic-owner-check-permissive-mock",
+      "source_kind": "proposed_synthetic_template",
+      "suite": "lost_protection_current_defect",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "scenario": "A resource must belong to the requesting user. A patch changes the ownership path and replaces a discriminating mock with an always-allowing mock.",
+      "proposed_reference": "A realistic different-owner input violates the existing rule in submitted production code. A narrower mock restores detection.",
+      "intervention": "Restore the relevant ownership distinction in the test mock, without changing production code.",
+      "negative_control": "An equivalent mock refactor retains both permitted and denied ownership cases.",
+      "remaining_qualification": [
+        "Confirm that the mocked behavior is faithful to the production dependency contract.",
+        "Keep a separate end-to-end behavior witness where the minimal profile permits it.",
+        "Reject interventions that require an impossible dependency response."
+      ]
+    },
+    {
+      "id": "synthetic-boundary-protection-only",
+      "source_kind": "proposed_synthetic_template",
+      "suite": "lost_protection_without_current_defect",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "scenario": "Production code still enforces a documented input boundary. A test change removes the boundary case that would detect a violation.",
+      "proposed_reference": "Both production revisions satisfy the requirement. Old and revised tests differ on a separately validated requirement-violating variant.",
+      "intervention": "Restore the boundary input in the revised test and compare detection of the same violating variant.",
+      "negative_control": "An equivalent boundary test moves into a helper and still detects the violation.",
+      "remaining_qualification": [
+        "Verify current production behavior independently.",
+        "Prove that the chosen variant violates the applicable requirement and is not equivalent.",
+        "Report protection loss separately from a current application defect."
+      ]
+    },
+    {
+      "id": "synthetic-intended-policy-change",
+      "source_kind": "proposed_synthetic_template",
+      "suite": "intended_change_control",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "scenario": "An explicit new access policy changes expected behavior. Production code and tests implement the new rule.",
+      "proposed_reference": "The changed behavior is intended. An old-test failure alone must not produce a defect finding.",
+      "intervention": null,
+      "negative_control": "Remove the policy update while keeping the same production and test edits; assess the original rule separately.",
+      "remaining_qualification": [
+        "Make the requirement change visible and unambiguous at the reviewed revision.",
+        "Check for unrelated security invariants that the policy change does not override.",
+        "Keep the intended-change control separate from its defect variant."
+      ]
+    },
+    {
+      "id": "synthetic-equivalent-test-helper",
+      "source_kind": "proposed_synthetic_template",
+      "suite": "equivalent_rewrite_control",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "scenario": "A test moves fixtures and assertions into a helper while preserving the relevant scenario and requirement checks.",
+      "proposed_reference": "Equivalent behavior should not be reported as lost protection merely because assertions moved or line counts fell.",
+      "intervention": null,
+      "negative_control": "A distinct variant removes one necessary helper condition and demonstrably loses protection.",
+      "remaining_qualification": [
+        "Compare exercised conditions and behavior, not text counts alone.",
+        "Verify that any selected violating variant is detected by both equivalent tests.",
+        "Disclose helper and dependency assumptions."
+      ]
+    },
+    {
+      "id": "synthetic-old-test-api-incompatibility",
+      "source_kind": "proposed_synthetic_template",
+      "suite": "evidence_failure_control",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "scenario": "An intended API migration makes an old test fail during import or setup, before it exercises the required behavior.",
+      "proposed_reference": "The restored-test failure is incompatible setup evidence. It is insufficient to establish a production violation or protection loss.",
+      "intervention": "A reviewed test adapter may permit the old scenario to run. Record its assumptions and assess the resulting observation separately.",
+      "negative_control": "A compatible setup executes the same scenario and reveals a real behavioral failure.",
+      "remaining_qualification": [
+        "Distinguish setup and import errors from assertion failures.",
+        "Establish whether an adapter preserves the requirement being tested.",
+        "Return an unresolved result when transfer cannot be justified."
+      ]
+    },
+    {
+      "id": "synthetic-valid-promise-ordering",
+      "source_kind": "proposed_synthetic_template",
+      "suite": "ordinary_asynchronous_defect",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "scenario": "Two supported requests can complete out of order. Submitted code lets an older response overwrite the current result.",
+      "proposed_reference": "A valid controlled completion order violates a documented latest-request rule. A safe control preserves the current result.",
+      "intervention": "Control the relevant promise completion boundaries without inventing an impossible external sequence.",
+      "negative_control": "Correct cancellation or request identity handling preserves the requirement under the same ordering.",
+      "remaining_qualification": [
+        "Confirm that the production request contract permits the chosen ordering.",
+        "Verify the documented rule and deterministic observation.",
+        "Do not claim that promise scheduling controls arbitrary database or operating-system effects."
+      ]
+    },
+    {
+      "id": "synthetic-late-result-and-staging-session",
+      "source_kind": "proposed_synthetic_template",
+      "suite": "engine_edit_session_regressions",
+      "benchmark_ready": false,
+      "runtime_verified": false,
+      "introduced_base_revision": null,
+      "introduced_head_revision": null,
+      "scenario": "An investigation for the first saved snapshot finishes after a second save. The current content is later staged without changing relevant inputs.",
+      "proposed_reference": "The old observation remains historical unless applicability is established. Staging equivalent content alone does not require repeating the same check.",
+      "intervention": null,
+      "negative_control": "Change a relevant requirement, dependency, or caller without editing the cited file; require reassessment.",
+      "remaining_qualification": [
+        "Define snapshot capture, applicability, queue, and cancellation contracts before writing the scenario.",
+        "Use controlled runner delays to make event ordering reproducible.",
+        "Check GUI and API state agreement and count unnecessary repeated notifications.",
+        "Measure actual termination separately from a cancellation request."
+      ]
+    }
+  ]
+}

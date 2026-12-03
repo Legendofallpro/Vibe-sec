@@ -1,0 +1,469 @@
+{
+  "research_date": "2026-10-06",
+  "project": "KeygraphHQ/shannon",
+  "inspected_revision": "f6a770d1199934e1e0b8af25e47f4faed96f3723",
+  "method": "Preliminary static import/export reachability from 19 sampled entry files. Local .js specifiers are resolved to inspected TypeScript source.",
+  "limitations": [
+    "Includes type-only edges.",
+    "Excludes dynamic imports and external package internals.",
+    "Does not measure runtime imports, bundle size, integration reliability, or implementation effort.",
+    "Counts identify source coupling for manual inspection; they do not identify a required copy set."
+  ],
+  "entries": [
+    {
+      "file": "apps/worker/src/collectors/exploit-collector.ts",
+      "lines": 529,
+      "local_closure_files": 5,
+      "direct_external": [
+        "@earendil-works/pi-coding-agent",
+        "typebox",
+        "typebox/value"
+      ],
+      "closure_external": [
+        "@earendil-works/pi-coding-agent",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/ai/reconciliation/refs.ts",
+        "apps/worker/src/types/reconciliation.ts",
+        "apps/worker/src/collectors/schema.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/collectors/finding-collector.ts",
+      "lines": 348,
+      "local_closure_files": 2,
+      "direct_external": [
+        "@earendil-works/pi-coding-agent",
+        "typebox"
+      ],
+      "closure_external": [
+        "@earendil-works/pi-coding-agent",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/collectors/schema.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/collectors/vuln-collector.ts",
+      "lines": 474,
+      "local_closure_files": 2,
+      "direct_external": [
+        "@earendil-works/pi-coding-agent",
+        "typebox"
+      ],
+      "closure_external": [
+        "@earendil-works/pi-coding-agent",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/collectors/schema.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/ai/reconciliation/contracts.ts",
+      "lines": 131,
+      "local_closure_files": 9,
+      "direct_external": [],
+      "closure_external": [
+        "@earendil-works/pi-coding-agent",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/types/reconciliation.ts",
+        "apps/worker/src/ai/queue-schemas.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/ai/reconciliation/task-formation-schema.ts",
+      "lines": 209,
+      "local_closure_files": 3,
+      "direct_external": [],
+      "closure_external": [
+        "@earendil-works/pi-coding-agent",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/ai/reconciliation/submit-validation.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/ai/reconciliation/materialize-core.ts",
+      "lines": 179,
+      "local_closure_files": 15,
+      "direct_external": [],
+      "closure_external": [
+        "@earendil-works/pi-coding-agent",
+        "node:crypto",
+        "node:fs",
+        "node:fs/promises",
+        "node:path",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/types/reconciliation.ts",
+        "apps/worker/src/ai/reconciliation/artifact-store.ts",
+        "apps/worker/src/ai/reconciliation/contracts.ts",
+        "apps/worker/src/ai/reconciliation/refs.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/ai/reconciliation/observations.ts",
+      "lines": 20,
+      "local_closure_files": 15,
+      "direct_external": [],
+      "closure_external": [
+        "@earendil-works/pi-coding-agent",
+        "node:crypto",
+        "node:fs",
+        "node:fs/promises",
+        "node:path",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/ai/reconciliation/artifact-store.ts",
+        "apps/worker/src/ai/reconciliation/contracts.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/ai/reconciliation/artifact-store.ts",
+      "lines": 518,
+      "local_closure_files": 14,
+      "direct_external": [
+        "node:crypto",
+        "node:fs",
+        "node:fs/promises",
+        "node:path"
+      ],
+      "closure_external": [
+        "@earendil-works/pi-coding-agent",
+        "node:crypto",
+        "node:fs",
+        "node:fs/promises",
+        "node:path",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/paths.ts",
+        "apps/worker/src/types/reconciliation.ts",
+        "apps/worker/src/ai/reconciliation/contracts.ts",
+        "apps/worker/src/ai/reconciliation/schema-version.ts",
+        "apps/worker/src/ai/reconciliation/stage-contracts.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/services/exact-output-commit.ts",
+      "lines": 336,
+      "local_closure_files": 5,
+      "direct_external": [
+        "node:crypto",
+        "node:fs/promises",
+        "node:os",
+        "node:path"
+      ],
+      "closure_external": [
+        "@earendil-works/pi-ai",
+        "node:async_hooks",
+        "node:crypto",
+        "node:fs/promises",
+        "node:os",
+        "node:path",
+        "zx"
+      ],
+      "direct_local": [
+        "apps/worker/src/types/activity-logger.ts",
+        "apps/worker/src/services/git-manager.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/services/report-renderer.ts",
+      "lines": 355,
+      "local_closure_files": 11,
+      "direct_external": [],
+      "closure_external": [
+        "@earendil-works/pi-coding-agent",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/branding.ts",
+        "apps/worker/src/collectors/finding-collector.ts",
+        "apps/worker/src/types/config.ts",
+        "apps/worker/src/types/reconciliation.ts",
+        "apps/worker/src/types/run-state.ts",
+        "apps/worker/src/services/finding-order.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/services/sarif-renderer.ts",
+      "lines": 333,
+      "local_closure_files": 12,
+      "direct_external": [],
+      "closure_external": [
+        "@earendil-works/pi-coding-agent",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/collectors/finding-collector.ts",
+        "apps/worker/src/services/finding-order.ts",
+        "apps/worker/src/services/report-renderer.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/services/pdf-renderer.ts",
+      "lines": 198,
+      "local_closure_files": 14,
+      "direct_external": [
+        "node:child_process",
+        "node:crypto",
+        "node:fs",
+        "node:fs/promises",
+        "node:os",
+        "node:path",
+        "node:util"
+      ],
+      "closure_external": [
+        "@earendil-works/pi-coding-agent",
+        "node:child_process",
+        "node:crypto",
+        "node:fs",
+        "node:fs/promises",
+        "node:os",
+        "node:path",
+        "node:util",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/branding.ts",
+        "apps/worker/src/services/report-json-adapter.ts",
+        "apps/worker/src/services/report-renderer.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/ai/sast/capella/stages/architecture.ts",
+      "lines": 380,
+      "local_closure_files": 27,
+      "direct_external": [
+        "node:fs/promises",
+        "node:path",
+        "typebox"
+      ],
+      "closure_external": [
+        "@earendil-works/pi-agent-core",
+        "@earendil-works/pi-ai",
+        "@earendil-works/pi-coding-agent",
+        "handlebars",
+        "node:child_process",
+        "node:crypto",
+        "node:fs",
+        "node:fs/promises",
+        "node:path",
+        "node:util",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/ai/sast/capella/artifacts.ts",
+        "apps/worker/src/ai/sast/capella/errors.ts",
+        "apps/worker/src/ai/sast/capella/prompt-context.ts",
+        "apps/worker/src/ai/sast/capella/prompt-loader.ts",
+        "apps/worker/src/ai/sast/capella/schemas.ts",
+        "apps/worker/src/ai/sast/capella/types.ts",
+        "apps/worker/src/ai/sast/capella/validation.ts",
+        "apps/worker/src/ai/sast/capella/stages/shared.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/ai/sast/capella/stages/research.ts",
+      "lines": 548,
+      "local_closure_files": 33,
+      "direct_external": [
+        "node:path",
+        "typebox"
+      ],
+      "closure_external": [
+        "@earendil-works/pi-agent-core",
+        "@earendil-works/pi-ai",
+        "@earendil-works/pi-coding-agent",
+        "handlebars",
+        "node:child_process",
+        "node:crypto",
+        "node:fs",
+        "node:fs/promises",
+        "node:path",
+        "node:util",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/ai/sast/types.ts",
+        "apps/worker/src/ai/sast/capella/artifacts.ts",
+        "apps/worker/src/ai/sast/capella/collectors.ts",
+        "apps/worker/src/ai/sast/capella/finding-types.ts",
+        "apps/worker/src/ai/sast/capella/prompt-context.ts",
+        "apps/worker/src/ai/sast/capella/prompt-loader.ts",
+        "apps/worker/src/ai/sast/capella/schemas.ts",
+        "apps/worker/src/ai/sast/capella/session-label.ts",
+        "apps/worker/src/ai/sast/capella/types.ts",
+        "apps/worker/src/ai/sast/capella/validation.ts",
+        "apps/worker/src/ai/sast/capella/stages/shared.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/ai/sast/capella/stages/verdicts.ts",
+      "lines": 620,
+      "local_closure_files": 28,
+      "direct_external": [],
+      "closure_external": [
+        "@earendil-works/pi-agent-core",
+        "@earendil-works/pi-ai",
+        "@earendil-works/pi-coding-agent",
+        "handlebars",
+        "node:child_process",
+        "node:crypto",
+        "node:fs",
+        "node:fs/promises",
+        "node:path",
+        "node:util",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/ai/sast/capella/artifacts.ts",
+        "apps/worker/src/ai/sast/capella/collectors.ts",
+        "apps/worker/src/ai/sast/capella/finding-types.ts",
+        "apps/worker/src/ai/sast/capella/prompt-context.ts",
+        "apps/worker/src/ai/sast/capella/prompt-loader.ts",
+        "apps/worker/src/ai/sast/capella/types.ts",
+        "apps/worker/src/ai/sast/capella/validation.ts",
+        "apps/worker/src/ai/sast/capella/stages/shared.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/ai/pi/structured-generation.ts",
+      "lines": 151,
+      "local_closure_files": 8,
+      "direct_external": [
+        "@earendil-works/pi-ai",
+        "typebox/value"
+      ],
+      "closure_external": [
+        "@earendil-works/pi-ai",
+        "@earendil-works/pi-coding-agent",
+        "node:fs",
+        "node:path",
+        "typebox",
+        "typebox/value"
+      ],
+      "direct_local": [
+        "apps/worker/src/services/error-handling.ts",
+        "apps/worker/src/ai/model-host.ts",
+        "apps/worker/src/ai/structured-generation.ts",
+        "apps/worker/src/ai/submit-tool.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/ai/models.ts",
+      "lines": 313,
+      "local_closure_files": 2,
+      "direct_external": [
+        "node:fs",
+        "node:path",
+        "@earendil-works/pi-ai",
+        "@earendil-works/pi-coding-agent"
+      ],
+      "closure_external": [
+        "@earendil-works/pi-ai",
+        "@earendil-works/pi-coding-agent",
+        "node:fs",
+        "node:path"
+      ],
+      "direct_local": [
+        "apps/worker/src/paths.ts"
+      ]
+    },
+    {
+      "file": "apps/worker/src/temporal/workflows.ts",
+      "lines": 1485,
+      "local_closure_files": 111,
+      "direct_external": [
+        "@temporalio/workflow",
+        "@temporalio/workflow"
+      ],
+      "closure_external": [
+        "@earendil-works/pi-agent-core",
+        "@earendil-works/pi-ai",
+        "@earendil-works/pi-coding-agent",
+        "@temporalio/activity",
+        "@temporalio/workflow",
+        "ajv",
+        "ajv-formats",
+        "js-yaml",
+        "node:async_hooks",
+        "node:child_process",
+        "node:crypto",
+        "node:dns",
+        "node:dns/promises",
+        "node:fs",
+        "node:fs/promises",
+        "node:http",
+        "node:https",
+        "node:module",
+        "node:net",
+        "node:os",
+        "node:path",
+        "node:util",
+        "typebox",
+        "typebox/value",
+        "zx"
+      ],
+      "direct_local": [
+        "apps/worker/src/ai/reconciliation/stage-contracts.ts",
+        "apps/worker/src/ai/sast/capella/safe-failures.ts",
+        "apps/worker/src/ai/sast/capella/temporal/activity-types.ts",
+        "apps/worker/src/ai/sast/capella/temporal/workflow.ts",
+        "apps/worker/src/ai/sast/types.ts",
+        "apps/worker/src/audit/safe-fields.ts",
+        "apps/worker/src/types/agents.ts",
+        "apps/worker/src/types/agents.ts",
+        "apps/worker/src/types/config.ts",
+        "apps/worker/src/types/reconciliation.ts",
+        "apps/worker/src/types/run-state.ts",
+        "apps/worker/src/temporal/activities.ts",
+        "apps/worker/src/temporal/activities.ts",
+        "apps/worker/src/temporal/reconcile-activity-types.ts",
+        "apps/worker/src/temporal/shared.ts",
+        "apps/worker/src/temporal/summary-mapper.ts",
+        "apps/worker/src/temporal/workflow-errors.ts"
+      ]
+    },
+    {
+      "file": "apps/cli/src/scan/status-json.ts",
+      "lines": 105,
+      "local_closure_files": 8,
+      "direct_external": [],
+      "closure_external": [
+        "@temporalio/client",
+        "node:timers/promises"
+      ],
+      "direct_local": [
+        "apps/cli/src/scan/derive.ts",
+        "apps/cli/src/scan/derive.ts",
+        "apps/cli/src/scan/pipeline.ts",
+        "apps/cli/src/scan/render.ts",
+        "apps/cli/src/scan/safe-fields.ts"
+      ]
+    }
+  ]
+}

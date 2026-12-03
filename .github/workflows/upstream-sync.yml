@@ -1,12 +1,14 @@
-# Daily: when T3 Code publishes a new stable release, propose it as one draft pull request.
+# When T3 Code publishes a new stable release, propose it as one draft pull request.
 # The merge keeps Vibe-sec changes; overlapping edits stay as conflict markers listed in the PR.
 # Pull requests opened with GITHUB_TOKEN do not start other workflows, so this job runs the
 # review tests itself and reports the result in the PR. A maintainer reviews before merging.
 name: Upstream T3 Code sync
 
+# The daily schedule is off in the public repository so it does not open pull requests
+# unattended. Run it by hand from the Actions tab, or restore the cron line below.
+#  schedule:
+#    - cron: "17 5 * * *"
 on:
-  schedule:
-    - cron: "17 5 * * *"
   workflow_dispatch:
     inputs:
       tag:

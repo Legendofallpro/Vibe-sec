@@ -1,0 +1,8 @@
+{
+  "name": "notes-playground-target",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "HTTP copy of the notes playground at commit cb4dab8 for the deep security head-to-head.",
+  "engines": { "node": ">=24.0.0" }
+}

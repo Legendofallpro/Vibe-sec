@@ -1,0 +1,11 @@
+{
+  "synthetic": true,
+  "note": {
+    "id": "note-1",
+    "owner": "alice",
+    "title": "Q3 launch plan",
+    "body": "q3-launch-plan"
+  },
+  "members": ["alice", "bob", "carol"],
+  "admins": ["carol"]
+}

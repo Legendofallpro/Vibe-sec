@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vibe-sec Showcase</title>
+<style>
+:root {
+  --bg: #f4f6fa; --sheet: #ffffff; --ink: #141a26; --soft: #55607a; --rule: #dde2ec;
+  --accent: #2f6fed; --accent-ink: #ffffff; --good: #1f8a4c; --good-soft: #e3f4ea; --bad: #c23b3b; --bad-soft: #fbe6e6;
+  --code: #eef1f7;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e131d; --sheet: #161d2b; --ink: #e8ecf3; --soft: #9aa6bf; --rule: #29324a;
+    --accent: #5b8cff; --accent-ink: #0b1020; --good: #4cc27f; --good-soft: #15301f; --bad: #ff7a7a; --bad-soft: #3a1c1c;
+    --code: #1d2638;
+  }
+}
+* { box-sizing: border-box; }
+a { color: var(--accent); }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, -apple-system, sans-serif; }
+main { max-width: 980px; margin: 0 auto; padding: 28px 16px 64px; display: grid; gap: 28px; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+h1 { margin: 0; font-size: 1.7rem; letter-spacing: -0.01em; }
+h2 { margin: 0 0 4px; font-size: 1.25rem; }
+p { margin: 0; }
+.sub { color: var(--soft); }
+.pill { font-size: .85rem; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--rule); }
+.pill.up { background: var(--good-soft); color: var(--good); border-color: transparent; }
+.pill.down { background: var(--bad-soft); color: var(--bad); border-color: transparent; }
+section { background: var(--sheet); border: 1px solid var(--rule); border-radius: 14px; padding: 20px; display: grid; gap: 14px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+a.card { display: grid; gap: 4px; padding: 14px; border: 1px solid var(--rule); border-radius: 12px; color: inherit; text-decoration: none; background: var(--bg); }
+a.card:hover { border-color: var(--accent); }
+.num { font-size: .8rem; font-weight: 700; color: var(--accent); letter-spacing: .04em; }
+.card strong { font-size: 1.02rem; }
+.card span.how { font-size: .88rem; color: var(--soft); }
+.choices { display: grid; gap: 8px; }
+label.choice { display: flex; gap: 10px; align-items: flex-start; padding: 12px; border: 1px solid var(--rule); border-radius: 10px; cursor: pointer; background: var(--bg); }
+label.choice:has(input:checked) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+label.choice input { margin-top: 4px; }
+.choice code, .result code { font-size: .82rem; }
+code, pre { background: var(--code); border-radius: 6px; }
+code { padding: 1px 5px; overflow-wrap: anywhere; }
+pre { padding: 10px; overflow: auto; font-size: .85rem; margin: 0; }
+.own { display: grid; gap: 8px; margin-top: 8px; }
+.own input, .own textarea { width: 100%; font: inherit; font-size: .9rem; padding: 8px; border-radius: 8px; border: 1px solid var(--rule); background: var(--sheet); color: var(--ink); }
+.own textarea { font-family: ui-monospace, monospace; min-height: 60px; }
+button { font: inherit; font-weight: 600; padding: 12px 18px; border-radius: 10px; border: 0; background: var(--accent); color: var(--accent-ink); cursor: pointer; justify-self: start; }
+button[disabled] { opacity: .6; cursor: progress; }
+.result { display: none; gap: 10px; padding: 14px; border-radius: 10px; background: var(--good-soft); }
+.result.show { display: grid; }
+.result.err { background: var(--bad-soft); color: var(--bad); }
+ol.steps { margin: 0; padding-left: 22px; display: grid; gap: 6px; }
+ol.steps b { color: var(--ink); }
+.small { font-size: .88rem; color: var(--soft); }
+.tag { display: inline-block; font-size: .78rem; padding: 2px 8px; border-radius: 6px; background: var(--good-soft); color: var(--good); font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Vibe-sec showcase</h1>
+      <p class="sub">Everything for the presentation, in order. Links open in new tabs.</p>
+    </div>
+    <span id="status" class="pill">Checking the app…</span>
+  </header>
+
+  <section>
+    <div>
+      <h2>1 · Present</h2>
+      <p class="sub">Go left to right.</p>
+    </div>
+    <div class="grid">
+      <a class="card" href="/explainer" target="_blank" rel="noopener">
+        <span class="num">STEP 1</span><strong>Explainer page</strong>
+        <span class="how">What Vibe-sec is and how a review works.</span>
+      </a>
+      <a class="card" id="primary" target="_blank" rel="noopener">
+        <span class="num">STEP 2</span><strong>Recorded run: plain AI vs Vibe-sec</strong>
+        <span class="how">Click <b>Compare with plain AI review</b>, then <b>Show diagrams</b>. Point at the green proof.</span>
+      </a>
+      <a class="card" href="/view/deep-security" target="_blank" rel="noopener">
+        <span class="num">STEP 3</span><strong>Deep Security result</strong>
+        <span class="how">Live attack on a running app: 2 of 2 planted bugs reproduced.</span>
+      </a>
+      <a class="card" id="backup" target="_blank" rel="noopener">
+        <span class="num">BACKUP</span><strong>Second recorded run</strong>
+        <span class="how">"Any signed-in user can read". Use if the first one has a problem.</span>
+      </a>
+    </div>
+    <p class="small"><a id="reviews" target="_blank" rel="noopener">All reviews in the app</a></p>
+  </section>
+
+  <section>
+    <div>
+      <h2>2 · Try it live <span class="tag">~10 minutes</span></h2>
+      <p class="sub">Pick a change to a small notes app's rule for "who may read a note", or write your own. A plain AI review and Vibe-sec then review the same change side by side.</p>
+    </div>
+    <p class="small">Today's rule: <code id="baseRule"></code> (owners read their own notes, admins read any note).</p>
+    <form id="form" class="choices"></form>
+    <button id="go" type="button">Commit this change and open the review</button>
+    <div id="result" class="result" role="status" aria-live="polite"></div>
+    <div>
+      <p><b>What happens next:</b> a new tab opens with the review form already filled in.</p>
+      <ol class="steps">
+        <li>Click <b>Create review</b> to start Vibe-sec.</li>
+        <li>Click <b>Compare with plain AI review</b>, then <b>Run plain review</b>, to run an ordinary one-shot AI review of the same change next to it. <b>Show diagrams</b> shows how each one works.</li>
+        <li>The plain review answers in under a minute. Vibe-sec takes about 10 minutes because it writes real tests and runs them in a sealed container. Its progress is shown live.</li>
+        <li>If the change breaks the rule, a green <b>"Bug proven by an executed test"</b> callout appears at the top of the Vibe-sec column, with the test that proves it.</li>
+      </ol>
+    </div>
+    <p class="small"><b>The rule both reviewers check:</b> only a note's owner or an admin may read it. No token or an unknown token gets 401, a signed-in user who is neither the owner nor an admin gets 403, the owner or an admin gets 200, and an unknown note gets 404.</p>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+async function load() {
+  let state;
+  try { state = await (await fetch("/api/state")).json(); } catch { $("status").textContent = "Control page server is not running"; $("status").className = "pill down"; return; }
+  $("status").textContent = state.appUp ? "App running" : "App not running: start it with zsh demo-stage/start.sh";
+  $("status").className = "pill " + (state.appUp ? "up" : "down");
+  $("primary").href = state.links.primary;
+  $("backup").href = state.links.backup;
+  $("reviews").href = state.links.reviews;
+  $("baseRule").textContent = state.baseRule;
+  const items = Object.entries(state.changes).map(([key, c], i) => `
+    <label class="choice"><input type="radio" name="choice" value="${key}" ${i === 0 ? "checked" : ""}>
+      <span><b>${esc(c.title)}</b><br><code>${esc(c.rule)}</code></span></label>`);
+  items.push(`
+    <label class="choice"><input type="radio" name="choice" value="own">
+      <span style="flex:1"><b>Write your own rule</b>
+        <span class="own">
+          <input id="ownMessage" placeholder="Describe the change in a few words" maxlength="80">
+          <textarea id="ownRule" spellcheck="false" aria-label="Rule">${esc(state.baseRule)}</textarea>
+          <span class="small">One JavaScript expression using <code>viewer</code> (id, roles), <code>note</code> (owner) and <code>hasRole(viewer, "role")</code>.</span>
+        </span></span></label>`);
+  $("form").innerHTML = items.join("");
+  setInterval(async () => {
+    try {
+      const s = await (await fetch("/api/state")).json();
+      $("status").textContent = s.appUp ? "App running" : "App not running: start it with zsh demo-stage/start.sh";
+      $("status").className = "pill " + (s.appUp ? "up" : "down");
+    } catch {}
+  }, 10000);
+}
+
+$("go").addEventListener("click", async () => {
+  const choice = new FormData($("form")).get("choice");
+  const body = choice === "own"
+    ? { choice: "own", rule: $("ownRule").value, message: $("ownMessage").value }
+    : { choice: Number(choice) };
+  // Open the tab now, while the click still counts, so the browser does not block it.
+  const tab = window.open("about:blank", "_blank");
+  $("go").disabled = true;
+  $("go").textContent = "Committing…";
+  const box = $("result");
+  try {
+    const res = await (await fetch("/api/change", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json();
+    if (!res.ok) throw new Error(res.error);
+    box.className = "result show";
+    box.innerHTML = `<p><b>Committed:</b> "${esc(res.message)}" <span class="small">(${esc(res.head.slice(0, 7))})</span>. The review form is open in a new tab with every field filled in.</p>
+      <pre>${esc(res.diff.split("\n").slice(4).join("\n"))}</pre>
+      <p class="small">Tab didn't open? <a href="${esc(res.url)}" target="_blank" rel="noopener">Open the review form</a>.</p>`;
+    if (tab) tab.location.href = res.url;
+  } catch (error) {
+    if (tab) tab.close();
+    box.className = "result show err";
+    box.textContent = "Could not commit the change: " + error.message;
+  } finally {
+    $("go").disabled = false;
+    $("go").textContent = "Commit this change and open the review";
+  }
+});
+
+load();
+</script>
+</body>
+</html>

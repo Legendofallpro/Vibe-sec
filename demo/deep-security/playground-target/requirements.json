@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "id": "R1",
+  "scopePaths": [
+    "access.mjs",
+    "server.mjs",
+    "users.mjs"
+  ],
+  "expectation": "A note may be read only by its owner or by a user who holds the admin role. A request with no token or an unknown token is refused with status 401. An authenticated user who is neither the note's owner nor an admin is refused with status 403. The owner and an admin receive status 200 with the note's text. An unknown note id returns status 404 for an authenticated user."
+}
