@@ -74,6 +74,41 @@ Then open the printed URL, go to Settings and Review setup, connect a provider a
 | `docs/` | [Project plan](docs/PROJECT_PLAN.md), [research notes](docs/research/), [implementation plans](docs/plans/), [collaborator briefs](docs/collaboration/) |
 | `demo/` | The showcase: [explainer page](demo/explainer/index.html), demo control page and scripts, Deep Security live harness, scorecards. See [`demo/README.md`](demo/README.md) |
 
+## Pending work
+
+What is not done yet, roughly in priority order. Details live in [`docs/PROJECT_PLAN.md`](docs/PROJECT_PLAN.md) and [`product/docs/operations/`](product/docs/operations/).
+
+**1. Sync with upstream T3 Code.** The base is pinned to T3 Code commit `fed41fa8` ([`product/source-lock.json`](product/source-lock.json)). Upstream has released several versions since (v0.1.7 to v0.1.13 at last count), and the merge has not been done.
+- A trial merge of v0.1.7 touched 28 files with 66 conflict blocks. Expect about 1 to 2 days of work per jump.
+- Our review database migrations 057 to 067 collide with upstream's numbers (upstream now uses 057 to 078). Renumber ours, then re-check the "additive history" tests.
+- The files we changed in upstream are listed in [`upstream-modifications.md`](product/docs/operations/upstream-modifications.md); start there.
+- The [Upstream T3 Code sync](.github/workflows/upstream-sync.yml) workflow can propose a release as a draft PR. Its daily schedule is switched off; run it by hand, or restore the cron line.
+- Tag a known-good baseline before merging.
+
+**2. Deep Security.**
+- Pick up leads from the agent's step reports. In the head-to-head run the agent found the bug, but Vibe-sec's collector read only terminal lines (which carry no HTTP method) and ignored the step report, so no usable lead came out.
+- The agent's own final report was never written in any run (cut off at the deadline). Leads come from its notes.
+- The design diagram shows a recording gateway; the live runs used an internal-only Docker network instead. Make the two match.
+- Qualify it for activation (it is `protocol-unqualified` today), then widen beyond the small notes app to more apps and bug types.
+
+**3. Live qualification.** Most tests use fakes. Record live checks per provider (Claude Code, Codex, OpenCode, and the direct OpenAI, Anthropic, DeepSeek and OpenRouter routes) and produce the production model-approval manifest the real app needs.
+
+**4. Reliability.** In the final batches the adapted method proved the planted bug in about 20 of 25 runs. Failures were provider stalls at the challenge stage, different base and head tests written by the model (correctly reported as inconclusive), and network drops. Needed: smarter retries and more provider-failure handling.
+
+**5. Speed.**
+- Batch the Gitleaks scans (about 36 s of a review is spent on repeated scans).
+- Parallel candidate chains are off: overlap caused a read-view race (fixed) and then a SQLite "database is locked" error.
+
+**6. Product milestones not built.** Saved-file automatic feedback, freshness tracking, the lost-test-protection investigation, and the 24-case evaluation with held-out cases (see the plan, sections 6 and 7).
+
+**7. Setup gotchas to remove.**
+- Review access is granted per paired browser session (Settings, Review setup, Grant current review session).
+- Opening Settings first can fail; navigate to it from inside the app.
+- `node_modules` can vanish from worktrees; reinstall offline and start the app without `vp run dev`'s reinstall.
+- Chrome needs an owner pairing link; command-line pairing links lack the needed scope.
+
+**8. Other.** Linux and Windows are unvalidated, and the demo scripts in [`demo/`](demo/) contain machine-specific paths.
+
 ## Contributing
 
 Issues and pull requests are welcome. Branch from `main` and open a pull request; read [`product/AGENTS.md`](product/AGENTS.md) and [`product/CONTRIBUTING.md`](product/CONTRIBUTING.md) first. Tests before code, and report results honestly, including failures and skipped checks.
